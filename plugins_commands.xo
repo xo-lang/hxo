@@ -1,0 +1,297 @@
+// Unified Ambient slash-command plugins (`commands.core` and `commands.git`).
+//
+// Any plugin (built-in or external stdio) can register a slash command by
+// providing `slash:<name>` (metadata for autocomplete / `/help`) and
+// `cmd:<name>` (executable handler returning `{"ok": bool, "output": str, ...}`).
+// CLI TUI, plain REPL, and Web daemon (`POST /sessions/{id}/command`) all
+// dispatch through `dispatch_ambient_command` with zero duplication.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
+use std/json
+
+pub const CMD_EXEC_PREFIX: Str = "cmd:"
+
+pub enum CmdOp {
+  Exec(name: Str, sid: Str, arg: Str, ansi: Bool, reply: Chan[json.Value])
+  Stop
+}
+
+pub struct CmdBridge {
+  pub ch: Chan[CmdOp]
+}
+
+pub fn new_cmd_bridge() -> CmdBridge {
+  CmdBridge{ch: Chan.new(32)}
+}
+
+pub fn (cb: CmdBridge) stop() uses sync {
+  cb.ch.send(CmdOp.Stop)
+}
+
+pub fn (cb: CmdBridge) exec_cmd(name: Str, inp: json.Value) -> json.Value ! Str uses sync {
+  let sid = ambient.get_str(inp, "session_id")
+  let arg = ambient.get_str(inp, "arg")
+  let ansi = ambient.get_bool(inp, "ansi", false)
+  let rch: Chan[json.Value] = Chan.new(1)
+  cb.ch.send(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch))
+  match rch.recv() {
+    Some(v) => Ok(v)
+    None => Err("command bridge closed")
+  }
+}
+
+fn cmd_ok(output: Str, mode: Str = "", refresh_slash: Bool = false, clear_chat: Bool = false) -> json.Value {
+  ambient.jobj([
+    ("ok", ambient.jbool(true)),
+    ("output", ambient.jstr(output)),
+    ("mode", ambient.jstr(mode)),
+    ("refresh_slash", ambient.jbool(refresh_slash)),
+    ("clear_chat", ambient.jbool(clear_chat)),
+  ])
+}
+
+fn cmd_err(output: Str) -> json.Value {
+  ambient.jobj([
+    ("ok", ambient.jbool(false)),
+    ("output", ambient.jstr(output)),
+    ("mode", ambient.jstr("")),
+    ("refresh_slash", ambient.jbool(false)),
+    ("clear_chat", ambient.jbool(false)),
+  ])
+}
+
+/// Register both autocomplete metadata (`slash:<name>`) and handler (`cmd:<name>`) on Ambient.
+pub fn register_command(
+  ctx: ambient.Context,
+  name: Str,
+  description: Str,
+  needs_arg: Bool,
+  handler: fn(json.Value) -> json.Value ! Str uses sync,
+  priority: Int = 10,
+) uses sync {
+  let _ = ctx.provide("slash:${name}", ambient.jobj([
+    ("name", ambient.jstr("/${name}")),
+    ("description", ambient.jstr(description)),
+    ("needs_arg", ambient.jbool(needs_arg)),
+    ("kind", ambient.jstr("command")),
+  ]), priority)
+  let _ = ctx.provide_fn("${CMD_EXEC_PREFIX}${name}", handler, priority)
+}
+
+/// True when `name` is currently provided on `rt` (via either `ctx.provide` or `ctx.provide_fn`).
+pub fn rt_has_service(rt: ambient.Ambient, name: Str) -> Bool uses sync {
+  for svc in rt.active_services() {
+    if svc == name { return true }
+  }
+  false
+}
+
+/// Dispatch a `/<name> [arg]` input string through Ambient's `cmd:*` service registry.
+/// Returns `(handled, result_json)`.
+pub fn dispatch_ambient_command(
+  rt: ambient.Ambient,
+  sid: Str,
+  raw_input: Str,
+  ansi: Bool = false,
+) -> (Bool, json.Value) uses sync {
+  let tr = raw_input.trim()
+  if !tr.starts_with("/") || tr.len() <= 1 {
+    return (false, ambient.jobj([]))
+  }
+  let body = tr[1..tr.len()]
+  let (cmd_name, arg) = match body.find(" ") {
+    Some(sp) => (body[0..sp].trim().to_lower(), body[sp + 1..body.len()].trim())
+    None => (body.trim().to_lower(), "")
+  }
+  if cmd_name == "" {
+    return (false, ambient.jobj([]))
+  }
+  let svc = "${CMD_EXEC_PREFIX}${cmd_name}"
+  if !rt_has_service(rt, svc) {
+    return (false, ambient.jobj([]))
+  }
+  let payload = ambient.jobj([
+    ("session_id", ambient.jstr(sid)),
+    ("arg", ambient.jstr(arg)),
+    ("ansi", ambient.jbool(ansi)),
+  ])
+  match rt.call_service(svc, payload) {
+    Ok(v) => (true, v)
+    Err(e) => (true, cmd_err("[/${cmd_name}] error: ${e}"))
+  }
+}
+
+/// Actor loop executing built-in slash commands (`commands.core` and `commands.git`).
+pub fn run_cmd_bridge(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  ctrl: ProfileController,
+  cfg_box: Mutex[AgentxConfig],
+  wake_jobs: Chan[WorkJob]?,
+  cb: CmdBridge,
+) uses (clock, env, fs, proc, sync) {
+  let msg_seq = Atomic.new(0)
+  while true {
+    match cb.ch.recv() {
+      Some(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch)) => {
+        let pal = if ansi { active_cli_palette(rt) } else { tui.CliPalette{} }
+        let cur_cfg = read_cfg_box(cfg_box)
+        let res = if name == "ask" || name == "edit" || name == "plan" {
+          rt.set_label("mode", name)
+          match st.get_session(sid) {
+            Some(s0) => {
+              var s = s0
+              s.mode = name
+              let _ = st.save_session_preserving_live(sid, s)
+            }
+            None => {}
+          }
+          cmd_ok(format_plugins_lines(rt), name)
+        } else if name == "rename" {
+          if arg == "" {
+            cmd_err("Usage: /rename <session-name>")
+          } else {
+            match st.rename_session(sid, arg) {
+              Some(s) => {
+                let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist rename")
+                cmd_ok("Renamed session ${s.id} -> ${s.name}")
+              }
+              None => cmd_err("[rename] session not found")
+            }
+          }
+        } else if name == "msg" {
+          match arg.find(" ") {
+            Some(sp) => {
+              let tgt = arg[0..sp].trim()
+              let mbody = arg[sp + 1..arg.len()].trim()
+              let out_s = deliver_peer_message(os, st, wake_jobs, sid, tgt, mbody, wake_jobs.is_some(), msg_seq, Some(rt))
+              if out_s.starts_with("error:") { cmd_err(out_s) } else { cmd_ok(out_s) }
+            }
+            None => cmd_err("Usage: /msg <session-name|id|*> <message>")
+          }
+        } else if name == "compact" {
+          match compact_session_now(os.fs, rt, st, sid, arg) {
+            Ok(cr) => cmd_ok("Compacted context: ${cr.before_tokens}t -> ${cr.after_tokens}t (${cr.messages_before} -> ${cr.messages_after} msgs, ${cr.compacted_items} items)")
+            Err(e) => cmd_err("[compact] ${e}")
+          }
+        } else if name == "context" {
+          match st.get_session(sid) {
+            Some(s) => {
+              let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg)
+              cmd_ok(format_context_report(bd, cur_cfg.model, pal))
+            }
+            None => cmd_err("[context] session not found")
+          }
+        } else if name == "diff" {
+          cmd_ok(format_workspace_diff(os, cur_cfg.workspace, pal))
+        } else if name == "model" {
+          let (ok, msg) = apply_live_model_switch(os, cfg_box, st, sid, arg)
+          if ok { cmd_ok(msg) } else { cmd_err("[model] ${msg}") }
+        } else if name == "clear" {
+          match st.get_session(sid) {
+            Some(s0) => {
+              var s = s0
+              s.messages = []
+              s.turn_msg_offsets = {}
+              s.turns = 0
+              s.last_response_id = ""
+              s.synced_msg_count = 0
+              let _ = st.save_session_preserving_live(sid, s)
+              let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist clear")
+              cmd_ok("Cleared conversation context (session ${sid})", "", false, true)
+            }
+            None => cmd_err("[clear] session not found")
+          }
+        } else if name == "rewind" {
+          let tgt = Int.parse(arg) ?? 1
+          match rt.call_service("rewind", ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("target_turn", ambient.jint(tgt)),
+            ("restore_files", ambient.jbool(true)),
+          ])) {
+            Ok(rv) => {
+              let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist rewind")
+              cmd_ok("[rewind] ${rv.encode()}")
+            }
+            Err(e) => cmd_err("[rewind] failed: ${e}")
+          }
+        } else if name == "plugins" {
+          cmd_ok(format_plugins_lines(rt))
+        } else if name == "profile" {
+          if arg == "" {
+            cmd_ok("[profile] ${ctrl.snapshot_json().encode()}")
+          } else if arg.starts_with("enable ") || arg.starts_with("disable ") {
+            let en = arg.starts_with("enable ")
+            let pname = arg[(if en { 7 } else { 8 })..arg.len()].trim()
+            match ctrl.apply_patch(rt, "repl", [ambient.PluginRow{name: pname, enabled: en}]) {
+              Ok(rep) => cmd_ok("[profile] ${json.encode_str(rep)}", rt.get_label("mode") ?? "edit", true)
+              Err(e) => cmd_err("[profile] error: ${e}")
+            }
+          } else {
+            cmd_err("[profile] usage: /profile | /profile enable <name> | /profile disable <name>")
+          }
+        } else if name == "status" {
+          match st.get_session(sid) {
+            Some(s) => {
+              let nm = if s.name != "" { " name=${s.name}" } else { "" }
+              cmd_ok("session=${s.id}${nm} model=${cur_cfg.model} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
+            }
+            None => cmd_err("[status] session not found")
+          }
+        } else if name == "help" {
+          cmd_ok(format_help_lines(collect_slash_commands(rt), pal))
+        } else {
+          cmd_err("unknown command /${name}")
+        }
+        rch.send(res)
+      }
+      Some(CmdOp.Stop) | None => break
+    }
+  }
+}
+
+/// Core Ambient slash commands plugin (`commands.core`).
+pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "commands.core",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let entries = [
+        ("ask", "Switch to ask mode (prompt before file edits and shell commands)", false),
+        ("clear", "Clear conversation history and start a fresh context", false),
+        ("compact", "Compact conversation context now (/compact [focus instructions])", false),
+        ("context", "Show visual context window usage breakdown vs budget", false),
+        ("edit", "Switch to edit mode (allows file edits and shell commands)", false),
+        ("help", "Show available slash commands and keyboard shortcuts", false),
+        ("model", "Show or switch the active model/profile live (/model [name|path.json])", false),
+        ("msg", "Send a message to another agent session (/msg <name|id|*> <text>)", true),
+        ("plan", "Switch to read-only plan mode (blocks edits and writes)", false),
+        ("plugins", "List active Ambient plugins, tools, and coeffects", false),
+        ("profile", "Inspect or toggle Ambient plugins (/profile enable|disable <name>)", false),
+        ("rename", "Rename this session for /resume and peer agent messaging (/rename <name>)", true),
+        ("rewind", "Restore conversation and files to an earlier turn (/rewind <turn>)", true),
+        ("status", "Show session ID, name, mode, turns, snapshots, and tool calls", false),
+      ]
+      for (cname, cdesc, needs_a) in entries {
+        let nm = cname
+        register_command(ctx, nm, cdesc, needs_a, fn(inp: json.Value) -> json.Value ! Str uses sync {
+          cb.exec_cmd(nm, inp)
+        })
+      }
+      Ok(())
+    },
+  }
+}
+
+/// Git workspace slash commands plugin (`commands.git`: `/diff`).
+pub fn git_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "commands.git",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_command(ctx, "diff", "Show colored git status and diff for the current workspace", false, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        cb.exec_cmd("diff", inp)
+      })
+      Ok(())
+    },
+  }
+}

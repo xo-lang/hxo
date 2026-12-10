@@ -296,7 +296,13 @@ pub fn mount_mcp_bridge(
         }
       })
       if !tools.is_empty() && tools[0].server_instructions != "" {
-        let _ = ctx.provide("mcp_instructions:${spec.name}", ambient.jstr(tools[0].server_instructions), spec.priority)
+        let instr = tools[0].server_instructions
+        let _ = ctx.provide("mcp_instructions:${spec.name}", ambient.jstr(instr), spec.priority)
+        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}mcp_${spec.name}", ambient.jobj([
+          ("title", ambient.jstr("MCP ${spec.name}")),
+          ("priority", ambient.jint(30)),
+          ("body", ambient.jstr("## MCP `${spec.name}` Server Instructions\n${instr}")),
+        ]), spec.priority)
       }
       for t in tools {
         let raw_name = t.raw_name

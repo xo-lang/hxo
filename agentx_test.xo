@@ -34,13 +34,13 @@ test "reactive Ambient mode label toggles edit tools automatically on plan vs ed
       rt.set_label("mode", "ask")
       expect(active_tool_defs(rt).len()) == 8
 
-      // Plan mode: tools.edit reactively unmounts -> only Glob, Grep, Read, TaskOutput remain!
+      // Plan mode: tools.fs.edit & tools.bash reactively unmount -> only Glob, Grep, Read remain!
       rt.set_label("mode", "plan")
       let plan_tools = active_tool_defs(rt)
-      expect(plan_tools.len()) == 4
+      expect(plan_tools.len()) == 3
       var pnames: List[Str] = []
       for t in plan_tools { pnames.push(t.name) }
-      expect(pnames) == ["Glob", "Grep", "Read", "TaskOutput"]
+      expect(pnames) == ["Glob", "Grep", "Read"]
 
       // Switching back to edit remounts Write/Edit/Bash/TaskStop automatically!
       rt.set_label("mode", "edit")
@@ -1170,11 +1170,14 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
     let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: false, max_turns: 4}
     let jobs: Chan[WorkJob] = Chan.new(4)
     let dr = build_daemon_router(o, rt, st, cfg, jobs)
+    let tb = new_trace_bridge()
 
     scope sc {
       sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { run_trace_bridge(o.fs, state_dir, tb) })
       sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock trace llm stop") })
       let _ = mount_default_plugins(rt, st, bridge)?
+      let _ = rt.mount(telemetry_jsonl_plugin(tb))?
 
       let s = st.create_session(o.clock, ws, "edit")
       let _ = st.rename_session(s.id, "tracer")
@@ -1209,6 +1212,108 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
 
       stopper.stop()
       rt.shutdown()
+      tb.stop()
+      bridge.stop()
+      jobs.close()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provider:*, store:session:*, telemetry toggle" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let cfg = AgentxConfig{workspace: ".", api_format: "anthropic", stream: false, max_turns: 2}
+    let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
+    let cb = new_cmd_bridge()
+    let facs = builtin_plugin_factories(st, bridge, RuntimeBridges{
+      cmd: Some(cb),
+      agents_md: "# Project Rules\nUse Ambient.",
+      git_context: "## Git Context\n- Branch: `main` (clean)",
+    })
+    let ctrl = new_profile_controller(facs, [
+      default_profile_layer(false),
+      ambient.ProfileLayer{label: "extra", rows: [
+        ambient.PluginRow{name: "prompt.agents_md", enabled: true},
+        ambient.PluginRow{name: "prompt.git_context", enabled: true},
+        ambient.PluginRow{name: "commands.core", enabled: true},
+        ambient.PluginRow{name: "commands.git", enabled: true},
+      ]},
+    ])
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let dr = build_daemon_router(o, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box))
+
+    scope sc {
+      sc.spawn(fn() { run_cmd_bridge(o, rt, st, ctrl, cfg_box, None, cb) })
+      let _ = ctrl.reconcile_current(rt)?
+
+      // 1. Granular tool toggle: disable `tools.bash` while keeping `tools.fs.edit`!
+      let _ = ctrl.apply_patch(rt, "no-bash", [ambient.PluginRow{name: "tools.bash", enabled: false}])?
+      var tnames: List[Str] = []
+      for td in active_tool_defs(rt) { tnames.push(td.name) }
+      expect(tnames) == ["Edit", "Glob", "Grep", "Read", "Write"]
+
+      // 2. Pluggable prompt sections (`prompt.agents_md` + `prompt.git_context`)
+      let p_all = collect_prompt_sections(rt)
+      expect(p_all.contains("Use Ambient.")) == true
+      expect(p_all.contains("Branch: `main`")) == true
+      let _ = ctrl.apply_patch(rt, "no-git-prompt", [ambient.PluginRow{name: "prompt.git_context", enabled: false}])?
+      let p_after = collect_prompt_sections(rt)
+      expect(p_after.contains("Use Ambient.")) == true
+      expect(p_after.contains("Branch: `main`")) == false
+
+      // 3. Unified Ambient slash commands (`commands.core` via dispatch + daemon POST /sessions/{id}/command)
+      let s = st.create_session(o.clock, ".", "edit")
+      let (h1, r1) = dispatch_ambient_command(rt, s.id, "/rename plugin-test", false)
+      expect(h1) == true
+      expect(ambient.get_bool(r1, "ok", false)) == true
+      expect(st.resolve_session_id("plugin-test")) == Some(s.id)
+
+      let web_cmd = dr.call(http.new_request("POST", "http://x/sessions/${s.id}/command", {}, "{\"command\":\"/status\"}".bytes()))
+      expect(web_cmd.status) == 200
+      expect(web_cmd.body.to_str_lossy().contains("plugin-test")) == true
+
+      // 4. Custom shadowing `llm:provider:anthropic` plugin intercepts turn without any HTTP server!
+      let _ = rt.mount(ambient.PluginSpec{
+        name: "llm.provider.mock",
+        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+          let _ = ctx.provide_fn("llm:provider:anthropic", fn(_inp: json.Value) -> json.Value ! Str uses sync {
+            Ok(encode_llm_reply_json(LlmReply{
+              thinking: "",
+              text: "Answered by custom Ambient LLM provider plugin!",
+              calls: [],
+              input_tokens: 7,
+              output_tokens: 9,
+              stop_reason: "end_turn",
+            }))
+          }, 50)
+          Ok(())
+        },
+      })?
+
+      // 5. Custom shadowing `store:session:save` plugin intercepts session persistence!
+      let saved_count = Atomic.new(0)
+      let _ = rt.mount(ambient.PluginSpec{
+        name: "store.memory.spy",
+        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+          let _ = ctx.provide_fn(STORE_SESSION_SAVE, fn(_inp: json.Value) -> json.Value ! Str uses sync {
+            let _ = saved_count.add(1)
+            Ok(ambient.jobj([("ok", ambient.jbool(true))]))
+          }, 50)
+          Ok(())
+        },
+      })?
+
+      let out = run_agentx_turn(o, rt, st, s.id, "hello plugin llm", cfg)
+      expect(out.error) == ""
+      expect(out.final_text) == "Answered by custom Ambient LLM provider plugin!"
+      expect(saved_count.get() >= 1) == true
+
+      rt.shutdown()
+      cb.stop()
       bridge.stop()
       jobs.close()
     }

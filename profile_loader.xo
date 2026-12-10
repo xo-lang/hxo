@@ -304,11 +304,25 @@ pub fn merge_profile_permissions_layer(docs: List[AgentxProfileDoc]) -> ambient.
   })
 }
 
-/// Default base plugin layer enabling all standard built-in agentx plugins.
-pub fn default_profile_layer(include_subagent: Bool = false) -> ambient.ProfileLayer {
+/// Optional runtime bridges passed into `builtin_plugin_factories` for full-featured harnesses.
+pub struct RuntimeBridges {
+  pub subagent: SubagentBridge? = None
+  pub ext: ExtBridge? = None
+  pub bus: AgentBus? = None
+  pub trace: TraceBridge? = None
+  pub store: StoreBridge? = None
+  pub llm: LlmBridge? = None
+  pub cmd: CmdBridge? = None
+  pub agents_md: Str = ""
+  pub git_context: Str = ""
+}
+
+/// Default base plugin layer enabling all standard built-in hxo plugins.
+pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer {
   var rows = [
-    ambient.PluginRow{name: "tools.readonly", enabled: true},
-    ambient.PluginRow{name: "tools.edit", enabled: true},
+    ambient.PluginRow{name: "tools.fs.read", enabled: true},
+    ambient.PluginRow{name: "tools.fs.edit", enabled: true},
+    ambient.PluginRow{name: "tools.bash", enabled: true},
     ambient.PluginRow{name: "policy", enabled: true},
     ambient.PluginRow{name: "loop_guard", enabled: true},
     ambient.PluginRow{name: "compactor", enabled: true},
@@ -323,26 +337,33 @@ pub fn default_profile_layer(include_subagent: Bool = false) -> ambient.ProfileL
     ambient.PluginRow{name: "ui.cli.claude", enabled: true},
     ambient.PluginRow{name: "ui.cli.tui", enabled: true},
   ]
-  if include_subagent {
+  if include_full {
     rows.push(ambient.PluginRow{name: "subagent", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.webfetch", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.websearch", enabled: true})
     rows.push(ambient.PluginRow{name: "agent_bus", enabled: true})
+    rows.push(ambient.PluginRow{name: "telemetry.jsonl", enabled: true})
+    rows.push(ambient.PluginRow{name: "store.json", enabled: true})
+    rows.push(ambient.PluginRow{name: "prompt.agents_md", enabled: true})
+    rows.push(ambient.PluginRow{name: "prompt.git_context", enabled: true})
+    rows.push(ambient.PluginRow{name: "commands.core", enabled: true})
+    rows.push(ambient.PluginRow{name: "commands.git", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.provider.anthropic", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.provider.openai", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.provider.responses", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
 }
 
-/// Construct the factory map for every built-in agentx plugin so
+/// Construct the factory map for every built-in hxo plugin so
 /// `ambient.reconcile_profile` can mount, reconfigure, and dispose them live.
 pub fn builtin_plugin_factories(
   st: SessionStore,
   b: OsBridge,
-  sb: SubagentBridge? = None,
-  eb: ExtBridge? = None,
-  bus: AgentBus? = None,
+  bridges: RuntimeBridges = RuntimeBridges{},
 ) -> Map[Str, ambient.PluginFactory] {
   var facs: Map[Str, ambient.PluginFactory] = {}
-  match sb {
+  match bridges.subagent {
     Some(sub) => {
       facs.put("subagent", ambient.PluginFactory{
         name: "subagent",
@@ -351,7 +372,7 @@ pub fn builtin_plugin_factories(
     }
     None => {}
   }
-  match eb {
+  match bridges.ext {
     Some(extb) => {
       facs.put("tools.webfetch", ambient.PluginFactory{
         name: "tools.webfetch",
@@ -364,7 +385,7 @@ pub fn builtin_plugin_factories(
     }
     None => {}
   }
-  match bus {
+  match bridges.bus {
     Some(ab) => {
       facs.put("agent_bus", ambient.PluginFactory{
         name: "agent_bus",
@@ -373,6 +394,77 @@ pub fn builtin_plugin_factories(
     }
     None => {}
   }
+  match bridges.trace {
+    Some(tb) => {
+      facs.put("telemetry.jsonl", ambient.PluginFactory{
+        name: "telemetry.jsonl",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { telemetry_jsonl_plugin(tb) },
+      })
+    }
+    None => {}
+  }
+  match bridges.store {
+    Some(stb) => {
+      facs.put("store.json", ambient.PluginFactory{
+        name: "store.json",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { json_store_plugin(stb) },
+      })
+    }
+    None => {}
+  }
+  match bridges.llm {
+    Some(lb) => {
+      facs.put("llm.provider.anthropic", ambient.PluginFactory{
+        name: "llm.provider.anthropic",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { anthropic_provider_plugin(lb) },
+      })
+      facs.put("llm.provider.openai", ambient.PluginFactory{
+        name: "llm.provider.openai",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { openai_provider_plugin(lb) },
+      })
+      facs.put("llm.provider.responses", ambient.PluginFactory{
+        name: "llm.provider.responses",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { responses_provider_plugin(lb) },
+      })
+    }
+    None => {}
+  }
+  match bridges.cmd {
+    Some(cb) => {
+      facs.put("commands.core", ambient.PluginFactory{
+        name: "commands.core",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { core_commands_plugin(cb) },
+      })
+      facs.put("commands.git", ambient.PluginFactory{
+        name: "commands.git",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { git_commands_plugin(cb) },
+      })
+    }
+    None => {}
+  }
+  let agents_txt = bridges.agents_md
+  facs.put("prompt.agents_md", ambient.PluginFactory{
+    name: "prompt.agents_md",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { agents_md_prompt_plugin(agents_txt) },
+  })
+  let git_txt = bridges.git_context
+  facs.put("prompt.git_context", ambient.PluginFactory{
+    name: "prompt.git_context",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { git_context_prompt_plugin(git_txt) },
+  })
+  facs.put("tools.fs.read", ambient.PluginFactory{
+    name: "tools.fs.read",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { fs_read_tools_plugin(b) },
+  })
+  facs.put("tools.fs.edit", ambient.PluginFactory{
+    name: "tools.fs.edit",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { fs_edit_tools_plugin(b) },
+  })
+  facs.put("tools.bash", ambient.PluginFactory{
+    name: "tools.bash",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { bash_tools_plugin(b) },
+  })
+  // Backwards-compatible aliases
   facs.put("tools.readonly", ambient.PluginFactory{
     name: "tools.readonly",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { readonly_tools_plugin(b) },

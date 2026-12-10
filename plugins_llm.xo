@@ -1,0 +1,316 @@
+// Pluggable Ambient LLM provider services (`llm:provider:<format>`).
+//
+// Built-in provider plugins:
+//   - `llm.provider.anthropic`  (Anthropic Messages `/v1/messages`)
+//   - `llm.provider.openai`     (OpenAI Chat Completions `/v1/chat/completions`)
+//   - `llm.provider.responses`  (OpenAI / Subconscious Responses `/v1/responses`)
+//
+// Custom or external stdio plugins can register `llm:provider:<custom>` or
+// shadow a built-in provider at higher priority (> 10).
+use github.com/xo-lang/ambient
+use std/json
+
+pub const LLM_PROVIDER_PREFIX: Str = "llm:provider:"
+
+pub struct LlmRequestPayload {
+  pub api_format: Str
+  pub sid: Str
+  pub turn: Int
+  pub cfg: AgentxConfig
+  pub sys_prompt: Str
+  pub reminder: Str
+  pub messages: List[ChatMsg]
+  pub tools: List[ToolDef]
+  pub seed: Int
+  pub prev_rid: Str
+}
+
+pub enum LlmOp {
+  Call(req: LlmRequestPayload, reply: Chan[Result[LlmReply, Str]])
+  Stop
+}
+
+pub struct LlmBridge {
+  pub ch: Chan[LlmOp]
+}
+
+pub fn new_llm_bridge() -> LlmBridge {
+  LlmBridge{ch: Chan.new(32)}
+}
+
+pub fn (lb: LlmBridge) stop() uses sync {
+  lb.ch.send(LlmOp.Stop)
+}
+
+pub fn encode_llm_reply_json(r: LlmReply) -> json.Value {
+  var call_vals: List[json.Value] = []
+  for c in r.calls {
+    call_vals.push(ambient.jobj([
+      ("id", ambient.jstr(c.id)),
+      ("name", ambient.jstr(c.name)),
+      ("input", c.input),
+    ]))
+  }
+  ambient.jobj([
+    ("thinking", ambient.jstr(r.thinking)),
+    ("text", ambient.jstr(r.text)),
+    ("calls", ambient.jlist(call_vals)),
+    ("input_tokens", ambient.jint(r.input_tokens)),
+    ("output_tokens", ambient.jint(r.output_tokens)),
+    ("stop_reason", ambient.jstr(r.stop_reason)),
+    ("response_id", ambient.jstr(r.response_id)),
+  ])
+}
+
+pub fn decode_llm_reply_json(v: json.Value) -> LlmReply {
+  var calls: List[ToolUse] = []
+  match v.get("calls") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        calls.push(ToolUse{
+          id: ambient.get_str(x, "id"),
+          name: ambient.get_str(x, "name"),
+          input: x.get("input") ?? ambient.jobj([]),
+        })
+      }
+    }
+    _ => {}
+  }
+  LlmReply{
+    thinking: ambient.get_str(v, "thinking"),
+    text: ambient.get_str(v, "text"),
+    calls: calls,
+    input_tokens: ambient.get_int(v, "input_tokens", 0),
+    output_tokens: ambient.get_int(v, "output_tokens", 0),
+    stop_reason: ambient.get_str(v, "stop_reason"),
+    response_id: ambient.get_str(v, "response_id"),
+  }
+}
+
+fn encode_llm_req_json(req: LlmRequestPayload) -> json.Value {
+  var msg_vals: List[json.Value] = []
+  for m in req.messages {
+    msg_vals.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+  }
+  var tool_vals: List[json.Value] = []
+  for td in req.tools {
+    tool_vals.push(encode_tool_def(td))
+  }
+  ambient.jobj([
+    ("api_format", ambient.jstr(req.api_format)),
+    ("session_id", ambient.jstr(req.sid)),
+    ("turn", ambient.jint(req.turn)),
+    ("llm_url", ambient.jstr(req.cfg.llm_url)),
+    ("api_key", ambient.jstr(req.cfg.api_key)),
+    ("session_key", ambient.jstr(req.cfg.session_key)),
+    ("model", ambient.jstr(req.cfg.model)),
+    ("effort", ambient.jstr(req.cfg.effort)),
+    ("max_tokens", ambient.jint(req.cfg.max_tokens)),
+    ("llm_timeout_s", ambient.jint(req.cfg.llm_timeout_s)),
+    ("stream", ambient.jbool(req.cfg.stream)),
+    ("prompt_caching", ambient.jbool(req.cfg.prompt_caching)),
+    ("responses_stateful", ambient.jbool(req.cfg.responses_stateful)),
+    ("repeat_breaker", ambient.jbool(req.cfg.repeat_breaker)),
+    ("sys_prompt", ambient.jstr(req.sys_prompt)),
+    ("reminder", ambient.jstr(req.reminder)),
+    ("messages", ambient.jlist(msg_vals)),
+    ("tools", ambient.jlist(tool_vals)),
+    ("seed", ambient.jint(req.seed)),
+    ("prev_response_id", ambient.jstr(req.prev_rid)),
+  ])
+}
+
+fn decode_tool_def_val(v: json.Value) -> ToolDef {
+  ToolDef{
+    name: ambient.get_str(v, "name"),
+    description: ambient.get_str(v, "description"),
+    input_schema: v.get("input_schema") ?? ambient.jobj([]),
+    read_only: ambient.get_bool(v, "read_only", false),
+  }
+}
+
+fn decode_llm_req_json(api_fmt: Str, v: json.Value) -> LlmRequestPayload {
+  var msgs: List[ChatMsg] = []
+  match v.get("messages") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        msgs.push(ChatMsg{role: ambient.get_str(x, "role"), content: x.get("content") ?? ambient.jstr("")})
+      }
+    }
+    _ => {}
+  }
+  var tools: List[ToolDef] = []
+  match v.get("tools") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        tools.push(decode_tool_def_val(x))
+      }
+    }
+    _ => {}
+  }
+  let cfg = AgentxConfig{
+    llm_url: ambient.get_str(v, "llm_url"),
+    api_format: api_fmt,
+    api_key: ambient.get_str(v, "api_key"),
+    session_key: ambient.get_str(v, "session_key"),
+    model: ambient.get_str(v, "model"),
+    effort: ambient.get_str(v, "effort"),
+    max_tokens: ambient.get_int(v, "max_tokens", 8192),
+    llm_timeout_s: ambient.get_int(v, "llm_timeout_s", 180),
+    stream: ambient.get_bool(v, "stream", true),
+    prompt_caching: ambient.get_bool(v, "prompt_caching", true),
+    responses_stateful: ambient.get_bool(v, "responses_stateful", false),
+    repeat_breaker: ambient.get_bool(v, "repeat_breaker", false),
+  }
+  LlmRequestPayload{
+    api_format: api_fmt,
+    sid: ambient.get_str(v, "session_id"),
+    turn: ambient.get_int(v, "turn", 1),
+    cfg: cfg,
+    sys_prompt: ambient.get_str(v, "sys_prompt"),
+    reminder: ambient.get_str(v, "reminder"),
+    messages: msgs,
+    tools: tools,
+    seed: ambient.get_int(v, "seed", 42),
+    prev_rid: ambient.get_str(v, "prev_response_id"),
+  }
+}
+
+pub fn (lb: LlmBridge) exec_provider(api_fmt: Str, inp: json.Value) -> json.Value ! Str uses sync {
+  let req = decode_llm_req_json(api_fmt, inp)
+  let rch: Chan[Result[LlmReply, Str]] = Chan.new(1)
+  lb.ch.send(LlmOp.Call(req: req, reply: rch))
+  match rch.recv() {
+    Some(Ok(rep)) => Ok(encode_llm_reply_json(rep))
+    Some(Err(e)) => Err(e)
+    None => Err("llm bridge closed")
+  }
+}
+
+/// Actor loop owning `net.dial` + `clock` effects for built-in LLM provider plugins.
+/// Spawns each call inside a structured scope so parallel subagents & daemon sessions
+/// stream concurrently without blocking one another.
+pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.dial, sync) {
+  scope lsc {
+    while true {
+      match lb.ch.recv() {
+        Some(LlmOp.Call(req: req, reply: rch)) => {
+          lsc.spawn(fn() {
+            let (cflag, lchars) = match st.get_session(req.sid) {
+              Some(s) => (s.cancel_flag, s.live_stream_chars)
+              None => (Atomic.new(false), Atomic.new(0))
+            }
+            let res = call_llm_cancellable(
+              os,
+              st,
+              req.sid,
+              req.turn,
+              cflag,
+              lchars,
+              req.cfg,
+              req.sys_prompt,
+              req.reminder,
+              req.messages,
+              req.tools,
+              req.seed,
+              req.prev_rid,
+            )
+            rch.send(res)
+          })
+        }
+        Some(LlmOp.Stop) | None => break
+      }
+    }
+  }
+}
+
+/// True when at least one `llm:provider:*` plugin is mounted in `rt`.
+pub fn has_any_llm_provider(rt: ambient.Ambient) -> Bool uses sync {
+  for svc in rt.active_services() {
+    if svc.starts_with(LLM_PROVIDER_PREFIX) {
+      return true
+    }
+  }
+  false
+}
+
+/// Route an LLM turn through Ambient's `llm:provider:<api_format>` service when
+/// provider plugins are mounted (allowing third-party / shadowing providers),
+/// falling back cleanly to direct `call_llm_cancellable` in minimal runtimes.
+pub fn call_llm_via_ambient(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  cancel_flag: Atomic[Bool],
+  live_stream_chars: Atomic[Int],
+  cfg: AgentxConfig,
+  sys_prompt: Str,
+  reminder: Str,
+  messages: List[ChatMsg],
+  tools: List[ToolDef],
+  seed: Int,
+  prev_rid: Str,
+) -> LlmReply ! Str uses (clock, net.dial, sync) {
+  let svc = "${LLM_PROVIDER_PREFIX}${cfg.api_format}"
+  if rt_has_service(rt, svc) {
+    let req_v = encode_llm_req_json(LlmRequestPayload{
+      api_format: cfg.api_format,
+      sid: sid,
+      turn: turn,
+      cfg: cfg,
+      sys_prompt: sys_prompt,
+      reminder: reminder,
+      messages: messages,
+      tools: tools,
+      seed: seed,
+      prev_rid: prev_rid,
+    })
+    let rep_v = rt.call_service(svc, req_v)?
+    return Ok(decode_llm_reply_json(rep_v))
+  }
+  if has_any_llm_provider(rt) {
+    return Err("LLM provider '${cfg.api_format}' is not enabled (enable plugin 'llm.provider.${cfg.api_format}')")
+  }
+  call_llm_cancellable(os, st, sid, turn, cancel_flag, live_stream_chars, cfg, sys_prompt, reminder, messages, tools, seed, prev_rid)
+}
+
+/// Built-in Anthropic Messages API provider plugin (`llm.provider.anthropic`).
+pub fn anthropic_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "llm.provider.anthropic",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}anthropic", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.exec_provider("anthropic", inp)
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+/// Built-in OpenAI Chat Completions API provider plugin (`llm.provider.openai`).
+pub fn openai_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "llm.provider.openai",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}openai", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.exec_provider("openai", inp)
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+/// Built-in Responses API provider plugin (`llm.provider.responses`).
+pub fn responses_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "llm.provider.responses",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}responses", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.exec_provider("responses", inp)
+      }, 10)
+      Ok(())
+    },
+  }
+}

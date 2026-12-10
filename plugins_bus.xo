@@ -73,6 +73,7 @@ pub fn deliver_peer_message(
   body: Str,
   wake: Bool,
   seq_counter: Atomic[Int],
+  rt: ambient.Ambient? = None,
 ) -> Str uses (clock, fs, sync) {
   let tgt_ref = to_ref.trim()
   let msg_body = body.trim()
@@ -150,7 +151,7 @@ pub fn deliver_peer_message(
     }
     let to_label = if tname != "" { "${tname} (${tid})" } else { tid }
     st.record_bus_message(am)
-    append_trace_record(os.fs, st.state_dir, from_id, ambient.jobj([
+    let peer_ev = ambient.jobj([
       ("kind", ambient.jstr("peer_msg")),
       ("ts_ms", ambient.jint(now)),
       ("session_id", ambient.jstr(from_id)),
@@ -159,7 +160,11 @@ pub fn deliver_peer_message(
       ("to_id", ambient.jstr(tid)),
       ("to_name", ambient.jstr(tname)),
       ("body_bytes", ambient.jint(msg_body.len())),
-    ]))
+    ])
+    match rt {
+      Some(art) => art.emit("peer_msg", peer_ev)
+      None => {}
+    }
     let in_mem = st.enqueue_agent_message(tid, am)
     if !in_mem {
       // Cross-process peer: write durable mailbox JSONL so the other CLI/daemon picks it up.
@@ -214,7 +219,7 @@ pub fn format_agent_messages_for_prompt(msgs: List[AgentMessage]) -> Str {
 }
 
 /// Actor loop owning OS FS/clock effects for the peer-to-peer `AgentBus`.
-pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus) uses (clock, fs, sync) {
+pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambient? = None) uses (clock, fs, sync) {
   let msg_seq = Atomic.new(0)
   while true {
     match bus.ch.recv() {
@@ -242,7 +247,7 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus) uses (clock, fs, s
         rch.send(txt)
       }
       Some(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, reply: rch)) => {
-        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq)
+        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq, rt)
         rch.send(res)
       }
       Some(BusOp.ReadMessages(sender_sid: sid, reply: rch)) => {

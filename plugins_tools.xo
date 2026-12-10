@@ -699,139 +699,185 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
   }
 }
 
-/// Ambient plugin providing always-active read-only tools (`Read`, `Grep`, `Glob`).
-pub fn readonly_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
+fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
+  register_tool(ctx, ToolDef{
+    name: "Read",
+    description: "Read a file from the workspace with optional start_line/end_line.",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("start_line", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("end_line", ambient.jobj([("type", ambient.jstr("integer"))])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("file_path")])),
+    ]),
+    read_only: true,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Read", inp) })
+
+  register_tool(ctx, ToolDef{
+    name: "Grep",
+    description: "Search across workspace files (supports literal or regex matching, optional path, glob filter like '*.md' or 'tui/*.xo', case_insensitive, and files_only).",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("path", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("glob", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("regex", ambient.jobj([("type", ambient.jstr("boolean"))])),
+        ("case_insensitive", ambient.jobj([("type", ambient.jstr("boolean"))])),
+        ("files_only", ambient.jobj([("type", ambient.jstr("boolean"))])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("pattern")])),
+    ]),
+    read_only: true,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Grep", inp) })
+
+  register_tool(ctx, ToolDef{
+    name: "Glob",
+    description: "List workspace files matching a filename pattern (e.g. '*.xo').",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
+      ])),
+    ]),
+    read_only: true,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Glob", inp) })
+}
+
+fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
+  register_tool(ctx, ToolDef{
+    name: "Write",
+    description: "Create or overwrite a workspace file (auto-snapshotted for /rewind).",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("content", ambient.jobj([("type", ambient.jstr("string"))])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("content")])),
+    ]),
+    read_only: false,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Write", inp) })
+
+  register_tool(ctx, ToolDef{
+    name: "Edit",
+    description: "Replace one unique occurrence of old_string with new_string in a file (auto-snapshotted).",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("old_string", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("new_string", ambient.jobj([("type", ambient.jstr("string"))])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("old_string"), ambient.jstr("new_string")])),
+    ]),
+    read_only: false,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Edit", inp) })
+}
+
+fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
+  register_tool(ctx, ToolDef{
+    name: "Bash",
+    description: "Execute a shell command inside the workspace with bounded timeout and output. Pass background=true to run a long-lived build/server asynchronously and inspect it via TaskOutput.",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("command", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("workdir", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("timeout", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("background", ambient.jobj([("type", ambient.jstr("boolean"))])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("command")])),
+    ]),
+    read_only: false,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Bash", inp) })
+
+  register_tool(ctx, ToolDef{
+    name: "TaskOutput",
+    description: "Inspect status and output of a background Bash task (pass task_id='bg-1', optional wait_s and tail_lines; omit task_id to list all background tasks).",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("task_id", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("wait_s", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("tail_lines", ambient.jobj([("type", ambient.jstr("integer"))])),
+      ])),
+    ]),
+    read_only: true,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("TaskOutput", inp) })
+
+  register_tool(ctx, ToolDef{
+    name: "TaskStop",
+    description: "Stop a running background Bash task by task_id (kills its entire process group).",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("task_id", ambient.jobj([("type", ambient.jstr("string"))])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("task_id")])),
+    ]),
+    read_only: false,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("TaskStop", inp) })
+}
+
+/// Granular read-only filesystem tools plugin (`tools.fs.read`: `Read`, `Grep`, `Glob`).
+pub fn fs_read_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   ambient.PluginSpec{
-    name: "tools.readonly",
+    name: "tools.fs.read",
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
-      register_tool(ctx, ToolDef{
-        name: "Read",
-        description: "Read a file from the workspace with optional start_line/end_line.",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("start_line", ambient.jobj([("type", ambient.jstr("integer"))])),
-            ("end_line", ambient.jobj([("type", ambient.jstr("integer"))])),
-          ])),
-          ("required", ambient.jlist([ambient.jstr("file_path")])),
-        ]),
-        read_only: true,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Read", inp) })
-
-      register_tool(ctx, ToolDef{
-        name: "Grep",
-        description: "Search across workspace files (supports literal or regex matching, optional path, glob filter like '*.md' or 'agentx/tui/*.xo', case_insensitive, and files_only).",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("path", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("glob", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("regex", ambient.jobj([("type", ambient.jstr("boolean"))])),
-            ("case_insensitive", ambient.jobj([("type", ambient.jstr("boolean"))])),
-            ("files_only", ambient.jobj([("type", ambient.jstr("boolean"))])),
-          ])),
-          ("required", ambient.jlist([ambient.jstr("pattern")])),
-        ]),
-        read_only: true,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Grep", inp) })
-
-      register_tool(ctx, ToolDef{
-        name: "Glob",
-        description: "List workspace files matching a filename pattern (e.g. '*.xo').",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
-          ])),
-        ]),
-        read_only: true,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Glob", inp) })
-
-      register_tool(ctx, ToolDef{
-        name: "TaskOutput",
-        description: "Inspect status and output of a background Bash task (pass task_id='bg-1', optional wait_s and tail_lines; omit task_id to list all background tasks).",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("task_id", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("wait_s", ambient.jobj([("type", ambient.jstr("integer"))])),
-            ("tail_lines", ambient.jobj([("type", ambient.jstr("integer"))])),
-          ])),
-        ]),
-        read_only: true,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("TaskOutput", inp) })
+      register_fs_read_tools(ctx, b)
       Ok(())
     },
   }
 }
 
-/// Ambient plugin providing mutating tools (`Write`, `Edit`, `Bash`).
-/// Reactive spatial coeffect: automatically unmounts whenever ambient label
-/// `mode == "plan"`, and automatically remounts when switching back to `edit`!
+/// Granular file-editing tools plugin (`tools.fs.edit`: `Write`, `Edit`).
+/// Automatically unmounts in `plan` mode via spatial coeffect.
+pub fn fs_edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.fs.edit",
+    coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_fs_edit_tools(ctx, b)
+      Ok(())
+    },
+  }
+}
+
+/// Granular shell & background task tools plugin (`tools.bash`: `Bash`, `TaskOutput`, `TaskStop`).
+/// Can be disabled independently of `tools.fs.edit` via `/profile disable tools.bash`.
+pub fn bash_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.bash",
+    coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_bash_tools(ctx, b)
+      Ok(())
+    },
+  }
+}
+
+/// Backwards-compatible alias providing `Read`, `Grep`, `Glob`.
+pub fn readonly_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "tools.readonly",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_fs_read_tools(ctx, b)
+      Ok(())
+    },
+  }
+}
+
+/// Backwards-compatible alias providing `Write`, `Edit`, `Bash`, `TaskOutput`, `TaskStop`.
 pub fn edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "tools.edit",
     coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
-      register_tool(ctx, ToolDef{
-        name: "Write",
-        description: "Create or overwrite a workspace file (auto-snapshotted for /rewind).",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("content", ambient.jobj([("type", ambient.jstr("string"))])),
-          ])),
-          ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("content")])),
-        ]),
-        read_only: false,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Write", inp) })
-
-      register_tool(ctx, ToolDef{
-        name: "Edit",
-        description: "Replace one unique occurrence of old_string with new_string in a file (auto-snapshotted).",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("old_string", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("new_string", ambient.jobj([("type", ambient.jstr("string"))])),
-          ])),
-          ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("old_string"), ambient.jstr("new_string")])),
-        ]),
-        read_only: false,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Edit", inp) })
-
-      register_tool(ctx, ToolDef{
-        name: "Bash",
-        description: "Execute a shell command inside the workspace with bounded timeout and output. Pass background=true to run a long-lived build/server asynchronously and inspect it via TaskOutput.",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("command", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("workdir", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("timeout", ambient.jobj([("type", ambient.jstr("integer"))])),
-            ("background", ambient.jobj([("type", ambient.jstr("boolean"))])),
-          ])),
-          ("required", ambient.jlist([ambient.jstr("command")])),
-        ]),
-        read_only: false,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Bash", inp) })
-
-      register_tool(ctx, ToolDef{
-        name: "TaskStop",
-        description: "Stop a running background Bash task by task_id (kills its entire process group).",
-        input_schema: ambient.jobj([
-          ("type", ambient.jstr("object")),
-          ("properties", ambient.jobj([
-            ("task_id", ambient.jobj([("type", ambient.jstr("string"))])),
-          ])),
-          ("required", ambient.jlist([ambient.jstr("task_id")])),
-        ]),
-        read_only: false,
-      }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("TaskStop", inp) })
+      register_fs_edit_tools(ctx, b)
+      register_bash_tools(ctx, b)
       Ok(())
     },
   }

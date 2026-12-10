@@ -21,6 +21,85 @@ pub fn append_trace_record(fs: Fs, state_dir: Str, sid: Str, rec: json.Value) us
   let _ = fs.write(fp, (prev + line).bytes()).ignore_err("append trace record")
 }
 
+pub enum TraceOp {
+  Record(sid: Str, rec: json.Value, ack: Chan[Bool])
+  Stop
+}
+
+pub struct TraceBridge {
+  pub ch: Chan[TraceOp]
+}
+
+pub fn new_trace_bridge() -> TraceBridge {
+  TraceBridge{ch: Chan.new(64)}
+}
+
+pub fn (tb: TraceBridge) stop() uses sync {
+  tb.ch.send(TraceOp.Stop)
+}
+
+pub fn (tb: TraceBridge) record(sid: Str, rec: json.Value) uses sync {
+  let ack: Chan[Bool] = Chan.new(1)
+  tb.ch.send(TraceOp.Record(sid: sid, rec: rec, ack: ack))
+  let _ = ack.recv()
+}
+
+/// Actor loop owning `fs` writes for the `telemetry.jsonl` Ambient plugin.
+pub fn run_trace_bridge(fs: Fs, state_dir: Str, tb: TraceBridge) uses (fs, sync) {
+  while true {
+    match tb.ch.recv() {
+      Some(TraceOp.Record(sid: sid, rec: rec, ack: ack)) => {
+        append_trace_record(fs, state_dir, sid, rec)
+        ack.send(true)
+      }
+      Some(TraceOp.Stop) | None => break
+    }
+  }
+}
+
+/// Ambient plugin (`telemetry.jsonl`) subscribing to kernel & peer-bus events
+/// (`turn_llm`, `tool_call`, `peer_msg`, `turn_finished`) and persisting
+/// structured JSONL traces. Disable via `/profile disable telemetry.jsonl`.
+pub fn telemetry_jsonl_plugin(tb: TraceBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "telemetry.jsonl",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.on("turn_llm", fn(v: json.Value) {
+        let sid = ambient.get_str(v, "session_id")
+        if sid != "" { tb.record(sid, v) }
+      })
+      let _ = ctx.on("tool_call", fn(v: json.Value) {
+        let sid = ambient.get_str(v, "session_id")
+        if sid != "" { tb.record(sid, v) }
+      })
+      let _ = ctx.on("peer_msg", fn(v: json.Value) {
+        let sid = ambient.get_str(v, "session_id")
+        if sid != "" { tb.record(sid, v) }
+      })
+      let _ = ctx.on("turn_finished", fn(v: json.Value) {
+        let sid = ambient.get_str(v, "session_id")
+        if sid == "" { return }
+        let rec = ambient.jobj([
+          ("kind", ambient.jstr("run_summary")),
+          ("ts_ms", ambient.jint(ambient.get_int(v, "ts_ms", 0))),
+          ("session_id", ambient.jstr(sid)),
+          ("session_name", ambient.jstr(ambient.get_str(v, "session_name"))),
+          ("mode", ambient.jstr(ambient.get_str(v, "mode"))),
+          ("stopped_by", ambient.jstr(ambient.get_str(v, "stopped_by"))),
+          ("turns", ambient.jint(ambient.get_int(v, "turns", 0))),
+          ("tool_calls", ambient.jint(ambient.get_int(v, "tool_calls", 0))),
+          ("input_tokens", ambient.jint(ambient.get_int(v, "input_tokens", 0))),
+          ("output_tokens", ambient.jint(ambient.get_int(v, "output_tokens", 0))),
+          ("elapsed_ms", ambient.jint(ambient.get_int(v, "elapsed_ms", 0))),
+          ("error", ambient.jstr(ambient.get_str(v, "error"))),
+        ])
+        tb.record(sid, rec)
+      })
+      Ok(())
+    },
+  }
+}
+
 /// Read raw JSONL trace text for session `sid`.
 pub fn read_trace_raw(fs: Fs, state_dir: Str, sid: Str) -> Str ! Str uses fs.read {
   if state_dir == "" || state_dir == ":memory:" {

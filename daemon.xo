@@ -619,6 +619,21 @@ pub fn build_daemon_router(
     ]).encode()))
   })
 
+  r.handle("POST /sessions/{id}/command", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let cmd = ambient.get_str(v, "command").trim()
+    if cmd == "" {
+      return Ok(json_err(400, "missing 'command'"))
+    }
+    let (handled, res_v) = dispatch_ambient_command(rt, sid, cmd, false)
+    if !handled {
+      return Ok(json_resp(200, ambient.jobj([("handled", ambient.jbool(false))]).encode()))
+    }
+    Ok(json_resp(200, ambient.jobj([("handled", ambient.jbool(true)), ("result", res_v)]).encode()))
+  })
+
   r.handle("POST /sessions/{id}/rewind", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
     let raw = req.body.to_str_lossy().trim()

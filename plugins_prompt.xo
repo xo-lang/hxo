@@ -1,0 +1,125 @@
+// Pluggable system-prompt section registry (`prompt:section:*`).
+//
+// Any Ambient plugin (built-in, MCP, or external stdio) can contribute a prompt
+// section via `ctx.provide("prompt:section:<id>", {"body": "...", "priority": 10})`
+// or dynamically via `ctx.provide_fn("prompt:section:<id>", fn(inp) -> ...)`.
+// Built-in plugins:
+//   - `prompt.agents_md`:   loads `<workspace>/AGENTS.md` / `CLAUDE.md`
+//   - `prompt.git_context`: injects current git branch & clean/dirty summary
+use github.com/xo-lang/ambient
+use std/json
+
+pub const PROMPT_SECTION_PREFIX: Str = "prompt:section:"
+
+/// Collect and sort all active `prompt:section:*` contributions from Ambient.
+pub fn collect_prompt_sections(rt: ambient.Ambient, ctx_inp: json.Value = ambient.jobj([])) -> Str uses sync {
+  var keys: List[Str] = []
+  for svc in rt.active_services() {
+    if svc.starts_with(PROMPT_SECTION_PREFIX) {
+      keys.push(svc)
+    }
+  }
+  if keys.is_empty() {
+    return ""
+  }
+  var items: List[(Int, Str, Str)] = []
+  for k in keys.sort() {
+    let val_opt = match rt.call_service(k, ctx_inp) {
+      Ok(v) => Some(v)
+      Err(_) => rt.get_service(k)
+    }
+    match val_opt {
+      Some(v) => {
+        let body = match v {
+          json.Value.Str(s) => s.trim()
+          _ => ambient.get_str(v, "body").trim()
+        }
+        if body != "" {
+          let prio = ambient.get_int(v, "priority", 50)
+          items.push((prio, k, body))
+        }
+      }
+      None => {}
+    }
+  }
+  // Sort ascending by priority (lower priority = earlier in system prompt).
+  var i = 0
+  while i < items.len() {
+    var best = i
+    var j = i + 1
+    while j < items.len() {
+      let (p_j, k_j, _) = items[j]
+      let (p_b, k_b, _) = items[best]
+      if p_j < p_b || (p_j == p_b && k_j < k_b) { best = j }
+      j = j + 1
+    }
+    if best != i {
+      let tmp = items[i]
+      items[i] = items[best]
+      items[best] = tmp
+    }
+    i = i + 1
+  }
+  var bodies: List[Str] = []
+  for (_, _, b) in items { bodies.push(b) }
+  bodies.join("\n\n")
+}
+
+/// Detect compact git branch + working tree status for `prompt.git_context`.
+pub fn detect_git_context(os: Os, workspace: Str) -> Str uses (fs.read, proc) {
+  let dir = canonicalize_path(os.fs, workspace)
+  let br = match os.proc.cmd("git", ["rev-parse", "--abbrev-ref", "HEAD"]).dir(dir).output() {
+    Ok(o) => if o.code == 0 { o.stdout.to_str_lossy().trim() } else { "" }
+    Err(_) => ""
+  }
+  if br == "" { return "" }
+  let st = match os.proc.cmd("git", ["status", "-s"]).dir(dir).output() {
+    Ok(o) => o.stdout.to_str_lossy().trim()
+    Err(_) => ""
+  }
+  let dirty_summary = if st == "" {
+    "clean"
+  } else {
+    let n = st.split("\n").len()
+    "${n} modified/untracked file(s)"
+  }
+  "## Git Context\n- Branch: `${br}` (${dirty_summary})"
+}
+
+/// Ambient plugin (`prompt.agents_md`) providing workspace `AGENTS.md` / `CLAUDE.md`
+/// instructions via `prompt:section:agents_md`.
+pub fn agents_md_prompt_plugin(instructions: Str) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "prompt.agents_md",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let body = instructions.trim()
+      if body != "" {
+        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}agents_md", ambient.jobj([
+          ("title", ambient.jstr("Project Instructions")),
+          ("priority", ambient.jint(10)),
+          ("body", ambient.jstr(body)),
+        ]), 10)
+      }
+      Ok(())
+    },
+  }
+}
+
+/// Ambient plugin (`prompt.git_context`) providing live git branch/status summary
+/// via `prompt:section:git_context`. Disable with `/profile disable prompt.git_context`.
+pub fn git_context_prompt_plugin(summary: Str) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "prompt.git_context",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let body = summary.trim()
+      if body != "" {
+        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}git_context", ambient.jobj([
+          ("title", ambient.jstr("Git Context")),
+          ("priority", ambient.jint(20)),
+          ("body", ambient.jstr(body)),
+        ]), 10)
+      }
+      Ok(())
+    },
+  }
+}

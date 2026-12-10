@@ -1,0 +1,176 @@
+// Pluggable Ambient session storage (`store:session:*`) with default JSON-file
+// backend (`store.json`). Any plugin (e.g. SQLite or remote cloud store) can
+// shadow `store:session:save|load|delete|list` at higher priority (> 10).
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub const STORE_SESSION_SAVE: Str = "store:session:save"
+pub const STORE_SESSION_LOAD: Str = "store:session:load"
+pub const STORE_SESSION_DELETE: Str = "store:session:delete"
+pub const STORE_SESSION_LIST: Str = "store:session:list"
+
+pub enum StoreOp {
+  Save(sid: Str, payload: Str, reply: Chan[Result[Bool, Str]])
+  Load(sid: Str, reply: Chan[Result[Str, Str]])
+  Delete(sid: Str, reply: Chan[Bool])
+  List(limit: Int, reply: Chan[List[SavedSessionInfo]])
+  Stop
+}
+
+pub struct StoreBridge {
+  pub ch: Chan[StoreOp]
+}
+
+pub fn new_store_bridge() -> StoreBridge {
+  StoreBridge{ch: Chan.new(32)}
+}
+
+pub fn (sb: StoreBridge) stop() uses sync {
+  sb.ch.send(StoreOp.Stop)
+}
+
+/// Actor loop owning `fs` effects for the default `store.json` plugin.
+pub fn run_store_bridge(fs: Fs, state_dir: Str, sb: StoreBridge) uses (fs, sync) {
+  while true {
+    match sb.ch.recv() {
+      Some(StoreOp.Save(sid: sid, payload: payload, reply: rch)) => {
+        if state_dir == "" || state_dir == ":memory:" {
+          rch.send(Ok(true))
+          continue
+        }
+        let dir = path.join(state_dir, "sessions")
+        match fs.create_dir_all(dir) {
+          Ok(_) => {
+            match fs.write(path.join(dir, "${sid}.json"), payload.bytes()) {
+              Ok(_) => rch.send(Ok(true))
+              Err(e) => rch.send(Err("write session ${sid}: ${e}"))
+            }
+          }
+          Err(e) => rch.send(Err("mkdir sessions: ${e}"))
+        }
+      }
+      Some(StoreOp.Load(sid: sid, reply: rch)) => {
+        if state_dir == "" || state_dir == ":memory:" {
+          rch.send(Err("persistence disabled"))
+          continue
+        }
+        let fp = path.join(path.join(state_dir, "sessions"), "${sid}.json")
+        match fs.read_text(fp) {
+          Ok(raw) => rch.send(Ok(raw))
+          Err(e) => rch.send(Err("read session ${sid}: ${e}"))
+        }
+      }
+      Some(StoreOp.Delete(sid: sid, reply: rch)) => {
+        if state_dir != "" && state_dir != ":memory:" {
+          let fp = path.join(path.join(state_dir, "sessions"), "${sid}.json")
+          let _ = fs.remove(fp).ignore_err("remove session file")
+        }
+        rch.send(true)
+      }
+      Some(StoreOp.List(limit: lim, reply: rch)) => {
+        rch.send(list_saved_sessions(fs, state_dir, lim))
+      }
+      Some(StoreOp.Stop) | None => break
+    }
+  }
+}
+
+/// Default JSON-file session storage Ambient plugin (`store.json`).
+pub fn json_store_plugin(sb: StoreBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "store.json",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn(STORE_SESSION_SAVE, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "id")
+        let payload = match inp.get("payload") {
+          Some(v) => v.encode()
+          None => return Err("missing 'payload'")
+        }
+        let rch: Chan[Result[Bool, Str]] = Chan.new(1)
+        sb.ch.send(StoreOp.Save(sid: sid, payload: payload, reply: rch))
+        match rch.recv() {
+          Some(Ok(_)) => Ok(ambient.jobj([("ok", ambient.jbool(true))]))
+          Some(Err(e)) => Err(e)
+          None => Err("store bridge closed")
+        }
+      }, 10)
+
+      let _ = ctx.provide_fn(STORE_SESSION_LOAD, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "id")
+        let rch: Chan[Result[Str, Str]] = Chan.new(1)
+        sb.ch.send(StoreOp.Load(sid: sid, reply: rch))
+        match rch.recv() {
+          Some(Ok(raw)) => json.parse_value(raw) ?? e => Err("parse session ${sid}: ${e}")
+          Some(Err(e)) => Err(e)
+          None => Err("store bridge closed")
+        }
+      }, 10)
+
+      let _ = ctx.provide_fn(STORE_SESSION_DELETE, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "id")
+        let rch: Chan[Bool] = Chan.new(1)
+        sb.ch.send(StoreOp.Delete(sid: sid, reply: rch))
+        let ok = rch.recv() ?? false
+        Ok(ambient.jobj([("deleted", ambient.jbool(ok))]))
+      }, 10)
+
+      let _ = ctx.provide_fn(STORE_SESSION_LIST, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let lim = ambient.get_int(inp, "limit", 15)
+        let rch: Chan[List[SavedSessionInfo]] = Chan.new(1)
+        sb.ch.send(StoreOp.List(limit: lim, reply: rch))
+        let items = rch.recv() ?? []
+        var vals: List[json.Value] = []
+        for s in items {
+          vals.push(ambient.jobj([
+            ("id", ambient.jstr(s.id)),
+            ("name", ambient.jstr(s.name)),
+            ("mode", ambient.jstr(s.mode)),
+            ("turns", ambient.jint(s.turns)),
+            ("updated_ms", ambient.jint(s.updated_ms)),
+            ("preview", ambient.jstr(s.preview)),
+          ]))
+        }
+        Ok(ambient.jlist(vals))
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+/// Persist session `sid` via Ambient's `store:session:save` service when mounted,
+/// falling back cleanly to `st.persist_session_file(fs, sid)` in minimal runtimes.
+pub fn persist_session_via_ambient(
+  rt: ambient.Ambient,
+  fs: Fs,
+  st: SessionStore,
+  sid: Str,
+) -> () ! Str uses (fs, sync) {
+  if rt_has_service(rt, STORE_SESSION_SAVE) {
+    let s = st.get_session(sid) ?? return Err("session not found: ${sid}")
+    let payload = encode_session_value(s)
+    let _ = rt.call_service(STORE_SESSION_SAVE, ambient.jobj([
+      ("id", ambient.jstr(sid)),
+      ("payload", payload),
+    ]))?
+    return Ok(())
+  }
+  st.persist_session_file(fs, sid)
+}
+
+/// Load session `sid` via Ambient's `store:session:load` service when mounted,
+/// falling back cleanly to `st.load_session_file(fs, sid)` in minimal runtimes.
+pub fn load_session_via_ambient(
+  rt: ambient.Ambient,
+  fs: Fs,
+  st: SessionStore,
+  sid: Str,
+) -> Session ! Str uses (fs.read, sync) {
+  if rt_has_service(rt, STORE_SESSION_LOAD) {
+    let v = rt.call_service(STORE_SESSION_LOAD, ambient.jobj([("id", ambient.jstr(sid))]))?
+    let sess = decode_session_value(v)
+    st.put_loaded_session(sess)
+    return Ok(sess)
+  }
+  st.load_session_file(fs, sid)
+}

@@ -1267,6 +1267,29 @@ async function handleWebSlash(txt) {
     el('chat').scrollTop = el('chat').scrollHeight;
     return true;
   }
+  // Fall back to unified Ambient `cmd:*` dispatch (covers `/diff`, `/status`, and any plugin `/command`).
+  const sid = await ensureSession(false);
+  if (sid) {
+    const r = await api(`/sessions/${encodeURIComponent(sid)}/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: txt }),
+    });
+    if (r.ok && r.data && r.data.handled) {
+      const res = r.data.result || {};
+      if (res.output) {
+        const d = document.createElement('div');
+        d.className = `card ${res.ok === false ? 'tool-err' : ''}`;
+        d.innerHTML = `<pre style="margin:0;white-space:pre-wrap;">${esc(res.output)}</pre>`;
+        el('chat').appendChild(d);
+        el('chat').scrollTop = el('chat').scrollHeight;
+      }
+      if (res.mode) setModeBadge(res.mode);
+      if (res.clear_chat) el('chat').innerHTML = '';
+      await refreshHealth();
+      return true;
+    }
+  }
   return false;
 }
 

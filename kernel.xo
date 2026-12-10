@@ -326,16 +326,25 @@ pub fn run_agentx_turn(
   let _ = st.save_session_preserving_live(sid, s)
   st.push_event(os.clock, sid, "user", next_user_turn, truncate_head_tail(user_prompt, 400))
 
-  // Keep Ambient spatial `mode` label synced with session mode (`edit` vs `plan`).
+  // Keep Ambient spatial `mode` label synced with session mode (`ask` / `edit` / `plan`).
   rt.set_label("mode", s.mode)
-  let proj_raw = load_workspace_instructions(os.fs, s.workspace)
-  let mcp_raw = active_mcp_instructions(rt)
-  let proj_instructions = if proj_raw != "" && mcp_raw != "" {
-    "${proj_raw}\n\n${mcp_raw}"
-  } else if proj_raw != "" {
-    proj_raw
+  let plugin_sections = collect_prompt_sections(rt, ambient.jobj([
+    ("session_id", ambient.jstr(sid)),
+    ("workspace", ambient.jstr(s.workspace)),
+    ("mode", ambient.jstr(s.mode)),
+  ]))
+  let proj_instructions = if plugin_sections != "" {
+    plugin_sections
   } else {
-    mcp_raw
+    let proj_raw = load_workspace_instructions(os.fs, s.workspace)
+    let mcp_raw = active_mcp_instructions(rt)
+    if proj_raw != "" && mcp_raw != "" {
+      "${proj_raw}\n\n${mcp_raw}"
+    } else if proj_raw != "" {
+      proj_raw
+    } else {
+      mcp_raw
+    }
   }
 
   var final_text = ""
@@ -430,13 +439,13 @@ pub fn run_agentx_turn(
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
     let prev_rid = if use_delta { s.last_response_id } else { "" }
     let llm_t0 = os.clock.now().unix_millis()
-    let call_res = call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
+    let call_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
     let call_res2 = match call_res {
       Ok(r) => Ok(r)
       Err(e) => if !s.cancel_flag.get() && use_delta && (e.contains("404") || e.contains("previous_response_id")) {
         s.last_response_id = ""
         s.synced_msg_count = 0
-        call_llm_cancellable(os, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, "")
+        call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, "")
       } else {
         Err(e)
       }
@@ -462,7 +471,7 @@ pub fn run_agentx_turn(
     s.output_tokens = s.output_tokens + reply.output_tokens
     let _ = st.save_session_preserving_live(sid, s)
     s.live_stream_chars.set(0)
-    append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+    rt.emit("turn_llm", ambient.jobj([
       ("kind", ambient.jstr("turn_llm")),
       ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
       ("session_id", ambient.jstr(sid)),
@@ -644,7 +653,7 @@ pub fn run_agentx_turn(
           let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
           let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
           st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
-          append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+          rt.emit("tool_call", ambient.jobj([
             ("kind", ambient.jstr("tool_call")),
             ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
             ("session_id", ambient.jstr(sid)),
@@ -759,7 +768,7 @@ pub fn run_agentx_turn(
       let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
       let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
       st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
-      append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
+      rt.emit("tool_call", ambient.jobj([
         ("kind", ambient.jstr("tool_call")),
         ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
         ("session_id", ambient.jstr(sid)),
@@ -812,9 +821,8 @@ pub fn run_agentx_turn(
   s.updated_ms = os.clock.now().unix_millis()
   st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else if pending_apr.is_some() { "waiting_approval" } else { "ok" })
   let final_s = st.save_session_preserving_live(sid, s)
-  let _ = st.persist_session_file(os.fs, sid).ignore_err("persist agentx session")
-  append_trace_record(os.fs, st.state_dir, sid, ambient.jobj([
-    ("kind", ambient.jstr("run_summary")),
+  let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist agentx session")
+  rt.emit("turn_finished", ambient.jobj([
     ("ts_ms", ambient.jint(s.updated_ms)),
     ("session_id", ambient.jstr(sid)),
     ("session_name", ambient.jstr(final_s.name)),
@@ -826,12 +834,6 @@ pub fn run_agentx_turn(
     ("output_tokens", ambient.jint(final_s.output_tokens)),
     ("elapsed_ms", ambient.jint(s.updated_ms - run_t0_ms)),
     ("error", ambient.jstr(run_err)),
-  ]))
-  rt.emit("turn_finished", ambient.jobj([
-    ("session_id", ambient.jstr(sid)),
-    ("stopped_by", ambient.jstr(stopped_by)),
-    ("turns", ambient.jint(final_s.turns)),
-    ("tool_calls", ambient.jint(final_s.tool_calls)),
   ]))
 
   RunOutcome{

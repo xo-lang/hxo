@@ -598,14 +598,8 @@ pub fn (st: SessionStore) wait_approval(clock: Clock, aid: Str, max_wait_ms: Int
   false
 }
 
-/// Persist session messages + metadata to `<state_dir>/sessions/<sid>.json`.
-pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str uses fs {
-  if st.state_dir == "" || st.state_dir == ":memory:" {
-    return Ok(())
-  }
-  let s = st.get_session(sid) ?? return Err("session not found: ${sid}")
-  let dir = path.join(st.state_dir, "sessions")
-  fs.create_dir_all(dir) ?? e => return Err("mkdir sessions: ${e}")
+/// Encode a `Session` into its canonical JSON representation (shared by `store.json` and custom store plugins).
+pub fn encode_session_value(s: Session) -> json.Value {
   var msg_vals: List[json.Value] = []
   for m in s.messages {
     msg_vals.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
@@ -624,7 +618,7 @@ pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str use
   for (tk, tv) in s.turn_msg_offsets {
     off_fields.push(("${tk}", ambient.jint(tv)))
   }
-  let payload = ambient.jobj([
+  ambient.jobj([
     ("id", ambient.jstr(s.id)),
     ("name", ambient.jstr(s.name)),
     ("workspace", ambient.jstr(s.workspace)),
@@ -641,19 +635,11 @@ pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str use
     ("snapshots", ambient.jlist(snap_vals)),
     ("last_response_id", ambient.jstr(s.last_response_id)),
     ("synced_msg_count", ambient.jint(s.synced_msg_count)),
-  ]).encode()
-  fs.write(path.join(dir, "${sid}.json"), payload.bytes()) ?? e => return Err("write session: ${e}")
-  Ok(())
+  ])
 }
 
-/// Reload a previously persisted session from `<state_dir>/sessions/<sid>.json`.
-pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str uses fs.read {
-  if st.state_dir == "" || st.state_dir == ":memory:" {
-    return Err("persistence disabled")
-  }
-  let fp = path.join(path.join(st.state_dir, "sessions"), "${sid}.json")
-  let raw = fs.read_text(fp) ?? e => return Err("read session ${sid}: ${e}")
-  let v = json.parse_value(raw) ?? e => return Err("parse session ${sid}: ${e}")
+/// Decode a `Session` from its canonical JSON representation.
+pub fn decode_session_value(v: json.Value) -> Session {
   var msgs: List[ChatMsg] = []
   match v.get("messages") {
     Some(json.Value.List(items)) => {
@@ -690,7 +676,7 @@ pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str u
     }
     _ => {}
   }
-  let sess = Session{
+  Session{
     id: ambient.get_str(v, "id"),
     name: ambient.get_str(v, "name"),
     workspace: ambient.get_str(v, "workspace"),
@@ -711,10 +697,38 @@ pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str u
     live_stream_chars: Atomic.new(0),
     soft_interrupt_latch: Atomic.new(false),
   }
+}
+
+pub fn (st: SessionStore) put_loaded_session(sess: Session) {
   let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
     m.put(sess.id, sess)
     0
   })
+}
+
+/// Persist session messages + metadata to `<state_dir>/sessions/<sid>.json`.
+pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str uses fs {
+  if st.state_dir == "" || st.state_dir == ":memory:" {
+    return Ok(())
+  }
+  let s = st.get_session(sid) ?? return Err("session not found: ${sid}")
+  let dir = path.join(st.state_dir, "sessions")
+  fs.create_dir_all(dir) ?? e => return Err("mkdir sessions: ${e}")
+  let payload = encode_session_value(s).encode()
+  fs.write(path.join(dir, "${sid}.json"), payload.bytes()) ?? e => return Err("write session: ${e}")
+  Ok(())
+}
+
+/// Reload a previously persisted session from `<state_dir>/sessions/<sid>.json`.
+pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str uses fs.read {
+  if st.state_dir == "" || st.state_dir == ":memory:" {
+    return Err("persistence disabled")
+  }
+  let fp = path.join(path.join(st.state_dir, "sessions"), "${sid}.json")
+  let raw = fs.read_text(fp) ?? e => return Err("read session ${sid}: ${e}")
+  let v = json.parse_value(raw) ?? e => return Err("parse session ${sid}: ${e}")
+  let sess = decode_session_value(v)
+  st.put_loaded_session(sess)
   Ok(sess)
 }
 

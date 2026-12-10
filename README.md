@@ -117,10 +117,16 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
   - In CLI TUI, an idle inbox watcher prints incoming peer messages live above the composer; enable `/watch on` (or `--watch`) for autonomous cross-terminal replies.
 - **`AGENTS.md` / `CLAUDE.md`**: automatically loaded from workspace root into the system prompt alongside any MCP server `instructions`.
 
-## Built-in Ambient Plugins & Tools
+## Built-in Ambient Plugins (Everything Is a Plugin)
 
-- **Tools**: `Read`, `Grep` (literal + `regex`, `case_insensitive`, `glob`, `files_only`, skips `.git`/`bin/`/binaries), `Glob`, `Write` & `Edit` (with inline colored unified diffs), `Bash` (30s default timeout, `set -m` process-group kill, plus `background: true` async tasks with `TaskOutput` / `TaskStop`), `WebFetch` (native `std/http` HTML-to-text), `WebSearch` (`HXO_SEARCH_URL`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, or built-in DuckDuckGo fallback), `Agent` (isolated child subagent with parallel `researcher` fan-out), `ListAgents` / `SendMessage` / `ReadMessages` (`agent_bus` peer messaging), plus external stdio/HTTP MCP bridges (`--mcp name=cmd`).
-- **Guardrails & Extensibility**: `policy` (`Policy denied:` hard blocks, yellow `◆ Tool Hint:` redirects, `ask` mode, declarative glob rules, and mid-run soft-interrupt latch), `skills`, `hooks`, `loop_guard`, `compactor` (auto + manual `/compact` + `/context`), `auto_continue`, `verify_nudge`, `turn_meter`, `rewind` (file snapshots).
+Every subsystem in `hxo` is mounted as a live, hot-reconfigurable Ambient plugin (inspect with `hxo plugins` or toggle live with `/profile enable|disable <name>`):
+
+- **Granular Tools**: `tools.fs.read` (`Read`, `Grep`, `Glob`), `tools.fs.edit` (`Write`, `Edit` with colored unified diffs; auto-unmounts in `plan` mode), `tools.bash` (`Bash` with 30s default timeout, `set -m` process-group kill, plus async `background: true` + `TaskOutput`/`TaskStop`; toggleable independently of file edits), `tools.webfetch`, `tools.websearch`, `subagent` (`Agent` with parallel `researcher` fan-out), `agent_bus` (`ListAgents`, `SendMessage`, `ReadMessages`), and external `mcp.*` stdio/HTTP bridges.
+- **LLM Providers (`llm:provider:*`)**: `llm.provider.anthropic`, `llm.provider.openai`, and `llm.provider.responses` — shadowable at higher priority by custom or stdio provider plugins.
+- **Prompt Sections (`prompt:section:*`)**: `prompt.agents_md` (`AGENTS.md`/`CLAUDE.md`), `prompt.git_context` (branch + dirty status), plus MCP server instruction sections.
+- **Slash Commands (`cmd:*` + `slash:*`)**: `commands.core` (`/ask`, `/edit`, `/plan`, `/clear`, `/compact`, `/context`, `/rename`, `/msg`, `/model`, `/rewind`, `/status`, `/plugins`, `/profile`, `/help`), `commands.git` (`/diff`), and `skills` (`.hxo/skills/*.md` & `~/.hxo/skills/*.md`) — unified across CLI TUI, plain REPL, and Web (`POST /sessions/{id}/command`).
+- **Observability & Storage**: `telemetry.jsonl` (event-driven JSONL trace recorder subscribing to `turn_llm`, `tool_call`, `peer_msg`, `turn_finished`) and `store.json` (`store:session:save|load|delete|list` — shadowable by SQLite or remote store plugins).
+- **Guardrails & UI**: `policy`, `hooks`, `loop_guard`, `compactor`, `auto_continue`, `verify_nudge`, `turn_meter`, `rewind`, `ui.web`, `ui.theme.claude`, `ui.sidebar.files`, `ui.sidebar.team`, `ui.cli.claude`, `ui.cli.tui`.
 - **Standalone TUI library (`github.com/xo-lang/hxo/tui`)**: `tui/` has zero dependency on `hxo` or `ambient` (depends only on `std/json`), so any Xo CLI can import `use github.com/xo-lang/hxo/tui` for full CommonMark/GFM + 12 Unicode Mermaid diagram renderers, animated spinners, and the pinned-bottom multiline composer.
 
 ## Testing

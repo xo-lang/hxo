@@ -414,17 +414,35 @@ fn run_with_runtime(
   profile_layers: List[ambient.ProfileLayer],
   ext_plugins: List[ambient.StdioPluginConfig],
   ext_mcps: List[McpSpec],
-  body: fn(ambient.Ambient, SessionStore, ProfileController) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync),
+  body: fn(ambient.Ambient, SessionStore, ProfileController, Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync),
   ext_hooks: List[HookRule] = [],
   wake_jobs: Chan[WorkJob]? = None,
 ) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir)
+  let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
   let bridge = new_os_bridge()
   let sub_bridge = new_subagent_bridge()
   let ext_bridge = new_ext_bridge()
   let agent_bus = new_agent_bus(wake_jobs)
-  let facs = builtin_plugin_factories(st, bridge, Some(sub_bridge), Some(ext_bridge), Some(agent_bus))
+  let trace_bridge = new_trace_bridge()
+  let store_bridge = new_store_bridge()
+  let llm_bridge = new_llm_bridge()
+  let cmd_bridge = new_cmd_bridge()
+  let agents_md = load_workspace_instructions(os.fs, cfg.workspace)
+  let git_ctx = detect_git_context(os, cfg.workspace)
+  let bridges = RuntimeBridges{
+    subagent: Some(sub_bridge),
+    ext: Some(ext_bridge),
+    bus: Some(agent_bus),
+    trace: Some(trace_bridge),
+    store: Some(store_bridge),
+    llm: Some(llm_bridge),
+    cmd: Some(cmd_bridge),
+    agents_md: agents_md,
+    git_context: git_ctx,
+  }
+  let facs = builtin_plugin_factories(st, bridge, bridges)
   let ctrl = new_profile_controller(facs, profile_layers)
   let home_dir = os.env.get("HOME") ?? ""
   var rc = 0
@@ -439,7 +457,19 @@ fn run_with_runtime(
       run_ext_bridge(os, ext_bridge)
     })
     sc.spawn(fn() {
-      run_agent_bus(os, st, agent_bus)
+      run_agent_bus(os, st, agent_bus, Some(rt))
+    })
+    sc.spawn(fn() {
+      run_trace_bridge(os.fs, cfg.state_dir, trace_bridge)
+    })
+    sc.spawn(fn() {
+      run_store_bridge(os.fs, cfg.state_dir, store_bridge)
+    })
+    sc.spawn(fn() {
+      run_llm_bridge(os, st, llm_bridge)
+    })
+    sc.spawn(fn() {
+      run_cmd_bridge(os, rt, st, ctrl, cfg_box, wake_jobs, cmd_bridge)
     })
     match ctrl.reconcile_current(rt) {
       Ok(_) => {
@@ -495,7 +525,7 @@ fn run_with_runtime(
             }
           }
         }
-        rc = body(rt, st, ctrl)
+        rc = body(rt, st, ctrl, cfg_box)
       }
       Err(e) => {
         os.stdio.eprintln("error reconciling Ambient profile: ${e}")
@@ -503,6 +533,10 @@ fn run_with_runtime(
       }
     }
     rt.shutdown()
+    cmd_bridge.stop()
+    llm_bridge.stop()
+    store_bridge.stop()
+    trace_bridge.stop()
     agent_bus.stop()
     ext_bridge.stop()
     sub_bridge.stop()
@@ -541,7 +575,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
   let json_mode = cli.json_out
   let home_dir = os.env.get("HOME") ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let sid = if req_sid != "" {
       let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
       match st.load_session_file(os.fs, resolved) {
@@ -967,13 +1001,14 @@ fn run_chat_tui(
   os: Os,
   rt: ambient.Ambient,
   st: SessionStore,
-  ctrl: ProfileController,
+  _ctrl: ProfileController,
   sid: Str,
-  cfg: AgentxConfig,
+  cfg_box: Mutex[AgentxConfig],
   init_prompt: Str,
   interactive_ap: Bool,
   init_watch: Bool = false,
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let cfg = read_cfg_box(cfg_box)
   let (rows, cols) = tui.detect_term_size(os)
   let init_mode = rt.get_label("mode") ?? "edit"
   let scr = tui.new_tui_screen(rows, cols, init_mode)
@@ -989,8 +1024,6 @@ fn run_chat_tui(
 
   let prompt_ch: Chan[tui.SubmittedPrompt] = Chan.new(16)
   let active_sid: Mutex[Str] = Mutex.new(sid)
-  let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
-  let msg_seq = Atomic.new(0)
   let busy = Atomic.new(false)
   let canceling = Atomic.new(false)
   let watch_auto = Atomic.new(init_watch)
@@ -1041,163 +1074,23 @@ fn run_chat_tui(
         let cur_sid = read_active_sid(active_sid)
         let cur_cfg = read_cfg_box(cfg_box)
         let pal = active_cli_palette(rt)
-        if raw_ln == "/plan" || raw_ln == "/edit" || raw_ln == "/ask" {
-          let next_mode = if raw_ln == "/plan" { "plan" } else if raw_ln == "/ask" { "ask" } else { "edit" }
-          rt.set_label("mode", next_mode)
-          match st.get_session(cur_sid) {
-            Some(s0) => {
-              var s = s0
-              s.mode = next_mode
-              let _ = st.save_session_preserving_live(cur_sid, s)
-            }
-            None => {}
-          }
-          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_plugins_lines(rt))
-          scr.set_mode(os.stdio, pal, next_mode)
-          continue
-        }
-        if raw_ln == "/rename" || raw_ln.starts_with("/rename ") {
-          let arg = if raw_ln == "/rename" { "" } else { raw_ln["/rename ".len()..raw_ln.len()].trim() }
-          if arg == "" {
-            scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "Usage: /rename <session-name>")
-          } else {
-            match st.rename_session(cur_sid, arg) {
-              Some(s) => {
-                let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist after rename")
-                scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Renamed session ${pal.muted}${s.id}${pal.reset} → ${pal.bold}${s.name}${pal.reset}")
-              }
-              None => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "[rename] session not found")
-            }
-          }
-          continue
-        }
-        if raw_ln == "/msg" || raw_ln.starts_with("/msg ") {
-          let arg = if raw_ln == "/msg" { "" } else { raw_ln["/msg ".len()..raw_ln.len()].trim() }
-          match arg.find(" ") {
-            Some(sp) => {
-              let tgt = arg[0..sp].trim()
-              let body = arg[sp + 1..arg.len()].trim()
-              let res = deliver_peer_message(os, st, None, cur_sid, tgt, body, false, msg_seq)
-              if res.starts_with("error:") {
-                scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${res}${pal.reset}")
-              } else {
-                scr.print_gutter(os.stdio, pal, "${pal.ok}✉${pal.reset} ", "  ", 2, 2, res)
-              }
-            }
-            None => scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "Usage: /msg <session-name|id|*> <message>")
-          }
-          continue
-        }
-        if raw_ln == "/compact" || raw_ln.starts_with("/compact ") {
-          let focus = if raw_ln == "/compact" { "" } else { raw_ln["/compact ".len()..raw_ln.len()].trim() }
-          match compact_session_now(os.fs, rt, st, cur_sid, focus) {
-            Ok(cr) => scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Compacted context: ${cr.before_tokens}t → ${cr.after_tokens}t (${cr.messages_before} → ${cr.messages_after} msgs, ${cr.compacted_items} items)")
-            Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[compact] ${e}${pal.reset}")
-          }
-          continue
-        }
-        if raw_ln == "/context" {
-          match st.get_session(cur_sid) {
-            Some(s) => {
-              let cb = compute_context_breakdown(os.fs, rt, s, cur_cfg)
-              scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_context_report(cb, cur_cfg.model, pal))
-            }
-            None => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "[context] session not found")
-          }
-          continue
-        }
-        if raw_ln == "/diff" {
-          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_workspace_diff(os, cur_cfg.workspace, pal))
-          continue
-        }
-        if raw_ln == "/model" || raw_ln.starts_with("/model ") {
-          let arg = if raw_ln == "/model" { "" } else { raw_ln["/model ".len()..raw_ln.len()].trim() }
-          let (ok, msg) = apply_live_model_switch(os, cfg_box, st, cur_sid, arg)
-          if ok {
-            scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
-          } else {
-            scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[model] ${msg}${pal.reset}")
-          }
-          continue
-        }
+        // TUI-local session switcher & watch toggle (mutate local TUI state).
         if raw_ln == "/resume" || raw_ln.starts_with("/resume ") {
           let arg = if raw_ln == "/resume" { "" } else { raw_ln["/resume ".len()..raw_ln.len()].trim() }
           if arg == "" {
             scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_saved_sessions(os.fs, cfg.state_dir, cur_sid, pal))
           } else {
             let tgt = resolve_resume_target(os.fs, cfg.state_dir, arg)
-            match st.load_session_file(os.fs, tgt) {
+            match load_session_via_ambient(rt, os.fs, st, tgt) {
               Ok(loaded) => {
-                let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist before switch")
+                let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before switch")
                 write_active_sid(active_sid, loaded.id)
                 rt.set_label("mode", loaded.mode)
                 scr.set_mode(os.stdio, pal, loaded.mode)
-                scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Resumed session ${pal.bold}${loaded.id}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
+                scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
               }
               Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[resume] ${e}${pal.reset}")
             }
-          }
-          continue
-        }
-        if raw_ln == "/plugins" {
-          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_plugins_lines(rt))
-          continue
-        }
-        if raw_ln == "/profile" || raw_ln.starts_with("/profile ") {
-          let arg = if raw_ln == "/profile" { "" } else { raw_ln["/profile ".len()..raw_ln.len()].trim() }
-          if arg == "" {
-            scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "[profile] ${ctrl.snapshot_json().encode()}")
-          } else if arg.starts_with("enable ") || arg.starts_with("disable ") {
-            let en = arg.starts_with("enable ")
-            let pname = arg[(if en { 7 } else { 8 })..arg.len()].trim()
-            match ctrl.apply_patch(rt, "repl", [ambient.PluginRow{name: pname, enabled: en}]) {
-              Ok(rep) => {
-                let p_now = active_cli_palette(rt)
-                scr.print_gutter(os.stdio, p_now, "${p_now.ok}✓${p_now.reset} ", "  ", 2, 2, "[profile] ${json.encode_str(rep)}")
-              }
-              Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[profile] error: ${e}${pal.reset}")
-            }
-          } else {
-            scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "[profile] usage: /profile | /profile enable <name> | /profile disable <name>")
-          }
-          scr.set_slash_commands(collect_slash_commands(rt))
-          scr.set_mode(os.stdio, active_cli_palette(rt), rt.get_label("mode") ?? "edit")
-          continue
-        }
-        if raw_ln == "/clear" {
-          match st.get_session(cur_sid) {
-            Some(s0) => {
-              var s = s0
-              s.messages = []
-              s.turn_msg_offsets = {}
-              s.turns = 0
-              s.last_response_id = ""
-              s.synced_msg_count = 0
-              let _ = st.save_session_preserving_live(cur_sid, s)
-              let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist after clear")
-              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Cleared conversation context ${pal.muted}(session ${cur_sid})${pal.reset}")
-            }
-            None => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "[clear] session not found")
-          }
-          continue
-        }
-        if raw_ln == "/help" {
-          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_help_lines(collect_slash_commands(rt), pal))
-          continue
-        }
-        if raw_ln.starts_with("/rewind") {
-          let arg = raw_ln["/rewind".len()..raw_ln.len()].trim()
-          let tgt = Int.parse(arg) ?? 1
-          match rt.call_service("rewind", ambient.jobj([
-            ("session_id", ambient.jstr(cur_sid)),
-            ("target_turn", ambient.jint(tgt)),
-            ("restore_files", ambient.jbool(true)),
-          ])) {
-            Ok(res) => {
-              let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist after rewind")
-              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "[rewind] ${res.encode()}")
-            }
-            Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[rewind] failed: ${e}${pal.reset}")
           }
           continue
         }
@@ -1211,17 +1104,29 @@ fn run_chat_tui(
             !watch_auto.get()
           }
           watch_auto.set(next_w)
-          let stxt = if next_w { "ON (auto-replies to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
+          let stxt = if next_w { "ON (autonomous responses to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
           scr.print_gutter(os.stdio, pal, "${pal.ok}✉${pal.reset} ", "  ", 2, 2, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
           continue
         }
-        if raw_ln == "/status" {
-          match st.get_session(cur_sid) {
-            Some(s) => {
-              let nm = if s.name != "" { " name=${s.name}" } else { "" }
-              scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "session=${s.id}${nm} model=${cur_cfg.model} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
+        // Unified Ambient slash-command dispatch (`commands.core`, `commands.git`, and any plugin `cmd:*`).
+        let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, cur_sid, raw_ln, true)
+        if cmd_handled {
+          let p_now = active_cli_palette(rt)
+          let ok = ambient.get_bool(cmd_res, "ok", true)
+          let out_s = ambient.get_str(cmd_res, "output")
+          if out_s != "" {
+            if ok {
+              scr.print_gutter(os.stdio, p_now, "${p_now.ok}✓${p_now.reset} ", "  ", 2, 2, out_s)
+            } else {
+              scr.print_gutter(os.stdio, p_now, "${p_now.err}✕${p_now.reset} ", "  ", 2, 2, "${p_now.err}${out_s}${p_now.reset}")
             }
-            None => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "[status] session not found")
+          }
+          if ambient.get_bool(cmd_res, "refresh_slash", false) {
+            scr.set_slash_commands(collect_slash_commands(rt))
+          }
+          let next_mode = ambient.get_str(cmd_res, "mode")
+          if next_mode != "" {
+            scr.set_mode(os.stdio, p_now, next_mode)
           }
           continue
         }
@@ -1623,11 +1528,11 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   }
   let interactive_ap = cfg.approval_mode == "interactive"
   let home_dir = os.env.get("HOME") ?? ""
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let will_tui = !cli.no_tui && os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty() && tui_plugin_enabled(rt)
     let sid = if req_sid != "" {
       let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
-      match st.load_session_file(os.fs, resolved) {
+      match load_session_via_ambient(rt, os.fs, st, resolved) {
         Ok(s) => {
           if !will_tui {
             os.stdio.eprintln("[hxo] resumed session ${s.display_label()} (turns=${s.turns}, mode=${s.mode})")
@@ -1641,7 +1546,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       let s = st.create_session(os.clock, cfg.workspace, mode)
       if cli.session_name.trim() != "" {
         let _ = st.rename_session(s.id, cli.session_name)
-        let _ = st.persist_session_file(os.fs, s.id).ignore_err("persist named session")
+        let _ = persist_session_via_ambient(rt, os.fs, st, s.id).ignore_err("persist named session")
       }
       if !will_tui {
         os.stdio.eprintln("[hxo] session=${s.id} workspace=${cfg.workspace} model=${cfg.model} effort=${cfg.effort}")
@@ -1652,16 +1557,14 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
 
     let init_prompt = rest.join(" ").trim()
     if will_tui {
-      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg, init_prompt, interactive_ap, cli.watch_inbox)
+      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox)
       if tui_rc >= 0 {
         return tui_rc
       }
     }
-    let repl_cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
-    let repl_msg_seq = Atomic.new(0)
     if init_prompt != "" {
       let t0 = os.clock.now().unix_millis()
-      let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, read_cfg_box(repl_cfg_box), interactive_ap)
+      let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, read_cfg_box(cfg_box), interactive_ap)
       if out0.error != "" {
         if str0 { os.stdio.println("") }
         os.stdio.eprintln("error: ${out0.error}")
@@ -1683,142 +1586,14 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       }
       if raw_ln == "" { continue }
       if raw_ln == "/quit" || raw_ln == "/exit" {
-        let _ = st.persist_session_file(os.fs, sid).ignore_err("persist on exit")
+        let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist on exit")
         print_resume_hint(os, pal, sid)
         break
       }
-      if raw_ln == "/plan" || raw_ln == "/edit" || raw_ln == "/ask" {
-        let next_mode = if raw_ln == "/plan" { "plan" } else if raw_ln == "/ask" { "ask" } else { "edit" }
-        rt.set_label("mode", next_mode)
-        match st.get_session(sid) {
-          Some(s0) => {
-            var s = s0
-            s.mode = next_mode
-            let _ = st.save_session_preserving_live(sid, s)
-          }
-          None => {}
-        }
-        print_plugins_table(os, rt)
-        continue
-      }
-      if raw_ln == "/rename" || raw_ln.starts_with("/rename ") {
-        let arg = if raw_ln == "/rename" { "" } else { raw_ln["/rename ".len()..raw_ln.len()].trim() }
-        if arg == "" {
-          os.stdio.eprintln("usage: /rename <session-name>")
-        } else {
-          match st.rename_session(sid, arg) {
-            Some(s) => {
-              let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rename")
-              os.stdio.eprintln("[rename] ${s.id} -> ${s.name}")
-            }
-            None => os.stdio.eprintln("[rename] session not found")
-          }
-        }
-        continue
-      }
-      if raw_ln == "/msg" || raw_ln.starts_with("/msg ") {
-        let arg = if raw_ln == "/msg" { "" } else { raw_ln["/msg ".len()..raw_ln.len()].trim() }
-        match arg.find(" ") {
-          Some(sp) => {
-            let tgt = arg[0..sp].trim()
-            let body = arg[sp + 1..arg.len()].trim()
-            os.stdio.eprintln("[msg] ${deliver_peer_message(os, st, None, sid, tgt, body, false, repl_msg_seq)}")
-          }
-          None => os.stdio.eprintln("usage: /msg <session-name|id|*> <message>")
-        }
-        continue
-      }
-      if raw_ln == "/compact" || raw_ln.starts_with("/compact ") {
-        let focus = if raw_ln == "/compact" { "" } else { raw_ln["/compact ".len()..raw_ln.len()].trim() }
-        match compact_session_now(os.fs, rt, st, sid, focus) {
-          Ok(cr) => os.stdio.eprintln("[compact] ${cr.before_tokens}t -> ${cr.after_tokens}t (${cr.messages_before} -> ${cr.messages_after} msgs)")
-          Err(e) => os.stdio.eprintln("[compact] error: ${e}")
-        }
-        continue
-      }
-      if raw_ln == "/context" {
-        match st.get_session(sid) {
-          Some(s) => {
-            let rcfg = read_cfg_box(repl_cfg_box)
-            let cb = compute_context_breakdown(os.fs, rt, s, rcfg)
-            os.stdio.eprintln(format_context_report(cb, rcfg.model, pal))
-          }
-          None => os.stdio.eprintln("[context] session not found")
-        }
-        continue
-      }
-      if raw_ln == "/diff" {
-        os.stdio.eprintln(format_workspace_diff(os, read_cfg_box(repl_cfg_box).workspace, pal))
-        continue
-      }
-      if raw_ln == "/model" || raw_ln.starts_with("/model ") {
-        let arg = if raw_ln == "/model" { "" } else { raw_ln["/model ".len()..raw_ln.len()].trim() }
-        let (_, msg) = apply_live_model_switch(os, repl_cfg_box, st, sid, arg)
-        os.stdio.eprintln("[model] ${msg}")
-        continue
-      }
-      if raw_ln == "/plugins" {
-        print_plugins_table(os, rt)
-        continue
-      }
-      if raw_ln == "/profile" || raw_ln.starts_with("/profile ") {
-        let arg = if raw_ln == "/profile" { "" } else { raw_ln["/profile ".len()..raw_ln.len()].trim() }
-        if arg == "" {
-          os.stdio.eprintln("[profile] ${ctrl.snapshot_json().encode()}")
-        } else if arg.starts_with("enable ") || arg.starts_with("disable ") {
-          let en = arg.starts_with("enable ")
-          let pname = arg[(if en { 7 } else { 8 })..arg.len()].trim()
-          match ctrl.apply_patch(rt, "repl", [ambient.PluginRow{name: pname, enabled: en}]) {
-            Ok(rep) => os.stdio.eprintln("[profile] ${json.encode_str(rep)}")
-            Err(e) => os.stdio.eprintln("[profile] error: ${e}")
-          }
-        } else {
-          os.stdio.eprintln("[profile] usage: /profile | /profile enable <name> | /profile disable <name>")
-        }
-        continue
-      }
-      if raw_ln.starts_with("/rewind") {
-        let arg = raw_ln["/rewind".len()..raw_ln.len()].trim()
-        let tgt = Int.parse(arg) ?? 1
-        match rt.call_service("rewind", ambient.jobj([
-          ("session_id", ambient.jstr(sid)),
-          ("target_turn", ambient.jint(tgt)),
-          ("restore_files", ambient.jbool(true)),
-        ])) {
-          Ok(res) => {
-            let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rewind")
-            os.stdio.eprintln("[rewind] ${res.encode()}")
-          }
-          Err(e) => os.stdio.eprintln("[rewind] failed: ${e}")
-        }
-        continue
-      }
-      if raw_ln == "/clear" {
-        match st.get_session(sid) {
-          Some(s0) => {
-            var s = s0
-            s.messages = []
-            s.turn_msg_offsets = {}
-            s.turns = 0
-            s.last_response_id = ""
-            s.synced_msg_count = 0
-            let _ = st.save_session_preserving_live(sid, s)
-            let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after clear")
-            os.stdio.eprintln("[clear] cleared conversation context (session ${sid})")
-          }
-          None => os.stdio.eprintln("[clear] session not found")
-        }
-        continue
-      }
-      if raw_ln == "/help" {
-        os.stdio.eprintln(format_help_lines(collect_slash_commands(rt), pal))
-        continue
-      }
-      if raw_ln == "/status" {
-        match st.get_session(sid) {
-          Some(s) => os.stdio.eprintln("[status] session=${s.id} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
-          None => os.stdio.eprintln("[status] session not found")
-        }
+      let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, sid, raw_ln, true)
+      if cmd_handled {
+        let out_s = ambient.get_str(cmd_res, "output")
+        if out_s != "" { os.stdio.eprintln(out_s) }
         continue
       }
       let t1 = os.clock.now().unix_millis()
@@ -1829,7 +1604,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         }
         None => raw_ln
       }
-      let (out, streamed) = run_turn_live(os, rt, st, sid, eff_ln, read_cfg_box(repl_cfg_box), interactive_ap)
+      let (out, streamed) = run_turn_live(os, rt, st, sid, eff_ln, read_cfg_box(cfg_box), interactive_ap)
       if out.error != "" {
         if streamed { os.stdio.println("") }
         os.stdio.eprintln("error: ${out.error}")
@@ -1855,8 +1630,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   let home_dir = os.env.get("HOME") ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
   let jobs: Chan[WorkJob] = Chan.new(64)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
-    let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box))
     let ln = os.net.listen(addr) ?? e => {
       os.stdio.eprintln("listen ${addr}: ${e}")
@@ -1895,7 +1669,7 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
   }
   let home_dir = os.env.get("HOME") ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore, _ctrl: ProfileController) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     print_plugins_table(os, rt)
     0
   }, ext_hooks)
