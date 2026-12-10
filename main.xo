@@ -1425,9 +1425,10 @@ pub fn apply_logout_command(
   (true, "Logged out of ${who} (${file_note})${shell_note}")
 }
 
-enum LoginPrompt {
-  PickProvider(buf: Str)
+enum TuiOverlay {
+  PickProvider
   PasteKey(provider: Str, env_name: Str, buf: Str)
+  PickModel
 }
 
 fn mask_dots(n: Int) -> Str {
@@ -1456,10 +1457,79 @@ fn pop_last_ascii_or_utf8(s: Str) -> Str {
   s[0..i]
 }
 
-fn format_login_prompt_line(lp: LoginPrompt) -> Str {
-  match lp {
-    LoginPrompt.PickProvider(buf: b) => "Select provider [1-N or name, Esc to cancel]: ${b}"
-    LoginPrompt.PasteKey(provider: _, env_name: en, buf: b) => "Paste API key for ${en} (Enter saves, blank keeps existing, Esc cancels): ${mask_dots(b.len())}"
+fn format_paste_key_prompt(env_name: Str, buf: Str) -> Str {
+  "Paste API key for ${env_name} (Enter saves, blank keeps existing, Esc cancels): ${mask_dots(buf.len())}"
+}
+
+pub fn build_provider_picker(env: Env, cur: AgentxConfig, rt: ambient.Ambient) -> tui.PickerMenu uses (env, sync) {
+  let presets = list_llm_presets(rt)
+  var items: List[tui.PickerItem] = []
+  var sel = 0
+  for (idx, p) in presets.indexed() {
+    let is_cur = cur.provider == p.name
+    if is_cur { sel = idx }
+    let key_status = if p.api_key_env == "" {
+      "no key needed"
+    } else {
+      let sh = (env.get(p.api_key_env) ?? "").trim()
+      let cf = (cur.env.get(p.api_key_env) ?? "").trim()
+      if sh != "" {
+        "env (${mask_secret_key(sh)})"
+      } else if cf != "" {
+        "saved (${mask_secret_key(cf)})"
+      } else {
+        "key unset"
+      }
+    }
+    let desc = if p.description != "" { "${p.description} · ${key_status}" } else { "${p.api_format} · ${key_status}" }
+    items.push(tui.PickerItem{
+      value: p.name,
+      label: p.name,
+      description: desc,
+      active: is_cur,
+    })
+  }
+  let hint = if items.len() > 1 {
+    "↑/↓ to navigate · 1-${items.len()} to jump · Enter to select · Esc to cancel"
+  } else {
+    "Enter to select · Esc to cancel"
+  }
+  tui.PickerMenu{
+    title: "Select provider",
+    subtitle: "Your pick is saved to ~/.hxo/config.json and becomes active immediately.",
+    items: items,
+    selected: sel,
+    footer_hint: hint,
+  }
+}
+
+pub fn build_model_picker(cur: AgentxConfig, rt: ambient.Ambient, note: Str = "") -> tui.PickerMenu uses sync {
+  let all_m = merged_available_models(cur, rt)
+  var items: List[tui.PickerItem] = []
+  var sel = 0
+  for (idx, m) in all_m.indexed() {
+    let is_cur = m == cur.model
+    if is_cur { sel = idx }
+    var tags: List[Str] = []
+    if is_cur { tags.push("current") }
+    if str_list_contains(cur.models, m) { tags.push("config") }
+    if str_list_contains(cur.fetched_models, m) { tags.push("live") }
+    items.push(tui.PickerItem{
+      value: m,
+      label: m,
+      description: tags.join(" · "),
+      active: is_cur,
+    })
+  }
+  let prov_lbl = if cur.provider != "" { cur.provider } else { cur.api_format }
+  let base_sub = "Provider: ${prov_lbl} · Enter saves default, s uses for this session only."
+  let sub = if note != "" { "${base_sub} (${note})" } else { base_sub }
+  tui.PickerMenu{
+    title: "Select model",
+    subtitle: sub,
+    items: items,
+    selected: sel,
+    footer_hint: "↑/↓ to navigate · s this session only · Enter to save · r refresh · Esc cancel",
   }
 }
 
@@ -1503,7 +1573,7 @@ fn run_chat_tui(
   let watch_auto = Atomic.new(init_watch)
   let tui_alive = Atomic.new(true)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
-  let pending_login: Mutex[LoginPrompt?] = Mutex.new(None)
+  let pending_overlay: Mutex[TuiOverlay?] = Mutex.new(None)
   if init_prompt != "" {
     scr.println(os.stdio, pal0, "")
     scr.println(os.stdio, pal0, tui.format_user_prompt_block(pal0, init_prompt, scr.cols()))
@@ -1583,29 +1653,49 @@ fn run_chat_tui(
           scr.print_gutter(os.stdio, pal, "${pal.ok}✉${pal.reset} ", "  ", 2, 2, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
           continue
         }
-        // Interactive TUI `/login` flow when called without an inline key (`/login` or `/login <provider>`).
+        // Interactive Claude-style arrow picker for `/login` (no args) or `/login <provider>` (key paste).
         if raw_ln == "/login" || raw_ln.starts_with("/login ") {
           let arg = if raw_ln == "/login" { "" } else { raw_ln["/login ".len()..raw_ln.len()].trim() }
           if arg == "" {
-            scr.print_gutter(os.stdio, pal, "${pal.accent}🔑${pal.reset} ", "  ", 2, 2, format_provider_auth_summary(os.env, cur_cfg, rt))
-            let lp = LoginPrompt.PickProvider(buf: "")
-            let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(lp); 0 })
-            scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(lp))
+            let pm = build_provider_picker(os.env, cur_cfg, rt)
+            let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.PickProvider); 0 })
+            scr.set_picker(os.stdio, pal, Some(pm))
             continue
           }
           if arg.find(" ").is_none() {
             match find_llm_preset(rt, arg) {
               Some(pr) => {
                 if pr.api_key_env != "" {
-                  let lp = LoginPrompt.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
-                  let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(lp); 0 })
-                  scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(lp))
+                  let ov_next = TuiOverlay.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
+                  let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(ov_next); 0 })
+                  scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(pr.api_key_env, ""))
                   continue
                 }
               }
               None => {}
             }
           }
+        }
+        // Interactive Claude-style arrow picker for `/model` (no args).
+        if raw_ln == "/model" {
+          var cur_m = read_cfg_box(cfg_box)
+          var note = ""
+          if cur_m.fetched_models.is_empty() {
+            match discover_models_via_ambient(rt, cur_m) {
+              Ok(live) => {
+                if !live.is_empty() {
+                  cur_m.fetched_models = live
+                  write_cfg_box(cfg_box, cur_m)
+                  note = "${live.len()} live"
+                }
+              }
+              Err(_) => {}
+            }
+          }
+          let pm = build_model_picker(cur_m, rt, note)
+          let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.PickModel); 0 })
+          scr.set_picker(os.stdio, pal, Some(pm))
+          continue
         }
         // Unified Ambient slash-command dispatch (`commands.core`, `commands.git`, and any plugin `cmd:*`).
         let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, cur_sid, raw_ln, true)
@@ -1857,108 +1947,186 @@ fn run_chat_tui(
       let pal = active_cli_palette(rt)
       var should_quit = false
       for k in key_parser.feed(bs) {
-        // Handle inline interactive `/login` prompt if active (supports masked API key paste).
-        let login_opt = pending_login.with(fn(lp: LoginPrompt?) -> LoginPrompt? { lp })
-        match login_opt {
-          Some(lp) => {
+        // Handle active Claude-style picker or masked key-paste overlay (`/login` & `/model`).
+        let ov_opt = pending_overlay.with(fn(ov: TuiOverlay?) -> TuiOverlay? { ov })
+        match ov_opt {
+          Some(TuiOverlay.PickProvider) => {
             let kb_sid = read_active_sid(active_sid)
             match k {
+              tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => {
+                let _ = scr.move_picker(os.stdio, pal, -1)
+              }
+              tui.KeyEvent.Down | tui.KeyEvent.Tab => {
+                let _ = scr.move_picker(os.stdio, pal, 1)
+              }
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "k" {
+                  let _ = scr.move_picker(os.stdio, pal, -1)
+                } else if lc == "j" {
+                  let _ = scr.move_picker(os.stdio, pal, 1)
+                } else {
+                  match Int.parse(ch) {
+                    Some(d) => if d >= 1 && d <= 9 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
+                    None => {}
+                  }
+                }
+              }
               tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
-                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
-                scr.set_approval_prompt(os.stdio, pal, "")
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_picker(os.stdio, pal, None)
                 scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
               }
               tui.KeyEvent.Enter => {
-                match lp {
-                  LoginPrompt.PickProvider(buf: b) => {
-                    let choice = b.trim()
-                    if choice == "" {
-                      let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
-                      scr.set_approval_prompt(os.stdio, pal, "")
-                      scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
-                    } else {
-                      match find_llm_preset(rt, choice) {
-                        Some(pr) => {
-                          if pr.api_key_env == "" {
-                            let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
-                            scr.set_approval_prompt(os.stdio, pal, "")
-                            let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, pr.name)
-                            if ok {
-                              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
-                            } else {
-                              scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
-                            }
-                          } else {
-                            let next_lp = LoginPrompt.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
-                            let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
-                            scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
-                          }
+                let chosen = scr.picker_selected_value() ?? ""
+                scr.set_picker(os.stdio, pal, None)
+                if chosen == "" {
+                  let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                } else {
+                  match find_llm_preset(rt, chosen) {
+                    Some(pr) => {
+                      if pr.api_key_env == "" {
+                        let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                        let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, pr.name)
+                        if ok {
+                          scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
+                        } else {
+                          scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
                         }
-                        None => {
-                          let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
-                          scr.set_approval_prompt(os.stdio, pal, "")
-                          scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[login] unknown provider '${choice}'${pal.reset}")
-                        }
+                      } else {
+                        let next_ov = TuiOverlay.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
+                        let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
+                        scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(pr.api_key_env, ""))
                       }
                     }
+                    None => {
+                      let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                      scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[login] unknown provider '${chosen}'${pal.reset}")
+                    }
                   }
-                  LoginPrompt.PasteKey(provider: prov, env_name: _, buf: b) => {
-                    let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
-                    scr.set_approval_prompt(os.stdio, pal, "")
-                    let clean_k = b.trim()
-                    let cmd_arg = if clean_k != "" { "${prov} ${clean_k}" } else { prov }
-                    let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, cmd_arg)
+                }
+              }
+              _ => {}
+            }
+            continue
+          }
+          Some(TuiOverlay.PickModel) => {
+            let kb_sid = read_active_sid(active_sid)
+            match k {
+              tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => {
+                let _ = scr.move_picker(os.stdio, pal, -1)
+              }
+              tui.KeyEvent.Down | tui.KeyEvent.Tab => {
+                let _ = scr.move_picker(os.stdio, pal, 1)
+              }
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_picker(os.stdio, pal, None)
+              }
+              tui.KeyEvent.Enter => {
+                let chosen = scr.picker_selected_value() ?? ""
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_picker(os.stdio, pal, None)
+                if chosen != "" {
+                  let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, chosen)
+                  if ok {
+                    let (_, save_msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, "save")
+                    scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "${msg}\n${save_msg}")
+                  } else {
+                    scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
+                  }
+                }
+              }
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "k" {
+                  let _ = scr.move_picker(os.stdio, pal, -1)
+                } else if lc == "j" {
+                  let _ = scr.move_picker(os.stdio, pal, 1)
+                } else if lc == "s" {
+                  let chosen = scr.picker_selected_value() ?? ""
+                  let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                  scr.set_picker(os.stdio, pal, None)
+                  if chosen != "" {
+                    let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, chosen)
                     if ok {
-                      scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
+                      scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "${msg} (this session only)")
                     } else {
                       scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
                     }
                   }
+                } else if lc == "r" {
+                  var cur_m = read_cfg_box(cfg_box)
+                  let note = match discover_models_via_ambient(rt, cur_m) {
+                    Ok(live) => {
+                      cur_m.fetched_models = live
+                      write_cfg_box(cfg_box, cur_m)
+                      "refreshed ${live.len()} live"
+                    }
+                    Err(e) => "refresh failed: ${e}"
+                  }
+                  scr.set_picker(os.stdio, pal, Some(build_model_picker(cur_m, rt, note)))
+                } else {
+                  match Int.parse(ch) {
+                    Some(d) => if d >= 1 && d <= 9 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
+                    None => {}
+                  }
+                }
+              }
+              _ => {}
+            }
+            continue
+          }
+          Some(TuiOverlay.PasteKey(provider: prov, env_name: en, buf: b)) => {
+            let kb_sid = read_active_sid(active_sid)
+            match k {
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_approval_prompt(os.stdio, pal, "")
+                scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
+              }
+              tui.KeyEvent.Enter => {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_approval_prompt(os.stdio, pal, "")
+                let clean_k = b.trim()
+                let cmd_arg = if clean_k != "" { "${prov} ${clean_k}" } else { prov }
+                let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, cmd_arg)
+                if ok {
+                  scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
+                } else {
+                  scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
                 }
               }
               tui.KeyEvent.Backspace => {
-                let next_lp = match lp {
-                  LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: pop_last_ascii_or_utf8(b))
-                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: pop_last_ascii_or_utf8(b))
-                }
-                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
-                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                let nb = pop_last_ascii_or_utf8(b)
+                let next_ov = TuiOverlay.PasteKey(provider: prov, env_name: en, buf: nb)
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(en, nb))
               }
               tui.KeyEvent.CtrlU => {
-                let next_lp = match lp {
-                  LoginPrompt.PickProvider(buf: _) => LoginPrompt.PickProvider(buf: "")
-                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: _) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: "")
-                }
-                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
-                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                let next_ov = TuiOverlay.PasteKey(provider: prov, env_name: en, buf: "")
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(en, ""))
               }
               tui.KeyEvent.Char(s: ch) => {
-                let add = strip_newlines_single(ch)
-                let next_lp = match lp {
-                  LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: b + add)
-                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: b + add)
-                }
-                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
-                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                let nb = b + strip_newlines_single(ch)
+                let next_ov = TuiOverlay.PasteKey(provider: prov, env_name: en, buf: nb)
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(en, nb))
               }
               tui.KeyEvent.Paste(text: ptxt) => {
-                let add = strip_newlines_single(ptxt)
-                let next_lp = match lp {
-                  LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: b + add)
-                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: b + add)
-                }
-                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
-                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                let nb = b + strip_newlines_single(ptxt)
+                let next_ov = TuiOverlay.PasteKey(provider: prov, env_name: en, buf: nb)
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(en, nb))
               }
               tui.KeyEvent.CtrlV => {
                 let add = strip_newlines_single(try_read_clipboard_text(os))
                 if add != "" {
-                  let next_lp = match lp {
-                    LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: b + add)
-                    LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: b + add)
-                  }
-                  let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
-                  scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                  let nb = b + add
+                  let next_ov = TuiOverlay.PasteKey(provider: prov, env_name: en, buf: nb)
+                  let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
+                  scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(en, nb))
                 }
               }
               _ => {}

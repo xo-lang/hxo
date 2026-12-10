@@ -1108,6 +1108,21 @@ pub fn render_tui_banner(
   "${logo1}\n${logo2}\n${logo3}\n\n${cmds}\n"
 }
 
+pub struct PickerItem {
+  pub value: Str
+  pub label: Str
+  pub description: Str = ""
+  pub active: Bool = false
+}
+
+pub struct PickerMenu {
+  pub title: Str
+  pub subtitle: Str = ""
+  pub items: List[PickerItem]
+  pub selected: Int = 0
+  pub footer_hint: Str = "↑/↓ to navigate · Enter to select · Esc to cancel"
+}
+
 struct TuiState {
   rows: Int
   cols: Int
@@ -1117,6 +1132,7 @@ struct TuiState {
   activity_line: Str
   tip_line: Str
   approval_prompt: Str
+  picker: PickerMenu? = None
   editor: LineEditor
   slash_cmds: List[SlashCommand]
   slash_sel: Int
@@ -1161,7 +1177,7 @@ pub fn new_tui_screen(rows: Int, cols: Int, initial_mode: Str) -> TuiScreen {
 
 /// Return matching slash commands when the interactive `/` popup should be visible.
 fn active_slash_matches(st: TuiState) -> List[SlashCommand] {
-  if st.approval_prompt != "" || st.slash_dismissed {
+  if st.picker.is_some() || st.approval_prompt != "" || st.slash_dismissed {
     return []
   }
   let txt = st.editor.text()
@@ -1235,6 +1251,14 @@ fn layout_composer_rows(ed: LineEditor, body_w: Int, max_rows: Int) -> (List[Str
 
 /// Return how many lines sit above the resting composer cursor line for `st`.
 pub fn footer_cursor_offset(st: TuiState) -> Int {
+  if st.picker.is_some() {
+    if st.activity_line != "" {
+      let lead = if st.last_was_blank { 0 } else { 1 }
+      let tip = if st.tip_line != "" { 1 } else { 0 }
+      return lead + 1 + tip + 1
+    }
+    return 0
+  }
   var above = if st.activity_line != "" {
     let lead = if st.last_was_blank { 0 } else { 1 }
     let tip = if st.tip_line != "" { 1 } else { 0 }
@@ -1252,11 +1276,117 @@ pub fn footer_cursor_offset(st: TuiState) -> Int {
   above
 }
 
+fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
+  let rule = repeat_str("─", st.cols)
+  let hi = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
+  var sb = StrBuilder.new()
+  if st.activity_line != "" {
+    if !st.last_was_blank {
+      sb.write("\r\x1b[2K\r\n")
+    }
+    sb.write("\r\x1b[2K${st.activity_line}\r\n")
+    if st.tip_line != "" {
+      sb.write("\r\x1b[2K${st.tip_line}\r\n")
+    }
+    sb.write("\r\x1b[2K\r\n")
+  }
+  var lines_after_rule = 0
+  // Top divider (cursor returns to this row so `cursor_from_top` stays exact).
+  sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}")
+  // Title
+  let title_vis = utf8_clip_cols(pm.title, if st.cols > 4 { st.cols - 4 } else { 16 })
+  sb.write("\r\n\r\x1b[2K  ${pal.bold}${title_vis}${pal.reset}")
+  lines_after_rule = lines_after_rule + 1
+  // Optional subtitle
+  if pm.subtitle.trim() != "" {
+    let sub_vis = utf8_clip_cols(pm.subtitle, if st.cols > 4 { st.cols - 4 } else { 16 })
+    sb.write("\r\n\r\x1b[2K  ${pal.muted}${sub_vis}${pal.reset}")
+    lines_after_rule = lines_after_rule + 1
+  }
+  // Blank spacer
+  sb.write("\r\n\r\x1b[2K")
+  lines_after_rule = lines_after_rule + 1
+
+  let n = pm.items.len()
+  if n == 0 {
+    sb.write("\r\n\r\x1b[2K    ${pal.muted}(no options available)${pal.reset}")
+    lines_after_rule = lines_after_rule + 1
+  } else {
+    let max_rows = if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 }
+    var sel = pm.selected
+    if sel < 0 { sel = 0 }
+    if sel >= n { sel = n - 1 }
+    let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
+    let win_end = if win_start + max_rows < n { win_start + max_rows } else { n }
+    // Compute label column width across visible items (capped to keep room for descriptions).
+    let max_lbl_cap = if st.cols > 64 { 34 } else if st.cols > 44 { 22 } else { 16 }
+    var lbl_col = 12
+    var vi = win_start
+    while vi < win_end {
+      let extra = if pm.items[vi].active { 2 } else { 0 }
+      let w = utf8_col_len(pm.items[vi].label) + extra
+      if w > lbl_col { lbl_col = w }
+      vi = vi + 1
+    }
+    if lbl_col > max_lbl_cap { lbl_col = max_lbl_cap }
+    let num_w = if n >= 10 { 4 } else { 3 } // "1. " or "10. "
+    let desc_budget = if st.cols > 4 + num_w + lbl_col + 3 { st.cols - (4 + num_w + lbl_col + 3) } else { 0 }
+
+    if win_start > 0 {
+      sb.write("\r\n\r\x1b[2K    ${pal.muted}↑ ${win_start} more${pal.reset}")
+      lines_after_rule = lines_after_rule + 1
+    }
+    var idx = win_start
+    while idx < win_end {
+      let it = pm.items[idx]
+      let num_raw = "${idx + 1}."
+      let num_pad = pad_right_cols(num_raw, num_w)
+      let lbl_raw = if it.active { "${it.label} ✓" } else { it.label }
+      let lbl_clip = utf8_clip_cols(lbl_raw, lbl_col)
+      let lbl_pad = pad_right_cols(lbl_clip, lbl_col)
+      let desc_vis = if desc_budget > 0 && it.description != "" {
+        "  ${pal.muted}${utf8_clip_cols(it.description, desc_budget)}${pal.reset}"
+      } else {
+        ""
+      }
+      if idx == sel {
+        let lbl_col_s = if it.active { "${pal.ok}${pal.bold}${lbl_pad}${pal.reset}" } else { "${hi}${pal.bold}${lbl_pad}${pal.reset}" }
+        sb.write("\r\n\r\x1b[2K  ${hi}❯${pal.reset} ${hi}${num_pad}${pal.reset}${lbl_col_s}${desc_vis}")
+      } else {
+        let lbl_col_s = if it.active { "${pal.ok}${lbl_pad}${pal.reset}" } else { "${lbl_pad}" }
+        sb.write("\r\n\r\x1b[2K    ${pal.muted}${num_pad}${pal.reset}${lbl_col_s}${desc_vis}")
+      }
+      lines_after_rule = lines_after_rule + 1
+      idx = idx + 1
+    }
+    let rem = n - win_end
+    if rem > 0 {
+      sb.write("\r\n\r\x1b[2K    ${pal.muted}↓ ${rem} more${pal.reset}")
+      lines_after_rule = lines_after_rule + 1
+    }
+  }
+  // Blank spacer + muted footer hint (no trailing newline)
+  sb.write("\r\n\r\x1b[2K")
+  lines_after_rule = lines_after_rule + 1
+  let hint_vis = utf8_clip_cols(pm.footer_hint, if st.cols > 4 { st.cols - 4 } else { 16 })
+  sb.write("\r\n\r\x1b[2K  ${pal.muted}${hint_vis}${pal.reset}")
+  lines_after_rule = lines_after_rule + 1
+
+  if lines_after_rule > 0 {
+    sb.write("\x1b[${lines_after_rule}A\r")
+  }
+  sb.freeze()
+}
+
 /// Build the ANSI sequence that paints the optional animated spinner/tip rows
-/// (with breathing space before the composer border) plus the multiline inline
-/// composer block and either the interactive `/` command popup or the 2-line
-/// footer, leaving the cursor on the active composer row.
+/// (with breathing space before the composer border) plus either the active
+/// Claude-style arrow picker or the multiline inline composer block and
+/// slash popup / 2-line footer, leaving the cursor on the active row.
 pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
+  match st.picker {
+    Some(pm) => return build_picker_ansi(st, pm, pal)
+    None => {}
+  }
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
   if st.activity_line != "" {
@@ -1512,7 +1642,8 @@ pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: 
     let erase = erase_footer_ansi(st)
     st.approval_prompt = prompt
     if !st.active { return "" }
-    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
+    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     st.footer_drawn = true
     st.cursor_from_top = footer_cursor_offset(st)
     out
@@ -1520,6 +1651,95 @@ pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: 
   if seq != "" {
     let _ = io.write(seq.bytes()).ignore_err("tui approval")
   }
+}
+
+/// Show (or clear with `None`) a Claude-style arrow-navigable interactive picker overlay.
+pub fn (tui: TuiScreen) set_picker(io: Stdio, pal: CliPalette, picker: PickerMenu?) uses (stdio, sync) {
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = erase_footer_ansi(st)
+    st.picker = picker
+    if !st.active { return "" }
+    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    st.footer_drawn = true
+    st.cursor_from_top = footer_cursor_offset(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui picker")
+  }
+}
+
+/// Move the active picker's highlight by `delta` (+1 down / -1 up, wrapping cleanly) and redraw in-place.
+pub fn (tui: TuiScreen) move_picker(io: Stdio, pal: CliPalette, delta: Int) -> Int uses (stdio, sync) {
+  let (seq, next_idx) = tui.mu.with(fn(var st: TuiState) -> (Str, Int) {
+    match st.picker {
+      Some(pm0) => {
+        let n = pm0.items.len()
+        if n == 0 { return ("", 0) }
+        var pm = pm0
+        var nxt = (pm.selected + delta) % n
+        if nxt < 0 { nxt = nxt + n }
+        pm.selected = nxt
+        let erase = erase_footer_ansi(st)
+        st.picker = Some(pm)
+        if !st.active { return ("", nxt) }
+        let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
+        st.footer_drawn = true
+        st.cursor_from_top = footer_cursor_offset(st)
+        (out, nxt)
+      }
+      None => ("", -1)
+    }
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui picker move")
+  }
+  next_idx
+}
+
+/// Jump directly to 0-based `idx` in the active picker and redraw in-place.
+pub fn (tui: TuiScreen) set_picker_index(io: Stdio, pal: CliPalette, idx: Int) -> Bool uses (stdio, sync) {
+  let (seq, ok) = tui.mu.with(fn(var st: TuiState) -> (Str, Bool) {
+    match st.picker {
+      Some(pm0) => {
+        if idx < 0 || idx >= pm0.items.len() { return ("", false) }
+        var pm = pm0
+        pm.selected = idx
+        let erase = erase_footer_ansi(st)
+        st.picker = Some(pm)
+        if !st.active { return ("", true) }
+        let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
+        st.footer_drawn = true
+        st.cursor_from_top = footer_cursor_offset(st)
+        (out, true)
+      }
+      None => ("", false)
+    }
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui picker jump")
+  }
+  ok
+}
+
+pub fn (tui: TuiScreen) picker_open() -> Bool uses sync {
+  tui.mu.with(fn(st: TuiState) -> Bool { st.picker.is_some() })
+}
+
+pub fn (tui: TuiScreen) picker_selected_value() -> Str? uses sync {
+  tui.mu.with(fn(st: TuiState) -> Str? {
+    match st.picker {
+      Some(pm) => {
+        if pm.items.is_empty() { return None }
+        var idx = pm.selected
+        if idx < 0 { idx = 0 }
+        if idx >= pm.items.len() { idx = pm.items.len() - 1 }
+        Some(pm.items[idx].value)
+      }
+      None => None
+    }
+  })
 }
 
 pub fn (tui: TuiScreen) set_slash_commands(cmds: List[SlashCommand]) uses sync {

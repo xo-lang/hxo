@@ -1543,6 +1543,17 @@ test "login/logout config persistence, config models list, and live GET /models 
       expect(ok_good) == true
       expect(read_cfg_box(cfg_box).model) == "gpt-4.1-mini"
 
+      // Provider & model arrow-picker builders reflect mounted presets and active model.
+      let pp = build_provider_picker(o.env, read_cfg_box(cfg_box), rt)
+      expect(pp.title) == "Select provider"
+      expect(pp.items.len() >= 4) == true
+      expect(pp.items[pp.selected].value) == "openai"
+      expect(pp.items[pp.selected].active) == true
+      let mp = build_model_picker(read_cfg_box(cfg_box), rt)
+      expect(mp.title) == "Select model"
+      expect(mp.items[mp.selected].value) == "gpt-4.1-mini"
+      expect(mp.items[mp.selected].active) == true
+
       stopper.stop()
       rt.shutdown()
       lb.stop()

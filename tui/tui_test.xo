@@ -369,8 +369,53 @@ test "LineEditor editing keys, TuiScreen lifecycle, and prompt/spinner formattin
     let _ = scr.apply_key(o.stdio, pal, KeyEvent.Esc)
     expect(scr.slash_menu_open()) == false
     let _ = scr.apply_key(o.stdio, pal, KeyEvent.Enter)
+    // Claude-style arrow picker lifecycle: open, move down/up with wrap, jump by index, close.
+    let pm = PickerMenu{
+      title: "Select provider",
+      subtitle: "Pick an LLM provider.",
+      items: [
+        PickerItem{value: "subconscious", label: "subconscious", description: "DeepSeek", active: true},
+        PickerItem{value: "anthropic", label: "anthropic", description: "Claude"},
+        PickerItem{value: "openai", label: "openai", description: "GPT-4.1"},
+      ],
+      selected: 0,
+    }
+    expect(scr.picker_open()) == false
+    scr.set_picker(o.stdio, pal, Some(pm))
+    expect(scr.picker_open()) == true
+    expect(scr.picker_selected_value()) == Some("subconscious")
+    expect(scr.move_picker(o.stdio, pal, 1)) == 1
+    expect(scr.picker_selected_value()) == Some("anthropic")
+    expect(scr.move_picker(o.stdio, pal, -2)) == 2
+    expect(scr.picker_selected_value()) == Some("openai")
+    expect(scr.set_picker_index(o.stdio, pal, 0)) == true
+    expect(scr.picker_selected_value()) == Some("subconscious")
+    scr.set_picker(o.stdio, pal, None)
+    expect(scr.picker_open()) == false
     scr.stop(o.stdio)
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "PickerMenu ANSI rendering includes title, active checkmark, and highlight arrow" {
+  let pal = CliPalette{ansi: false}
+  let pm = PickerMenu{
+    title: "Select model",
+    subtitle: "Provider: anthropic",
+    items: [
+      PickerItem{value: "claude-sonnet-4-6", label: "claude-sonnet-4-6", description: "current · config", active: true},
+      PickerItem{value: "claude-opus-4-6", label: "claude-opus-4-6", description: "config"},
+    ],
+    selected: 1,
+    footer_hint: "↑/↓ to navigate · Enter to save · Esc cancel",
+  }
+  let st = TuiState{rows: 24, cols: 80, mode: "edit", status_hint: "", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", picker: Some(pm), editor: LineEditor{}, slash_cmds: [], slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 0, last_was_blank: false}
+  expect(footer_cursor_offset(st)) == 0
+  let out = build_footer_ansi(st, pal)
+  expect(out.contains("Select model")) == true
+  expect(out.contains("Provider: anthropic")) == true
+  expect(out.contains("claude-sonnet-4-6 ✓")) == true
+  expect(out.contains("❯ 2. claude-opus-4-6")) == true
+  expect(out.contains("↑/↓ to navigate")) == true
 }
