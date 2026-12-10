@@ -565,13 +565,11 @@ pub fn resolve_api_key(env: Env, cfg: AgentxConfig) -> AgentxConfig uses env {
     return out
   }
   if out.llm_url.contains("subconscious.dev") {
-    let k1 = lookup_cfg_or_env(env, out.env, "SUBCONSCIOUS_API_KEY")
-    out.api_key = if k1 != "" { k1 } else { lookup_cfg_or_env(env, out.env, "OPENAI_API_KEY") }
+    out.api_key = lookup_cfg_or_env(env, out.env, "SUBCONSCIOUS_API_KEY")
   } else if out.api_format == "anthropic" {
     out.api_key = lookup_cfg_or_env(env, out.env, "ANTHROPIC_API_KEY")
-  } else {
-    let k1 = lookup_cfg_or_env(env, out.env, "OPENAI_API_KEY")
-    out.api_key = if k1 != "" { k1 } else { lookup_cfg_or_env(env, out.env, "SUBCONSCIOUS_API_KEY") }
+  } else if out.api_format == "openai" || out.api_format == "responses" {
+    out.api_key = lookup_cfg_or_env(env, out.env, "OPENAI_API_KEY")
   }
   out
 }

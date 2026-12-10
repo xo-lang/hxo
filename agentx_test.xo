@@ -1363,4 +1363,24 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses env {
   } else {
     expect(res3.api_key) == shell_k
   }
+
+  // 4. No cross-provider fallback between OPENAI_API_KEY and SUBCONSCIOUS_API_KEY.
+  let cfg_sub_only_oai = AgentxConfig{
+    llm_url: "https://api.subconscious.dev/v1",
+    api_format: "responses",
+    env: {"OPENAI_API_KEY": "oai-should-not-leak"},
+  }
+  let res_sub = resolve_api_key(os.env, cfg_sub_only_oai)
+  if (os.env.get("SUBCONSCIOUS_API_KEY") ?? "").trim() == "" {
+    expect(res_sub.api_key) == ""
+  }
+  let cfg_oai_only_sub = AgentxConfig{
+    llm_url: "https://api.openai.com/v1",
+    api_format: "responses",
+    env: {"SUBCONSCIOUS_API_KEY": "sub-should-not-leak"},
+  }
+  let res_oai = resolve_api_key(os.env, cfg_oai_only_sub)
+  if (os.env.get("OPENAI_API_KEY") ?? "").trim() == "" {
+    expect(res_oai.api_key) == ""
+  }
 }
