@@ -1115,12 +1115,13 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
   expect(rc) == 0
 }
 
-test "hxo init presets and structured JSONL trace telemetry + eval trajectory export" uses (clock, fs, net.dial, net.listen, proc) {
+test "hxo init presets and structured JSONL trace telemetry + eval trajectory export" uses (clock, fs, net.dial, net.listen, proc, sync) {
   // 1. Validate all 4 `hxo init` presets produce valid parseable profile JSON.
   for prov in ["subconscious", "anthropic", "openai", "local"] {
     let (raw, hint) = build_init_config_json(prov)?
     expect(hint != "") == true
     let doc = parse_agentx_profile("init-${prov}", raw)?
+    expect(doc.provider) == prov
     expect(doc.has_llm_url) == true
     expect(doc.has_model) == true
     if prov == "subconscious" {
@@ -1325,7 +1326,7 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
   expect(rc) == 0
 }
 
-test "config env map, api_key, api_key_env, and hxo init --api-key" uses env {
+test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, sync) {
   // 1. `env` map + explicit `api_key_env` resolves custom env var without hardcoded fallback.
   let raw_custom = "{\"llm_url\":\"https://gateway.example.com/v1\",\"api\":\"openai\",\"api_key_env\":\"MY_GATEWAY_KEY\",\"env\":{\"MY_GATEWAY_KEY\":\"gw-secret-42\",\"BRAVE_API_KEY\":\"brv-123\"}}"
   let doc1 = parse_agentx_profile("custom.json", raw_custom, ".") ?? _ => { expect(false) == true; return }
@@ -1382,5 +1383,62 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses env {
   let res_oai = resolve_api_key(os.env, cfg_oai_only_sub)
   if (os.env.get("OPENAI_API_KEY") ?? "").trim() == "" {
     expect(res_oai.api_key) == ""
+  }
+}
+
+test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and live /model switch" uses (clock, env, fs, sync) {
+  let rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(rt)
+  defer { rt.shutdown() }
+
+  // Mount a third-party vendor preset plugin dynamically — zero core code knows about OpenRouter!
+  let _ = rt.mount(llm_preset_plugin("llm.preset.openrouter", LlmPreset{
+    name: "openrouter",
+    aliases: ["or"],
+    description: "OpenRouter unified gateway",
+    llm_url: "https://openrouter.ai/api/v1",
+    api_format: "openai",
+    model: "anthropic/claude-sonnet-4",
+    api_key_env: "OPENROUTER_API_KEY",
+    responses_stateful: false,
+    max_tokens: 16384,
+    compact_budget_tokens: 200000,
+    order: 50,
+  }))?
+
+  let presets = list_llm_presets(rt)
+  expect(presets.len()) == 5
+  expect(presets[0].name) == "subconscious"
+  expect(presets[4].name) == "openrouter"
+
+  // Alias lookup + init JSON generation work purely from mounted Ambient plugins.
+  let (raw, _) = build_init_config_json("or", "", "", "", "sk-or-test-99", Some(rt))?
+  let doc = parse_agentx_profile("or.json", raw)?
+  expect(doc.provider) == "openrouter"
+  expect(doc.llm_url) == "https://openrouter.ai/api/v1"
+  expect(doc.api_format) == "openai"
+  expect(doc.api_key_env) == "OPENROUTER_API_KEY"
+  expect(doc.env.get("OPENROUTER_API_KEY")) == Some("sk-or-test-99")
+
+  // Live `/model openrouter` switches provider, URL, API format, model, and resolves OPENROUTER_API_KEY!
+  let st = new_session_store("")
+  let s = st.create_session(os.clock, ".", "edit")
+  let cfg_box: Mutex[AgentxConfig] = Mutex.new(AgentxConfig{
+    provider: "local",
+    llm_url: "http://127.0.0.1:18789/v1",
+    api_format: "anthropic",
+    model: "qwen4",
+    env: {"OPENROUTER_API_KEY": "sk-or-live-77"},
+  })
+  let (ok, msg) = apply_live_model_switch(os.env, os.fs, rt, cfg_box, st, s.id, "openrouter")
+  expect(ok) == true
+  expect(msg.contains("provider=openrouter")) == true
+  let updated = read_cfg_box(cfg_box)
+  expect(updated.provider) == "openrouter"
+  expect(updated.llm_url) == "https://openrouter.ai/api/v1"
+  expect(updated.api_format) == "openai"
+  expect(updated.model) == "anthropic/claude-sonnet-4"
+  if (os.env.get("OPENROUTER_API_KEY") ?? "").trim() == "" {
+    expect(updated.api_key) == "sk-or-live-77"
   }
 }

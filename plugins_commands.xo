@@ -186,7 +186,7 @@ pub fn run_cmd_bridge(
         } else if name == "diff" {
           cmd_ok(format_workspace_diff(os, cur_cfg.workspace, pal))
         } else if name == "model" {
-          let (ok, msg) = apply_live_model_switch(os, cfg_box, st, sid, arg)
+          let (ok, msg) = apply_live_model_switch(os.env, os.fs, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[model] ${msg}") }
         } else if name == "clear" {
           match st.get_session(sid) {

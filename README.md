@@ -26,6 +26,10 @@ hxo init --provider subconscious --api-key "sk-..."  # saves key under "env" (ch
 # Start directly using ~/.hxo/config.json + workspace .hxo.json
 hxo
 
+# Or pick any mounted vendor preset plugin on the fly
+hxo --provider subconscious
+hxo --provider anthropic
+
 # Or pass an explicit profile / name / autonomous peer watch mode
 hxo --profile profiles/local-qwen4.json --name backend --watch
 
@@ -137,7 +141,7 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 Every subsystem in `hxo` is mounted as a live, hot-reconfigurable Ambient plugin (inspect with `hxo plugins` or toggle live with `/profile enable|disable <name>`):
 
 - **Granular Tools**: `tools.fs.read` (`Read`, `Grep`, `Glob`), `tools.fs.edit` (`Write`, `Edit` with colored unified diffs; auto-unmounts in `plan` mode), `tools.bash` (`Bash` with 30s default timeout, `set -m` process-group kill, plus async `background: true` + `TaskOutput`/`TaskStop`; toggleable independently of file edits), `tools.webfetch`, `tools.websearch`, `subagent` (`Agent` with parallel `researcher` fan-out), `agent_bus` (`ListAgents`, `SendMessage`, `ReadMessages`), and external `mcp.*` stdio/HTTP bridges.
-- **LLM Providers (`llm:provider:*`)**: `llm.provider.anthropic`, `llm.provider.openai`, and `llm.provider.responses` — shadowable at higher priority by custom or stdio provider plugins.
+- **LLM Providers & Vendor Presets (`llm:provider:*` + `llm:preset:*`)**: protocol plugins (`llm.provider.anthropic`, `llm.provider.openai`, `llm.provider.responses`) and vendor preset plugins (`llm.preset.subconscious`, `llm.preset.anthropic`, `llm.preset.openai`, `llm.preset.local`) — zero hardcoded vendor knowledge in `hxo` core; custom or stdio plugins can register `llm:preset:<vendor>` / `llm:provider:<format>` and immediately work in `hxo init`, `hxo --provider <vendor>`, and live `/model <vendor>`.
 - **Prompt Sections (`prompt:section:*`)**: `prompt.agents_md` (`AGENTS.md`/`CLAUDE.md`), `prompt.git_context` (branch + dirty status), plus MCP server instruction sections.
 - **Slash Commands (`cmd:*` + `slash:*`)**: `commands.core` (`/ask`, `/edit`, `/plan`, `/clear`, `/compact`, `/context`, `/rename`, `/msg`, `/model`, `/rewind`, `/status`, `/plugins`, `/profile`, `/help`), `commands.git` (`/diff`), and `skills` (`.hxo/skills/*.md` & `~/.hxo/skills/*.md`) — unified across CLI TUI, plain REPL, and Web (`POST /sessions/{id}/command`).
 - **Observability & Storage**: `telemetry.jsonl` (event-driven JSONL trace recorder subscribing to `turn_llm`, `tool_call`, `peer_msg`, `turn_finished`) and `store.json` (`store:session:save|load|delete|list` — shadowable by SQLite or remote store plugins).

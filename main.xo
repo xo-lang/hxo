@@ -14,10 +14,10 @@ use std/path
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
-  os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
-  os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
-  os.stdio.println("  hxo init [--provider subconscious|anthropic|openai|local] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
+  os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
+  os.stdio.println("  hxo init [--provider NAME] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
   os.stdio.println("  hxo trace [ID|NAME] [--workspace DIR] [--jsonl] [--export FILE.jsonl]")
   os.stdio.println("  hxo plugins [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo sessions [--workspace DIR]")
@@ -67,6 +67,7 @@ struct CliParsed {
   plugins: List[ambient.StdioPluginConfig] = []
   mcps: List[McpSpec] = []
   rest: List[Str] = []
+  set_provider: Bool = false
   set_llm: Bool = false
   set_api: Bool = false
   set_api_key: Bool = false
@@ -108,6 +109,10 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
     } else if a == "--mode" {
       p.mode = flag_val(args, i)
       p.set_mode = true
+      i = i + 2
+    } else if a == "--provider" || a == "-p" {
+      p.cfg.provider = flag_val(args, i).trim().to_lower()
+      p.set_provider = true
       i = i + 2
     } else if a == "--llm" {
       p.cfg.llm_url = flag_val(args, i)
@@ -207,9 +212,13 @@ fn resolve_profile_hooks(fs: Fs, workspace: Str, explicit_paths: List[Str], home
 
 /// Merge `~/.hxo/config.json` + `<workspace>/.agentx.json` + `<workspace>/.hxo.json` + explicit `--profile` files
 /// beneath CLI flags (explicit CLI flags always win over profile defaults).
-fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[ambient.ProfileLayer], List[ambient.StdioPluginConfig], List[McpSpec]) ! Str uses (env, fs.read) {
+/// Vendor presets are discovered from mounted `llm:preset:*` Ambient plugins.
+fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[ambient.ProfileLayer], List[ambient.StdioPluginConfig], List[McpSpec]) ! Str uses (env, fs.read, sync) {
   let home_dir = os.env.get("HOME") ?? ""
   let docs = load_profile_docs(os.fs, cli.cfg.workspace, cli.profile_paths, home_dir)?
+  let preset_rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(preset_rt)
+  defer { preset_rt.shutdown() }
   var cfg = AgentxConfig{
     workspace: cli.cfg.workspace,
     state_dir: cli.cfg.state_dir,
@@ -222,6 +231,12 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   var plugins: List[ambient.StdioPluginConfig] = []
   var layers: List[ambient.ProfileLayer] = [default_profile_layer(true)]
   for doc in docs {
+    if doc.has_provider {
+      match find_llm_preset(preset_rt, doc.provider) {
+        Some(pr) => apply_llm_preset_defaults(pr, cfg)
+        None => {}
+      }
+    }
     apply_profile_doc_defaults(doc, cfg, mode, mcps, plugins)
     if !doc.layer.rows.is_empty() {
       layers.push(doc.layer)
@@ -230,6 +245,24 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   match merge_profile_permissions_layer(docs) {
     Some(pl) => layers.push(pl)
     None => {}
+  }
+  for m in cli.mcps { mcps.push(m) }
+  for sp in cli.plugins { plugins.push(sp) }
+  if cli.set_provider {
+    match find_llm_preset(preset_rt, cli.cfg.provider) {
+      Some(pr) => {
+        apply_llm_preset_defaults(pr, cfg)
+        if !cli.set_api_key { cfg.api_key = "" }
+      }
+      None => {
+        if plugins.is_empty() {
+          var names: List[Str] = []
+          for p in list_llm_presets(preset_rt) { names.push(p.name) }
+          return Err("unknown provider '${cli.cfg.provider}' (available presets: ${names.join(", ")})")
+        }
+        cfg.provider = cli.cfg.provider
+      }
+    }
   }
   if cli.set_llm { cfg.llm_url = cli.cfg.llm_url }
   if cli.set_api { cfg.api_format = cli.cfg.api_format }
@@ -243,9 +276,7 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   if cli.set_stream { cfg.stream = cli.cfg.stream }
   if cli.set_stateful { cfg.responses_stateful = cli.cfg.responses_stateful }
   if cli.set_repeat { cfg.repeat_breaker = cli.cfg.repeat_breaker }
-  for m in cli.mcps { mcps.push(m) }
-  for sp in cli.plugins { plugins.push(sp) }
-  let cfg_final = resolve_api_key(os.env, cfg)
+  let cfg_final = resolve_api_key(os.env, cfg, Some(preset_rt))
   Ok((cfg_final, mode, layers, plugins, mcps))
 }
 
@@ -528,6 +559,23 @@ fn run_with_runtime(
             }
           }
         }
+        // If an external stdio plugin provided a matching `llm:preset:<provider>` (or shadowed one),
+        // apply it onto `cfg_box` when the active provider wasn't already resolved from built-ins.
+        if !ext_plugins.is_empty() && cfg.provider.trim() != "" {
+          match find_llm_preset(rt, cfg.provider) {
+            Some(pr) => {
+              var cur = read_cfg_box(cfg_box)
+              if cur.llm_url == (AgentxConfig{}).llm_url && pr.llm_url != "" {
+                apply_llm_preset_defaults(pr, cur)
+              } else if cur.api_key_env == "" && pr.api_key_env != "" {
+                cur.api_key_env = pr.api_key_env
+              }
+              cur = resolve_api_key(os.env, cur, Some(rt))
+              write_cfg_box(cfg_box, cur)
+            }
+            None => {}
+          }
+        }
         rc = body(rt, st, ctrl, cfg_box)
       }
       Err(e) => {
@@ -554,7 +602,7 @@ fn lookup_cfg_or_env(env: Env, cfg_env: Map[Str, Str], key: Str) -> Str uses env
   (cfg_env.get(key) ?? "").trim()
 }
 
-pub fn resolve_api_key(env: Env, cfg: AgentxConfig) -> AgentxConfig uses env {
+pub fn resolve_api_key(env: Env, cfg: AgentxConfig, rt_opt: ambient.Ambient? = None) -> AgentxConfig uses (env, sync) {
   if cfg.api_key.trim() != "" {
     return cfg
   }
@@ -564,12 +612,29 @@ pub fn resolve_api_key(env: Env, cfg: AgentxConfig) -> AgentxConfig uses env {
     out.api_key = lookup_cfg_or_env(env, out.env, explicit_env)
     return out
   }
-  if out.llm_url.contains("subconscious.dev") {
-    out.api_key = lookup_cfg_or_env(env, out.env, "SUBCONSCIOUS_API_KEY")
-  } else if out.api_format == "anthropic" {
-    out.api_key = lookup_cfg_or_env(env, out.env, "ANTHROPIC_API_KEY")
-  } else if out.api_format == "openai" || out.api_format == "responses" {
-    out.api_key = lookup_cfg_or_env(env, out.env, "OPENAI_API_KEY")
+  let (rt, owned) = match rt_opt {
+    Some(r) => (r, false)
+    None => {
+      let tmp = ambient.new_ambient({})
+      mount_builtin_llm_presets(tmp)
+      (tmp, true)
+    }
+  }
+  defer {
+    if owned { rt.shutdown() }
+  }
+  let matched_preset: LlmPreset? = if out.provider.trim() != "" {
+    find_llm_preset(rt, out.provider)
+  } else {
+    find_llm_preset_by_url(rt, out.llm_url)
+  }
+  match matched_preset {
+    Some(pr) => {
+      if pr.api_key_env != "" {
+        out.api_key = lookup_cfg_or_env(env, out.env, pr.api_key_env)
+      }
+    }
+    None => {}
   }
   out
 }
@@ -966,35 +1031,57 @@ fn format_workspace_diff(os: Os, ws: Str, pal: tui.CliPalette) -> Str uses (fs.r
 }
 
 fn apply_live_model_switch(
-  os: Os,
+  env: Env,
+  fs: Fs,
+  rt: ambient.Ambient,
   cfg_box: Mutex[AgentxConfig],
   st: SessionStore,
   sid: Str,
   arg: Str,
-) -> (Bool, Str) uses (env, fs.read) {
+) -> (Bool, Str) uses (env, fs.read, sync) {
   let tr = arg.trim()
   var cur = read_cfg_box(cfg_box)
   if tr == "" {
-    return (true, "model=${cur.model} api=${cur.api_format} llm=${cur.llm_url} max_tokens=${cur.max_tokens}")
+    var pnames: List[Str] = []
+    for p in list_llm_presets(rt) { pnames.push(p.name) }
+    let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
+    let plist = if !pnames.is_empty() { "\npresets: ${pnames.join(", ")} (use `/model <preset>` or `/model <model-id>` or `/model <profile.json>`)" } else { "" }
+    return (true, "${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url} max_tokens=${cur.max_tokens}${plist}")
   }
   if tr.ends_with(".json") {
-    let raw = os.fs.read_text(tr) ?? e => return (false, "read profile ${tr}: ${e}")
+    let raw = fs.read_text(tr) ?? e => return (false, "read profile ${tr}: ${e}")
     let doc = parse_agentx_profile(tr, raw, cur.workspace) ?? e => return (false, e)
     var dummy_mode = "edit"
     var dummy_mcps: List[McpSpec] = []
     var dummy_pl: List[ambient.StdioPluginConfig] = []
-    if !doc.has_api_key && (doc.has_llm_url || doc.has_api || doc.has_api_key_env) {
+    if !doc.has_api_key && (doc.has_provider || doc.has_llm_url || doc.has_api || doc.has_api_key_env) {
       cur.api_key = ""
     }
-    if !doc.has_api_key_env && (doc.has_llm_url || doc.has_api) {
+    if !doc.has_api_key_env && (doc.has_provider || doc.has_llm_url || doc.has_api) {
       cur.api_key_env = ""
     }
+    if doc.has_provider {
+      match find_llm_preset(rt, doc.provider) {
+        Some(pr) => apply_llm_preset_defaults(pr, cur)
+        None => {}
+      }
+    }
     apply_profile_doc_defaults(doc, cur, dummy_mode, dummy_mcps, dummy_pl)
-    cur = resolve_api_key(os.env, cur)
+    cur = resolve_api_key(env, cur, Some(rt))
     write_cfg_box(cfg_box, cur)
   } else {
-    cur.model = tr
-    write_cfg_box(cfg_box, cur)
+    match find_llm_preset(rt, tr) {
+      Some(pr) => {
+        apply_llm_preset_defaults(pr, cur)
+        cur.api_key = ""
+        cur = resolve_api_key(env, cur, Some(rt))
+        write_cfg_box(cfg_box, cur)
+      }
+      None => {
+        cur.model = tr
+        write_cfg_box(cfg_box, cur)
+      }
+    }
   }
   // Reset stateful responses cursor when switching models mid-session.
   match st.get_session(sid) {
@@ -1006,7 +1093,8 @@ fn apply_live_model_switch(
     }
     None => {}
   }
-  (true, "Switched to model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+  let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
+  (true, "Switched to ${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
 }
 
 fn read_active_sid(m: Mutex[Str]) -> Str {
@@ -1753,61 +1841,46 @@ fn cmd_render(os: Os, args: List[Str]) -> Int uses (fs.read, proc, stdio) {
   0
 }
 
-/// Build a starter `.hxo.json` / `~/.hxo/config.json` document for a named provider preset.
+/// Build a starter `.hxo.json` / `~/.hxo/config.json` document from a mounted `llm:preset:*` Ambient plugin.
 pub fn build_init_config_json(
   provider: Str,
   model_ovr: Str = "",
   llm_ovr: Str = "",
   mode_ovr: Str = "",
   api_key_ovr: Str = "",
-) -> (Str, Str) ! Str {
-  let p = provider.trim().to_lower()
-  var llm_url = ""
-  var api_fmt = ""
-  var model = ""
-  var max_tok = 16384
-  var budget_tok = 180000
-  var stateful = false
-  var key_env = ""
-  var key_hint = ""
-  if p == "subconscious" || p == "deepseek" || p == "1" {
-    llm_url = "https://api.subconscious.dev/v1"
-    api_fmt = "responses"
-    model = "subconscious/deepseek-v4.1-flash-marathon"
-    max_tok = 32768
-    budget_tok = 2000000
-    stateful = false
-    key_env = "SUBCONSCIOUS_API_KEY"
-    key_hint = "export SUBCONSCIOUS_API_KEY=...  (or set under \"env\" in config.json)"
-  } else if p == "anthropic" || p == "claude" || p == "2" {
-    llm_url = "https://api.anthropic.com/v1"
-    api_fmt = "anthropic"
-    model = "claude-sonnet-4-6"
-    max_tok = 16384
-    budget_tok = 180000
-    key_env = "ANTHROPIC_API_KEY"
-    key_hint = "export ANTHROPIC_API_KEY=...  (or set under \"env\" in config.json)"
-  } else if p == "openai" || p == "gpt" || p == "3" {
-    llm_url = "https://api.openai.com/v1"
-    api_fmt = "responses"
-    model = "gpt-4.1"
-    max_tok = 16384
-    budget_tok = 180000
-    stateful = true
-    key_env = "OPENAI_API_KEY"
-    key_hint = "export OPENAI_API_KEY=...  (or set under \"env\" in config.json)"
-  } else if p == "local" || p == "qwen" || p == "qwen4" || p == "ollama" || p == "4" {
-    llm_url = "http://127.0.0.1:18789/v1"
-    api_fmt = "anthropic"
-    model = "qwen4"
-    max_tok = 8192
-    budget_tok = 44000
-    key_hint = "(no API key needed for local inference server)"
-  } else {
-    return Err("unknown provider '${provider}' (choose: subconscious, anthropic, openai, local)")
+  rt_opt: ambient.Ambient? = None,
+) -> (Str, Str) ! Str uses sync {
+  let (rt, owned) = match rt_opt {
+    Some(r) => (r, false)
+    None => {
+      let tmp = ambient.new_ambient({})
+      mount_builtin_llm_presets(tmp)
+      (tmp, true)
+    }
   }
-  if model_ovr.trim() != "" { model = model_ovr.trim() }
-  if llm_ovr.trim() != "" { llm_url = llm_ovr.trim() }
+  defer {
+    if owned { rt.shutdown() }
+  }
+  let pr = match find_llm_preset(rt, provider) {
+    Some(p) => p
+    None => {
+      var names: List[Str] = []
+      for p in list_llm_presets(rt) { names.push(p.name) }
+      return Err("unknown provider '${provider}' (choose: ${names.join(", ")})")
+    }
+  }
+  let llm_url = if llm_ovr.trim() != "" { llm_ovr.trim() } else { pr.llm_url }
+  let api_fmt = pr.api_format
+  let model = if model_ovr.trim() != "" { model_ovr.trim() } else { pr.model }
+  let max_tok = pr.max_tokens
+  let budget_tok = pr.compact_budget_tokens
+  let stateful = pr.responses_stateful
+  let key_env = pr.api_key_env
+  var key_hint = if key_env != "" {
+    "export ${key_env}=...  (or set under \"env\" in config.json)"
+  } else {
+    "(no API key needed for ${pr.name})"
+  }
   let mode = if mode_ovr == "ask" || mode_ovr == "plan" || mode_ovr == "edit" { mode_ovr } else { "edit" }
   let key_clean = api_key_ovr.trim()
   let key_env_line = if key_env != "" { "\n  \"api_key_env\": \"${key_env}\"," } else { "" }
@@ -1828,11 +1901,11 @@ pub fn build_init_config_json(
   if key_clean != "" {
     key_hint = "saved in config (chmod 600)"
   }
-  let raw = "{\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",${key_env_line}\n  \"model\": \"${model}\",\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,${env_block}\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
+  let raw = "{\n  \"provider\": \"${pr.name}\",\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",${key_env_line}\n  \"model\": \"${model}\",\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,${env_block}\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
   Ok((raw, key_hint))
 }
 
-fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
+fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio, sync) {
   var provider = ""
   var is_project = false
   var workspace = "."
@@ -1879,34 +1952,45 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
       i = i + 1
     }
   }
+  let preset_rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(preset_rt)
+  defer { preset_rt.shutdown() }
+  let presets = list_llm_presets(preset_rt)
   var interactive = false
   if provider == "" {
-    if os.stdio.stdin_is_tty() {
+    if os.stdio.stdin_is_tty() && !presets.is_empty() {
       interactive = true
       os.stdio.println("Select a default provider for hxo:")
-      os.stdio.println("  1) subconscious (DeepSeek v4.1 Flash Marathon via Responses API)")
-      os.stdio.println("  2) anthropic    (Claude Sonnet 4.6 via Messages API)")
-      os.stdio.println("  3) openai       (GPT-4.1 via Responses API)")
-      os.stdio.println("  4) local        (Local Qwen4 / Ollama server on 127.0.0.1:18789)")
+      for (idx, pr) in presets.indexed() {
+        var padded = pr.name
+        while padded.len() < 12 { padded = padded + " " }
+        os.stdio.println("  ${idx + 1}) ${padded} (${pr.description})")
+      }
       os.stdio.print("Choice [1]: ")
       let raw_choice = match (os.stdio.read_line() ?? _ => None) {
         Some(s) => s.trim()
         None => "1"
       }
-      provider = if raw_choice == "" { "subconscious" } else { raw_choice }
+      provider = if raw_choice == "" { presets[0].name } else { raw_choice }
     } else {
       provider = "local"
     }
   }
-  let p_lo = provider.trim().to_lower()
-  if interactive && !is_project && api_key_ovr == "" && p_lo != "local" && p_lo != "qwen" && p_lo != "qwen4" && p_lo != "ollama" && p_lo != "4" {
-    os.stdio.print("API key (optional, leave blank to use shell env): ")
-    api_key_ovr = match (os.stdio.read_line() ?? _ => None) {
-      Some(s) => s.trim()
-      None => ""
+  if interactive && !is_project && api_key_ovr == "" {
+    match find_llm_preset(preset_rt, provider) {
+      Some(pr) => {
+        if pr.api_key_env != "" {
+          os.stdio.print("API key for ${pr.api_key_env} (optional, leave blank to use shell env): ")
+          api_key_ovr = match (os.stdio.read_line() ?? _ => None) {
+            Some(s) => s.trim()
+            None => ""
+          }
+        }
+      }
+      None => {}
     }
   }
-  let (cfg_json, key_hint) = match build_init_config_json(provider, model_ovr, llm_ovr, mode_ovr, api_key_ovr) {
+  let (cfg_json, key_hint) = match build_init_config_json(provider, model_ovr, llm_ovr, mode_ovr, api_key_ovr, Some(preset_rt)) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }

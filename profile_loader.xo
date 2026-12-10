@@ -15,6 +15,8 @@ pub struct PermissionRules {
 /// Parsed profile-level settings + plugin layer + external MCP/stdio specs.
 pub struct AgentxProfileDoc {
   pub label: Str
+  pub has_provider: Bool = false
+  pub provider: Str = ""
   pub has_llm_url: Bool = false
   pub llm_url: Str = ""
   pub has_api: Bool = false
@@ -76,6 +78,10 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     None => ambient.ProfileLayer{label: label, rows: []}
   }
   var doc = AgentxProfileDoc{label: label, layer: layer}
+  if ambient.get_str(v, "provider").trim() != "" {
+    doc.has_provider = true
+    doc.provider = ambient.get_str(v, "provider").trim().to_lower()
+  }
   if ambient.get_str(v, "llm_url").trim() != "" {
     doc.has_llm_url = true
     doc.llm_url = ambient.get_str(v, "llm_url").trim()
@@ -244,6 +250,7 @@ pub fn apply_profile_doc_defaults(
   var mcps: List[McpSpec],
   var stdio_plugins: List[ambient.StdioPluginConfig],
 ) {
+  if doc.has_provider { cfg.provider = doc.provider }
   if doc.has_llm_url { cfg.llm_url = doc.llm_url }
   if doc.has_api { cfg.api_format = doc.api_format }
   if doc.has_api_key { cfg.api_key = doc.api_key }
@@ -378,6 +385,10 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "llm.provider.anthropic", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.openai", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.responses", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.subconscious", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.anthropic", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.openai", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.local", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
 }
@@ -469,6 +480,22 @@ pub fn builtin_plugin_factories(
     }
     None => {}
   }
+  facs.put("llm.preset.subconscious", ambient.PluginFactory{
+    name: "llm.preset.subconscious",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { subconscious_preset_plugin() },
+  })
+  facs.put("llm.preset.anthropic", ambient.PluginFactory{
+    name: "llm.preset.anthropic",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { anthropic_preset_plugin() },
+  })
+  facs.put("llm.preset.openai", ambient.PluginFactory{
+    name: "llm.preset.openai",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { openai_preset_plugin() },
+  })
+  facs.put("llm.preset.local", ambient.PluginFactory{
+    name: "llm.preset.local",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { local_preset_plugin() },
+  })
   let agents_txt = bridges.agents_md
   facs.put("prompt.agents_md", ambient.PluginFactory{
     name: "prompt.agents_md",

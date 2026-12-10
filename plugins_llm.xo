@@ -1,16 +1,251 @@
-// Pluggable Ambient LLM provider services (`llm:provider:<format>`).
+// Pluggable Ambient LLM provider & vendor preset services:
+//   - Wire-protocol plugins (`llm:provider:<format>`):
+//       `llm.provider.anthropic`  (Anthropic Messages `/v1/messages`)
+//       `llm.provider.openai`     (OpenAI Chat Completions `/v1/chat/completions`)
+//       `llm.provider.responses`  (Responses API `/v1/responses`)
+//   - Vendor preset plugins (`llm:preset:<name>`):
+//       `llm.preset.subconscious`, `llm.preset.anthropic`,
+//       `llm.preset.openai`, `llm.preset.local`
 //
-// Built-in provider plugins:
-//   - `llm.provider.anthropic`  (Anthropic Messages `/v1/messages`)
-//   - `llm.provider.openai`     (OpenAI Chat Completions `/v1/chat/completions`)
-//   - `llm.provider.responses`  (OpenAI / Subconscious Responses `/v1/responses`)
-//
-// Custom or external stdio plugins can register `llm:provider:<custom>` or
-// shadow a built-in provider at higher priority (> 10).
+// Custom or external stdio plugins can register `llm:preset:<vendor>` and/or
+// `llm:provider:<custom>`, or shadow built-ins at higher priority (> 10).
 use github.com/xo-lang/ambient
 use std/json
 
 pub const LLM_PROVIDER_PREFIX: Str = "llm:provider:"
+pub const LLM_PRESET_PREFIX: Str = "llm:preset:"
+
+/// Declarative LLM vendor preset provided by an `llm:preset:<name>` Ambient plugin.
+pub struct LlmPreset {
+  pub name: Str
+  pub aliases: List[Str] = []
+  pub description: Str = ""
+  pub llm_url: Str
+  pub api_format: Str
+  pub model: Str
+  pub api_key_env: Str = ""
+  pub responses_stateful: Bool = false
+  pub max_tokens: Int = 16384
+  pub compact_budget_tokens: Int = 180000
+  pub order: Int = 100
+}
+
+pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
+  var av: List[json.Value] = []
+  for a in p.aliases { av.push(ambient.jstr(a)) }
+  ambient.jobj([
+    ("name", ambient.jstr(p.name)),
+    ("aliases", ambient.jlist(av)),
+    ("description", ambient.jstr(p.description)),
+    ("llm_url", ambient.jstr(p.llm_url)),
+    ("api", ambient.jstr(p.api_format)),
+    ("model", ambient.jstr(p.model)),
+    ("api_key_env", ambient.jstr(p.api_key_env)),
+    ("responses_stateful", ambient.jbool(p.responses_stateful)),
+    ("max_tokens", ambient.jint(p.max_tokens)),
+    ("compact_budget_tokens", ambient.jint(p.compact_budget_tokens)),
+    ("order", ambient.jint(p.order)),
+  ])
+}
+
+pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
+  var aliases: List[Str] = []
+  match v.get("aliases") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { aliases.push(s.trim().to_lower()) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  let api0 = ambient.get_str(v, "api").trim()
+  let api1 = if api0 != "" { api0 } else { ambient.get_str(v, "api_format").trim() }
+  LlmPreset{
+    name: ambient.get_str(v, "name").trim().to_lower(),
+    aliases: aliases,
+    description: ambient.get_str(v, "description"),
+    llm_url: ambient.get_str(v, "llm_url").trim(),
+    api_format: api1,
+    model: ambient.get_str(v, "model").trim(),
+    api_key_env: ambient.get_str(v, "api_key_env").trim(),
+    responses_stateful: ambient.get_bool(v, "responses_stateful", false),
+    max_tokens: ambient.get_int(v, "max_tokens", 16384),
+    compact_budget_tokens: ambient.get_int(v, "compact_budget_tokens", 180000),
+    order: ambient.get_int(v, "order", 100),
+  }
+}
+
+/// Build an Ambient plugin providing an `llm:preset:<name>` service.
+pub fn llm_preset_plugin(plugin_name: Str, preset: LlmPreset, priority: Int = 10) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: plugin_name,
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide("${LLM_PRESET_PREFIX}${preset.name}", encode_llm_preset_json(preset), priority)
+      Ok(())
+    },
+  }
+}
+
+pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.subconscious", LlmPreset{
+    name: "subconscious",
+    aliases: ["deepseek"],
+    description: "DeepSeek v4.1 Flash Marathon via Responses API",
+    llm_url: "https://api.subconscious.dev/v1",
+    api_format: "responses",
+    model: "subconscious/deepseek-v4.1-flash-marathon",
+    api_key_env: "SUBCONSCIOUS_API_KEY",
+    responses_stateful: false,
+    max_tokens: 32768,
+    compact_budget_tokens: 2000000,
+    order: 1,
+  })
+}
+
+pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.anthropic", LlmPreset{
+    name: "anthropic",
+    aliases: ["claude"],
+    description: "Claude Sonnet 4.6 via Messages API",
+    llm_url: "https://api.anthropic.com/v1",
+    api_format: "anthropic",
+    model: "claude-sonnet-4-6",
+    api_key_env: "ANTHROPIC_API_KEY",
+    responses_stateful: false,
+    max_tokens: 16384,
+    compact_budget_tokens: 180000,
+    order: 2,
+  })
+}
+
+pub fn openai_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.openai", LlmPreset{
+    name: "openai",
+    aliases: ["gpt"],
+    description: "GPT-4.1 via Responses API",
+    llm_url: "https://api.openai.com/v1",
+    api_format: "responses",
+    model: "gpt-4.1",
+    api_key_env: "OPENAI_API_KEY",
+    responses_stateful: true,
+    max_tokens: 16384,
+    compact_budget_tokens: 180000,
+    order: 3,
+  })
+}
+
+pub fn local_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.local", LlmPreset{
+    name: "local",
+    aliases: ["qwen", "qwen4", "ollama"],
+    description: "Local Qwen4 / Ollama server on 127.0.0.1:18789",
+    llm_url: "http://127.0.0.1:18789/v1",
+    api_format: "anthropic",
+    model: "qwen4",
+    api_key_env: "",
+    responses_stateful: false,
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    order: 4,
+  })
+}
+
+/// Mount all built-in vendor preset plugins into a runtime (used by `hxo init` and config resolution).
+pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
+  let _ = rt.mount(subconscious_preset_plugin()).ignore_err("mount subconscious preset")
+  let _ = rt.mount(anthropic_preset_plugin()).ignore_err("mount anthropic preset")
+  let _ = rt.mount(openai_preset_plugin()).ignore_err("mount openai preset")
+  let _ = rt.mount(local_preset_plugin()).ignore_err("mount local preset")
+}
+
+/// Discover all mounted `llm:preset:*` plugins sorted by `(order, name)`.
+/// Works for both in-process `ctx.provide` presets and external stdio plugin services.
+pub fn list_llm_presets(rt: ambient.Ambient) -> List[LlmPreset] uses sync {
+  var out: List[LlmPreset] = []
+  for svc in rt.active_services() {
+    if !svc.starts_with(LLM_PRESET_PREFIX) { continue }
+    let pv: json.Value? = match rt.get_service(svc) {
+      Some(v) => Some(v)
+      None => match rt.call_service(svc, ambient.jobj([])) {
+        Ok(v) => Some(v)
+        Err(_) => None
+      }
+    }
+    match pv {
+      Some(v) => {
+        let p = decode_llm_preset_json(v)
+        if p.name != "" { out.push(p) }
+      }
+      None => {}
+    }
+  }
+  // Insertion sort by (order, name).
+  var i = 1
+  while i < out.len() {
+    let cur = out[i]
+    var j = i - 1
+    while j >= 0 && (out[j].order > cur.order || (out[j].order == cur.order && out[j].name > cur.name)) {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = cur
+    i = i + 1
+  }
+  out
+}
+
+/// Look up a mounted `llm:preset:*` plugin by name, alias, or 1-based list index.
+pub fn find_llm_preset(rt: ambient.Ambient, query: Str) -> LlmPreset? uses sync {
+  let q = query.trim().to_lower()
+  if q == "" { return None }
+  let presets = list_llm_presets(rt)
+  for p in presets {
+    if p.name == q { return Some(p) }
+    for al in p.aliases {
+      if al == q { return Some(p) }
+    }
+  }
+  match Int.parse(q) {
+    Some(idx) => if idx >= 1 && idx <= presets.len() { Some(presets[idx - 1]) } else { None }
+    None => None
+  }
+}
+
+fn norm_base_url(u: Str) -> Str {
+  var s = u.trim().to_lower()
+  while s.ends_with("/") {
+    s = s[0..s.len() - 1]
+  }
+  s
+}
+
+/// Match a mounted `llm:preset:*` plugin by base URL (used only when neither `provider` nor `api_key_env` is set).
+pub fn find_llm_preset_by_url(rt: ambient.Ambient, llm_url: Str) -> LlmPreset? uses sync {
+  let target = norm_base_url(llm_url)
+  if target == "" { return None }
+  for p in list_llm_presets(rt) {
+    let pu = norm_base_url(p.llm_url)
+    if pu != "" && (target == pu || target.starts_with("${pu}/")) {
+      return Some(p)
+    }
+  }
+  None
+}
+
+/// Apply an `LlmPreset`'s defaults onto `cfg`.
+pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: AgentxConfig) {
+  cfg.provider = p.name
+  if p.llm_url != "" { cfg.llm_url = p.llm_url }
+  if p.api_format != "" { cfg.api_format = p.api_format }
+  if p.model != "" { cfg.model = p.model }
+  cfg.api_key_env = p.api_key_env
+  cfg.responses_stateful = p.responses_stateful
+  if p.max_tokens > 0 { cfg.max_tokens = p.max_tokens }
+  if p.compact_budget_tokens > 0 { cfg.compact_budget_chars = p.compact_budget_tokens * 4 }
+}
 
 pub struct LlmRequestPayload {
   pub api_format: Str
