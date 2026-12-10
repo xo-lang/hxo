@@ -1582,12 +1582,14 @@ fn run_chat_tui(
   }
 
   scope sc {
-    // Live idle inbox watcher: prints incoming peer messages immediately while
-    // idle at the prompt, and auto-wakes the agent when `/watch on` is enabled.
+    // Live idle inbox watcher & terminal-resize poller: snaps composer/picker width on
+    // window resize, prints incoming peer messages immediately while idle, and auto-wakes on `/watch on`.
     sc.spawn(fn() {
       while tui_alive.get() {
         os.clock.sleep(250ms)
-        if !tui_alive.get() || busy.get() { continue }
+        if !tui_alive.get() { continue }
+        scr.sync_width(os.stdio, active_cli_palette(rt))
+        if busy.get() { continue }
         let cur_sid = read_active_sid(active_sid)
         let incoming = drain_all_agent_messages(os.fs, st, cur_sid)
         if incoming.is_empty() { continue }

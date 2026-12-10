@@ -1141,6 +1141,9 @@ struct TuiState {
   footer_drawn: Bool
   cursor_from_top: Int
   last_was_blank: Bool
+  drawn_cols: Int = 0
+  drawn_above_lens: List[Int] = []
+  drawn_cursor_col: Int = 1
 }
 
 /// Thread-safe inline bottom-following TUI renderer: the bordered composer
@@ -1249,31 +1252,53 @@ fn layout_composer_rows(ed: LineEditor, body_w: Int, max_rows: Int) -> (List[Str
   (vis, cursor_row - win_start, cursor_col, win_start == 0)
 }
 
+fn wrapped_row_count(line_w: Int, term_cols: Int) -> Int {
+  if term_cols <= 0 || line_w <= term_cols { return 1 }
+  (line_w + term_cols - 1) / term_cols
+}
+
+/// Compute the visual width of each line above the resting cursor plus the
+/// 1-based column on the cursor's own row. Used for exact redraw math even
+/// after the terminal window is shrunk or widened between frames.
+fn compute_above_line_widths(st: TuiState) -> (List[Int], Int) {
+  var widths: List[Int] = []
+  if st.activity_line != "" {
+    if !st.last_was_blank {
+      widths.push(0)
+    }
+    widths.push(ansi_vis_cols(st.activity_line))
+    if st.tip_line != "" {
+      widths.push(ansi_vis_cols(st.tip_line))
+    }
+    widths.push(0)
+  }
+  if st.picker.is_some() {
+    return (widths, 1)
+  }
+  // Top divider rule spans `st.cols` columns.
+  widths.push(st.cols)
+  if st.approval_prompt != "" {
+    let ap_col = if st.cols > 2 { st.cols - 1 } else { 1 }
+    return (widths, ap_col)
+  }
+  if st.editor.buf.is_empty() {
+    return (widths, 3)
+  }
+  let body_w = if st.cols > 4 { st.cols - 3 } else { 16 }
+  let max_comp = if st.rows > 14 { 8 } else { 4 }
+  let (vis_rows, cur_row, cur_col, _) = layout_composer_rows(st.editor, body_w, max_comp)
+  var ri = 0
+  while ri < cur_row && ri < vis_rows.len() {
+    widths.push(2 + utf8_col_len(vis_rows[ri]))
+    ri = ri + 1
+  }
+  (widths, 3 + cur_col)
+}
+
 /// Return how many lines sit above the resting composer cursor line for `st`.
 pub fn footer_cursor_offset(st: TuiState) -> Int {
-  if st.picker.is_some() {
-    if st.activity_line != "" {
-      let lead = if st.last_was_blank { 0 } else { 1 }
-      let tip = if st.tip_line != "" { 1 } else { 0 }
-      return lead + 1 + tip + 1
-    }
-    return 0
-  }
-  var above = if st.activity_line != "" {
-    let lead = if st.last_was_blank { 0 } else { 1 }
-    let tip = if st.tip_line != "" { 1 } else { 0 }
-    // lead + activity_line + tip + trailing blank + top divider
-    lead + 1 + tip + 1 + 1
-  } else {
-    1
-  }
-  if st.approval_prompt == "" && !st.editor.buf.is_empty() {
-    let body_w = if st.cols > 4 { st.cols - 3 } else { 16 }
-    let max_comp = if st.rows > 14 { 8 } else { 4 }
-    let (_, cur_row, _, _) = layout_composer_rows(st.editor, body_w, max_comp)
-    above = above + cur_row
-  }
-  above
+  let (ws, _) = compute_above_line_widths(st)
+  ws.len()
 }
 
 fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
@@ -1514,19 +1539,51 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   sb.freeze()
 }
 
-/// Erase the previously drawn footer block (moves up `st.cursor_from_top` rows
-/// to the top of the footer block and clears to end of display).
-fn erase_footer_ansi(st: TuiState) -> Str {
+/// Erase the previously drawn footer block, accounting for terminal reflow
+/// when the window width changed since the last draw (e.g. shrinking from
+/// 160 cols to 50 cols causes a 160-col rule to wrap into 4 visual rows).
+pub fn erase_footer_ansi_for_cols(st: TuiState, cur_cols: Int) -> Str {
   if !st.footer_drawn { return "" }
-  if st.cursor_from_top > 0 {
-    "\x1b[${st.cursor_from_top}A\r\x1b[J"
+  var up = st.cursor_from_top
+  if st.drawn_cols > 0 && cur_cols > 0 && cur_cols != st.drawn_cols && !st.drawn_above_lens.is_empty() {
+    up = if st.drawn_cursor_col > cur_cols { (st.drawn_cursor_col - 1) / cur_cols } else { 0 }
+    for w in st.drawn_above_lens {
+      up = up + wrapped_row_count(w, cur_cols)
+    }
+  }
+  if up > 0 {
+    "\x1b[${up}A\r\x1b[J"
   } else {
     "\r\x1b[J"
   }
 }
 
+fn sync_and_erase_locked(var st: TuiState, w_opt: Int?) -> Str {
+  let eff_cols = match w_opt {
+    Some(w) => if w >= 20 { w } else { st.cols }
+    None => st.cols
+  }
+  let erase = erase_footer_ansi_for_cols(st, eff_cols)
+  st.cols = eff_cols
+  erase
+}
+
+fn record_drawn_locked(var st: TuiState) {
+  let (ws, ccol) = compute_above_line_widths(st)
+  st.footer_drawn = true
+  st.drawn_cols = st.cols
+  st.drawn_above_lens = ws
+  st.drawn_cursor_col = ccol
+  st.cursor_from_top = ws.len()
+}
+
 pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    match w_now {
+      Some(w) => if w >= 20 { st.cols = w }
+      None => {}
+    }
     st.active = true
     var sb = StrBuilder.new()
     // Enable bracketed paste (`\x1b[?2004h`) so pasted newlines never auto-submit.
@@ -1540,17 +1597,17 @@ pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses
     }
     sb.write(build_footer_ansi(st, pal))
     sb.write("\x1b[?25h")
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    record_drawn_locked(st)
     sb.freeze()
   })
   let _ = io.write(seq.bytes()).ignore_err("tui start")
 }
 
 pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
     if !st.active { return "" }
-    let clear = erase_footer_ansi(st)
+    let clear = sync_and_erase_locked(st, w_now)
     st.active = false
     st.footer_drawn = false
     "${clear}\r\x1b[?2004l\x1b[?25h"
@@ -1560,16 +1617,37 @@ pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
   }
 }
 
+/// Re-query terminal width via `io.width()` and cleanly reflow the footer/picker if resized.
+pub fn (tui: TuiScreen) sync_width(io: Stdio, pal: CliPalette) uses (stdio, sync) {
+  let w_now = io.width()
+  let new_w = match w_now {
+    Some(w) => if w >= 20 { w } else { return }
+    None => return
+  }
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    if !st.active || new_w == st.cols { return "" }
+    let erase = sync_and_erase_locked(st, Some(new_w))
+    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui resize")
+  }
+}
+
 /// Print one or more lines directly above the inline composer block, pushing
 /// the composer smoothly downward until it reaches the bottom of the terminal.
 pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
     if !st.active {
       return text + "\n"
     }
     var sb = StrBuilder.new()
     sb.write("\x1b[?25l")
-    sb.write(erase_footer_ansi(st))
+    sb.write(sync_and_erase_locked(st, w_now))
     for ln in text.split("\n") {
       let is_blank = ln.trim() == ""
       if is_blank && st.last_was_blank {
@@ -1581,22 +1659,22 @@ pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (std
       sb.write("\r\n")
     }
     sb.write(build_footer_ansi(st, pal))
-    sb.write("\x1b[?25h")
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    if st.picker.is_none() { sb.write("\x1b[?25h") }
+    record_drawn_locked(st)
     sb.freeze()
   })
   let _ = io.write(seq.bytes()).ignore_err("tui println")
 }
 
 pub fn (tui: TuiScreen) set_mode(io: Stdio, pal: CliPalette, mode: Str) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     st.mode = if mode == "plan" { "plan" } else if mode == "ask" { "ask" } else { "edit" }
     if !st.active { return "" }
-    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1605,13 +1683,14 @@ pub fn (tui: TuiScreen) set_mode(io: Stdio, pal: CliPalette, mode: Str) uses (st
 }
 
 pub fn (tui: TuiScreen) set_status_line2(io: Stdio, pal: CliPalette, line2: Str) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     st.status_line2 = line2
     if !st.active { return "" }
-    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1622,14 +1701,16 @@ pub fn (tui: TuiScreen) set_status_line2(io: Stdio, pal: CliPalette, line2: Str)
 /// Update the live animated spinner & tip rows directly above the composer.
 /// Pass empty strings to hide the activity block cleanly when idle.
 pub fn (tui: TuiScreen) set_activity(io: Stdio, pal: CliPalette, activity: Str, tip: Str) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     st.activity_line = activity
-    st.tip_line = if tip != "" { format_tip_subline(utf8_clip_cols(tip, st.cols - 12), pal) } else { "" }
+    let tip_cap = if st.cols > 16 { st.cols - 12 } else { 8 }
+    st.tip_line = if tip != "" { format_tip_subline(utf8_clip_cols(tip, tip_cap), pal) } else { "" }
     if !st.active { return "" }
-    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1638,14 +1719,14 @@ pub fn (tui: TuiScreen) set_activity(io: Stdio, pal: CliPalette, activity: Str, 
 }
 
 pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: Str) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     st.approval_prompt = prompt
     if !st.active { return "" }
     let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1655,14 +1736,14 @@ pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: 
 
 /// Show (or clear with `None`) a Claude-style arrow-navigable interactive picker overlay.
 pub fn (tui: TuiScreen) set_picker(io: Stdio, pal: CliPalette, picker: PickerMenu?) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     st.picker = picker
     if !st.active { return "" }
     let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1672,6 +1753,7 @@ pub fn (tui: TuiScreen) set_picker(io: Stdio, pal: CliPalette, picker: PickerMen
 
 /// Move the active picker's highlight by `delta` (+1 down / -1 up, wrapping cleanly) and redraw in-place.
 pub fn (tui: TuiScreen) move_picker(io: Stdio, pal: CliPalette, delta: Int) -> Int uses (stdio, sync) {
+  let w_now = io.width()
   let (seq, next_idx) = tui.mu.with(fn(var st: TuiState) -> (Str, Int) {
     match st.picker {
       Some(pm0) => {
@@ -1681,12 +1763,11 @@ pub fn (tui: TuiScreen) move_picker(io: Stdio, pal: CliPalette, delta: Int) -> I
         var nxt = (pm.selected + delta) % n
         if nxt < 0 { nxt = nxt + n }
         pm.selected = nxt
-        let erase = erase_footer_ansi(st)
+        let erase = sync_and_erase_locked(st, w_now)
         st.picker = Some(pm)
         if !st.active { return ("", nxt) }
         let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
-        st.footer_drawn = true
-        st.cursor_from_top = footer_cursor_offset(st)
+        record_drawn_locked(st)
         (out, nxt)
       }
       None => ("", -1)
@@ -1700,18 +1781,18 @@ pub fn (tui: TuiScreen) move_picker(io: Stdio, pal: CliPalette, delta: Int) -> I
 
 /// Jump directly to 0-based `idx` in the active picker and redraw in-place.
 pub fn (tui: TuiScreen) set_picker_index(io: Stdio, pal: CliPalette, idx: Int) -> Bool uses (stdio, sync) {
+  let w_now = io.width()
   let (seq, ok) = tui.mu.with(fn(var st: TuiState) -> (Str, Bool) {
     match st.picker {
       Some(pm0) => {
         if idx < 0 || idx >= pm0.items.len() { return ("", false) }
         var pm = pm0
         pm.selected = idx
-        let erase = erase_footer_ansi(st)
+        let erase = sync_and_erase_locked(st, w_now)
         st.picker = Some(pm)
         if !st.active { return ("", true) }
         let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
-        st.footer_drawn = true
-        st.cursor_from_top = footer_cursor_offset(st)
+        record_drawn_locked(st)
         (out, true)
       }
       None => ("", false)
@@ -1836,8 +1917,9 @@ pub fn detect_dragged_image_paths(fs: Fs, raw: Str) -> List[Str] uses fs.read {
 
 pub fn (tui: TuiScreen) apply_paste(io: Stdio, pal: CliPalette, fs: Fs, raw: Str) uses (fs.read, stdio, sync) {
   let imgs = detect_dragged_image_paths(fs, raw)
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     if !imgs.is_empty() {
       for (idx, ip) in imgs.indexed() {
         if idx > 0 { st.editor.insert_token(" ") }
@@ -1852,8 +1934,7 @@ pub fn (tui: TuiScreen) apply_paste(io: Stdio, pal: CliPalette, fs: Fs, raw: Str
     st.slash_sel = 0
     if !st.active { return "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1862,16 +1943,16 @@ pub fn (tui: TuiScreen) apply_paste(io: Stdio, pal: CliPalette, fs: Fs, raw: Str
 }
 
 pub fn (tui: TuiScreen) attach_image(io: Stdio, pal: CliPalette, img_path: Str) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     let _ = st.editor.insert_image(img_path)
     st.status_line2 = ""
     st.slash_dismissed = false
     st.slash_sel = 0
     if !st.active { return "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    record_drawn_locked(st)
     out
   })
   if seq != "" {
@@ -1880,8 +1961,9 @@ pub fn (tui: TuiScreen) attach_image(io: Stdio, pal: CliPalette, img_path: Str) 
 }
 
 pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> SubmittedPrompt? uses (stdio, sync) {
+  let w_now = io.width()
   let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (SubmittedPrompt?, Str) {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     let cur_matches = active_slash_matches(st)
     let menu_open = !cur_matches.is_empty()
     var sub: SubmittedPrompt? = None
@@ -1963,8 +2045,7 @@ pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Su
     }
     let out = if st.active {
       let s = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-      st.footer_drawn = true
-      st.cursor_from_top = footer_cursor_offset(st)
+      record_drawn_locked(st)
       s
     } else {
       ""
@@ -1990,7 +2071,10 @@ pub fn (tui: TuiScreen) print_gutter(
   cont_cols: Int,
   text: Str,
 ) uses (stdio, sync) {
-  let c = tui.cols()
+  let c = match io.width() {
+    Some(w) => if w >= 20 { w } else { tui.cols() }
+    None => tui.cols()
+  }
   var out: List[Str] = []
   var is_first = true
   for ln in text.split("\n") {
@@ -2026,15 +2110,15 @@ pub fn (tui: TuiScreen) history_entries() -> List[Str] uses sync {
 }
 
 pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sync) {
+  let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    let erase = erase_footer_ansi(st)
+    let erase = sync_and_erase_locked(st, w_now)
     st.editor.clear()
     st.slash_sel = 0
     st.slash_dismissed = false
     if !st.active { return "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
-    st.footer_drawn = true
-    st.cursor_from_top = footer_cursor_offset(st)
+    record_drawn_locked(st)
     out
   })
   if seq != "" {

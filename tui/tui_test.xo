@@ -419,3 +419,38 @@ test "PickerMenu ANSI rendering includes title, active checkmark, and highlight 
   expect(out.contains("❯ 2. claude-opus-4-6")) == true
   expect(out.contains("↑/↓ to navigate")) == true
 }
+
+test "terminal resize reflows wrapped divider rows cleanly on shrink" {
+  // Drawn at 160 cols: top divider is 160 chars wide (1 row above cursor).
+  var st = TuiState{
+    rows: 24,
+    cols: 160,
+    mode: "edit",
+    status_hint: "",
+    status_line2: "",
+    activity_line: "",
+    tip_line: "",
+    approval_prompt: "",
+    editor: LineEditor{},
+    slash_cmds: [],
+    slash_sel: 0,
+    slash_dismissed: false,
+    active: true,
+    footer_drawn: true,
+    cursor_from_top: 1,
+    last_was_blank: false,
+    drawn_cols: 160,
+    drawn_above_lens: [160],
+    drawn_cursor_col: 3,
+  }
+  // No resize -> moves up 1 row.
+  expect(erase_footer_ansi_for_cols(st, 160)) == "\x1b[1A\r\x1b[J"
+  // Shrunk to 50 cols -> 160-col divider wrapped into ceil(160/50)=4 visual rows -> moves up 4 rows!
+  expect(erase_footer_ansi_for_cols(st, 50)) == "\x1b[4A\r\x1b[J"
+  // Widened to 200 cols -> stays 1 row.
+  expect(erase_footer_ansi_for_cols(st, 200)) == "\x1b[1A\r\x1b[J"
+  // Sync helper updates `st.cols` to new width after computing erase sequence.
+  let e = sync_and_erase_locked(st, Some(50))
+  expect(e) == "\x1b[4A\r\x1b[J"
+  expect(st.cols) == 50
+}
