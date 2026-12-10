@@ -408,9 +408,15 @@ fn format_json_search_items(items: List[json.Value], max_n: Int) -> Str {
   lines.join("\n\n")
 }
 
+fn lookup_env_with_cfg(env: Env, cfg_env: Map[Str, Str], key: Str) -> Str uses env {
+  let s = (env.get(key) ?? "").trim()
+  if s != "" { return s }
+  (cfg_env.get(key) ?? "").trim()
+}
+
 /// Execute `WebSearch` via configured backend (`HXO_SEARCH_URL`, `BRAVE_API_KEY`,
 /// `TAVILY_API_KEY`) or zero-key DuckDuckGo HTML lite fallback.
-pub fn exec_web_search_now(os: Os, args: json.Value) -> Str uses (env, net.dial) {
+pub fn exec_web_search_now(os: Os, args: json.Value, cfg_env: Map[Str, Str] = {}) -> Str uses (env, net.dial) {
   let query = ambient.get_str(args, "query").trim()
   if query == "" {
     return "error: WebSearch requires a non-empty 'query'"
@@ -421,7 +427,7 @@ pub fn exec_web_search_now(os: Os, args: json.Value) -> Str uses (env, net.dial)
   let c = http.client(os.net, 20s)
 
   // 1. Custom endpoint via `HXO_SEARCH_URL` (e.g. SearXNG or local mock server).
-  let custom_u = (os.env.get("HXO_SEARCH_URL") ?? "").trim()
+  let custom_u = lookup_env_with_cfg(os.env, cfg_env, "HXO_SEARCH_URL")
   if custom_u != "" {
     let url = if custom_u.contains("{query}") {
       custom_u.replace("{query}", q_enc)
@@ -448,7 +454,7 @@ pub fn exec_web_search_now(os: Os, args: json.Value) -> Str uses (env, net.dial)
   }
 
   // 2. Brave Search API (`BRAVE_API_KEY`).
-  let brave_key = (os.env.get("BRAVE_API_KEY") ?? "").trim()
+  let brave_key = lookup_env_with_cfg(os.env, cfg_env, "BRAVE_API_KEY")
   if brave_key != "" {
     let url = "https://api.search.brave.com/res/v1/web/search?q=${q_enc}&count=${max_n}"
     let req = http.new_request("GET", url, {
@@ -477,7 +483,7 @@ pub fn exec_web_search_now(os: Os, args: json.Value) -> Str uses (env, net.dial)
   }
 
   // 3. Tavily Search API (`TAVILY_API_KEY`).
-  let tavily_key = (os.env.get("TAVILY_API_KEY") ?? "").trim()
+  let tavily_key = lookup_env_with_cfg(os.env, cfg_env, "TAVILY_API_KEY")
   if tavily_key != "" {
     let payload = ambient.jobj([
       ("api_key", ambient.jstr(tavily_key)),
@@ -518,11 +524,18 @@ pub fn exec_web_search_now(os: Os, args: json.Value) -> Str uses (env, net.dial)
 }
 
 /// Actor loop owning proc + net.dial + env effects for declarative hooks, `WebFetch`, and `WebSearch`.
-pub fn run_ext_bridge(os: Os, eb: ExtBridge) uses (clock, env, fs.read, net.dial, proc, sync) {
+pub fn run_ext_bridge(os: Os, eb: ExtBridge, cfg_env: Map[Str, Str] = {}) uses (clock, env, fs.read, net.dial, proc, sync) {
   while true {
     match eb.ch.recv() {
       Some(ExtOp.RunHook(cmd: cmd, workdir: wd, timeout_s: ts, env_pairs: env_p, reply: rch)) => {
-        let res = exec_hook_now(os, cmd, wd, ts, env_p)
+        var merged_env: List[(Str, Str)] = []
+        for (ek, ev) in cfg_env {
+          if (os.env.get(ek) ?? "").trim() == "" {
+            merged_env.push((ek, ev))
+          }
+        }
+        for kv in env_p { merged_env.push(kv) }
+        let res = exec_hook_now(os, cmd, wd, ts, merged_env)
         rch.send(res)
       }
       Some(ExtOp.WebFetch(args: args, reply: rch)) => {
@@ -530,7 +543,7 @@ pub fn run_ext_bridge(os: Os, eb: ExtBridge) uses (clock, env, fs.read, net.dial
         rch.send(txt)
       }
       Some(ExtOp.WebSearch(args: args, reply: rch)) => {
-        let txt = exec_web_search_now(os, args)
+        let txt = exec_web_search_now(os, args, cfg_env)
         rch.send(txt)
       }
       Some(ExtOp.Stop) | None => break

@@ -1324,3 +1324,43 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
   }, os)
   expect(rc) == 0
 }
+
+test "config env map, api_key, api_key_env, and hxo init --api-key" uses env {
+  // 1. `env` map + explicit `api_key_env` resolves custom env var without hardcoded fallback.
+  let raw_custom = "{\"llm_url\":\"https://gateway.example.com/v1\",\"api\":\"openai\",\"api_key_env\":\"MY_GATEWAY_KEY\",\"env\":{\"MY_GATEWAY_KEY\":\"gw-secret-42\",\"BRAVE_API_KEY\":\"brv-123\"}}"
+  let doc1 = parse_agentx_profile("custom.json", raw_custom, ".") ?? _ => { expect(false) == true; return }
+  var cfg1 = AgentxConfig{}
+  var mode1 = "edit"
+  var mcps1: List[McpSpec] = []
+  var pls1: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc1, cfg1, mode1, mcps1, pls1)
+  expect(cfg1.api_key_env) == "MY_GATEWAY_KEY"
+  expect(cfg1.env.get("BRAVE_API_KEY")) == Some("brv-123")
+  let res1 = resolve_api_key(os.env, cfg1)
+  expect(res1.api_key) == "gw-secret-42"
+
+  // 2. Direct `api_key` in config wins over `env`.
+  let raw_direct = "{\"llm_url\":\"https://api.subconscious.dev/v1\",\"api\":\"responses\",\"api_key\":\"direct-key\",\"env\":{\"SUBCONSCIOUS_API_KEY\":\"env-key\"}}"
+  let doc2 = parse_agentx_profile("direct.json", raw_direct, ".") ?? _ => { expect(false) == true; return }
+  var cfg2 = AgentxConfig{}
+  apply_profile_doc_defaults(doc2, cfg2, mode1, mcps1, pls1)
+  let res2 = resolve_api_key(os.env, cfg2)
+  expect(res2.api_key) == "direct-key"
+
+  // 3. `build_init_config_json` with api_key emits `api_key_env` + `env` and round-trips cleanly.
+  let (init_raw, init_hint) = build_init_config_json("subconscious", "", "", "", "sk-init-xyz") ?? _ => { expect(false) == true; return }
+  expect(init_hint.contains("chmod 600")) == true
+  let doc3 = parse_agentx_profile("init.json", init_raw, ".") ?? _ => { expect(false) == true; return }
+  expect(doc3.api_key_env) == "SUBCONSCIOUS_API_KEY"
+  expect(doc3.responses_stateful) == false
+  expect(doc3.env.get("SUBCONSCIOUS_API_KEY")) == Some("sk-init-xyz")
+  var cfg3 = AgentxConfig{}
+  apply_profile_doc_defaults(doc3, cfg3, mode1, mcps1, pls1)
+  let res3 = resolve_api_key(os.env, cfg3)
+  let shell_k = (os.env.get("SUBCONSCIOUS_API_KEY") ?? "").trim()
+  if shell_k == "" {
+    expect(res3.api_key) == "sk-init-xyz"
+  } else {
+    expect(res3.api_key) == shell_k
+  }
+}

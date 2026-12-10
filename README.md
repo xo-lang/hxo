@@ -16,7 +16,8 @@ xo build -o ./bin/hxo .
 ./scripts/install.sh
 
 # Generate ~/.hxo/config.json (or pass --project for ./.hxo.json)
-hxo init --provider subconscious   # or anthropic | openai | local
+hxo init --provider subconscious                     # or anthropic | openai | local
+hxo init --provider subconscious --api-key "sk-..."  # saves key under "env" (chmod 600)
 ```
 
 ### Interactive CLI (`chat`)
@@ -88,7 +89,21 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 
 ## Project & Global Configuration (`~/.hxo/config.json`, `.hxo.json`, `.hxo/skills/`, & `AGENTS.md`)
 
-- **User-Global Config (`~/.hxo/config.json`) & `~/.hxo/skills/`**: configure default `model`, `llm_url`, `api`, `mode`, `permissions`, and global skills once so running bare `hxo` in any directory works out of the box. Project `.hxo.json` and `.hxo/skills/` override global settings.
+- **User-Global Config (`~/.hxo/config.json`) & `~/.hxo/skills/`**: configure default `model`, `llm_url`, `api`, `api_key_env`, `env`, `mode`, `permissions`, and global skills once so running bare `hxo` in any directory works out of the box. Project `.hxo.json` and `.hxo/skills/` override global settings.
+  ```json
+  {
+    "llm_url": "https://api.subconscious.dev/v1",
+    "api": "responses",
+    "api_key_env": "SUBCONSCIOUS_API_KEY",
+    "model": "subconscious/deepseek-v4.1-flash-marathon",
+    "responses_stateful": false,
+    "env": {
+      "SUBCONSCIOUS_API_KEY": "your-key",
+      "BRAVE_API_KEY": "optional-search-key"
+    }
+  }
+  ```
+  API key precedence: `--api-key` flag > config `"api_key"` > shell environment > config `"env"` (looked up via `"api_key_env"`, or the provider default if omitted). `hxo init` sets `chmod 600` on `~/.hxo/config.json`.
 - **`.hxo.json`** (auto-discovered in workspace root): declaratively configures model defaults, plugins, MCP servers, `permissions`, and shell `hooks`. For example, this repo's `.hxo.json` mounts `xo mcp` (`check`, `query`, `edit`, `explain`, `fmt`, `test`, `build`) automatically with zero Xo-specific code in the harness.
 - **Declarative Permission Rules** (in `~/.hxo/config.json` or `.hxo.json`):
   ```json

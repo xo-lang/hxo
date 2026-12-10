@@ -19,6 +19,11 @@ pub struct AgentxProfileDoc {
   pub llm_url: Str = ""
   pub has_api: Bool = false
   pub api_format: Str = ""
+  pub has_api_key: Bool = false
+  pub api_key: Str = ""
+  pub has_api_key_env: Bool = false
+  pub api_key_env: Str = ""
+  pub env: Map[Str, Str] = {}
   pub has_model: Bool = false
   pub model: Str = ""
   pub has_effort: Bool = false
@@ -80,6 +85,25 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
   if api1 != "" {
     doc.has_api = true
     doc.api_format = api1
+  }
+  if ambient.get_str(v, "api_key").trim() != "" {
+    doc.has_api_key = true
+    doc.api_key = ambient.get_str(v, "api_key").trim()
+  }
+  if ambient.get_str(v, "api_key_env").trim() != "" {
+    doc.has_api_key_env = true
+    doc.api_key_env = ambient.get_str(v, "api_key_env").trim()
+  }
+  match v.get("env") {
+    Some(json.Value.Object(entries)) => {
+      for (ek, ev) in entries {
+        match ev {
+          json.Value.Str(sv) => if ek.trim() != "" { doc.env.put(ek.trim(), sv) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
   }
   if ambient.get_str(v, "model").trim() != "" {
     doc.has_model = true
@@ -222,6 +246,9 @@ pub fn apply_profile_doc_defaults(
 ) {
   if doc.has_llm_url { cfg.llm_url = doc.llm_url }
   if doc.has_api { cfg.api_format = doc.api_format }
+  if doc.has_api_key { cfg.api_key = doc.api_key }
+  if doc.has_api_key_env { cfg.api_key_env = doc.api_key_env }
+  for (ek, ev) in doc.env { cfg.env.put(ek, ev) }
   if doc.has_model { cfg.model = doc.model }
   if doc.has_effort { cfg.effort = doc.effort }
   if doc.has_mode { mode = doc.mode }

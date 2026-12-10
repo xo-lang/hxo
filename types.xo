@@ -6,6 +6,7 @@ pub struct AgentxConfig {
   pub llm_url: Str = "http://127.0.0.1:18789/v1"
   pub api_format: Str = "anthropic"
   pub api_key: Str = ""
+  pub api_key_env: Str = ""
   pub session_key: Str = ""
   pub responses_stateful: Bool = false
   pub model: Str = "qwen4"
@@ -28,13 +29,19 @@ pub struct AgentxConfig {
   pub grep_max_bytes: Int = 46080
   pub bash_max_bytes: Int = 46080
   pub approval_mode: Str = "wait"
+  pub env: Map[Str, Str] = {}
 }
 
 pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
+  var env_copy: Map[Str, Str] = {}
+  for (k, v) in c.env {
+    env_copy.put(k, v)
+  }
   AgentxConfig{
     llm_url: c.llm_url,
     api_format: c.api_format,
     api_key: c.api_key,
+    api_key_env: c.api_key_env,
     session_key: c.session_key,
     responses_stateful: c.responses_stateful,
     model: c.model,
@@ -57,6 +64,7 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
     grep_max_bytes: c.grep_max_bytes,
     bash_max_bytes: c.bash_max_bytes,
     approval_mode: c.approval_mode,
+    env: env_copy,
   }
 }
 

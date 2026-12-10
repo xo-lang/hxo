@@ -17,7 +17,7 @@ fn usage(os: Os) uses stdio {
   os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model qwen4] [--effort high] [--mcp NAME=CMD]")
-  os.stdio.println("  hxo init [--provider subconscious|anthropic|openai|local] [--global|--project] [--model MODEL] [--llm URL] [--mode ask|edit|plan] [--force]")
+  os.stdio.println("  hxo init [--provider subconscious|anthropic|openai|local] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
   os.stdio.println("  hxo trace [ID|NAME] [--workspace DIR] [--jsonl] [--export FILE.jsonl]")
   os.stdio.println("  hxo plugins [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo sessions [--workspace DIR]")
@@ -69,6 +69,7 @@ struct CliParsed {
   rest: List[Str] = []
   set_llm: Bool = false
   set_api: Bool = false
+  set_api_key: Bool = false
   set_model: Bool = false
   set_effort: Bool = false
   set_mode: Bool = false
@@ -118,6 +119,7 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       i = i + 2
     } else if a == "--api-key" {
       p.cfg.api_key = flag_val(args, i)
+      p.set_api_key = true
       i = i + 2
     } else if a == "--responses-stateful" {
       p.cfg.responses_stateful = true
@@ -231,6 +233,7 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   }
   if cli.set_llm { cfg.llm_url = cli.cfg.llm_url }
   if cli.set_api { cfg.api_format = cli.cfg.api_format }
+  if cli.set_api_key { cfg.api_key = cli.cfg.api_key }
   if cli.set_model { cfg.model = cli.cfg.model }
   if cli.set_effort { cfg.effort = cli.cfg.effort }
   if cli.set_mode { mode = cli.mode }
@@ -454,7 +457,7 @@ fn run_with_runtime(
       run_subagent_bridge(os, st, bridge, cfg, sub_bridge, Some(agent_bus))
     })
     sc.spawn(fn() {
-      run_ext_bridge(os, ext_bridge)
+      run_ext_bridge(os, ext_bridge, cfg.env)
     })
     sc.spawn(fn() {
       run_agent_bus(os, st, agent_bus, Some(rt))
@@ -545,17 +548,30 @@ fn run_with_runtime(
   rc
 }
 
-fn resolve_api_key(env: Env, cfg: AgentxConfig) -> AgentxConfig uses env {
-  if cfg.api_key != "" {
+fn lookup_cfg_or_env(env: Env, cfg_env: Map[Str, Str], key: Str) -> Str uses env {
+  let sv = (env.get(key) ?? "").trim()
+  if sv != "" { return sv }
+  (cfg_env.get(key) ?? "").trim()
+}
+
+pub fn resolve_api_key(env: Env, cfg: AgentxConfig) -> AgentxConfig uses env {
+  if cfg.api_key.trim() != "" {
     return cfg
   }
   var out = cfg.clone_config()
+  let explicit_env = out.api_key_env.trim()
+  if explicit_env != "" {
+    out.api_key = lookup_cfg_or_env(env, out.env, explicit_env)
+    return out
+  }
   if out.llm_url.contains("subconscious.dev") {
-    out.api_key = env.get("SUBCONSCIOUS_API_KEY") ?? env.get("OPENAI_API_KEY") ?? ""
+    let k1 = lookup_cfg_or_env(env, out.env, "SUBCONSCIOUS_API_KEY")
+    out.api_key = if k1 != "" { k1 } else { lookup_cfg_or_env(env, out.env, "OPENAI_API_KEY") }
   } else if out.api_format == "anthropic" {
-    out.api_key = env.get("ANTHROPIC_API_KEY") ?? ""
+    out.api_key = lookup_cfg_or_env(env, out.env, "ANTHROPIC_API_KEY")
   } else {
-    out.api_key = env.get("OPENAI_API_KEY") ?? env.get("SUBCONSCIOUS_API_KEY") ?? ""
+    let k1 = lookup_cfg_or_env(env, out.env, "OPENAI_API_KEY")
+    out.api_key = if k1 != "" { k1 } else { lookup_cfg_or_env(env, out.env, "SUBCONSCIOUS_API_KEY") }
   }
   out
 }
@@ -969,6 +985,12 @@ fn apply_live_model_switch(
     var dummy_mode = "edit"
     var dummy_mcps: List[McpSpec] = []
     var dummy_pl: List[ambient.StdioPluginConfig] = []
+    if !doc.has_api_key && (doc.has_llm_url || doc.has_api || doc.has_api_key_env) {
+      cur.api_key = ""
+    }
+    if !doc.has_api_key_env && (doc.has_llm_url || doc.has_api) {
+      cur.api_key_env = ""
+    }
     apply_profile_doc_defaults(doc, cur, dummy_mode, dummy_mcps, dummy_pl)
     cur = resolve_api_key(os.env, cur)
     write_cfg_box(cfg_box, cur)
@@ -1739,6 +1761,7 @@ pub fn build_init_config_json(
   model_ovr: Str = "",
   llm_ovr: Str = "",
   mode_ovr: Str = "",
+  api_key_ovr: Str = "",
 ) -> (Str, Str) ! Str {
   let p = provider.trim().to_lower()
   var llm_url = ""
@@ -1747,6 +1770,7 @@ pub fn build_init_config_json(
   var max_tok = 16384
   var budget_tok = 180000
   var stateful = false
+  var key_env = ""
   var key_hint = ""
   if p == "subconscious" || p == "deepseek" || p == "1" {
     llm_url = "https://api.subconscious.dev/v1"
@@ -1755,14 +1779,16 @@ pub fn build_init_config_json(
     max_tok = 32768
     budget_tok = 2000000
     stateful = false
-    key_hint = "export SUBCONSCIOUS_API_KEY=..."
+    key_env = "SUBCONSCIOUS_API_KEY"
+    key_hint = "export SUBCONSCIOUS_API_KEY=...  (or set under \"env\" in config.json)"
   } else if p == "anthropic" || p == "claude" || p == "2" {
     llm_url = "https://api.anthropic.com/v1"
     api_fmt = "anthropic"
     model = "claude-sonnet-4-6"
     max_tok = 16384
     budget_tok = 180000
-    key_hint = "export ANTHROPIC_API_KEY=..."
+    key_env = "ANTHROPIC_API_KEY"
+    key_hint = "export ANTHROPIC_API_KEY=...  (or set under \"env\" in config.json)"
   } else if p == "openai" || p == "gpt" || p == "3" {
     llm_url = "https://api.openai.com/v1"
     api_fmt = "responses"
@@ -1770,7 +1796,8 @@ pub fn build_init_config_json(
     max_tok = 16384
     budget_tok = 180000
     stateful = true
-    key_hint = "export OPENAI_API_KEY=..."
+    key_env = "OPENAI_API_KEY"
+    key_hint = "export OPENAI_API_KEY=...  (or set under \"env\" in config.json)"
   } else if p == "local" || p == "qwen" || p == "qwen4" || p == "ollama" || p == "4" {
     llm_url = "http://127.0.0.1:18789/v1"
     api_fmt = "anthropic"
@@ -1784,22 +1811,37 @@ pub fn build_init_config_json(
   if model_ovr.trim() != "" { model = model_ovr.trim() }
   if llm_ovr.trim() != "" { llm_url = llm_ovr.trim() }
   let mode = if mode_ovr == "ask" || mode_ovr == "plan" || mode_ovr == "edit" { mode_ovr } else { "edit" }
+  let key_clean = api_key_ovr.trim()
+  let key_env_line = if key_env != "" { "\n  \"api_key_env\": \"${key_env}\"," } else { "" }
   let stateful_line = if api_fmt == "responses" {
     if stateful { "\n  \"responses_stateful\": true," } else { "\n  \"responses_stateful\": false," }
   } else {
     ""
   }
-  let raw = "{\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",\n  \"model\": \"${model}\",\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
+  let env_block = if key_clean != "" && key_env != "" {
+    let enc_k = json.encode_str(key_clean)
+    "\n  \"env\": {\n    \"${key_env}\": ${enc_k}\n  },"
+  } else if key_clean != "" {
+    let enc_k = json.encode_str(key_clean)
+    "\n  \"api_key\": ${enc_k},\n  \"env\": {},"
+  } else {
+    "\n  \"env\": {},"
+  }
+  if key_clean != "" {
+    key_hint = "saved in config (chmod 600)"
+  }
+  let raw = "{\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",${key_env_line}\n  \"model\": \"${model}\",\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,${env_block}\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
   Ok((raw, key_hint))
 }
 
-fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
+fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
   var provider = ""
   var is_project = false
   var workspace = "."
   var model_ovr = ""
   var llm_ovr = ""
   var mode_ovr = ""
+  var api_key_ovr = ""
   var force = false
   var i = 0
   while i < args.len() {
@@ -1823,6 +1865,9 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
     } else if a == "--llm" {
       llm_ovr = flag_val(args, i)
       i = i + 2
+    } else if a == "--api-key" {
+      api_key_ovr = flag_val(args, i)
+      i = i + 2
     } else if a == "--mode" {
       mode_ovr = flag_val(args, i)
       i = i + 2
@@ -1836,8 +1881,10 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
       i = i + 1
     }
   }
+  var interactive = false
   if provider == "" {
     if os.stdio.stdin_is_tty() {
+      interactive = true
       os.stdio.println("Select a default provider for hxo:")
       os.stdio.println("  1) subconscious (DeepSeek v4.1 Flash Marathon via Responses API)")
       os.stdio.println("  2) anthropic    (Claude Sonnet 4.6 via Messages API)")
@@ -1853,7 +1900,15 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
       provider = "local"
     }
   }
-  let (cfg_json, key_hint) = match build_init_config_json(provider, model_ovr, llm_ovr, mode_ovr) {
+  let p_lo = provider.trim().to_lower()
+  if interactive && !is_project && api_key_ovr == "" && p_lo != "local" && p_lo != "qwen" && p_lo != "qwen4" && p_lo != "ollama" && p_lo != "4" {
+    os.stdio.print("API key (optional, leave blank to use shell env): ")
+    api_key_ovr = match (os.stdio.read_line() ?? _ => None) {
+      Some(s) => s.trim()
+      None => ""
+    }
+  }
+  let (cfg_json, key_hint) = match build_init_config_json(provider, model_ovr, llm_ovr, mode_ovr, api_key_ovr) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
@@ -1883,6 +1938,9 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
   match os.fs.write(target_path, cfg_json.bytes()) {
     Ok(_) => {}
     Err(e) => { os.stdio.eprintln("error: write ${target_path}: ${e}"); return 1 }
+  }
+  if !is_project {
+    let _ = os.proc.cmd("chmod", ["600", target_path]).output().ignore_err("chmod config")
   }
   os.stdio.println("Wrote ${target_path}")
   os.stdio.println("  API key: ${key_hint}")
