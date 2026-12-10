@@ -1144,6 +1144,7 @@ struct TuiState {
   drawn_cols: Int = 0
   drawn_above_lens: List[Int] = []
   drawn_cursor_col: Int = 1
+  transcript_lines: List[Str] = []
 }
 
 /// Thread-safe inline bottom-following TUI renderer: the bordered composer
@@ -1583,6 +1584,102 @@ fn record_drawn_locked(var st: TuiState) {
   st.cursor_from_top = ws.len()
 }
 
+fn push_transcript_line(var st: TuiState, ln: Str) {
+  st.transcript_lines.push(ln)
+  if st.transcript_lines.len() > 240 {
+    st.transcript_lines = st.transcript_lines[st.transcript_lines.len() - 200..st.transcript_lines.len()]
+  }
+}
+
+fn footer_visual_rows(st: TuiState) -> Int {
+  var total = 0
+  if st.activity_line != "" {
+    if !st.last_was_blank { total = total + 1 }
+    total = total + 1
+    if st.tip_line != "" { total = total + 1 }
+    total = total + 1
+  }
+  match st.picker {
+    Some(pm) => {
+      total = total + 1 + 1 // rule + title
+      if pm.subtitle.trim() != "" { total = total + 1 }
+      total = total + 1 // blank
+      let n = pm.items.len()
+      if n == 0 {
+        total = total + 1
+      } else {
+        let max_rows = if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 }
+        var sel = pm.selected
+        if sel < 0 { sel = 0 }
+        if sel >= n { sel = n - 1 }
+        let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
+        let win_end = if win_start + max_rows < n { win_start + max_rows } else { n }
+        if win_start > 0 { total = total + 1 }
+        total = total + (win_end - win_start)
+        if win_end < n { total = total + 1 }
+      }
+      total = total + 2 // blank + hint
+      return total
+    }
+    None => {}
+  }
+  // Top rule + composer rows + bottom rule + tail
+  total = total + 1
+  if st.approval_prompt != "" || st.editor.buf.is_empty() {
+    total = total + 1
+  } else {
+    let body_w = if st.cols > 4 { st.cols - 3 } else { 16 }
+    let max_comp = if st.rows > 14 { 8 } else { 4 }
+    let (vis_rows, _, _, _) = layout_composer_rows(st.editor, body_w, max_comp)
+    total = total + vis_rows.len()
+  }
+  total = total + 1
+  let matches = active_slash_matches(st)
+  if !matches.is_empty() {
+    let max_rows = if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 }
+    var sel = st.slash_sel
+    if sel < 0 { sel = 0 }
+    if sel >= matches.len() { sel = matches.len() - 1 }
+    let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
+    let win_end = if win_start + max_rows < matches.len() { win_start + max_rows } else { matches.len() }
+    total = total + (win_end - win_start) + (if matches.len() > win_end { 1 } else { 0 })
+  } else {
+    total = total + 2
+  }
+  total
+}
+
+/// Repaint the visible viewport cleanly in-place (`\x1b[H\x1b[J`, without pushing
+/// duplicates into scrollback) so the input area never climbs up or leaves blank
+/// voids when the terminal window is shrunk and widened repeatedly.
+pub fn build_resize_repaint_ansi(st: TuiState, pal: CliPalette) -> Str {
+  let frows = footer_visual_rows(st)
+  let avail = if st.rows > frows { st.rows - frows } else { 0 }
+  var keep_from = st.transcript_lines.len()
+  var used_rows = 0
+  while keep_from > 0 && avail > 0 {
+    let ln = st.transcript_lines[keep_from - 1]
+    let h = wrapped_row_count(ansi_vis_cols(ln), st.cols)
+    if used_rows + h > avail { break }
+    used_rows = used_rows + h
+    keep_from = keep_from - 1
+  }
+  var sb = StrBuilder.new()
+  let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+  sb.write("\x1b[?2026h\x1b[?25l\x1b[H\x1b[J")
+  var i = keep_from
+  while i < st.transcript_lines.len() {
+    sb.write("\r")
+    sb.write(st.transcript_lines[i])
+    sb.write("\r\n")
+    i = i + 1
+  }
+  sb.write(build_footer_ansi(st, pal))
+  sb.write(show_cur)
+  sb.write("\x1b[?2026l")
+  sb.freeze()
+}
+
 pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses (stdio, sync) {
   let w_now = io.width()
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
@@ -1596,6 +1693,8 @@ pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses
     sb.write("\x1b[?2004h\x1b[?25l")
     if banner != "" {
       for ln in banner.split("\n") {
+        push_transcript_line(st, ln)
+        st.last_was_blank = ln.trim() == ""
         sb.write("\r")
         sb.write(ln)
         sb.write("\r\n")
@@ -1623,7 +1722,24 @@ pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
   }
 }
 
-/// Re-query terminal width via `io.width()` and cleanly reflow the footer/picker if resized.
+/// Update terminal `(rows, cols)` and cleanly repaint the viewport in-place if resized.
+pub fn (tui: TuiScreen) sync_size(io: Stdio, pal: CliPalette, new_rows: Int, new_cols: Int) uses (stdio, sync) {
+  let r = if new_rows >= 10 { new_rows } else { 24 }
+  let c = if new_cols >= 20 { new_cols } else { return }
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    if !st.active || (c == st.cols && r == st.rows) { return "" }
+    st.rows = r
+    st.cols = c
+    let out = build_resize_repaint_ansi(st, pal)
+    record_drawn_locked(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui resize")
+  }
+}
+
+/// Re-query terminal width via `io.width()` and cleanly repaint if resized.
 pub fn (tui: TuiScreen) sync_width(io: Stdio, pal: CliPalette) uses (stdio, sync) {
   let w_now = io.width()
   let new_w = match w_now {
@@ -1632,9 +1748,8 @@ pub fn (tui: TuiScreen) sync_width(io: Stdio, pal: CliPalette) uses (stdio, sync
   }
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
     if !st.active || new_w == st.cols { return "" }
-    let erase = sync_and_erase_locked(st, Some(new_w))
-    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
-    let out = "\x1b[?2026h\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur + "\x1b[?2026l"
+    st.cols = new_w
+    let out = build_resize_repaint_ansi(st, pal)
     record_drawn_locked(st)
     out
   })
@@ -1660,6 +1775,7 @@ pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (std
         continue
       }
       st.last_was_blank = is_blank
+      push_transcript_line(st, ln)
       sb.write("\r")
       sb.write(ln)
       sb.write("\r\n")

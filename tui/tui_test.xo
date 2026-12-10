@@ -453,4 +453,35 @@ test "terminal resize reflows wrapped divider rows cleanly on shrink" {
   let e = sync_and_erase_locked(st, Some(50))
   expect(e) == "\x1b[4A\r\x1b[J"
   expect(st.cols) == 50
+
+  // Resize repaint pins the composer cleanly at the bottom without climbing or losing transcript tail.
+  var lines: List[Str] = []
+  var li = 1
+  while li <= 30 {
+    lines.push("line ${li}")
+    li = li + 1
+  }
+  var st2 = TuiState{
+    rows: 12,
+    cols: 50,
+    mode: "edit",
+    status_hint: "",
+    status_line2: "",
+    activity_line: "",
+    tip_line: "",
+    approval_prompt: "",
+    editor: LineEditor{},
+    slash_cmds: [],
+    slash_sel: 0,
+    slash_dismissed: false,
+    active: true,
+    footer_drawn: true,
+    cursor_from_top: 1,
+    last_was_blank: false,
+    transcript_lines: lines,
+  }
+  let rep = build_resize_repaint_ansi(st2, CliPalette{ansi: false})
+  expect(rep.contains("\x1b[H\x1b[J")) == true
+  expect(rep.contains("line 30")) == true
+  expect(rep.contains("line 1\r\n")) == false
 }

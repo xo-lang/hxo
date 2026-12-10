@@ -1598,7 +1598,8 @@ fn run_chat_tui(
                 if stable_w < 3 {
                   stable_w = stable_w + 1
                   if stable_w == 2 {
-                    scr.sync_width(os.stdio, active_cli_palette(rt))
+                    let (nr, nc) = tui.detect_term_size(os)
+                    scr.sync_size(os.stdio, active_cli_palette(rt), nr, nc)
                   }
                 }
               } else {
