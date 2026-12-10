@@ -1350,7 +1350,7 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
         ""
       }
       if idx == sel {
-        let lbl_col_s = if it.active { "${pal.ok}${pal.bold}${lbl_pad}${pal.reset}" } else { "${hi}${pal.bold}${lbl_pad}${pal.reset}" }
+        let lbl_col_s = if it.active { "${pal.ok}${lbl_pad}${pal.reset}" } else { "${hi}${lbl_pad}${pal.reset}" }
         sb.write("\r\n\r\x1b[2K  ${hi}❯${pal.reset} ${hi}${num_pad}${pal.reset}${lbl_col_s}${desc_vis}")
       } else {
         let lbl_col_s = if it.active { "${pal.ok}${lbl_pad}${pal.reset}" } else { "${lbl_pad}" }
