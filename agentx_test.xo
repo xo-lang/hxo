@@ -1562,3 +1562,75 @@ test "login/logout config persistence, config models list, and live GET /models 
   }, os)
   expect(rc) == 0
 }
+
+test "embedded web config flags, daemon.json discovery, active_sid health, and mode_changed sync" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  // 1. Config `"web": false` and `"web_addr"` parse and apply cleanly; `--no-web` / `--web` / `--standalone` flags parse.
+  let raw = "{\"web\":false,\"web_addr\":\"127.0.0.1:8899\"}"
+  let doc = parse_agentx_profile("web.json", raw, ".")?
+  expect(doc.has_web) == true
+  expect(doc.web_enabled) == false
+  expect(doc.has_web_addr) == true
+  expect(doc.web_addr) == "127.0.0.1:8899"
+  var cfg0 = AgentxConfig{}
+  var mode0 = "edit"
+  var mcps0: List[McpSpec] = []
+  var pls0: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg0, mode0, mcps0, pls0)
+  expect(cfg0.web_enabled) == false
+  expect(cfg0.web_addr) == "127.0.0.1:8899"
+
+  let cli_noweb = parse_cli_flags(["--no-web", "--standalone"])
+  expect(cli_noweb.set_web) == true
+  expect(cli_noweb.cfg.web_enabled) == false
+  expect(cli_noweb.standalone) == true
+  let cli_attach = parse_cli_flags(["--attach", "http://127.0.0.1:7781"])
+  expect(cli_attach.attach_url) == "http://127.0.0.1:7781"
+
+  // 2. Live daemon discovery (`daemon.json` + `/health` with `active_sid` + `mode_changed` broadcast + owner cleanup).
+  let state_dir = "/tmp/hxo_daemon_disc_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(state_dir)?
+  defer { let _ = os.fs.remove_all(state_dir).ignore_err("cleanup daemon disc") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(state_dir)
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let s = st.create_session(o.clock, ".", "edit")
+    let active_sid_box: Mutex[Str] = Mutex.new(s.id)
+    let cfg = AgentxConfig{workspace: ".", state_dir: state_dir, model: "test-m"}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, None, Some(active_sid_box))
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base_url = "http://${ln.addr()}"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("disc srv stop") })
+      write_daemon_info(o.fs, state_dir, base_url, s.id, ".")
+      let found = discover_live_daemon(o.net, o.fs, state_dir)
+      expect(found.is_some()) == true
+      match found {
+        Some((u, hv)) => {
+          expect(u) == base_url
+          expect(ambient.get_str(hv, "active_sid")) == s.id
+          expect(ambient.get_str(hv, "model")) == "test-m"
+        }
+        None => {}
+      }
+      // `POST /mode` broadcasts `mode_changed` event to active session for live CLI/Web sync!
+      let (st_m, _) = daemon_http_json(o.net, "POST", "${base_url}/mode", "{\"mode\":\"plan\"}")?
+      expect(st_m) == 200
+      let (st_ev, ev_v) = daemon_http_json(o.net, "GET", "${base_url}/sessions/${s.id}/events?after=0")?
+      expect(st_ev) == 200
+      expect(ev_v.encode().contains("\"kind\":\"mode_changed\"")) == true
+      expect(ev_v.encode().contains("\"message\":\"plan\"")) == true
+
+      stopper.stop()
+      jobs.close()
+    }
+    // After server stops, stale `daemon.json` is automatically cleaned up by `discover_live_daemon`.
+    expect(discover_live_daemon(o.net, o.fs, state_dir).is_none()) == true
+    expect(o.fs.read_text(daemon_info_path(state_dir)).is_err()) == true
+    rt.shutdown()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

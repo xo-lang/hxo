@@ -48,6 +48,10 @@ pub struct AgentxProfileDoc {
   pub responses_stateful: Bool = false
   pub has_repeat_breaker: Bool = false
   pub repeat_breaker: Bool = false
+  pub has_web: Bool = false
+  pub web_enabled: Bool = true
+  pub has_web_addr: Bool = false
+  pub web_addr: Str = ""
   pub mcps: List[McpSpec] = []
   pub stdio_plugins: List[ambient.StdioPluginConfig] = []
   pub hooks: List[HookRule] = []
@@ -171,6 +175,14 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     Some(json.Value.Bool(b)) => { doc.has_repeat_breaker = true; doc.repeat_breaker = b }
     _ => {}
   }
+  match v.get("web") {
+    Some(json.Value.Bool(b)) => { doc.has_web = true; doc.web_enabled = b }
+    _ => {}
+  }
+  if ambient.get_str(v, "web_addr").trim() != "" {
+    doc.has_web_addr = true
+    doc.web_addr = ambient.get_str(v, "web_addr").trim()
+  }
   match v.get("mcps") {
     Some(json.Value.List(items)) => {
       for it in items {
@@ -291,6 +303,8 @@ pub fn apply_profile_doc_defaults(
   if doc.has_stream { cfg.stream = doc.stream }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_repeat_breaker { cfg.repeat_breaker = doc.repeat_breaker }
+  if doc.has_web { cfg.web_enabled = doc.web_enabled }
+  if doc.has_web_addr { cfg.web_addr = doc.web_addr }
   for m in doc.mcps {
     var replaced = false
     var i = 0

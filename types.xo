@@ -30,6 +30,8 @@ pub struct AgentxConfig {
   pub grep_max_bytes: Int = 46080
   pub bash_max_bytes: Int = 46080
   pub approval_mode: Str = "wait"
+  pub web_enabled: Bool = true
+  pub web_addr: Str = "127.0.0.1:7781"
   pub models: List[Str] = []
   pub fetched_models: List[Str] = []
   pub models_strict: Bool = false
@@ -73,6 +75,8 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
     grep_max_bytes: c.grep_max_bytes,
     bash_max_bytes: c.bash_max_bytes,
     approval_mode: c.approval_mode,
+    web_enabled: c.web_enabled,
+    web_addr: c.web_addr,
     models: models_copy,
     fetched_models: fetched_copy,
     models_strict: c.models_strict,

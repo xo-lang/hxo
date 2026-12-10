@@ -20,11 +20,21 @@ hxo init --provider subconscious                     # or anthropic | openai | l
 hxo init --provider subconscious --api-key "sk-..."  # saves key under "env" (chmod 600)
 ```
 
-### Interactive CLI (`chat`)
+### Interactive CLI (`chat`) & Live Embedded Web UI
 
 ```sh
 # Start directly using ~/.hxo/config.json + workspace .hxo.json
+# Also hosts the live Web UI automatically (URL printed in banner, e.g. http://127.0.0.1:7781/s/<id>)
+# Any second `hxo` terminal in the same workspace automatically attaches over HTTP for live sync!
 hxo
+
+# Disable embedded Web UI (or set "web": false in ~/.hxo/config.json / .hxo.json)
+hxo --no-web
+
+# Customize Web UI address, attach explicitly, or force standalone mode
+hxo --addr 127.0.0.1:8080
+hxo --attach http://127.0.0.1:7781 --resume <id>
+hxo --standalone
 
 # Or pick any mounted vendor preset plugin on the fly
 hxo --provider subconscious

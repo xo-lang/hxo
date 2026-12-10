@@ -1100,12 +1100,14 @@ pub fn render_tui_banner(
   sid: Str,
   tools_count: Int,
   plugins_count: Int,
+  web_url: Str = "",
 ) -> Str {
   let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset} ${pal.muted}Ambient Framework${pal.reset}"
   let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${model} · ${api_format}${pal.reset}"
   let logo3 = "               ${pal.muted}${workspace} · ${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
+  let web_ln = if web_url.trim() != "" { "\n               ${pal.muted}Web UI: ${pal.reset}${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
   let cmds = "  ${pal.muted}Type / for commands · Shift+Tab to cycle ask/edit/plan${pal.reset}"
-  "${logo1}\n${logo2}\n${logo3}\n\n${cmds}\n"
+  "${logo1}\n${logo2}\n${logo3}${web_ln}\n\n${cmds}\n"
 }
 
 pub struct PickerItem {

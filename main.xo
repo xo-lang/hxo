@@ -14,7 +14,7 @@ use std/path
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo init [--provider NAME] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
@@ -80,6 +80,10 @@ struct CliParsed {
   set_stream: Bool = false
   set_stateful: Bool = false
   set_repeat: Bool = false
+  set_web: Bool = false
+  set_addr: Bool = false
+  attach_url: Str = ""
+  standalone: Bool = false
   no_tui: Bool = false
   json_out: Bool = false
   watch_inbox: Bool = false
@@ -105,7 +109,23 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       i = i + 2
     } else if a == "--addr" {
       p.addr = flag_val(args, i)
+      p.cfg.web_addr = p.addr
+      p.set_addr = true
       i = i + 2
+    } else if a == "--no-web" {
+      p.cfg.web_enabled = false
+      p.set_web = true
+      i = i + 1
+    } else if a == "--web" {
+      p.cfg.web_enabled = true
+      p.set_web = true
+      i = i + 1
+    } else if a == "--attach" {
+      p.attach_url = flag_val(args, i).trim()
+      i = i + 2
+    } else if a == "--standalone" {
+      p.standalone = true
+      i = i + 1
     } else if a == "--mode" {
       p.mode = flag_val(args, i)
       p.set_mode = true
@@ -276,6 +296,8 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   if cli.set_stream { cfg.stream = cli.cfg.stream }
   if cli.set_stateful { cfg.responses_stateful = cli.cfg.responses_stateful }
   if cli.set_repeat { cfg.repeat_breaker = cli.cfg.repeat_breaker }
+  if cli.set_web { cfg.web_enabled = cli.cfg.web_enabled }
+  if cli.set_addr { cfg.web_addr = cli.cfg.web_addr }
   let cfg_final = resolve_api_key(os.env, cfg, Some(preset_rt))
   Ok((cfg_final, mode, layers, plugins, mcps))
 }
@@ -1541,6 +1563,19 @@ fn write_active_sid(m: Mutex[Str], next: Str) {
   let _ = m.with(fn(var v: Str) -> Int { v = next; 0 })
 }
 
+fn latest_event_seq(st: SessionStore, sid: Str) -> Int {
+  var mx = 0
+  match st.events_after(sid, 0) {
+    Some((evs, _)) => {
+      for ev in evs {
+        if ev.seq > mx { mx = ev.seq }
+      }
+    }
+    None => {}
+  }
+  mx
+}
+
 fn run_chat_tui(
   os: Os,
   rt: ambient.Ambient,
@@ -1551,6 +1586,8 @@ fn run_chat_tui(
   init_prompt: Str,
   interactive_ap: Bool,
   init_watch: Bool = false,
+  web_url: Str = "",
+  active_sid_shared: Mutex[Str]? = None,
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let cfg = read_cfg_box(cfg_box)
   let (rows, cols) = tui.detect_term_size(os)
@@ -1563,12 +1600,17 @@ fn run_chat_tui(
   }
   let pal0 = active_cli_palette(rt)
   scr.seed_history(load_cli_history(os.fs, cfg.state_dir))
-  let banner = tui.render_tui_banner(pal0, cfg.model, cfg.api_format, cfg.workspace, sid, active_tool_defs(rt).len(), rt.status().len())
+  let banner = tui.render_tui_banner(pal0, cfg.model, cfg.api_format, cfg.workspace, sid, active_tool_defs(rt).len(), rt.status().len(), web_url)
   scr.start(os.stdio, pal0, banner)
 
   let prompt_ch: Chan[tui.SubmittedPrompt] = Chan.new(16)
-  let active_sid: Mutex[Str] = Mutex.new(sid)
+  let active_sid: Mutex[Str] = match active_sid_shared {
+    Some(m) => { write_active_sid(m, sid); m }
+    None => Mutex.new(sid)
+  }
   let busy = Atomic.new(false)
+  let remote_busy = Atomic.new(false)
+  let shared_cursor = Atomic.new(latest_event_seq(st, sid))
   let canceling = Atomic.new(false)
   let watch_auto = Atomic.new(init_watch)
   let tui_alive = Atomic.new(true)
@@ -1631,6 +1673,208 @@ fn run_chat_tui(
       }
     })
 
+    // Live remote event observer: mirrors turns initiated from the Web UI (or attached CLIs)
+    // straight into this CLI terminal in real time with Markdown, tools, spinner, and approvals.
+    sc.spawn(fn() {
+      var r_md_buf = ""
+      var r_md_st = tui.CliMdStreamState{}
+      var r_assistant_open = false
+      var r_after_tool = false
+      var r_saw_stream = false
+      var r_word = ""
+      var r_detail = ""
+      var r_start_ms = 0
+      var r_frame = 0
+      var r_tick = 0
+      var r_max_tok = 0
+      var r_last_sid = sid
+      while tui_alive.get() {
+        os.clock.sleep(35ms)
+        if !tui_alive.get() || busy.get() { continue }
+        let cur_sid = read_active_sid(active_sid)
+        if cur_sid != r_last_sid {
+          r_last_sid = cur_sid
+          r_md_buf = ""
+          r_md_st = tui.CliMdStreamState{}
+          r_assistant_open = false
+          r_after_tool = false
+          r_saw_stream = false
+          remote_busy.set(false)
+        }
+        let p2 = active_cli_palette(rt)
+        let cur_seq = shared_cursor.get()
+        match st.events_after(cur_sid, cur_seq) {
+          Some((evs, status)) => {
+            var next_seq = cur_seq
+            for ev in evs {
+              if ev.seq > next_seq { next_seq = ev.seq }
+              if ev.kind == "mode_changed" {
+                if ev.message != "" { scr.set_mode(os.stdio, p2, ev.message) }
+              } else if ev.kind == "user" {
+                r_md_buf = ""
+                r_md_st = tui.CliMdStreamState{}
+                r_assistant_open = false
+                r_after_tool = false
+                r_saw_stream = false
+                r_start_ms = os.clock.now().unix_millis()
+                r_word = tui.pick_think_word(r_start_ms)
+                r_detail = ""
+                r_frame = 0
+                r_tick = 0
+                r_max_tok = match st.get_session(cur_sid) {
+                  Some(s) => s.output_tokens
+                  None => 0
+                }
+                remote_busy.set(true)
+                canceling.set(false)
+                scr.println(os.stdio, p2, "")
+                scr.println(os.stdio, p2, tui.format_user_prompt_block(p2, ev.message, scr.cols()))
+                scr.println(os.stdio, p2, "")
+                scr.set_activity(os.stdio, p2, tui.format_spinner_line(0, r_word, "", 0, r_max_tok, p2), "")
+              } else if ev.kind == "text_delta" {
+                if !remote_busy.get() {
+                  remote_busy.set(true)
+                  r_start_ms = os.clock.now().unix_millis()
+                  r_word = tui.pick_think_word(r_start_ms)
+                }
+                if r_after_tool {
+                  scr.println(os.stdio, p2, "")
+                  r_after_tool = false
+                }
+                r_saw_stream = true
+                r_md_buf = r_md_buf + ev.message
+                while true {
+                  match r_md_buf.find("\n") {
+                    Some(nl) => {
+                      let ln = r_md_buf[0..nl]
+                      r_md_buf = if nl + 1 < r_md_buf.len() { r_md_buf[nl + 1..r_md_buf.len()] } else { "" }
+                      emit_assistant_md_line(os.stdio, scr, ln, p2, r_md_st, r_assistant_open)
+                    }
+                    None => break
+                  }
+                }
+              } else if ev.kind == "text" {
+                if !r_saw_stream && ev.message != "" {
+                  for ln in ev.message.split("\n") {
+                    emit_assistant_md_line(os.stdio, scr, ln, p2, r_md_st, r_assistant_open)
+                  }
+                  flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                }
+              } else if ev.kind == "approval_required" {
+                if r_md_buf != "" {
+                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                r_assistant_open = false
+                let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
+                let aid = ambient.get_str(av, "id")
+                let tool = ambient.get_str(av, "tool")
+                let summary = ambient.get_str(av, "summary")
+                r_detail = "awaiting approval for ${tool}"
+                scr.print_gutter(os.stdio, p2, "${p2.warn}▲${p2.reset} ", "  ", 2, 2, "${p2.warn}${p2.bold}[approval required]${p2.reset} ${summary}")
+                if interactive_ap {
+                  let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = Some((aid, tool)); 0 })
+                  scr.set_approval_prompt(os.stdio, p2, "Allow '${tool}'? [y]es / [n]o / [a]lways: ")
+                }
+              } else if ev.kind == "tool_start" {
+                if r_md_buf != "" {
+                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                if r_assistant_open || r_after_tool { scr.println(os.stdio, p2, "") }
+                r_assistant_open = false
+                r_after_tool = false
+                let sp = ev.message.find(" ") ?? ev.message.len()
+                r_detail = "running ${ev.message[0..sp]}"
+                scr.println(os.stdio, p2, tui.format_tool_start_block(ev.message, p2, scr.cols()))
+              } else if ev.kind == "tool_done" {
+                r_detail = ""
+                scr.println(os.stdio, p2, tui.format_tool_done_block(ev.message, p2, scr.cols()))
+                r_after_tool = true
+                r_assistant_open = false
+              } else if ev.kind == "error" || ev.kind == "policy_denied" {
+                if r_md_buf != "" {
+                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                r_assistant_open = false
+                scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
+              } else if ev.kind == "policy_hint" {
+                if r_md_buf != "" {
+                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                r_assistant_open = false
+                let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
+              } else if ev.kind == "done" || ev.kind == "canceled" {
+                if r_md_buf != "" {
+                  for ln in r_md_buf.split("\n") {
+                    emit_assistant_md_line(os.stdio, scr, ln, p2, r_md_st, r_assistant_open)
+                  }
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                r_assistant_open = false
+                r_after_tool = false
+                r_saw_stream = false
+                scr.set_activity(os.stdio, p2, "", "")
+                if remote_busy.get() {
+                  let elapsed = if r_start_ms > 0 { (os.clock.now().unix_millis() - r_start_ms) / 1000 } else { 0 }
+                  let done_out = match st.get_session(cur_sid) {
+                    Some(s) => RunOutcome{
+                      final_text: "",
+                      turns: s.turns,
+                      tool_calls: s.tool_calls,
+                      input_tokens: s.input_tokens,
+                      output_tokens: s.output_tokens,
+                      stopped_by: if ev.kind == "canceled" { "canceled" } else { "end_turn" },
+                    }
+                    None => RunOutcome{final_text: "", turns: ev.turn, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+                  }
+                  scr.println(os.stdio, p2, "")
+                  scr.println(os.stdio, p2, format_turn_done(if r_word != "" { r_word } else { "Baked" }, elapsed, done_out, p2))
+                  scr.println(os.stdio, p2, "")
+                }
+                remote_busy.set(false)
+                canceling.set(false)
+              }
+            }
+            if next_seq > cur_seq { shared_cursor.set(next_seq) }
+            // Auto-dismiss CLI approval prompt if the Web UI already resolved it!
+            let cur_ap = pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
+            match cur_ap {
+              Some((aid, _)) => {
+                if !st.is_approval_pending(aid) {
+                  let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = None; 0 })
+                  scr.set_approval_prompt(os.stdio, p2, "")
+                }
+              }
+              None => {}
+            }
+            if remote_busy.get() && status == "running" {
+              r_tick = r_tick + 1
+              if r_tick % 4 == 0 {
+                r_frame = r_frame + 1
+                let elapsed = if r_start_ms > 0 { (os.clock.now().unix_millis() - r_start_ms) / 1000 } else { 0 }
+                let est_tok = match st.get_session(cur_sid) {
+                  Some(s) => s.output_tokens + (s.live_stream_chars.get() / 4)
+                  None => r_max_tok
+                }
+                if est_tok > r_max_tok { r_max_tok = est_tok }
+                scr.set_activity(os.stdio, p2, tui.format_spinner_line(r_frame, r_word, r_detail, elapsed, r_max_tok, p2), "")
+              }
+            }
+          }
+          None => {}
+        }
+      }
+    })
+
     // Worker task executes queued prompts & slash commands while streaming formatted Markdown above.
     sc.spawn(fn() {
       while true {
@@ -1655,6 +1899,7 @@ fn run_chat_tui(
               Ok(loaded) => {
                 let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before switch")
                 write_active_sid(active_sid, loaded.id)
+                shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
                 scr.set_mode(os.stdio, pal, loaded.mode)
                 scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
@@ -1954,6 +2199,7 @@ fn run_chat_tui(
         scr.println(os.stdio, p_end, "")
         scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end))
         scr.println(os.stdio, p_end, "")
+        shared_cursor.set(latest_event_seq(st, cur_sid))
         canceling.set(false)
         busy.set(false)
       }
@@ -2196,7 +2442,7 @@ fn run_chat_tui(
         let kb_sid = read_active_sid(active_sid)
         match k {
           tui.KeyEvent.CtrlC => {
-            if busy.get() {
+            if busy.get() || remote_busy.get() {
               let _ = st.cancel_session(kb_sid)
               last_ctrlc_ms = 0
               if !canceling.swap(true) {
@@ -2247,12 +2493,14 @@ fn run_chat_tui(
               }
               None => {}
             }
+            st.push_event(os.clock, kb_sid, "mode_changed", 0, next_m)
+            shared_cursor.set(latest_event_seq(st, kb_sid))
             scr.set_mode(os.stdio, pal, next_m)
           }
           tui.KeyEvent.Esc => {
             if scr.slash_menu_open() {
               let _ = scr.apply_key(os.stdio, pal, tui.KeyEvent.Esc)
-            } else if busy.get() {
+            } else if busy.get() || remote_busy.get() {
               let _ = st.cancel_session(kb_sid)
               if !canceling.swap(true) {
                 scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
@@ -2284,7 +2532,7 @@ fn run_chat_tui(
                   scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
                   scr.println(os.stdio, pal, "")
                   var steered = false
-                  if busy.get() && !tr_exp.starts_with("/") {
+                  if (busy.get() || remote_busy.get()) && !tr_exp.starts_with("/") {
                     steered = st.enqueue_steer_if_running(kb_sid, tr_exp, sp.image_paths)
                   }
                   if steered {
@@ -2317,6 +2565,532 @@ fn run_chat_tui(
   0
 }
 
+fn daemon_http_json(
+  net: Net,
+  method: Str,
+  url: Str,
+  body: Str = "",
+  timeout_ms: Int = 5000,
+) -> (Int, json.Value) ! Str uses net.dial {
+  let c = http.client(net, Duration.from_millis(timeout_ms))
+  var hdrs: Map[Str, Str] = {"Accept": "application/json"}
+  if body != "" {
+    hdrs.put("Content-Type", "application/json")
+  }
+  let req = http.new_request(method, url, hdrs, body.bytes())
+  let resp = c.send(req) ?? e => return Err("${method} ${url}: ${e}")
+  let parsed = json.parse_value(resp.body.to_str_lossy()) ?? _ => ambient.jobj([])
+  Ok((resp.status, parsed))
+}
+
+fn cli_default_palette() -> tui.CliPalette {
+  tui.CliPalette{
+    ansi: true,
+    accent: "\x1b[38;2;217;119;87m",
+    bold: "\x1b[1m",
+    muted: "\x1b[38;2;158;150;139m",
+    ok: "\x1b[38;2;107;191;138m",
+    warn: "\x1b[38;2;224;169;82m",
+    err: "\x1b[38;2;224;108;101m",
+    reset: "\x1b[0m",
+  }
+}
+
+/// Thin TUI client attached to a live `hxo` daemon or host CLI over HTTP,
+/// staying 100% live-synced with the Web UI and any other attached terminals.
+fn run_attached_tui(
+  os: Os,
+  base_url_raw: Str,
+  health: json.Value,
+  cfg: AgentxConfig,
+  req_sid: Str,
+  session_name: Str,
+  init_prompt: Str,
+) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  var base_url = base_url_raw.trim()
+  while base_url.ends_with("/") { base_url = base_url[0..base_url.len() - 1] }
+  let init_mode = ambient.get_str(health, "mode")
+  let eff_mode = if init_mode == "plan" || init_mode == "ask" { init_mode } else { "edit" }
+  let model = ambient.get_str(health, "model")
+  let api_fmt = ambient.get_str(health, "api_format")
+  let tools_n = ambient.get_int(health, "active_tools", 0)
+  let plugins_n = ambient.get_int(health, "plugins", 0)
+  // Resolve requested session, or create a fresh session on the shared daemon.
+  let sid = if req_sid.trim() != "" {
+    let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid.trim())
+    match daemon_http_json(os.net, "GET", "${base_url}/sessions/${resolved}") {
+      Ok((st_code, _)) => if st_code == 200 { resolved } else {
+        os.stdio.eprintln("error: session '${req_sid}' not found on ${base_url}")
+        return 1
+      }
+      Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+    }
+  } else {
+    let body = ambient.jobj([("mode", ambient.jstr(eff_mode))]).encode()
+    match daemon_http_json(os.net, "POST", "${base_url}/sessions", body) {
+      Ok((st_code, v)) => {
+        let new_id = ambient.get_str(v, "id").trim()
+        if st_code >= 200 && st_code < 300 && new_id != "" {
+          if session_name.trim() != "" {
+            let rb = ambient.jobj([("name", ambient.jstr(session_name.trim()))]).encode()
+            let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${new_id}/rename", rb).ignore_err("rename attached")
+          }
+          new_id
+        } else {
+          os.stdio.eprintln("error: failed to create session on ${base_url}")
+          return 1
+        }
+      }
+      Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+    }
+  }
+  let (rows, cols) = tui.detect_term_size(os)
+  let scr = tui.new_tui_screen(rows, cols, eff_mode)
+  scr.set_slash_commands(tui.default_slash_commands())
+  if !os.stdio.raw_input(true) {
+    return -1
+  }
+  let pal = cli_default_palette()
+  scr.seed_history(load_cli_history(os.fs, cfg.state_dir))
+  let banner = tui.render_tui_banner(
+    pal,
+    if model != "" { model } else { cfg.model },
+    if api_fmt != "" { api_fmt } else { cfg.api_format },
+    cfg.workspace,
+    sid,
+    tools_n,
+    plugins_n,
+    "${base_url}/s/${sid} (attached)",
+  )
+  scr.start(os.stdio, pal, banner)
+
+  let active_sid: Mutex[Str] = Mutex.new(sid)
+  let cur_mode: Mutex[Str] = Mutex.new(eff_mode)
+  let busy = Atomic.new(false)
+  let canceling = Atomic.new(false)
+  let tui_alive = Atomic.new(true)
+  let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
+  let last_local_echo: Mutex[Str] = Mutex.new("")
+
+  // Fetch initial cursor so we replay history cleanly on attach if resuming, or start at end.
+  var start_cursor = 0
+  match daemon_http_json(os.net, "GET", "${base_url}/sessions/${sid}/events?after=0") {
+    Ok((200, v)) => {
+      match v.get("events") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            let sq = ambient.get_int(x, "seq", 0)
+            if sq > start_cursor { start_cursor = sq }
+          }
+          if !xs.is_empty() {
+            scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Attached to live session ${sid} (${xs.len()} prior events · ${base_url}/s/${sid})${pal.reset}")
+          }
+        }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+  let ev_cursor = Atomic.new(start_cursor)
+
+  if init_prompt != "" {
+    scr.println(os.stdio, pal, "")
+    scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, init_prompt, scr.cols()))
+    scr.println(os.stdio, pal, "")
+    let _ = last_local_echo.with(fn(var s: Str) -> Int { s = init_prompt; 0 })
+    let body = ambient.jobj([("prompt", ambient.jstr(init_prompt))]).encode()
+    let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${sid}/messages", body).ignore_err("send init prompt")
+  }
+
+  scope asc {
+    // Debounced resize poller.
+    asc.spawn(fn() {
+      var seen_w = scr.cols()
+      var stable_w = 0
+      while tui_alive.get() {
+        os.clock.sleep(40ms)
+        if !tui_alive.get() { continue }
+        match os.stdio.width() {
+          Some(w) => {
+            if w >= 20 {
+              if w == seen_w {
+                if stable_w < 3 {
+                  stable_w = stable_w + 1
+                  if stable_w == 2 {
+                    let (nr, nc) = tui.detect_term_size(os)
+                    scr.sync_size(os.stdio, pal, nr, nc)
+                  }
+                }
+              } else {
+                seen_w = w
+                stable_w = 0
+              }
+            }
+          }
+          None => {}
+        }
+      }
+    })
+
+    // Live remote event poller (streams every CLI/Web event in real time!).
+    asc.spawn(fn() {
+      var md_buf = ""
+      var md_st = tui.CliMdStreamState{}
+      var assistant_open = false
+      var after_tool = false
+      var saw_stream = false
+      var word = ""
+      var detail = ""
+      var start_ms = 0
+      var frame = 0
+      var tick = 0
+      while tui_alive.get() {
+        os.clock.sleep(40ms)
+        if !tui_alive.get() { break }
+        let cur_sid = read_active_sid(active_sid)
+        let after = ev_cursor.get()
+        match daemon_http_json(os.net, "GET", "${base_url}/sessions/${cur_sid}/events?after=${after}", "", 2000) {
+          Ok((200, v)) => {
+            let st_str = ambient.get_str(v, "status")
+            var next_seq = after
+            match v.get("events") {
+              Some(json.Value.List(evs)) => {
+                for ev in evs {
+                  let sq = ambient.get_int(ev, "seq", 0)
+                  if sq > next_seq { next_seq = sq }
+                  let kind = ambient.get_str(ev, "kind")
+                  let turn = ambient.get_int(ev, "turn", 0)
+                  let msg = ambient.get_str(ev, "message")
+                  if kind == "mode_changed" {
+                    if msg != "" {
+                      let _ = cur_mode.with(fn(var m: Str) -> Int { m = msg; 0 })
+                      scr.set_mode(os.stdio, pal, msg)
+                    }
+                  } else if kind == "user" {
+                    md_buf = ""
+                    md_st = tui.CliMdStreamState{}
+                    assistant_open = false
+                    after_tool = false
+                    saw_stream = false
+                    start_ms = os.clock.now().unix_millis()
+                    word = tui.pick_think_word(start_ms)
+                    detail = ""
+                    frame = 0
+                    tick = 0
+                    busy.set(true)
+                    canceling.set(false)
+                    let was_local = last_local_echo.with(fn(var s: Str) -> Bool {
+                      if s != "" && (s == msg || msg.starts_with(s) || s.starts_with(msg)) {
+                        s = ""
+                        true
+                      } else {
+                        false
+                      }
+                    })
+                    if !was_local {
+                      scr.println(os.stdio, pal, "")
+                      scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, msg, scr.cols()))
+                      scr.println(os.stdio, pal, "")
+                    }
+                    scr.set_activity(os.stdio, pal, tui.format_spinner_line(0, word, "", 0, 0, pal), "")
+                  } else if kind == "text_delta" {
+                    if after_tool {
+                      scr.println(os.stdio, pal, "")
+                      after_tool = false
+                    }
+                    saw_stream = true
+                    md_buf = md_buf + msg
+                    while true {
+                      match md_buf.find("\n") {
+                        Some(nl) => {
+                          let ln = md_buf[0..nl]
+                          md_buf = if nl + 1 < md_buf.len() { md_buf[nl + 1..md_buf.len()] } else { "" }
+                          emit_assistant_md_line(os.stdio, scr, ln, pal, md_st, assistant_open)
+                        }
+                        None => break
+                      }
+                    }
+                  } else if kind == "text" {
+                    if !saw_stream && msg != "" {
+                      for ln in msg.split("\n") {
+                        emit_assistant_md_line(os.stdio, scr, ln, pal, md_st, assistant_open)
+                      }
+                      flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    }
+                  } else if kind == "approval_required" {
+                    if md_buf != "" {
+                      emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)
+                      md_buf = ""
+                    }
+                    flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    assistant_open = false
+                    let av = json.parse_value(msg) ?? _ => ambient.jobj([])
+                    let aid = ambient.get_str(av, "id")
+                    let tool = ambient.get_str(av, "tool")
+                    let summary = ambient.get_str(av, "summary")
+                    detail = "awaiting approval for ${tool}"
+                    scr.print_gutter(os.stdio, pal, "${pal.warn}▲${pal.reset} ", "  ", 2, 2, "${pal.warn}${pal.bold}[approval required]${pal.reset} ${summary}")
+                    let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = Some((aid, tool)); 0 })
+                    scr.set_approval_prompt(os.stdio, pal, "Allow '${tool}'? [y]es / [n]o / [a]lways: ")
+                  } else if kind == "tool_start" {
+                    if md_buf != "" {
+                      emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)
+                      md_buf = ""
+                    }
+                    flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    if assistant_open || after_tool { scr.println(os.stdio, pal, "") }
+                    assistant_open = false
+                    after_tool = false
+                    let sp = msg.find(" ") ?? msg.len()
+                    detail = "running ${msg[0..sp]}"
+                    scr.println(os.stdio, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
+                  } else if kind == "tool_done" {
+                    detail = ""
+                    scr.println(os.stdio, pal, tui.format_tool_done_block(msg, pal, scr.cols()))
+                    after_tool = true
+                    assistant_open = false
+                  } else if kind == "error" || kind == "policy_denied" {
+                    if md_buf != "" {
+                      emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)
+                      md_buf = ""
+                    }
+                    flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    assistant_open = false
+                    scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
+                  } else if kind == "policy_hint" {
+                    if md_buf != "" {
+                      emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)
+                      md_buf = ""
+                    }
+                    flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    assistant_open = false
+                    let yel = "\x1b[38;2;242;204;96m"
+                    scr.print_gutter(os.stdio, pal, "${yel}◆${pal.reset} ", "  ", 2, 2, "${yel}${pal.bold}Tool Hint:${pal.reset} ${pal.muted}${msg}${pal.reset}")
+                  } else if kind == "done" || kind == "canceled" {
+                    if md_buf != "" {
+                      for ln in md_buf.split("\n") {
+                        emit_assistant_md_line(os.stdio, scr, ln, pal, md_st, assistant_open)
+                      }
+                      md_buf = ""
+                    }
+                    flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    assistant_open = false
+                    after_tool = false
+                    saw_stream = false
+                    scr.set_activity(os.stdio, pal, "", "")
+                    let elapsed = if start_ms > 0 { (os.clock.now().unix_millis() - start_ms) / 1000 } else { 0 }
+                    let done_out = RunOutcome{
+                      final_text: "",
+                      turns: turn,
+                      tool_calls: 0,
+                      input_tokens: 0,
+                      output_tokens: 0,
+                      stopped_by: if kind == "canceled" { "canceled" } else { "end_turn" },
+                    }
+                    scr.println(os.stdio, pal, "")
+                    scr.println(os.stdio, pal, format_turn_done(if word != "" { word } else { "Baked" }, elapsed, done_out, pal))
+                    scr.println(os.stdio, pal, "")
+                    busy.set(false)
+                    canceling.set(false)
+                  }
+                }
+              }
+              _ => {}
+            }
+            if next_seq > after { ev_cursor.set(next_seq) }
+            if busy.get() && st_str == "running" {
+              tick = tick + 1
+              if tick % 4 == 0 {
+                frame = frame + 1
+                let elapsed = if start_ms > 0 { (os.clock.now().unix_millis() - start_ms) / 1000 } else { 0 }
+                scr.set_activity(os.stdio, pal, tui.format_spinner_line(frame, word, detail, elapsed, 0, pal), "")
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+    })
+
+    // Main keyboard loop.
+    var last_ctrlc_ms = 0
+    var key_parser = tui.RawKeyParser{}
+    while true {
+      let maybe_bs = os.stdio.read_bytes(4096) ?? _ => None
+      let bs = match maybe_bs {
+        Some(b) => if b.is_empty() { break } else { b }
+        None => break
+      }
+      var should_quit = false
+      for k in key_parser.feed(bs) {
+        let ap_opt = pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
+        match ap_opt {
+          Some((aid, tool)) => {
+            var handled = false
+            var allow = false
+            var always = false
+            match k {
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "y" {
+                  handled = true; allow = true
+                } else if lc == "a" {
+                  handled = true; allow = true; always = true
+                } else if lc == "n" {
+                  handled = true; allow = false
+                }
+              }
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => { handled = true; allow = false }
+              _ => {}
+            }
+            if handled {
+              let kb_sid = read_active_sid(active_sid)
+              let ab = ambient.jobj([
+                ("id", ambient.jstr(aid)),
+                ("allow", ambient.jbool(allow)),
+                ("always", ambient.jbool(always)),
+                ("tool", ambient.jstr(tool)),
+              ]).encode()
+              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/approve", ab).ignore_err("remote approve")
+              let _ = pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = None; 0 })
+              scr.set_approval_prompt(os.stdio, pal, "")
+              scr.println(os.stdio, pal, "${pal.muted}[approval] ${if allow { if always { "allowed for session" } else { "allowed" } } else { "denied" }}${pal.reset}")
+            }
+            continue
+          }
+          None => {}
+        }
+        let kb_sid = read_active_sid(active_sid)
+        match k {
+          tui.KeyEvent.CtrlC => {
+            if busy.get() {
+              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")
+              last_ctrlc_ms = 0
+              if !canceling.swap(true) {
+                scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              }
+            } else if !scr.editor_is_empty() {
+              scr.clear_editor(os.stdio, pal)
+              last_ctrlc_ms = 0
+            } else {
+              let now = os.clock.now().unix_millis()
+              if last_ctrlc_ms > 0 && now - last_ctrlc_ms <= 2500 {
+                should_quit = true
+                break
+              }
+              last_ctrlc_ms = now
+              scr.set_status_line2(os.stdio, pal, "ctrl+c again to exit")
+            }
+          }
+          tui.KeyEvent.Paste(text: ptxt) => {
+            last_ctrlc_ms = 0
+            scr.apply_paste(os.stdio, pal, os.fs, ptxt)
+          }
+          tui.KeyEvent.ShiftTab => {
+            let nm = cur_mode.with(fn(var m: Str) -> Str {
+              let nxt = cycle_mode(m)
+              m = nxt
+              nxt
+            })
+            scr.set_mode(os.stdio, pal, nm)
+            let mb = ambient.jobj([("mode", ambient.jstr(nm))]).encode()
+            let _ = daemon_http_json(os.net, "POST", "${base_url}/mode", mb).ignore_err("remote mode")
+          }
+          tui.KeyEvent.Esc => {
+            if scr.slash_menu_open() {
+              let _ = scr.apply_key(os.stdio, pal, tui.KeyEvent.Esc)
+            } else if busy.get() {
+              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")
+              if !canceling.swap(true) {
+                scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              }
+            }
+          }
+          tui.KeyEvent.CtrlD => {
+            if scr.editor_is_empty() { should_quit = true; break }
+          }
+          _ => {
+            if last_ctrlc_ms > 0 {
+              last_ctrlc_ms = 0
+              scr.set_status_line2(os.stdio, pal, "")
+            }
+            match scr.apply_key(os.stdio, pal, k) {
+              Some(sp) => {
+                let tr_disp = sp.display.trim()
+                let tr_exp = sp.expanded.trim()
+                if tr_exp == "/quit" || tr_exp == "/exit" {
+                  should_quit = true
+                  break
+                }
+                if tr_exp != "" {
+                  let safe_disp = sanitize_login_echo(if tr_disp != "" { tr_disp } else { tr_exp })
+                  scr.println(os.stdio, pal, "")
+                  scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+                  scr.println(os.stdio, pal, "")
+                  if tr_exp.starts_with("/") {
+                    let cb = ambient.jobj([("command", ambient.jstr(tr_exp))]).encode()
+                    match daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/command", cb, 15000) {
+                      Ok((200, v)) => {
+                        if ambient.get_bool(v, "handled", false) {
+                          let rv = v.get("result") ?? ambient.jobj([])
+                          let ok = ambient.get_bool(rv, "ok", true)
+                          let out_s = ambient.get_str(rv, "output")
+                          let nm = ambient.get_str(rv, "mode")
+                          if nm != "" {
+                            let _ = cur_mode.with(fn(var m: Str) -> Int { m = nm; 0 })
+                            scr.set_mode(os.stdio, pal, nm)
+                          }
+                          if out_s != "" {
+                            if ok {
+                              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, out_s)
+                            } else {
+                              scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${out_s}${pal.reset}")
+                            }
+                          }
+                        } else {
+                          // xo:allow XO0804 records last locally echoed prompt for remote echo dedupe
+                          let _ = last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
+                          let mb = ambient.jobj([("prompt", ambient.jstr(tr_exp))]).encode()
+                          let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb).ignore_err("remote slash prompt")
+                        }
+                      }
+                      Ok((sc_c, v)) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}HTTP ${sc_c}: ${ambient.get_str(v, "error")}${pal.reset}")
+                      Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                    }
+                  } else {
+                    // xo:allow XO0804 records last locally echoed prompt for remote echo dedupe
+                    let _ = last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
+                    let mb = ambient.jobj([("prompt", ambient.jstr(tr_exp))]).encode()
+                    match daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb) {
+                      Ok((202, v)) => {
+                        if ambient.get_bool(v, "steered", false) {
+                          scr.set_status_line2(os.stdio, pal, "steering message queued")
+                        }
+                      }
+                      Ok((sc_c, v)) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}HTTP ${sc_c}: ${ambient.get_str(v, "error")}${pal.reset}")
+                      Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                    }
+                  }
+                }
+              }
+              None => {}
+            }
+          }
+        }
+      }
+      if should_quit { break }
+    }
+    tui_alive.set(false)
+  }
+
+  let final_sid = read_active_sid(active_sid)
+  save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
+  scr.stop(os.stdio)
+  let _ = os.stdio.raw_input(false)
+  print_resume_hint(os, pal, final_sid)
+  0
+}
+
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let cli = parse_cli_flags(args)
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
@@ -2331,8 +3105,34 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   }
   let interactive_ap = cfg.approval_mode == "interactive"
   let home_dir = os.env.get("HOME") ?? ""
+  let init_prompt = rest.join(" ").trim()
+  let tty_ok = !cli.no_tui && os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty()
+
+  // Auto-attach to an explicit `--attach URL` or a live workspace daemon (`daemon.json`) unless `--standalone`.
+  if cli.attach_url != "" {
+    match probe_daemon_health(os.net, cli.attach_url) {
+      Some(hv) => {
+        if tty_ok {
+          return run_attached_tui(os, cli.attach_url, hv, cfg, req_sid, cli.session_name, init_prompt)
+        }
+      }
+      None => {
+        os.stdio.eprintln("error: no live hxo server at ${cli.attach_url}")
+        return 1
+      }
+    }
+  } else if !cli.standalone && tty_ok {
+    match discover_live_daemon(os.net, os.fs, cfg.state_dir) {
+      Some((durl, hv)) => {
+        return run_attached_tui(os, durl, hv, cfg, req_sid, cli.session_name, init_prompt)
+      }
+      None => {}
+    }
+  }
+
+  let jobs: Chan[WorkJob] = Chan.new(64)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
-    let will_tui = !cli.no_tui && os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty() && tui_plugin_enabled(rt)
+    let will_tui = tty_ok && tui_plugin_enabled(rt)
     let sid = if req_sid != "" {
       let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
       match load_session_via_ambient(rt, os.fs, st, resolved) {
@@ -2357,14 +3157,91 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       }
       s.id
     }
+    let active_sid_box: Mutex[Str] = Mutex.new(sid)
 
-    let init_prompt = rest.join(" ").trim()
+    // Embedded Web UI server (enabled by default; disable via `--no-web` or `"web": false` in config).
+    let maybe_ln = if cfg.web_enabled {
+      match os.net.listen(cfg.web_addr) {
+        Ok(l) => Some(l)
+        Err(_) => match os.net.listen("127.0.0.1:0") {
+          Ok(l2) => Some(l2)
+          Err(_) => None
+        }
+      }
+    } else {
+      None
+    }
+
+    var exit_rc = 0
+    match maybe_ln {
+      Some(ln) => {
+        let base_url = "http://${ln.addr()}"
+        let web_url = "${base_url}/s/${sid}"
+        write_daemon_info(os.fs, cfg.state_dir, base_url, sid, cfg.workspace)
+        defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url) }
+        if !will_tui {
+          os.stdio.eprintln("[hxo] Web UI: ${web_url}")
+        }
+        let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), Some(active_sid_box))
+        let stopper = http.stopper()
+        scope wsc {
+          for _ in 0..2 {
+            wsc.spawn(fn() {
+              while true {
+                match jobs.recv() {
+                  Some(job) => {
+                    let ep = match expand_skill_command(rt, job.prompt) {
+                      Some((_, exp)) => exp
+                      None => job.prompt
+                    }
+                    let _ = run_agentx_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
+                  }
+                  None => break
+                }
+              }
+            })
+          }
+          wsc.spawn(fn() {
+            let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("embedded web stop")
+          })
+          if will_tui {
+            let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox, web_url, Some(active_sid_box))
+            if tui_rc >= 0 {
+              exit_rc = tui_rc
+            } else {
+              exit_rc = run_chat_plain(os, rt, st, sid, cfg_box, init_prompt, interactive_ap)
+            }
+          } else {
+            exit_rc = run_chat_plain(os, rt, st, sid, cfg_box, init_prompt, interactive_ap)
+          }
+          stopper.stop()
+          jobs.close()
+        }
+        return exit_rc
+      }
+      None => {
+        jobs.close()
+      }
+    }
     if will_tui {
-      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox)
+      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox, "", Some(active_sid_box))
       if tui_rc >= 0 {
         return tui_rc
       }
     }
+    run_chat_plain(os, rt, st, sid, cfg_box, init_prompt, interactive_ap)
+  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir), Some(jobs))
+}
+
+fn run_chat_plain(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  cfg_box: Mutex[AgentxConfig],
+  init_prompt: Str,
+  interactive_ap: Bool,
+) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
     if init_prompt != "" {
       let t0 = os.clock.now().unix_millis()
       let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, read_cfg_box(cfg_box), interactive_ap)
@@ -2453,7 +3330,6 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       os.stdio.eprintln(format_turn_done(tui.pick_think_word(t1), dt1, out, active_cli_palette(rt)))
     }
     0
-  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir))
 }
 
 fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
@@ -2472,7 +3348,10 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       os.stdio.eprintln("listen ${addr}: ${e}")
       return 1
     }
-    os.stdio.println("hxo daemon listening on http://${ln.addr()} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
+    let base_url = "http://${ln.addr()}"
+    write_daemon_info(os.fs, cfg.state_dir, base_url, "", cfg.workspace)
+    defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url) }
+    os.stdio.println("hxo daemon listening on ${base_url} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
     scope wsc {
       for _ in 0..2 {
         wsc.spawn(fn() {

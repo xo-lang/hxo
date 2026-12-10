@@ -168,6 +168,7 @@ pub fn build_daemon_router(
   jobs: Chan[WorkJob],
   prof_ctrl: ProfileController? = None,
   cfg_box: Mutex[AgentxConfig]? = None,
+  active_sid_box: Mutex[Str]? = None,
 ) -> http.Router uses (clock, fs, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -244,11 +245,23 @@ pub fn build_daemon_router(
 
   r.handle("GET /health", fn(_req: http.Request) -> http.Response ! Str {
     let tools = active_tool_defs(rt)
+    let cur_cfg = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let asid = match active_sid_box {
+      Some(m) => m.with(fn(v: Str) -> Str { v })
+      None => ""
+    }
     Ok(json_resp(200, ambient.jobj([
       ("ok", ambient.jbool(true)),
-      ("model", ambient.jstr(cfg.model)),
-      ("effort", ambient.jstr(cfg.effort)),
+      ("provider", ambient.jstr(cur_cfg.provider)),
+      ("model", ambient.jstr(cur_cfg.model)),
+      ("api_format", ambient.jstr(cur_cfg.api_format)),
+      ("effort", ambient.jstr(cur_cfg.effort)),
       ("mode", ambient.jstr(rt.get_label("mode") ?? "edit")),
+      ("active_sid", ambient.jstr(asid)),
+      ("workspace", ambient.jstr(cur_cfg.workspace)),
       ("active_tools", ambient.jint(tools.len())),
       ("plugins", ambient.jint(rt.status().len())),
     ]).encode()))
@@ -303,6 +316,9 @@ pub fn build_daemon_router(
       return Ok(json_err(400, "mode must be 'ask', 'edit', or 'plan'"))
     }
     rt.set_label("mode", mode)
+    for s in st.list_sessions() {
+      st.push_event(os.clock, s.id, "mode_changed", s.turns, mode)
+    }
     let tools = active_tool_defs(rt)
     var tnames: List[json.Value] = []
     for t in tools { tnames.push(ambient.jstr(t.name)) }
@@ -654,4 +670,86 @@ pub fn build_daemon_router(
   })
 
   r
+}
+
+/// Path to the workspace's active server discovery file (`<state_dir>/daemon.json`).
+pub fn daemon_info_path(state_dir: Str) -> Str {
+  if state_dir == "" || state_dir == ":memory:" { return "" }
+  path.join(state_dir, "daemon.json")
+}
+
+/// Write `<state_dir>/daemon.json` so other CLI terminals in this workspace can auto-attach.
+pub fn write_daemon_info(fs: Fs, state_dir: Str, url: Str, active_sid: Str, workspace: Str) uses fs {
+  let p = daemon_info_path(state_dir)
+  if p == "" { return }
+  let _ = fs.create_dir_all(state_dir).ignore_err("mkdir daemon info dir")
+  let body = ambient.jobj([
+    ("url", ambient.jstr(url)),
+    ("active_sid", ambient.jstr(active_sid)),
+    ("workspace", ambient.jstr(workspace)),
+  ]).encode()
+  let _ = fs.write(p, "${body}\n".bytes()).ignore_err("write daemon.json")
+}
+
+/// Remove `<state_dir>/daemon.json` on clean exit only if it still points to `my_url`.
+pub fn remove_daemon_info_if_owner(fs: Fs, state_dir: Str, my_url: Str) uses fs {
+  let p = daemon_info_path(state_dir)
+  if p == "" { return }
+  match fs.read_text(p) {
+    Ok(raw) => match json.parse_value(raw) {
+      Ok(v) => {
+        if ambient.get_str(v, "url").trim() == my_url.trim() {
+          let _ = fs.remove(p).ignore_err("remove daemon.json")
+        }
+      }
+      Err(_) => {}
+    }
+    Err(_) => {}
+  }
+}
+
+/// Probe `GET <base_url>/health` with a fast timeout; returns parsed health JSON if reachable.
+pub fn probe_daemon_health(net: Net, base_url: Str) -> json.Value? uses net.dial {
+  var u = base_url.trim()
+  while u.ends_with("/") { u = u[0..u.len() - 1] }
+  if u == "" { return None }
+  let c = http.client(net, Duration.from_millis(500))
+  let req = http.new_request("GET", "${u}/health", {"Accept": "application/json"}, b"")
+  match c.send(req) {
+    Ok(resp) => {
+      if resp.status == 200 {
+        match json.parse_value(resp.body.to_str_lossy()) {
+          Ok(v) => if ambient.get_bool(v, "ok", false) { Some(v) } else { None }
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+/// Discover a live `hxo` server (`hxo daemon` or another `hxo` CLI hosting embedded web)
+/// for this workspace via `<state_dir>/daemon.json`. Cleans up stale files automatically.
+pub fn discover_live_daemon(net: Net, fs: Fs, state_dir: Str) -> (Str, json.Value)? uses (fs, net.dial) {
+  let p = daemon_info_path(state_dir)
+  if p == "" { return None }
+  let raw = match fs.read_text(p) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let v = match json.parse_value(raw) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let url = ambient.get_str(v, "url").trim()
+  if url == "" { return None }
+  match probe_daemon_health(net, url) {
+    Some(hv) => Some((url, hv))
+    None => {
+      let _ = fs.remove(p).ignore_err("cleanup stale daemon.json")
+      None
+    }
+  }
 }

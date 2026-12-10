@@ -560,6 +560,15 @@ pub fn (st: SessionStore) request_approval(sid: Str, tool: Str, summary: Str) ->
   req
 }
 
+pub fn (st: SessionStore) is_approval_pending(aid: Str) -> Bool {
+  st.approvals.with(fn(m: Map[Str, ApprovalRequest]) -> Bool {
+    match m.get(aid) {
+      Some(a) => !a.decided
+      None => false
+    }
+  })
+}
+
 pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool) -> Str {
   st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Str {
     match m.get(aid) {

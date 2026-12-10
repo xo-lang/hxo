@@ -478,7 +478,9 @@ async function refreshHealth() {
   if (r.ok) {
     el('health-pill').textContent = `${r.data.active_tools} tools · ${r.data.plugins} plugins`;
     setModeBadge(r.data.mode);
+    return r.data;
   }
+  return null;
 }
 
 async function refreshManifest() {
@@ -885,7 +887,12 @@ function renderEvent(ev) {
         `<button class="btn btn-sm" onclick="rewindTurn(${ev.turn})">↺ Rewind</button>`;
       chat.appendChild(d);
       chat.appendChild(bar);
+      // Prompt originated from CLI or another connected client: start live thinking indicator.
+      showThinking();
     }
+  } else if (ev.kind === 'mode_changed') {
+    if (ev.message) setModeBadge(ev.message);
+    return;
   } else if (ev.kind === 'thinking') {
     hideThinking();
     const det = document.createElement('details');
@@ -979,15 +986,17 @@ function renderEvent(ev) {
     d.innerHTML = `<span style="color:var(--accent);font-weight:600;">✉ Agent Message:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
     if (state.rightTab === 'team') loadTeamPanel();
-  } else if (ev.kind === 'turn_done' || ev.kind === 'canceled') {
+  } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
     hideThinking();
-    if (thinkStartMs > 0) {
+    if (ev.kind !== 'done' && thinkStartMs > 0) {
       const secs = Math.max(1, Math.floor((Date.now() - thinkStartMs) / 1000));
       const label = ev.kind === 'canceled' ? `Canceled after ${secs}s` : `${pastTenseWord(thinkWordCur)} for ${secs}s`;
       const doneEl = document.createElement('div');
       doneEl.className = 'turn-bar';
       doneEl.textContent = `✻ ${label}`;
       chat.appendChild(doneEl);
+      thinkStartMs = 0;
+    } else if (ev.kind === 'done') {
       thinkStartMs = 0;
     }
     renderMermaidBlocks(chat);
@@ -1474,7 +1483,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 
   await refreshManifest();
-  await refreshHealth();
+  const health = await refreshHealth();
   await loadSessions();
 
   const urlSid = readSidFromUrl();
@@ -1485,5 +1494,13 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     syncUrl(null, false);
+  }
+  // When hosted by a live `hxo` CLI session, open that session directly at `/`.
+  if (health && health.active_sid) {
+    const check = await api(`/sessions/${encodeURIComponent(health.active_sid)}`);
+    if (check.ok) {
+      selectSession(health.active_sid, false, false);
+      return;
+    }
   }
 });
