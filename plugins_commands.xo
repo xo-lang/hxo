@@ -195,7 +195,7 @@ pub fn run_cmd_bridge(
         } else if name == "logout" {
           let (ok, msg) = apply_logout_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[logout] ${msg}") }
-        } else if name == "clear" {
+        } else if name == "clear" || name == "new" {
           match st.get_session(sid) {
             Some(s0) => {
               var s = s0
@@ -208,7 +208,7 @@ pub fn run_cmd_bridge(
               let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist clear")
               cmd_ok("Cleared conversation context (session ${sid})", "", false, true)
             }
-            None => cmd_err("[clear] session not found")
+            None => cmd_ok("Started fresh session context", "", false, true)
           }
         } else if name == "rewind" {
           let tgt = Int.parse(arg) ?? 1
@@ -265,7 +265,8 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       let entries = [
         ("ask", "Switch to ask mode (prompt before file edits and shell commands)", false),
-        ("clear", "Clear conversation history and start a fresh context", false),
+        ("clear", "Start a new session with empty context (previous stays in /resume)", false),
+        ("new", "Alias for /clear — start a new session with empty context", false),
         ("compact", "Compact conversation context now (/compact [focus instructions])", false),
         ("context", "Show visual context window usage breakdown vs budget", false),
         ("edit", "Switch to edit mode (allows file edits and shell commands)", false),

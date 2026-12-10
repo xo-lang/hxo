@@ -478,6 +478,7 @@ async function refreshHealth() {
   if (r.ok) {
     el('health-pill').textContent = `${r.data.active_tools} tools · ${r.data.plugins} plugins`;
     setModeBadge(r.data.mode);
+    state.activeCliSid = r.data.active_sid || null;
     return r.data;
   }
   return null;
@@ -720,8 +721,14 @@ async function renameSessionPrompt(sid, curName, ev) {
 
 async function deleteSession(sid, ev) {
   if (ev) ev.stopPropagation();
+  const isCliActive = state.activeCliSid && state.activeCliSid === sid;
+  const promptMsg = isCliActive
+    ? `Session "${sid}" is currently active in the CLI.\n\nPermanently delete it? (The CLI will roll over to a new session on its next message.)`
+    : `Permanently delete session "${sid}"?`;
+  if (!window.confirm(promptMsg)) return;
   const r = await api(`/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
   if (!r.ok) return;
+  if (isCliActive) state.activeCliSid = null;
   if (state.sid === sid) {
     await newSession();
   } else {
@@ -1042,7 +1049,8 @@ const WEB_SLASH_CMDS = [
   { name: '/compact', desc: 'Compact conversation context now (/compact [focus])' },
   { name: '/context', desc: 'Show context window token breakdown vs budget' },
   { name: '/model', desc: 'Switch active model live (/model <name>)', needsArg: true },
-  { name: '/clear', desc: 'Clear conversation context for this session' },
+  { name: '/clear', desc: 'Start a new session with empty context (alias: /new)' },
+  { name: '/new', desc: 'Start a new session with empty context (alias for /clear)' },
   { name: '/rewind', desc: 'Rewind to an earlier turn (/rewind <turn>)', needsArg: true },
   { name: '/plugins', desc: 'Open Ambient plugins and theme drawer' },
   { name: '/export', desc: 'Download this conversation as Markdown' },
@@ -1252,15 +1260,8 @@ async function handleWebSlash(txt) {
     await exportSession();
     return true;
   }
-  if (txt === '/clear') {
-    if (state.sid) {
-      await api(`/sessions/${encodeURIComponent(state.sid)}/clear`, { method: 'POST' });
-      el('chat').innerHTML = '';
-      const d = document.createElement('div');
-      d.className = 'card';
-      d.textContent = '✓ Cleared conversation context.';
-      el('chat').appendChild(d);
-    }
+  if (txt === '/clear' || txt === '/new') {
+    await newSession();
     return true;
   }
   if (txt.startsWith('/rewind')) {

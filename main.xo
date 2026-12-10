@@ -1888,6 +1888,20 @@ fn run_chat_tui(
         let cur_sid = read_active_sid(active_sid)
         let cur_cfg = read_cfg_box(cfg_box)
         let pal = active_cli_palette(rt)
+        // `/clear` and `/new` start a brand-new session with empty context (previous stays in `/resume`),
+        // even if the active session was deleted from the Web UI.
+        if raw_ln == "/clear" || raw_ln == "/new" {
+          if st.get_session(cur_sid).is_some() {
+            let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before /clear")
+          }
+          let cur_m = rt.get_label("mode") ?? "edit"
+          let ns = st.create_session(os.clock, cur_cfg.workspace, cur_m)
+          let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist new /clear session")
+          write_active_sid(active_sid, ns.id)
+          shared_cursor.set(latest_event_seq(st, ns.id))
+          scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Started new session ${pal.bold}${ns.id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
+          continue
+        }
         // TUI-local session switcher & watch toggle (mutate local TUI state).
         if raw_ln == "/resume" || raw_ln.starts_with("/resume ") {
           let arg = if raw_ln == "/resume" { "" } else { raw_ln["/resume ".len()..raw_ln.len()].trim() }
@@ -2000,6 +2014,18 @@ fn run_chat_tui(
           None => {}
         }
 
+        // Auto-recover if the active session was deleted from the Web UI while CLI was open.
+        var eff_sid = cur_sid
+        if st.get_session(eff_sid).is_none() {
+          let cur_m = rt.get_label("mode") ?? "edit"
+          let ns = st.create_session(os.clock, cur_cfg.workspace, cur_m)
+          let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist recovered session")
+          write_active_sid(active_sid, ns.id)
+          shared_cursor.set(latest_event_seq(st, ns.id))
+          eff_sid = ns.id
+          scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Previous session was removed; started new session ${ns.id}${pal.reset}")
+        }
+
         // Execute multi-turn agent loop while streaming events & animated shimmer spinner.
         canceling.set(false)
         busy.set(true)
@@ -2009,7 +2035,7 @@ fn run_chat_tui(
         let tip_txt = if show_tip { tui.pick_cli_tip(start_ms / 4000) } else { "" }
         scr.set_activity(os.stdio, pal, tui.format_spinner_line(0, word, "", 0, 0, pal), "")
         var init_seq = 0
-        match st.events_after(cur_sid, 0) {
+        match st.events_after(eff_sid, 0) {
           Some((evs, _)) => {
             for ev in evs { if ev.seq > init_seq { init_seq = ev.seq } }
           }
@@ -2029,13 +2055,13 @@ fn run_chat_tui(
             var tick = 0
             var frame = 0
             var detail = ""
-            var max_tok_shown = match st.get_session(cur_sid) {
+            var max_tok_shown = match st.get_session(eff_sid) {
               Some(s) => s.output_tokens
               None => 0
             }
             while !turn_done.get() {
               let p2 = active_cli_palette(rt)
-              match st.events_after(cur_sid, cur) {
+              match st.events_after(eff_sid, cur) {
                 Some((evs, _)) => {
                   for ev in evs {
                     if ev.seq > cur { cur = ev.seq }
@@ -2148,7 +2174,7 @@ fn run_chat_tui(
               if tick % 6 == 0 {
                 frame = frame + 1
                 let elapsed = (os.clock.now().unix_millis() - start_ms) / 1000
-                let est_tok = match st.get_session(cur_sid) {
+                let est_tok = match st.get_session(eff_sid) {
                   Some(s) => s.output_tokens + (s.live_stream_chars.get() / 4)
                   None => max_tok_shown
                 }
@@ -2160,7 +2186,7 @@ fn run_chat_tui(
               os.clock.sleep(25ms)
             }
             let p3 = active_cli_palette(rt)
-            match st.events_after(cur_sid, cur) {
+            match st.events_after(eff_sid, cur) {
               Some((evs, _)) => {
                 for ev in evs {
                   if ev.seq > cur { cur = ev.seq }
@@ -2180,7 +2206,7 @@ fn run_chat_tui(
             flush_assistant_md(os.stdio, scr, p3, md_st, assistant_open)
             if saw_stream { turn_streamed.set(true) }
           })
-          out = run_agentx_turn(os, rt, st, cur_sid, turn_prompt, cur_cfg, sub_p.image_paths)
+          out = run_agentx_turn(os, rt, st, eff_sid, turn_prompt, cur_cfg, sub_p.image_paths)
           turn_done.set(true)
         }
         let p_end = active_cli_palette(rt)
@@ -2199,7 +2225,7 @@ fn run_chat_tui(
         scr.println(os.stdio, p_end, "")
         scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end))
         scr.println(os.stdio, p_end, "")
-        shared_cursor.set(latest_event_seq(st, cur_sid))
+        shared_cursor.set(latest_event_seq(st, eff_sid))
         canceling.set(false)
         busy.set(false)
       }
@@ -3027,7 +3053,23 @@ fn run_attached_tui(
                   scr.println(os.stdio, pal, "")
                   scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
                   scr.println(os.stdio, pal, "")
-                  if tr_exp.starts_with("/") {
+                  if tr_exp == "/clear" || tr_exp == "/new" {
+                    let cm = cur_mode.with(fn(m: Str) -> Str { m })
+                    let nb = ambient.jobj([("mode", ambient.jstr(cm))]).encode()
+                    match daemon_http_json(os.net, "POST", "${base_url}/sessions", nb) {
+                      Ok((sc_c, v)) => {
+                        let new_id = ambient.get_str(v, "id").trim()
+                        if sc_c >= 200 && sc_c < 300 && new_id != "" {
+                          write_active_sid(active_sid, new_id)
+                          ev_cursor.set(0)
+                          scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
+                        } else {
+                          scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}failed to create new session (HTTP ${sc_c})${pal.reset}")
+                        }
+                      }
+                      Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                    }
+                  } else if tr_exp.starts_with("/") {
                     let cb = ambient.jobj([("command", ambient.jstr(tr_exp))]).encode()
                     match daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/command", cb, 15000) {
                       Ok((200, v)) => {
@@ -3065,6 +3107,23 @@ fn run_attached_tui(
                       Ok((202, v)) => {
                         if ambient.get_bool(v, "steered", false) {
                           scr.set_status_line2(os.stdio, pal, "steering message queued")
+                        }
+                      }
+                      Ok((404, _)) => {
+                        // Active session was deleted from the Web UI: roll over to a fresh session seamlessly!
+                        let cm = cur_mode.with(fn(m: Str) -> Str { m })
+                        let nb = ambient.jobj([("mode", ambient.jstr(cm))]).encode()
+                        match daemon_http_json(os.net, "POST", "${base_url}/sessions", nb) {
+                          Ok((sc_n, vn)) => {
+                            let new_id = ambient.get_str(vn, "id").trim()
+                            if sc_n >= 200 && sc_n < 300 && new_id != "" {
+                              write_active_sid(active_sid, new_id)
+                              ev_cursor.set(0)
+                              scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Previous session was removed; started new session ${new_id}${pal.reset}")
+                              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${new_id}/messages", mb).ignore_err("retry message")
+                            }
+                          }
+                          Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
                         }
                       }
                       Ok((sc_c, v)) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}HTTP ${sc_c}: ${ambient.get_str(v, "error")}${pal.reset}")

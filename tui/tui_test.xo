@@ -141,6 +141,9 @@ test "slash command menu filters, highlights selected item, and decodes Tab" {
 
   let all = default_slash_commands()
   expect(filter_slash_commands(all, "/").len()) == all.len()
+  let nw = filter_slash_commands(all, "/new")
+  expect(nw.len() >= 1) == true
+  expect(nw[0].name) == "/clear"
   let pl = filter_slash_commands(all, "/pl")
   expect(pl.len() >= 2) == true
   expect(pl[0].name) == "/plan"

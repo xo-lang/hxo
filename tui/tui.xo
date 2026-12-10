@@ -1016,13 +1016,14 @@ pub struct SlashCommand {
   pub name: Str
   pub description: Str
   pub needs_arg: Bool = false
+  pub aliases: List[Str] = []
 }
 
 /// Built-in slash command catalog for `hxo`.
 pub fn default_slash_commands() -> List[SlashCommand] {
   [
     SlashCommand{name: "/ask", description: "Switch to ask mode (prompt before file edits and shell commands)"},
-    SlashCommand{name: "/clear", description: "Clear conversation history and start a fresh context"},
+    SlashCommand{name: "/clear", description: "Start a new session with empty context (previous stays in /resume)", aliases: ["new"]},
     SlashCommand{name: "/compact", description: "Compact conversation context now (/compact [focus instructions])"},
     SlashCommand{name: "/context", description: "Show visual context window usage breakdown vs budget"},
     SlashCommand{name: "/diff", description: "Show colored git status and diff for the current workspace"},
@@ -1046,7 +1047,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
   ]
 }
 
-/// Filter slash commands by query (prefix matches first, then name/description matches).
+/// Filter slash commands by query (prefix matches on name or alias first, then substring matches).
 pub fn filter_slash_commands(cmds: List[SlashCommand], query: Str) -> List[SlashCommand] {
   let q = query.trim().to_lower()
   if q == "" || q == "/" {
@@ -1056,14 +1057,32 @@ pub fn filter_slash_commands(cmds: List[SlashCommand], query: Str) -> List[Slash
   var out: List[SlashCommand] = []
   var seen: Map[Str, Bool] = {}
   for c in cmds {
-    if c.name.to_lower().starts_with(q) {
+    var pfx_hit = c.name.to_lower().starts_with(q)
+    if !pfx_hit {
+      for al in c.aliases {
+        if "/${al.to_lower()}".starts_with(q) || al.to_lower().starts_with(q_bare) {
+          pfx_hit = true
+          break
+        }
+      }
+    }
+    if pfx_hit {
       out.push(c)
       seen.put(c.name, true)
     }
   }
   for c in cmds {
     if seen.get(c.name) ?? false { continue }
-    if c.name.to_lower().contains(q_bare) || c.description.to_lower().contains(q_bare) {
+    var hit = c.name.to_lower().contains(q_bare) || c.description.to_lower().contains(q_bare)
+    if !hit {
+      for al in c.aliases {
+        if al.to_lower().contains(q_bare) {
+          hit = true
+          break
+        }
+      }
+    }
+    if hit {
       out.push(c)
       seen.put(c.name, true)
     }
@@ -1488,7 +1507,8 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     while idx < win_end {
       if tail_lines > 0 { sb.write("\r\n") }
       let c = matches[idx]
-      let padded_name = pad_right_cols(c.name, name_col)
+      let disp_name = if !c.aliases.is_empty() { "${c.name} (${c.aliases.join(", ")})" } else { c.name }
+      let padded_name = pad_right_cols(disp_name, name_col)
       let desc_vis = utf8_clip_cols(c.description, desc_budget)
       if idx == sel {
         sb.write("\r\x1b[2K ${hi}› ${padded_name}${desc_vis}${pal.reset}")
