@@ -32,7 +32,7 @@ pub fn web_ui_plugin() -> ambient.PluginSpec {
         ("name", ambient.jstr("default")),
         ("palette", ambient.jstr("dark")),
         ("brand_title", ambient.jstr("Hxo")),
-        ("brand_icon", ambient.jstr("◆")),
+        ("brand_icon", ambient.jstr("")),
         ("css", ambient.jstr(DEFAULT_THEME_CSS)),
       ]), 0)
       Ok(())
@@ -40,9 +40,8 @@ pub fn web_ui_plugin() -> ambient.PluginSpec {
   }
 }
 
-/// `ui.theme.claude` Ambient plugin (inspired by `dsh-claude-style`):
-/// shadows `ui:theme` at priority 50 with warm obsidian/ivory palette,
-/// terra-cotta accent `#D97757`, serif reading prose, and starburst animations.
+/// `ui.theme.claude` Ambient plugin: shadows `ui:theme` at priority 50 with
+/// warm obsidian/ivory palette, terra-cotta accent `#D97757`, and serif reading prose.
 pub fn claude_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "ui.theme.claude",
@@ -51,12 +50,12 @@ pub fn claude_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.Plu
       let palette = ambient.get_str(ctx.config, "palette")
       let pal = if palette == "light" { "light" } else { "dark" }
       let title0 = ambient.get_str(ctx.config, "brand_title")
-      let title = if title0 != "" { title0 } else { "Hxo · Claude Style" }
+      let title = if title0 != "" { title0 } else { "Hxo" }
       let _ = ctx.provide("ui:theme", ambient.jobj([
         ("name", ambient.jstr("claude")),
         ("palette", ambient.jstr(pal)),
         ("brand_title", ambient.jstr(title)),
-        ("brand_icon", ambient.jstr("✳")),
+        ("brand_icon", ambient.jstr("")),
         ("css", ambient.jstr(claude_theme_css(pal))),
       ]), 50)
       Ok(())
@@ -139,7 +138,7 @@ pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: AgentxConfig) -> json.Value
     ("name", ambient.jstr("default")),
     ("palette", ambient.jstr("dark")),
     ("brand_title", ambient.jstr("Hxo")),
-    ("brand_icon", ambient.jstr("◆")),
+    ("brand_icon", ambient.jstr("")),
     ("css", ambient.jstr(DEFAULT_THEME_CSS)),
   ])
   var panel_keys: List[Str] = []

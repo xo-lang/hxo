@@ -253,10 +253,15 @@ pub fn build_daemon_router(
       Some(m) => m.with(fn(v: Str) -> Str { v })
       None => ""
     }
+    var model_vals: List[json.Value] = []
+    for m in merged_available_models(cur_cfg, rt) {
+      model_vals.push(ambient.jstr(m))
+    }
     Ok(json_resp(200, ambient.jobj([
       ("ok", ambient.jbool(true)),
       ("provider", ambient.jstr(cur_cfg.provider)),
       ("model", ambient.jstr(cur_cfg.model)),
+      ("models", ambient.jlist(model_vals)),
       ("api_format", ambient.jstr(cur_cfg.api_format)),
       ("effort", ambient.jstr(cur_cfg.effort)),
       ("mode", ambient.jstr(rt.get_label("mode") ?? "edit")),
@@ -331,15 +336,24 @@ pub fn build_daemon_router(
   r.handle("POST /model", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let next_model = ambient.get_str(v, "model").trim()
-    if next_model == "" {
-      return Ok(json_err(400, "missing 'model'"))
+    let next_effort = ambient.get_str(v, "effort").trim().to_lower()
+    if next_model == "" && next_effort == "" {
+      return Ok(json_err(400, "missing 'model' or 'effort'"))
+    }
+    if next_effort != "" && next_effort != "low" && next_effort != "medium" && next_effort != "high" {
+      return Ok(json_err(400, "effort must be 'low', 'medium', or 'high'"))
     }
     match cfg_box {
       Some(cb) => {
         var c = read_cfg_box(cb)
-        c.model = next_model
+        if next_model != "" { c.model = next_model }
+        if next_effort != "" { c.effort = next_effort }
         write_cfg_box(cb, c)
-        Ok(json_resp(200, ambient.jobj([("model", ambient.jstr(c.model)), ("api_format", ambient.jstr(c.api_format))]).encode()))
+        Ok(json_resp(200, ambient.jobj([
+          ("model", ambient.jstr(c.model)),
+          ("effort", ambient.jstr(c.effort)),
+          ("api_format", ambient.jstr(c.api_format)),
+        ]).encode()))
       }
       None => Ok(json_err(400, "live model switching not configured"))
     }

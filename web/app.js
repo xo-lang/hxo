@@ -1,7 +1,7 @@
-// Client-side controller for the Ambient plugin-driven AgentX Web UI.
+// Client-side controller for the Ambient plugin-driven Hxo Web UI.
 // Supports live Markdown rendering, instant optimistic message display,
-// lazy session creation on first keystroke with URL bar sync (/s/<id>),
-// draft persistence across reloads, live SSE streaming, and hot plugin swaps.
+// deferred session creation until options are chosen and submitted,
+// URL bar sync (/s/<id>), draft persistence, live SSE streaming, and hot plugin swaps.
 
 const state = {
   sid: null,
@@ -19,6 +19,15 @@ const state = {
   thinkEl: null,
   streamedTurns: {},
   creatingSession: null,
+  serverModel: '',
+  serverEffort: 'high',
+  serverWorkspace: '.',
+  availableModels: [],
+  draftModel: '',
+  draftEffort: 'high',
+  draftMode: 'edit',
+  draftWorkspace: '',
+  draftTouched: false,
 };
 
 function el(id) {
@@ -439,11 +448,145 @@ function applyTheme(m) {
   const th = (m && m.theme) || {};
   const panelCss = ((m && m.panels) || []).map((p) => p.css || '').join('\n');
   el('theme-style').textContent = `${th.css || ''}\n${panelCss}`;
-  el('brand-icon').textContent = th.brand_icon || '◆';
-  el('brand-title').textContent = th.brand_title || 'Hxo';
+  const bi = el('brand-icon');
+  if (bi) bi.textContent = th.brand_icon || '';
+  const title = th.brand_title || 'Hxo';
+  const bt = el('brand-title');
+  if (bt) bt.textContent = title;
+  document.title = title;
   document.documentElement.setAttribute('data-palette', state.palette);
   setModeBadge((m && m.mode) || 'edit');
   renderRightPanels((m && m.panels) || []);
+}
+
+function greetingForHour() {
+  const hr = new Date().getHours();
+  if (hr >= 5 && hr < 12) return 'Morning thoughts';
+  if (hr >= 12 && hr < 17) return 'Afternoon thoughts';
+  if (hr >= 17 && hr < 22) return 'Evening thoughts';
+  return 'Late-night thoughts';
+}
+
+function workspaceDisplayLabel(ws) {
+  const s = String(ws || '').trim().replace(/\/+$/, '');
+  if (!s || s === '.') return 'Project';
+  const parts = s.split('/');
+  return parts[parts.length - 1] || s;
+}
+
+function updateNewChatView() {
+  const isNew = !state.sid;
+  const main = el('main-pane');
+  if (main) main.classList.toggle('is-new-chat', isNew);
+  const btn = el('new-chat-btn');
+  if (btn) btn.classList.toggle('active', isNew);
+  if (isNew) {
+    const gr = el('landing-greeting');
+    if (gr) gr.textContent = greetingForHour();
+  }
+}
+
+function populateNewSessionOptions(health, resetDrafts) {
+  if (health) {
+    if (health.model) state.serverModel = health.model;
+    if (health.effort) state.serverEffort = health.effort;
+    if (health.workspace) state.serverWorkspace = health.workspace;
+    if (Array.isArray(health.models) && health.models.length) {
+      state.availableModels = health.models.slice();
+    } else if (health.model && !state.availableModels.includes(health.model)) {
+      state.availableModels = [health.model];
+    }
+    const lm = el('left-model');
+    if (lm && health.model) lm.textContent = health.model;
+    const la = el('left-api');
+    if (la && health.api_format) la.textContent = health.api_format;
+  }
+  if (resetDrafts || !state.draftTouched) {
+    state.draftModel = state.serverModel || state.draftModel || '';
+    state.draftEffort = state.serverEffort || 'high';
+    state.draftMode = state.mode || 'edit';
+    state.draftWorkspace = state.serverWorkspace || '.';
+    if (resetDrafts) state.draftTouched = false;
+  }
+  const msel = el('opt-model');
+  if (msel) {
+    const list = [];
+    const seen = new Set();
+    for (const m of [state.draftModel, state.serverModel, ...state.availableModels]) {
+      const v = String(m || '').trim();
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        list.push(v);
+      }
+    }
+    msel.innerHTML = list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    if (state.draftModel) msel.value = state.draftModel;
+  }
+  const esel = el('opt-effort');
+  if (esel) {
+    const eff = ['low', 'medium', 'high'].includes(state.draftEffort) ? state.draftEffort : 'high';
+    esel.value = eff;
+  }
+  const modesel = el('opt-mode');
+  if (modesel) {
+    const md = ['edit', 'ask', 'plan'].includes(state.draftMode) ? state.draftMode : 'edit';
+    modesel.value = md;
+  }
+  const wlbl = el('opt-workspace-label');
+  const wbtn = el('opt-workspace-btn');
+  const ws = state.draftWorkspace || state.serverWorkspace || '.';
+  if (wlbl) wlbl.textContent = workspaceDisplayLabel(ws);
+  if (wbtn) wbtn.title = `Workspace: ${ws} (click to change)`;
+}
+
+function onDraftOptChange() {
+  state.draftTouched = true;
+  const msel = el('opt-model');
+  const esel = el('opt-effort');
+  const modesel = el('opt-mode');
+  if (msel && msel.value) state.draftModel = msel.value;
+  if (esel && esel.value) state.draftEffort = esel.value;
+  if (modesel && modesel.value) state.draftMode = modesel.value;
+}
+
+function editDraftWorkspace() {
+  const cur = state.draftWorkspace || state.serverWorkspace || '.';
+  const next = window.prompt('Workspace directory for this new session:', cur);
+  if (next === null) return;
+  const tr = next.trim();
+  if (!tr) return;
+  state.draftWorkspace = tr;
+  state.draftTouched = true;
+  populateNewSessionOptions(null, false);
+}
+
+async function applyDraftOptionsBeforeSession() {
+  const wantModel = state.draftModel || state.serverModel;
+  const wantEffort = state.draftEffort || state.serverEffort;
+  const wantMode = state.draftMode || state.mode;
+  if ((wantModel && wantModel !== state.serverModel) || (wantEffort && wantEffort !== state.serverEffort)) {
+    const r = await api('/model', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: wantModel, effort: wantEffort }),
+    });
+    if (r.ok && r.data) {
+      if (r.data.model) state.serverModel = r.data.model;
+      if (r.data.effort) state.serverEffort = r.data.effort;
+      const lm = el('left-model');
+      if (lm && r.data.model) lm.textContent = r.data.model;
+    }
+  }
+  if (wantMode && wantMode !== state.mode) {
+    const r = await api('/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: wantMode }),
+    });
+    if (r.ok && r.data && r.data.mode) {
+      setModeBadge(r.data.mode);
+    }
+  }
 }
 
 function setModeBadge(mode) {
@@ -451,7 +594,7 @@ function setModeBadge(mode) {
   const b = el('mode-btn');
   b.textContent = `mode: ${mode}`;
   const cls = mode === 'plan' ? 'mode-plan' : mode === 'ask' ? 'mode-ask' : 'mode-edit';
-  b.className = `pill ${cls}`;
+  b.className = `pill ${cls} active-only`;
 }
 
 async function toggleMode() {
@@ -479,6 +622,7 @@ async function refreshHealth() {
     el('health-pill').textContent = `${r.data.active_tools} tools · ${r.data.plugins} plugins`;
     setModeBadge(r.data.mode);
     state.activeCliSid = r.data.active_sid || null;
+    populateNewSessionOptions(r.data, false);
     return r.data;
   }
   return null;
@@ -740,10 +884,15 @@ async function ensureSession(pushUrl) {
   if (state.sid) return state.sid;
   if (state.creatingSession) return state.creatingSession;
   state.creatingSession = (async () => {
+    await applyDraftOptionsBeforeSession();
+    const payload = { mode: state.draftMode || state.mode };
+    if (state.draftWorkspace && state.draftWorkspace !== '.') {
+      payload.workspace = state.draftWorkspace;
+    }
     const r = await api('/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: state.mode }),
+      body: JSON.stringify(payload),
     });
     state.creatingSession = null;
     if (!r.ok) return null;
@@ -755,7 +904,7 @@ async function ensureSession(pushUrl) {
   return state.creatingSession;
 }
 
-async function newSession() {
+async function newSession(pushUrl) {
   if (state.es) {
     state.es.close();
     state.es = null;
@@ -773,7 +922,12 @@ async function newSession() {
   el('sess-pill').textContent = 'new chat';
   updateTokenPill(null);
   el('prompt-input').value = '';
-  syncUrl(null, true);
+  pendingImages = [];
+  renderAttachBar();
+  updateSlashMenu();
+  populateNewSessionOptions(null, true);
+  updateNewChatView();
+  syncUrl(null, pushUrl !== false);
   await loadSessions();
   el('prompt-input').focus();
 }
@@ -792,6 +946,7 @@ async function selectSession(sid, pushUrl, keepDraft) {
   state.pendingBar = null;
   state.streamedTurns = {};
   hideThinking();
+  updateNewChatView();
   el('chat').innerHTML = '';
   el('sess-pill').textContent = sid;
   syncUrl(sid, !!pushUrl);
@@ -1156,6 +1311,12 @@ async function exportSession() {
 async function handleWebSlash(txt) {
   if (txt === '/plan' || txt === '/edit' || txt === '/ask') {
     const mode = txt.slice(1);
+    if (!state.sid) {
+      state.draftMode = mode;
+      state.draftTouched = true;
+      populateNewSessionOptions(null, false);
+      return true;
+    }
     const r = await api('/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1240,6 +1401,12 @@ async function handleWebSlash(txt) {
   if (txt.startsWith('/model ')) {
     const model = txt.slice(7).trim();
     if (model) {
+      if (!state.sid) {
+        state.draftModel = model;
+        state.draftTouched = true;
+        populateNewSessionOptions(null, false);
+        return true;
+      }
       const r = await api('/model', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1249,6 +1416,11 @@ async function handleWebSlash(txt) {
       d.className = 'card';
       d.textContent = r.ok ? `✓ Switched model to ${r.data.model}` : `✕ ${(r.data && r.data.error) || 'Model switch failed'}`;
       el('chat').appendChild(d);
+      if (r.ok && r.data && r.data.model) {
+        state.serverModel = r.data.model;
+        const lm = el('left-model');
+        if (lm) lm.textContent = r.data.model;
+      }
     }
     return true;
   }
@@ -1270,9 +1442,15 @@ async function handleWebSlash(txt) {
     return true;
   }
   if (txt === '/help') {
+    const html = WEB_SLASH_CMDS.map((c) => `<div style="padding:4px 0;"><code>${esc(c.name)}</code> — ${esc(c.desc)}</div>`).join('');
+    if (!state.sid) {
+      el('drawer').classList.add('open');
+      el('drawer-body').innerHTML = html;
+      return true;
+    }
     const d = document.createElement('div');
     d.className = 'card';
-    d.innerHTML = WEB_SLASH_CMDS.map((c) => `<div><code>${esc(c.name)}</code> — ${esc(c.desc)}</div>`).join('');
+    d.innerHTML = html;
     el('chat').appendChild(d);
     el('chat').scrollTop = el('chat').scrollHeight;
     return true;
@@ -1316,9 +1494,12 @@ async function sendPrompt() {
   if (txt.startsWith('/') && !imgs.length && (await handleWebSlash(txt))) {
     return;
   }
-  const sid = await ensureSession(false);
+  const sid = await ensureSession(true);
   if (!sid) return;
-  try { sessionStorage.removeItem(draftKey(sid)); } catch (_) {}
+  try {
+    sessionStorage.removeItem(draftKey('new'));
+    sessionStorage.removeItem(draftKey(sid));
+  } catch (_) {}
 
   const chat = el('chat');
   const d = document.createElement('div');
@@ -1400,6 +1581,8 @@ window.addEventListener('popstate', () => {
   const sid = readSidFromUrl();
   if (sid && sid !== state.sid) {
     selectSession(sid, false, false);
+  } else if (!sid && state.sid) {
+    newSession(false);
   }
 });
 
@@ -1438,14 +1621,10 @@ window.addEventListener('DOMContentLoaded', async () => {
       sendPrompt();
     }
   });
-  // Lazily start a session on the first keystroke and sync URL bar (/s/<id>) so reload keeps this session!
+  // Keep session creation deferred until options are chosen and the user submits.
   ta.addEventListener('input', () => {
     updateSlashMenu();
-    if (!state.sid && ta.value.trim().length > 0 && !ta.value.startsWith('/')) {
-      ensureSession(false);
-    } else {
-      saveDraft();
-    }
+    saveDraft();
   });
   ta.addEventListener('paste', (e) => {
     const items = e.clipboardData && e.clipboardData.items;
@@ -1504,4 +1683,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
   }
+  updateNewChatView();
+  restoreDraft('new');
+  ta.focus();
 });

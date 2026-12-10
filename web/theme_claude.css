@@ -45,13 +45,6 @@ body {
   letter-spacing: 0.005em;
 }
 
-.brand-star {
-  display: inline-block;
-  color: var(--accent);
-  font-size: 18px;
-  margin-right: 6px;
-}
-
 .thinking-spin {
   display: inline-block;
   animation: spin 2.4s linear infinite;

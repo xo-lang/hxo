@@ -15,14 +15,24 @@ test "daemon router serves health, plugins, mode, sessions, messages, cancel, ap
     let st = new_session_store("")
     let bridge = new_os_bridge()
     let jobs: Chan[WorkJob] = Chan.new(8)
-    let cfg = AgentxConfig{workspace: "/tmp/agentx-daemon-test"}
-    let r = build_daemon_router(o, rt, st, cfg, jobs)
+    let cfg = AgentxConfig{workspace: "/tmp/agentx-daemon-test", model: "qwen4", models: ["qwen4", "qwen4-mini"]}
+    let cfg_box = Mutex.new(cfg)
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(cfg_box))
 
-    // GET /health
+    // GET /health includes selectable models list
     let h = r.call(http.new_request("GET", "http://x/health", {}, b""))
     expect(h.status) == 200
     expect(h.body.to_str_lossy().contains("\"ok\":true")) == true
+    expect(h.body.to_str_lossy().contains("\"qwen4-mini\"")) == true
     expect(jget(h.body.to_str_lossy(), "mode")) == "edit"
+
+    // POST /model updates model and effort cleanly
+    let mod_r = r.call(http.new_request("POST", "http://x/model", {}, "{\"model\":\"qwen4-mini\",\"effort\":\"medium\"}".bytes()))
+    expect(mod_r.status) == 200
+    expect(jget(mod_r.body.to_str_lossy(), "model")) == "qwen4-mini"
+    expect(jget(mod_r.body.to_str_lossy(), "effort")) == "medium"
+    let mod_bad = r.call(http.new_request("POST", "http://x/model", {}, "{\"effort\":\"turbo\"}".bytes()))
+    expect(mod_bad.status) == 400
 
     // GET /plugins
     let pl = r.call(http.new_request("GET", "http://x/plugins", {}, b""))
