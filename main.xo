@@ -1582,13 +1582,35 @@ fn run_chat_tui(
   }
 
   scope sc {
-    // Live idle inbox watcher & terminal-resize poller: snaps composer/picker width on
-    // window resize, prints incoming peer messages immediately while idle, and auto-wakes on `/watch on`.
+    // Live idle inbox watcher & debounced terminal-resize poller: waits for a drag-resize
+    // to settle (~200ms stable width) before redrawing so mid-drag widths never strand dividers.
     sc.spawn(fn() {
+      var seen_w = scr.cols()
+      var stable_w = 0
+      var inbox_tick = 0
       while tui_alive.get() {
-        os.clock.sleep(250ms)
+        os.clock.sleep(100ms)
         if !tui_alive.get() { continue }
-        scr.sync_width(os.stdio, active_cli_palette(rt))
+        match os.stdio.width() {
+          Some(w) => {
+            if w >= 20 {
+              if w == seen_w {
+                if stable_w < 3 {
+                  stable_w = stable_w + 1
+                  if stable_w == 2 {
+                    scr.sync_width(os.stdio, active_cli_palette(rt))
+                  }
+                }
+              } else {
+                seen_w = w
+                stable_w = 0
+              }
+            }
+          }
+          None => {}
+        }
+        inbox_tick = inbox_tick + 1
+        if inbox_tick % 2 != 0 { continue }
         if busy.get() { continue }
         let cur_sid = read_active_sid(active_sid)
         let incoming = drain_all_agent_messages(os.fs, st, cur_sid)

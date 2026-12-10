@@ -1305,6 +1305,9 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
   let rule = repeat_str("─", st.cols)
   let hi = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
   var sb = StrBuilder.new()
+  // Disable auto-wrap (`DECAWM` off) while painting fixed-width rules/rows so a
+  // concurrent terminal shrink can never soft-wrap a row and drift cursor-up math.
+  sb.write("\x1b[?7l")
   if st.activity_line != "" {
     if !st.last_was_blank {
       sb.write("\r\x1b[2K\r\n")
@@ -1400,6 +1403,7 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
   if lines_after_rule > 0 {
     sb.write("\x1b[${lines_after_rule}A\r")
   }
+  sb.write("\x1b[?7h")
   sb.freeze()
 }
 
@@ -1414,6 +1418,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   }
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
+  sb.write("\x1b[?7l")
   if st.activity_line != "" {
     if !st.last_was_blank {
       sb.write("\r\x1b[2K\r\n")
@@ -1536,6 +1541,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   if col > 1 {
     sb.write("\x1b[${col - 1}C")
   }
+  sb.write("\x1b[?7h")
   sb.freeze()
 }
 
@@ -1610,7 +1616,7 @@ pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
     let clear = sync_and_erase_locked(st, w_now)
     st.active = false
     st.footer_drawn = false
-    "${clear}\r\x1b[?2004l\x1b[?25h"
+    "${clear}\r\x1b[?7h\x1b[?2004l\x1b[?25h"
   })
   if seq != "" {
     let _ = io.write(seq.bytes()).ignore_err("tui stop")
@@ -1628,7 +1634,7 @@ pub fn (tui: TuiScreen) sync_width(io: Stdio, pal: CliPalette) uses (stdio, sync
     if !st.active || new_w == st.cols { return "" }
     let erase = sync_and_erase_locked(st, Some(new_w))
     let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
-    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    let out = "\x1b[?2026h\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur + "\x1b[?2026l"
     record_drawn_locked(st)
     out
   })
