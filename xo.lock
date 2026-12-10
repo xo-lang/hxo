@@ -1,0 +1,6 @@
+# xo.lock: content hashes of the module versions this module builds with,
+# and the effects each module may reach (decision 0156).
+# Written by the xo toolchain (xo get, xo mod tidy, xo mod accept-effects); do not edit (core 4.3).
+github.com/xo-lang/ambient v0.1.1 h1:3MePlIaRsZHt/sYcYkf7jwTOXqKnGbrve4Ym/xGU7tQ=
+github.com/xo-lang/ambient v0.1.1/xo.mod h1:S2+QcaOYCdR3BZXfZ3urT4I6FGR3lc7NvDedKneyLpk=
+github.com/xo-lang/ambient effects clock,proc,sync

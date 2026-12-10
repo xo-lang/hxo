@@ -1,0 +1,4 @@
+bin/
+.xo-agentx/
+*.log
+.DS_Store
