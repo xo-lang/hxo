@@ -89,17 +89,23 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 | `Ctrl+V` / drag image path | Attach clipboard or local image (`[Image #1]`) |
 | `Shift+Tab` | Cycle `ask` → `edit` → `plan` mode (`ask` prompts before writes/shell, `plan` unmounts mutating tools) |
 | `Esc` / `Ctrl+C` | Hard-cancel active LLM stream / Bash process group; press `Ctrl+C` twice when empty to exit |
-| `/` | Interactive slash menu: `/ask`, `/edit`, `/plan`, `/rename`, `/msg`, `/watch`, `/compact`, `/context`, `/diff`, `/model`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit` |
+| `/` | Interactive slash menu: `/ask`, `/edit`, `/plan`, `/login`, `/logout`, `/model`, `/models`, `/rename`, `/msg`, `/watch`, `/compact`, `/context`, `/diff`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit` |
 
 ## Project & Global Configuration (`~/.hxo/config.json`, `.hxo.json`, `.hxo/skills/`, & `AGENTS.md`)
 
-- **User-Global Config (`~/.hxo/config.json`) & `~/.hxo/skills/`**: configure default `model`, `llm_url`, `api`, `api_key_env`, `env`, `mode`, `permissions`, and global skills once so running bare `hxo` in any directory works out of the box. Project `.hxo.json` and `.hxo/skills/` override global settings.
+- **User-Global Config (`~/.hxo/config.json`) & `~/.hxo/skills/`**: configure default `provider`, `model`, `models`, `models_strict`, `llm_url`, `api`, `api_key_env`, `env`, `mode`, `permissions`, and global skills once so running bare `hxo` in any directory works out of the box. Project `.hxo.json` and `.hxo/skills/` override global settings.
   ```json
   {
+    "provider": "subconscious",
     "llm_url": "https://api.subconscious.dev/v1",
     "api": "responses",
     "api_key_env": "SUBCONSCIOUS_API_KEY",
     "model": "subconscious/deepseek-v4.1-flash-marathon",
+    "models": [
+      "subconscious/deepseek-v4.1-flash-marathon",
+      "subconscious/tim-gpt",
+      "subconscious/tim-large"
+    ],
     "responses_stateful": false,
     "env": {
       "SUBCONSCIOUS_API_KEY": "your-key",
@@ -107,7 +113,11 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
     }
   }
   ```
-  API key precedence: `--api-key` flag > config `"api_key"` > shell environment > config `"env"` (looked up via `"api_key_env"`, or the provider default if omitted). `hxo init` sets `chmod 600` on `~/.hxo/config.json`.
+  - **API key precedence**: `--api-key` flag → config `"api_key"` → shell environment → config `"env"` (looked up via `"api_key_env"` or the mounted `llm:preset:*` plugin, with no cross-provider fallback). Both `hxo init` and `/login` write `~/.hxo/config.json` with `chmod 600`.
+  - **Switching providers & models mid-session**:
+    - `/login` (interactive provider picker + masked API key paste) or `/login <provider> [api-key]` — switches live and persists to `~/.hxo/config.json` without touching other providers' keys or permissions.
+    - `/logout [provider]` — removes the saved API key from `~/.hxo/config.json` and clears it from the active session.
+    - `/model` — shows active provider/model + numbered acceptable & auto-discovered live models; switch via `/model <#>`, `/model <model-id>`, `/model <provider> [model-id]`, `/model refresh` (or `/models` to query `GET /models` via the mounted `llm:models:*` plugin), or `/model save`. Set `"models_strict": true` to restrict `/model` strictly to `"models"`.
 - **`.hxo.json`** (auto-discovered in workspace root): declaratively configures model defaults, plugins, MCP servers, `permissions`, and shell `hooks`. For example, this repo's `.hxo.json` mounts `xo mcp` (`check`, `query`, `edit`, `explain`, `fmt`, `test`, `build`) automatically with zero Xo-specific code in the harness.
 - **Declarative Permission Rules** (in `~/.hxo/config.json` or `.hxo.json`):
   ```json

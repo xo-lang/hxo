@@ -1386,7 +1386,7 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, s
   }
 }
 
-test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and live /model switch" uses (clock, env, fs, sync) {
+test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and live /model switch" uses (clock, env, fs, proc, sync) {
   let rt = ambient.new_ambient({})
   mount_builtin_llm_presets(rt)
   defer { rt.shutdown() }
@@ -1430,7 +1430,7 @@ test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and liv
     model: "qwen4",
     env: {"OPENROUTER_API_KEY": "sk-or-live-77"},
   })
-  let (ok, msg) = apply_live_model_switch(os.env, os.fs, rt, cfg_box, st, s.id, "openrouter")
+  let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, s.id, "openrouter")
   expect(ok) == true
   expect(msg.contains("provider=openrouter")) == true
   let updated = read_cfg_box(cfg_box)
@@ -1441,4 +1441,113 @@ test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and liv
   if (os.env.get("OPENROUTER_API_KEY") ?? "").trim() == "" {
     expect(updated.api_key) == "sk-or-live-77"
   }
+}
+
+test "login/logout config persistence, config models list, and live GET /models auto-discovery" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  // 1. Parse OpenAI/Anthropic, Ollama, and bare array `/models` shapes.
+  let m_oai = parse_models_list_json("{\"data\":[{\"id\":\"gpt-4.1\"},{\"id\":\"o4-mini\"},{\"id\":\"gpt-4.1\"}]}")?
+  expect(m_oai) == ["gpt-4.1", "o4-mini"]
+  let m_oll = parse_models_list_json("{\"models\":[{\"name\":\"qwen4\"},{\"name\":\"llama3\"}]}")?
+  expect(m_oll) == ["llama3", "qwen4"]
+  let m_arr = parse_models_list_json("[\"m-b\",\"m-a\"]")?
+  expect(m_arr) == ["m-a", "m-b"]
+
+  // 2. Echo masking & secret formatting never leak full API keys.
+  expect(mask_secret_key("sk-ant-1234567890abcd")) == "sk-a••••abcd"
+  expect(sanitize_login_echo("/login anthropic sk-ant-1234567890abcd")) == "/login anthropic sk-a••••abcd"
+  expect(sanitize_login_echo("/login anthropic")) == "/login anthropic"
+
+  // 3. Surgical `~/.hxo/config.json` login + logout preserve unrelated keys & permissions.
+  let fake_home = "/tmp/hxo_login_test_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${fake_home}/.hxo")?
+  defer { let _ = os.fs.remove_all(fake_home).ignore_err("cleanup fake home") }
+  let seed_cfg = "{\n  \"provider\": \"subconscious\",\n  \"env\": {\n    \"SUBCONSCIOUS_API_KEY\": \"sk-sub-keep-1111\"\n  },\n  \"permissions\": {\n    \"allow\": [\"Bash(git status*)\"]\n  }\n}\n"
+  os.fs.write("${fake_home}/.hxo/config.json", seed_cfg.bytes())?
+
+  let rt0 = ambient.new_ambient({})
+  mount_builtin_llm_presets(rt0)
+  defer { rt0.shutdown() }
+  let anth_pr = match find_llm_preset(rt0, "anthropic") {
+    Some(p) => p
+    None => { expect(false) == true; return }
+  }
+  let saved_path = save_global_login_config(os.fs, os.proc, fake_home, anth_pr, "sk-ant-secret-9999")?
+  let after_login_raw = os.fs.read_text(saved_path)?
+  let doc_in = parse_agentx_profile("cfg", after_login_raw)?
+  expect(doc_in.provider) == "anthropic"
+  expect(doc_in.api_key_env) == "ANTHROPIC_API_KEY"
+  expect(doc_in.models.len() >= 3) == true
+  expect(doc_in.env.get("ANTHROPIC_API_KEY")) == Some("sk-ant-secret-9999")
+  expect(doc_in.env.get("SUBCONSCIOUS_API_KEY")) == Some("sk-sub-keep-1111")
+  expect(doc_in.permissions.allow) == ["Bash(git status*)"]
+
+  let (_, removed) = save_global_logout_config(os.fs, os.proc, fake_home, "ANTHROPIC_API_KEY", true)?
+  expect(removed) == true
+  let after_logout_raw = os.fs.read_text(saved_path)?
+  let doc_out = parse_agentx_profile("cfg", after_logout_raw)?
+  expect(doc_out.env.get("ANTHROPIC_API_KEY")) == None
+  expect(doc_out.env.get("SUBCONSCIOUS_API_KEY")) == Some("sk-sub-keep-1111")
+  expect(doc_out.permissions.allow) == ["Bash(git status*)"]
+
+  // 4. End-to-end live `GET /v1/models` auto-discovery via `llm:models:*` plugin + `/model <#>` + `models_strict`!
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let seen_auth = Mutex.new("")
+    var r = http.router()
+    r.handle("GET /v1/models", fn(req: http.Request) -> http.Response ! Str {
+      let auth = req.headers.get("Authorization") ?? (req.headers.get("authorization") ?? "")
+      let _ = seen_auth.with(fn(var s: Str) -> Int { s = auth; 0 })
+      Ok(http.text(200, "{\"data\":[{\"id\":\"live-model-alpha\"},{\"id\":\"live-model-beta\"}]}").with_header("Content-Type", "application/json"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let lb = new_llm_bridge()
+    scope sc {
+      sc.spawn(fn() { run_llm_bridge(o, st, lb) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock models stop") })
+      let _ = rt.mount(responses_provider_plugin(lb))?
+      mount_builtin_llm_presets(rt)
+
+      let s = st.create_session(o.clock, ".", "edit")
+      let cfg_box: Mutex[AgentxConfig] = Mutex.new(AgentxConfig{
+        provider: "openai",
+        llm_url: "http://${addr}/v1",
+        api_format: "responses",
+        api_key: "sk-live-models-test",
+        model: "gpt-4.1",
+        models: ["gpt-4.1", "gpt-4.1-mini"],
+      })
+
+      // `/model refresh` hits `GET /v1/models` via `llm:models:responses` Ambient plugin!
+      let (ok_ref, msg_ref) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "refresh")
+      expect(ok_ref) == true
+      expect(msg_ref.contains("live-model-alpha")) == true
+      expect(msg_ref.contains("live-model-beta")) == true
+      expect(seen_auth.with(fn(v: Str) -> Str { v })) == "Bearer sk-live-models-test"
+
+      // Numeric switch `/model 3` picks `live-model-alpha`!
+      let (ok_num, _) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "3")
+      expect(ok_num) == true
+      expect(read_cfg_box(cfg_box).model) == "live-model-alpha"
+
+      // `models_strict: true` rejects models outside configured `models`.
+      var strict_cfg = read_cfg_box(cfg_box)
+      strict_cfg.models_strict = true
+      write_cfg_box(cfg_box, strict_cfg)
+      let (ok_bad, msg_bad) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "unlisted-model-x")
+      expect(ok_bad) == false
+      expect(msg_bad.contains("not in configured acceptable models")) == true
+      let (ok_good, _) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "gpt-4.1-mini")
+      expect(ok_good) == true
+      expect(read_cfg_box(cfg_box).model) == "gpt-4.1-mini"
+
+      stopper.stop()
+      rt.shutdown()
+      lb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }

@@ -30,6 +30,9 @@ pub struct AgentxConfig {
   pub grep_max_bytes: Int = 46080
   pub bash_max_bytes: Int = 46080
   pub approval_mode: Str = "wait"
+  pub models: List[Str] = []
+  pub fetched_models: List[Str] = []
+  pub models_strict: Bool = false
   pub env: Map[Str, Str] = {}
 }
 
@@ -38,6 +41,10 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
   for (k, v) in c.env {
     env_copy.put(k, v)
   }
+  var models_copy: List[Str] = []
+  for m in c.models { models_copy.push(m) }
+  var fetched_copy: List[Str] = []
+  for m in c.fetched_models { fetched_copy.push(m) }
   AgentxConfig{
     provider: c.provider,
     llm_url: c.llm_url,
@@ -66,6 +73,9 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
     grep_max_bytes: c.grep_max_bytes,
     bash_max_bytes: c.bash_max_bytes,
     approval_mode: c.approval_mode,
+    models: models_copy,
+    fetched_models: fetched_copy,
+    models_strict: c.models_strict,
     env: env_copy,
   }
 }

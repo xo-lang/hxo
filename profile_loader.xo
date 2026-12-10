@@ -28,6 +28,10 @@ pub struct AgentxProfileDoc {
   pub env: Map[Str, Str] = {}
   pub has_model: Bool = false
   pub model: Str = ""
+  pub has_models: Bool = false
+  pub models: List[Str] = []
+  pub has_models_strict: Bool = false
+  pub models_strict: Bool = false
   pub has_effort: Bool = false
   pub effort: Str = ""
   pub has_mode: Bool = false
@@ -114,6 +118,22 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
   if ambient.get_str(v, "model").trim() != "" {
     doc.has_model = true
     doc.model = ambient.get_str(v, "model").trim()
+  }
+  match v.get("models") {
+    Some(json.Value.List(xs)) => {
+      doc.has_models = true
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { doc.models.push(s.trim()) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  match v.get("models_strict") {
+    Some(json.Value.Bool(b)) => { doc.has_models_strict = true; doc.models_strict = b }
+    _ => {}
   }
   if ambient.get_str(v, "effort").trim() != "" {
     doc.has_effort = true
@@ -257,6 +277,12 @@ pub fn apply_profile_doc_defaults(
   if doc.has_api_key_env { cfg.api_key_env = doc.api_key_env }
   for (ek, ev) in doc.env { cfg.env.put(ek, ev) }
   if doc.has_model { cfg.model = doc.model }
+  if doc.has_models {
+    var ms: List[Str] = []
+    for m in doc.models { ms.push(m) }
+    cfg.models = ms
+  }
+  if doc.has_models_strict { cfg.models_strict = doc.models_strict }
   if doc.has_effort { cfg.effort = doc.effort }
   if doc.has_mode { mode = doc.mode }
   if doc.has_max_turns { cfg.max_turns = doc.max_turns }
@@ -681,4 +707,258 @@ pub fn (pc: ProfileController) snapshot_json() -> json.Value uses sync {
       ("available_plugins", ambient.jlist(fac_vals)),
     ])
   })
+}
+
+/// Mask an API key for safe terminal/log display (e.g. `sk-a••••9f2a`).
+pub fn mask_secret_key(raw: Str) -> Str {
+  let s = raw.trim()
+  if s == "" { return "(none)" }
+  if s.len() <= 8 { return "••••" }
+  "${s[0..4]}••••${s[s.len() - 4..s.len()]}"
+}
+
+fn indent_str(n: Int) -> Str {
+  var sb = StrBuilder.new()
+  var i = 0
+  while i < n {
+    sb.write("  ")
+    i = i + 1
+  }
+  sb.freeze()
+}
+
+/// Pretty-print a `json.Value` with 2-space indentation for human-editable config files.
+pub fn pretty_json_val(v: json.Value, depth: Int = 0) -> Str {
+  match v {
+    json.Value.Object(entries) => {
+      if entries.is_empty() { return "{}" }
+      var sb = StrBuilder.new()
+      sb.write("{\n")
+      var i = 0
+      while i < entries.len() {
+        let (k, val) = entries[i]
+        sb.write(indent_str(depth + 1))
+        sb.write(json.encode_str(k))
+        sb.write(": ")
+        sb.write(pretty_json_val(val, depth + 1))
+        if i + 1 < entries.len() { sb.write(",") }
+        sb.write("\n")
+        i = i + 1
+      }
+      sb.write(indent_str(depth))
+      sb.write("}")
+      sb.freeze()
+    }
+    json.Value.List(items) => {
+      if items.is_empty() { return "[]" }
+      var sb = StrBuilder.new()
+      sb.write("[\n")
+      var i = 0
+      while i < items.len() {
+        sb.write(indent_str(depth + 1))
+        sb.write(pretty_json_val(items[i], depth + 1))
+        if i + 1 < items.len() { sb.write(",") }
+        sb.write("\n")
+        i = i + 1
+      }
+      sb.write(indent_str(depth))
+      sb.write("]")
+      sb.freeze()
+    }
+    other => other.encode()
+  }
+}
+
+fn json_obj_set(v: json.Value, key: Str, val: json.Value) -> json.Value {
+  var out: List[(Str, json.Value)] = []
+  var replaced = false
+  match v {
+    json.Value.Object(entries) => {
+      for (k, ev) in entries {
+        if k == key {
+          out.push((k, val))
+          replaced = true
+        } else {
+          out.push((k, ev))
+        }
+      }
+    }
+    _ => {}
+  }
+  if !replaced { out.push((key, val)) }
+  ambient.jobj(out)
+}
+
+fn json_obj_remove(v: json.Value, key: Str) -> json.Value {
+  var out: List[(Str, json.Value)] = []
+  match v {
+    json.Value.Object(entries) => {
+      for (k, ev) in entries {
+        if k != key { out.push((k, ev)) }
+      }
+    }
+    _ => {}
+  }
+  ambient.jobj(out)
+}
+
+/// Resolve the user-global config file path (`<home>/.hxo/config.json`).
+pub fn global_config_path(home_dir: Str) -> Str ! Str {
+  let h = home_dir.trim()
+  if h == "" { return Err("HOME is not set") }
+  Ok(path.join(path.join(h, ".hxo"), "config.json"))
+}
+
+fn read_or_empty_config_obj(fs: Fs, cfg_path: Str) -> json.Value uses fs.read {
+  match fs.read_text(cfg_path) {
+    Ok(raw) => match json.parse_value(raw) {
+      Ok(json.Value.Object(es)) => ambient.jobj(es)
+      _ => ambient.jobj([])
+    }
+    Err(_) => ambient.jobj([])
+  }
+}
+
+fn write_global_config_obj(fs: Fs, proc: Proc, cfg_path: Str, obj: json.Value) -> () ! Str uses (fs, proc) {
+  let parent = path.dir(cfg_path)
+  if parent != "" && parent != "." {
+    let _ = fs.create_dir_all(parent).ignore_err("mkdir global config parent")
+  }
+  let text = "${pretty_json_val(obj, 0)}\n"
+  fs.write(cfg_path, text.bytes()) ?? e => return Err("write ${cfg_path}: ${e}")
+  let _ = proc.cmd("chmod", ["600", cfg_path]).output().ignore_err("chmod config 600")
+  Ok(())
+}
+
+/// Surgically persist a `/login` provider switch + API key into `~/.hxo/config.json` (`chmod 600`),
+/// preserving existing permissions, MCPs, hooks, and other providers' keys in `"env"`.
+pub fn save_global_login_config(
+  fs: Fs,
+  proc: Proc,
+  home_dir: Str,
+  preset: LlmPreset,
+  api_key: Str,
+  models_override: List[Str] = [],
+) -> Str ! Str uses (fs, proc) {
+  let cfg_path = global_config_path(home_dir)?
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  root = json_obj_set(root, "provider", ambient.jstr(preset.name))
+  root = json_obj_set(root, "llm_url", ambient.jstr(preset.llm_url))
+  root = json_obj_set(root, "api", ambient.jstr(preset.api_format))
+  if preset.api_key_env != "" {
+    root = json_obj_set(root, "api_key_env", ambient.jstr(preset.api_key_env))
+  } else {
+    root = json_obj_remove(root, "api_key_env")
+  }
+  root = json_obj_set(root, "model", ambient.jstr(preset.model))
+  let msrc = if !models_override.is_empty() { models_override } else { preset.models }
+  if !msrc.is_empty() {
+    var mvals: List[json.Value] = []
+    for m in msrc { mvals.push(ambient.jstr(m)) }
+    root = json_obj_set(root, "models", ambient.jlist(mvals))
+  }
+  if preset.api_format == "responses" {
+    root = json_obj_set(root, "responses_stateful", ambient.jbool(preset.responses_stateful))
+  } else {
+    root = json_obj_remove(root, "responses_stateful")
+  }
+  if preset.max_tokens > 0 {
+    root = json_obj_set(root, "max_tokens", ambient.jint(preset.max_tokens))
+  }
+  if preset.compact_budget_tokens > 0 {
+    root = json_obj_set(root, "compact_budget_tokens", ambient.jint(preset.compact_budget_tokens))
+  }
+  // Always remove any legacy top-level `api_key` when saving under `env` so per-provider switching stays clean.
+  let clean_k = api_key.trim()
+  if clean_k != "" {
+    if preset.api_key_env != "" {
+      root = json_obj_remove(root, "api_key")
+      let env0 = match root.get("env") {
+        Some(json.Value.Object(es)) => ambient.jobj(es)
+        _ => ambient.jobj([])
+      }
+      root = json_obj_set(root, "env", json_obj_set(env0, preset.api_key_env, ambient.jstr(clean_k)))
+    } else {
+      root = json_obj_set(root, "api_key", ambient.jstr(clean_k))
+    }
+  } else if preset.api_key_env != "" {
+    root = json_obj_remove(root, "api_key")
+  }
+  write_global_config_obj(fs, proc, cfg_path, root)?
+  Ok(cfg_path)
+}
+
+/// Surgically remove a stored API key for `api_key_env` (and top-level `api_key` if `clear_direct`)
+/// from `~/.hxo/config.json`, preserving all other keys and settings.
+pub fn save_global_logout_config(
+  fs: Fs,
+  proc: Proc,
+  home_dir: Str,
+  api_key_env: Str,
+  clear_direct: Bool = true,
+) -> (Str, Bool) ! Str uses (fs, proc) {
+  let cfg_path = global_config_path(home_dir)?
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  var removed = false
+  if clear_direct {
+    match root.get("api_key") {
+      Some(_) => {
+        root = json_obj_remove(root, "api_key")
+        removed = true
+      }
+      None => {}
+    }
+  }
+  let ek = api_key_env.trim()
+  if ek != "" {
+    match root.get("env") {
+      Some(json.Value.Object(es)) => {
+        let env0 = ambient.jobj(es)
+        match env0.get(ek) {
+          Some(_) => {
+            root = json_obj_set(root, "env", json_obj_remove(env0, ek))
+            removed = true
+          }
+          None => {}
+        }
+      }
+      _ => {}
+    }
+  }
+  if removed {
+    write_global_config_obj(fs, proc, cfg_path, root)?
+  }
+  Ok((cfg_path, removed))
+}
+
+/// Surgically save active `provider`, `model`, and `models` list to `~/.hxo/config.json`.
+pub fn save_global_models_config(
+  fs: Fs,
+  proc: Proc,
+  home_dir: Str,
+  cfg: AgentxConfig,
+  models_list: List[Str],
+) -> Str ! Str uses (fs, proc) {
+  let cfg_path = global_config_path(home_dir)?
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  if cfg.provider.trim() != "" {
+    root = json_obj_set(root, "provider", ambient.jstr(cfg.provider.trim()))
+  }
+  if cfg.llm_url.trim() != "" {
+    root = json_obj_set(root, "llm_url", ambient.jstr(cfg.llm_url.trim()))
+  }
+  if cfg.api_format.trim() != "" {
+    root = json_obj_set(root, "api", ambient.jstr(cfg.api_format.trim()))
+  }
+  if cfg.api_key_env.trim() != "" {
+    root = json_obj_set(root, "api_key_env", ambient.jstr(cfg.api_key_env.trim()))
+  }
+  if cfg.model.trim() != "" {
+    root = json_obj_set(root, "model", ambient.jstr(cfg.model.trim()))
+  }
+  var mvals: List[json.Value] = []
+  for m in models_list { mvals.push(ambient.jstr(m)) }
+  root = json_obj_set(root, "models", ambient.jlist(mvals))
+  write_global_config_obj(fs, proc, cfg_path, root)?
+  Ok(cfg_path)
 }

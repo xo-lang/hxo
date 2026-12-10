@@ -1216,3 +1216,126 @@ pub fn call_llm[fx: Effects](
   }
   Ok(p.finish())
 }
+
+fn push_unique_model(var out: List[Str], id: Str) {
+  let tr = id.trim()
+  if tr == "" { return }
+  for x in out {
+    if x == tr { return }
+  }
+  out.push(tr)
+}
+
+/// Parse model IDs from OpenAI/Anthropic/Subconscious `{"data":[{"id":...}]}`,
+/// Ollama `{"models":[{"name":...}]}`, or bare `["model-a", ...]` JSON payloads.
+pub fn parse_models_list_json(raw: Str) -> List[Str] ! Str {
+  let v = json.parse_value(raw) ?? e => return Err("invalid models JSON: ${e}")
+  var out: List[Str] = []
+  match v {
+    json.Value.List(items) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => push_unique_model(out, s)
+          _ => {
+            let id0 = ambient.get_str(it, "id").trim()
+            let id1 = if id0 != "" { id0 } else { ambient.get_str(it, "name").trim() }
+            push_unique_model(out, id1)
+          }
+        }
+      }
+    }
+    json.Value.Object(_) => {
+      match v.get("data") {
+        Some(json.Value.List(items)) => {
+          for it in items {
+            match it {
+              json.Value.Str(s) => push_unique_model(out, s)
+              _ => {
+                let id0 = ambient.get_str(it, "id").trim()
+                let id1 = if id0 != "" { id0 } else { ambient.get_str(it, "name").trim() }
+                push_unique_model(out, id1)
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+      match v.get("models") {
+        Some(json.Value.List(items)) => {
+          for it in items {
+            match it {
+              json.Value.Str(s) => push_unique_model(out, s)
+              _ => {
+                let id0 = ambient.get_str(it, "id").trim()
+                let id1 = if id0 != "" { id0 } else { ambient.get_str(it, "name").trim() }
+                push_unique_model(out, id1)
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    _ => return Err("unexpected models JSON root")
+  }
+  // Insertion sort alphabetically for deterministic presentation.
+  var i = 1
+  while i < out.len() {
+    let cur = out[i]
+    var j = i - 1
+    while j >= 0 && out[j] > cur {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = cur
+    i = i + 1
+  }
+  Ok(out)
+}
+
+/// Auto-discover available models from a provider's `/models` HTTP endpoint.
+pub fn fetch_provider_models(
+  net: Net,
+  api_format: Str,
+  llm_url: Str,
+  api_key: Str,
+  models_endpoint: Str = "/models",
+  timeout_s: Int = 5,
+) -> List[Str] ! Str uses net.dial {
+  let ep = models_endpoint.trim()
+  if ep == "" {
+    return Err("model discovery disabled for this provider")
+  }
+  var base = llm_url.trim()
+  while base.ends_with("/") { base = base[0..base.len() - 1] }
+  if base == "" { return Err("empty llm_url") }
+  let url = if ep.starts_with("http://") || ep.starts_with("https://") {
+    ep
+  } else if ep.starts_with("/") {
+    "${base}${ep}"
+  } else {
+    "${base}/${ep}"
+  }
+  var hdrs: Map[Str, Str] = {
+    "Accept": "application/json",
+    "User-Agent": "hxo/0.2",
+  }
+  if api_format == "anthropic" {
+    hdrs.put("anthropic-version", "2023-06-01")
+    if api_key.trim() != "" {
+      hdrs.put("x-api-key", api_key.trim())
+    }
+  } else {
+    if api_key.trim() != "" {
+      hdrs.put("Authorization", "Bearer ${api_key.trim()}")
+    }
+  }
+  let c = http.client(net, Duration.from_secs_int(if timeout_s > 0 { timeout_s } else { 5 }))
+  let req = http.new_request("GET", url, hdrs, b"")
+  let resp = c.send(req) ?? e => return Err("GET ${url}: ${e}")
+  let body = resp.body.to_str_lossy()
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("HTTP ${resp.status} from ${url}: ${truncate_head_tail(body.trim(), 200)}")
+  }
+  parse_models_list_json(body)
+}

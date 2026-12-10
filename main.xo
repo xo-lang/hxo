@@ -888,6 +888,28 @@ fn load_cli_history(fs: Fs, state_dir: Str) -> List[Str] uses fs.read {
   out
 }
 
+/// Mask the API key portion of `/login <provider> <api-key>` so secrets never appear in echo or history.
+pub fn sanitize_login_echo(raw: Str) -> Str {
+  let tr = raw.trim()
+  if !tr.to_lower().starts_with("/login ") { return raw }
+  let rest = tr["/login ".len()..tr.len()].trim()
+  match rest.find(" ") {
+    Some(sp) => {
+      let prov = rest[0..sp].trim()
+      let key = rest[sp + 1..rest.len()].trim()
+      if key != "" { "/login ${prov} ${mask_secret_key(key)}" } else { raw }
+    }
+    None => raw
+  }
+}
+
+fn is_sensitive_history_entry(raw: Str) -> Bool {
+  let tr = raw.trim().to_lower()
+  if !tr.starts_with("/login ") { return false }
+  let rest = tr["/login ".len()..tr.len()].trim()
+  rest.find(" ").is_some()
+}
+
 fn save_cli_history(fs: Fs, state_dir: Str, entries: List[Str]) uses fs {
   if state_dir == "" || state_dir == ":memory:" || entries.is_empty() { return }
   let _ = fs.create_dir_all(state_dir).ignore_err("mkdir history dir")
@@ -895,7 +917,9 @@ fn save_cli_history(fs: Fs, state_dir: Str, entries: List[Str]) uses fs {
   var vals: List[json.Value] = []
   var i = start
   while i < entries.len() {
-    vals.push(ambient.jstr(entries[i]))
+    if !is_sensitive_history_entry(entries[i]) {
+      vals.push(ambient.jstr(entries[i]))
+    }
     i = i + 1
   }
   let _ = fs.write(path.join(state_dir, "history.json"), ambient.jlist(vals).encode().bytes()).ignore_err("save cli history")
@@ -1030,23 +1054,135 @@ fn format_workspace_diff(os: Os, ws: Str, pal: tui.CliPalette) -> Str uses (fs.r
   lines.join("\n")
 }
 
-fn apply_live_model_switch(
+fn reset_session_responses_cursor(st: SessionStore, sid: Str) {
+  match st.get_session(sid) {
+    Some(s0) => {
+      var s = s0
+      s.last_response_id = ""
+      s.synced_msg_count = 0
+      let _ = st.save_session_preserving_live(sid, s)
+    }
+    None => {}
+  }
+}
+
+fn str_list_contains(xs: List[Str], target: Str) -> Bool {
+  for x in xs {
+    if x == target { return true }
+  }
+  false
+}
+
+fn format_provider_auth_summary(env: Env, cur: AgentxConfig, rt: ambient.Ambient) -> Str uses (env, sync) {
+  let presets = list_llm_presets(rt)
+  var lines: List[Str] = ["Mounted LLM providers:"]
+  for (idx, p) in presets.indexed() {
+    let is_cur = cur.provider == p.name
+    let mark = if is_cur { "*" } else { " " }
+    let key_status = if p.api_key_env == "" {
+      "no key needed"
+    } else {
+      let sh = (env.get(p.api_key_env) ?? "").trim()
+      let cf = (cur.env.get(p.api_key_env) ?? "").trim()
+      if sh != "" {
+        "${p.api_key_env}=env(${mask_secret_key(sh)})"
+      } else if cf != "" {
+        "${p.api_key_env}=config(${mask_secret_key(cf)})"
+      } else {
+        "${p.api_key_env}=unset"
+      }
+    }
+    lines.push("  ${mark} ${idx + 1}. ${p.name} (${p.api_format} · ${p.model}) [${key_status}]")
+  }
+  lines.join("\n")
+}
+
+fn format_models_overview(cur: AgentxConfig, rt: ambient.Ambient, refresh_note: Str = "") -> Str uses sync {
+  let all_models = merged_available_models(cur, rt)
+  let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
+  let key_st = if cur.api_key.trim() != "" { mask_secret_key(cur.api_key) } else { "none" }
+  var lines: List[Str] = ["${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url} key=${key_st}"]
+  if refresh_note != "" {
+    lines.push(refresh_note)
+  }
+  if !all_models.is_empty() {
+    lines.push("Available models:")
+    let limit = if all_models.len() > 25 { 25 } else { all_models.len() }
+    var i = 0
+    while i < limit {
+      let m = all_models[i]
+      let mark = if m == cur.model { "*" } else { " " }
+      var tags: List[Str] = []
+      if m == cur.model { tags.push("active") }
+      if str_list_contains(cur.models, m) { tags.push("config") }
+      if str_list_contains(cur.fetched_models, m) { tags.push("live") }
+      let tag_s = if !tags.is_empty() { " [${tags.join(", ")}]" } else { "" }
+      lines.push("  ${mark} ${i + 1}. ${m}${tag_s}")
+      i = i + 1
+    }
+    if all_models.len() > limit {
+      lines.push("  ... (+${all_models.len() - limit} more; pass exact model ID to select)")
+    }
+  }
+  var pnames: List[Str] = []
+  for p in list_llm_presets(rt) { pnames.push(p.name) }
+  if !pnames.is_empty() {
+    lines.push("Providers: ${pnames.join(", ")}")
+  }
+  lines.push("Usage: /model <#> | /model <model-id> | /model <provider> [model-id] | /model refresh | /model save")
+  lines.join("\n")
+}
+
+pub fn apply_live_model_switch(
   env: Env,
   fs: Fs,
+  proc: Proc,
   rt: ambient.Ambient,
   cfg_box: Mutex[AgentxConfig],
   st: SessionStore,
   sid: Str,
   arg: Str,
-) -> (Bool, Str) uses (env, fs.read, sync) {
+) -> (Bool, Str) uses (env, fs, proc, sync) {
   let tr = arg.trim()
   var cur = read_cfg_box(cfg_box)
   if tr == "" {
-    var pnames: List[Str] = []
-    for p in list_llm_presets(rt) { pnames.push(p.name) }
-    let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
-    let plist = if !pnames.is_empty() { "\npresets: ${pnames.join(", ")} (use `/model <preset>` or `/model <model-id>` or `/model <profile.json>`)" } else { "" }
-    return (true, "${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url} max_tokens=${cur.max_tokens}${plist}")
+    var note = ""
+    if cur.fetched_models.is_empty() {
+      match discover_models_via_ambient(rt, cur) {
+        Ok(live) => {
+          if !live.is_empty() {
+            cur.fetched_models = live
+            write_cfg_box(cfg_box, cur)
+            note = "Auto-discovered ${live.len()} live model(s) from ${cur.llm_url}"
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    return (true, format_models_overview(cur, rt, note))
+  }
+  let lo = tr.to_lower()
+  if lo == "refresh" || lo == "sync" || lo == "list" {
+    match discover_models_via_ambient(rt, cur) {
+      Ok(live) => {
+        cur.fetched_models = live
+        write_cfg_box(cfg_box, cur)
+        return (true, format_models_overview(cur, rt, "Fetched ${live.len()} live model(s) from ${cur.llm_url}"))
+      }
+      Err(e) => return (false, "could not fetch models from ${cur.llm_url}: ${e}")
+    }
+  }
+  if lo == "save" {
+    let home = (env.get("HOME") ?? "").trim()
+    let all_m = merged_available_models(cur, rt)
+    match save_global_models_config(fs, proc, home, cur, all_m) {
+      Ok(p) => {
+        cur.models = all_m
+        write_cfg_box(cfg_box, cur)
+        return (true, "Saved provider=${cur.provider} model=${cur.model} (${all_m.len()} models) to ${p}")
+      }
+      Err(e) => return (false, "save failed: ${e}")
+    }
   }
   if tr.ends_with(".json") {
     let raw = fs.read_text(tr) ?? e => return (false, "read profile ${tr}: ${e}")
@@ -1067,34 +1203,264 @@ fn apply_live_model_switch(
       }
     }
     apply_profile_doc_defaults(doc, cur, dummy_mode, dummy_mcps, dummy_pl)
+    cur.fetched_models = []
     cur = resolve_api_key(env, cur, Some(rt))
     write_cfg_box(cfg_box, cur)
-  } else {
-    match find_llm_preset(rt, tr) {
-      Some(pr) => {
-        apply_llm_preset_defaults(pr, cur)
-        cur.api_key = ""
-        cur = resolve_api_key(env, cur, Some(rt))
-        write_cfg_box(cfg_box, cur)
-      }
-      None => {
-        cur.model = tr
-        write_cfg_box(cfg_box, cur)
-      }
-    }
+    reset_session_responses_cursor(st, sid)
+    let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
+    return (true, "Switched to ${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
   }
-  // Reset stateful responses cursor when switching models mid-session.
-  match st.get_session(sid) {
-    Some(s0) => {
-      var s = s0
-      s.last_response_id = ""
-      s.synced_msg_count = 0
-      let _ = st.save_session_preserving_live(sid, s)
+  // Numeric selector `/model <N>` picks the N-th model from the active model list!
+  match Int.parse(tr) {
+    Some(idx) => {
+      let all_m = merged_available_models(cur, rt)
+      if idx >= 1 && idx <= all_m.len() {
+        cur.model = all_m[idx - 1]
+        write_cfg_box(cfg_box, cur)
+        reset_session_responses_cursor(st, sid)
+        let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
+        return (true, "Switched to ${prov}model=${cur.model}")
+      }
+      return (false, "model #${idx} out of range (1..${all_m.len()}); run /model to list")
     }
     None => {}
   }
+  // Two-token `<provider> <model-id>` switches both provider and model in one command!
+  match tr.find(" ") {
+    Some(sp) => {
+      let ptok = tr[0..sp].trim()
+      let mtok = tr[sp + 1..tr.len()].trim()
+      match find_llm_preset(rt, ptok) {
+        Some(pr) => {
+          apply_llm_preset_defaults(pr, cur)
+          if mtok != "" { cur.model = mtok }
+          cur.api_key = ""
+          cur = resolve_api_key(env, cur, Some(rt))
+          write_cfg_box(cfg_box, cur)
+          reset_session_responses_cursor(st, sid)
+          return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  // Single-token `<provider>` switches provider preset live.
+  match find_llm_preset(rt, tr) {
+    Some(pr) => {
+      apply_llm_preset_defaults(pr, cur)
+      cur.api_key = ""
+      cur = resolve_api_key(env, cur, Some(rt))
+      write_cfg_box(cfg_box, cur)
+      reset_session_responses_cursor(st, sid)
+      return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+    }
+    None => {}
+  }
+  // Otherwise switch active model ID on current provider (enforcing `models_strict` if configured).
+  let all_m = merged_available_models(cur, rt)
+  if cur.models_strict && !cur.models.is_empty() && !str_list_contains(cur.models, tr) {
+    return (false, "model '${tr}' is not in configured acceptable models: ${cur.models.join(", ")}")
+  }
+  let unlisted_note = if !all_m.is_empty() && !str_list_contains(all_m, tr) {
+    " (note: not in configured/discovered list; run /model save to add)"
+  } else {
+    ""
+  }
+  cur.model = tr
+  write_cfg_box(cfg_box, cur)
+  reset_session_responses_cursor(st, sid)
   let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
-  (true, "Switched to ${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+  (true, "Switched to ${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}${unlisted_note}")
+}
+
+/// Persist provider selection + optional API key to `~/.hxo/config.json` (`chmod 600`) and switch live.
+pub fn apply_login_command(
+  env: Env,
+  fs: Fs,
+  proc: Proc,
+  rt: ambient.Ambient,
+  cfg_box: Mutex[AgentxConfig],
+  st: SessionStore,
+  sid: Str,
+  arg: Str,
+) -> (Bool, Str) uses (env, fs, proc, sync) {
+  let tr = arg.trim()
+  var cur = read_cfg_box(cfg_box)
+  if tr == "" {
+    return (true, "${format_provider_auth_summary(env, cur, rt)}\nUsage: /login <provider> [api-key]")
+  }
+  let (ptok, raw_key) = match tr.find(" ") {
+    Some(sp) => (tr[0..sp].trim(), tr[sp + 1..tr.len()].trim())
+    None => (tr, "")
+  }
+  let pr = match find_llm_preset(rt, ptok) {
+    Some(p) => p
+    None => {
+      var names: List[Str] = []
+      for p in list_llm_presets(rt) { names.push(p.name) }
+      return (false, "unknown provider '${ptok}' (available: ${names.join(", ")})")
+    }
+  }
+  apply_llm_preset_defaults(pr, cur)
+  if raw_key != "" {
+    if pr.api_key_env != "" {
+      cur.env.put(pr.api_key_env, raw_key)
+      cur.api_key = raw_key
+    } else {
+      cur.api_key = raw_key
+    }
+  } else {
+    cur.api_key = ""
+    cur = resolve_api_key(env, cur, Some(rt))
+  }
+  // Best-effort live model auto-discovery right after login when authenticated.
+  var fetched_note = ""
+  if cur.api_key.trim() != "" || pr.api_key_env == "" {
+    match discover_models_via_ambient(rt, cur) {
+      Ok(live) => {
+        if !live.is_empty() {
+          cur.fetched_models = live
+          fetched_note = " · discovered ${live.len()} models"
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  write_cfg_box(cfg_box, cur)
+  reset_session_responses_cursor(st, sid)
+  let home = (env.get("HOME") ?? "").trim()
+  let save_note = if home != "" {
+    match save_global_login_config(fs, proc, home, pr, raw_key) {
+      Ok(p) => "saved to ${p} [chmod 600]"
+      Err(e) => "active in session (config save warning: ${e})"
+    }
+  } else {
+    "active in session (HOME unset)"
+  }
+  let key_desc = if raw_key != "" {
+    "${if pr.api_key_env != "" { "${pr.api_key_env}=" } else { "key=" }}${mask_secret_key(raw_key)}"
+  } else if cur.api_key.trim() != "" {
+    "${if pr.api_key_env != "" { "${pr.api_key_env}=" } else { "key=" }}${mask_secret_key(cur.api_key)}"
+  } else if pr.api_key_env == "" {
+    "no API key needed"
+  } else {
+    "${pr.api_key_env}=unset"
+  }
+  (true, "Logged in to ${pr.name} (${key_desc}, ${save_note}) · model=${cur.model}${fetched_note}")
+}
+
+/// Remove stored API credentials for the active (or named) provider from `~/.hxo/config.json` and live session.
+pub fn apply_logout_command(
+  env: Env,
+  fs: Fs,
+  proc: Proc,
+  rt: ambient.Ambient,
+  cfg_box: Mutex[AgentxConfig],
+  st: SessionStore,
+  sid: Str,
+  arg: Str,
+) -> (Bool, Str) uses (env, fs, proc, sync) {
+  let tr = arg.trim()
+  var cur = read_cfg_box(cfg_box)
+  var target_name = cur.provider
+  var target_env = cur.api_key_env.trim()
+  var clear_active = true
+  if tr != "" {
+    match find_llm_preset(rt, tr) {
+      Some(pr) => {
+        target_name = pr.name
+        target_env = pr.api_key_env
+        clear_active = cur.provider == pr.name || cur.api_key_env == pr.api_key_env
+      }
+      None => {
+        // Also allow `/logout SOME_ENV_KEY` directly.
+        target_name = tr
+        target_env = tr
+        clear_active = cur.api_key_env == tr
+      }
+    }
+  } else if target_env == "" {
+    let pr_opt: LlmPreset? = if cur.provider != "" {
+      find_llm_preset(rt, cur.provider)
+    } else {
+      find_llm_preset_by_url(rt, cur.llm_url)
+    }
+    match pr_opt {
+      Some(pr) => {
+        target_name = pr.name
+        target_env = pr.api_key_env
+      }
+      None => {}
+    }
+  }
+  // Remove key from in-memory `cur.env` and clear active `cur.api_key`.
+  if target_env != "" {
+    var next_env: Map[Str, Str] = {}
+    for (k, v) in cur.env {
+      if k != target_env { next_env.put(k, v) }
+    }
+    cur.env = next_env
+  }
+  if clear_active {
+    cur.api_key = ""
+    reset_session_responses_cursor(st, sid)
+  }
+  write_cfg_box(cfg_box, cur)
+  let home = (env.get("HOME") ?? "").trim()
+  let file_note = if home != "" {
+    match save_global_logout_config(fs, proc, home, target_env, clear_active) {
+      Ok((p, removed)) => if removed { "removed from ${p}" } else { "no saved key in ${p}" }
+      Err(e) => "config update warning: ${e}"
+    }
+  } else {
+    "cleared in session"
+  }
+  let shell_note = if target_env != "" && (env.get(target_env) ?? "").trim() != "" {
+    " (note: ${target_env} is still exported in your shell environment)"
+  } else {
+    ""
+  }
+  let who = if target_name != "" { target_name } else if target_env != "" { target_env } else { "active provider" }
+  (true, "Logged out of ${who} (${file_note})${shell_note}")
+}
+
+enum LoginPrompt {
+  PickProvider(buf: Str)
+  PasteKey(provider: Str, env_name: Str, buf: Str)
+}
+
+fn mask_dots(n: Int) -> Str {
+  let lim = if n > 24 { 24 } else { n }
+  var sb = StrBuilder.new()
+  var i = 0
+  while i < lim {
+    sb.write("•")
+    i = i + 1
+  }
+  if n > 24 { sb.write(" (${n} chars)") }
+  sb.freeze()
+}
+
+fn strip_newlines_single(s: Str) -> Str {
+  s.replace("\r", "").replace("\n", "")
+}
+
+fn pop_last_ascii_or_utf8(s: Str) -> Str {
+  let bs = s.bytes()
+  if bs.is_empty() { return "" }
+  var i = bs.len() - 1
+  while i > 0 && (Int(bs[i]) & 192) == 128 {
+    i = i - 1
+  }
+  s[0..i]
+}
+
+fn format_login_prompt_line(lp: LoginPrompt) -> Str {
+  match lp {
+    LoginPrompt.PickProvider(buf: b) => "Select provider [1-N or name, Esc to cancel]: ${b}"
+    LoginPrompt.PasteKey(provider: _, env_name: en, buf: b) => "Paste API key for ${en} (Enter saves, blank keeps existing, Esc cancels): ${mask_dots(b.len())}"
+  }
 }
 
 fn read_active_sid(m: Mutex[Str]) -> Str {
@@ -1137,6 +1503,7 @@ fn run_chat_tui(
   let watch_auto = Atomic.new(init_watch)
   let tui_alive = Atomic.new(true)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
+  let pending_login: Mutex[LoginPrompt?] = Mutex.new(None)
   if init_prompt != "" {
     scr.println(os.stdio, pal0, "")
     scr.println(os.stdio, pal0, tui.format_user_prompt_block(pal0, init_prompt, scr.cols()))
@@ -1215,6 +1582,30 @@ fn run_chat_tui(
           let stxt = if next_w { "ON (autonomous responses to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
           scr.print_gutter(os.stdio, pal, "${pal.ok}✉${pal.reset} ", "  ", 2, 2, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
           continue
+        }
+        // Interactive TUI `/login` flow when called without an inline key (`/login` or `/login <provider>`).
+        if raw_ln == "/login" || raw_ln.starts_with("/login ") {
+          let arg = if raw_ln == "/login" { "" } else { raw_ln["/login ".len()..raw_ln.len()].trim() }
+          if arg == "" {
+            scr.print_gutter(os.stdio, pal, "${pal.accent}🔑${pal.reset} ", "  ", 2, 2, format_provider_auth_summary(os.env, cur_cfg, rt))
+            let lp = LoginPrompt.PickProvider(buf: "")
+            let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(lp); 0 })
+            scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(lp))
+            continue
+          }
+          if arg.find(" ").is_none() {
+            match find_llm_preset(rt, arg) {
+              Some(pr) => {
+                if pr.api_key_env != "" {
+                  let lp = LoginPrompt.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
+                  let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(lp); 0 })
+                  scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(lp))
+                  continue
+                }
+              }
+              None => {}
+            }
+          }
         }
         // Unified Ambient slash-command dispatch (`commands.core`, `commands.git`, and any plugin `cmd:*`).
         let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, cur_sid, raw_ln, true)
@@ -1466,6 +1857,116 @@ fn run_chat_tui(
       let pal = active_cli_palette(rt)
       var should_quit = false
       for k in key_parser.feed(bs) {
+        // Handle inline interactive `/login` prompt if active (supports masked API key paste).
+        let login_opt = pending_login.with(fn(lp: LoginPrompt?) -> LoginPrompt? { lp })
+        match login_opt {
+          Some(lp) => {
+            let kb_sid = read_active_sid(active_sid)
+            match k {
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
+                scr.set_approval_prompt(os.stdio, pal, "")
+                scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
+              }
+              tui.KeyEvent.Enter => {
+                match lp {
+                  LoginPrompt.PickProvider(buf: b) => {
+                    let choice = b.trim()
+                    if choice == "" {
+                      let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
+                      scr.set_approval_prompt(os.stdio, pal, "")
+                      scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
+                    } else {
+                      match find_llm_preset(rt, choice) {
+                        Some(pr) => {
+                          if pr.api_key_env == "" {
+                            let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
+                            scr.set_approval_prompt(os.stdio, pal, "")
+                            let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, pr.name)
+                            if ok {
+                              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
+                            } else {
+                              scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
+                            }
+                          } else {
+                            let next_lp = LoginPrompt.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
+                            let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
+                            scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                          }
+                        }
+                        None => {
+                          let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
+                          scr.set_approval_prompt(os.stdio, pal, "")
+                          scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[login] unknown provider '${choice}'${pal.reset}")
+                        }
+                      }
+                    }
+                  }
+                  LoginPrompt.PasteKey(provider: prov, env_name: _, buf: b) => {
+                    let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = None; 0 })
+                    scr.set_approval_prompt(os.stdio, pal, "")
+                    let clean_k = b.trim()
+                    let cmd_arg = if clean_k != "" { "${prov} ${clean_k}" } else { prov }
+                    let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, cmd_arg)
+                    if ok {
+                      scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
+                    } else {
+                      scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
+                    }
+                  }
+                }
+              }
+              tui.KeyEvent.Backspace => {
+                let next_lp = match lp {
+                  LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: pop_last_ascii_or_utf8(b))
+                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: pop_last_ascii_or_utf8(b))
+                }
+                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+              }
+              tui.KeyEvent.CtrlU => {
+                let next_lp = match lp {
+                  LoginPrompt.PickProvider(buf: _) => LoginPrompt.PickProvider(buf: "")
+                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: _) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: "")
+                }
+                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+              }
+              tui.KeyEvent.Char(s: ch) => {
+                let add = strip_newlines_single(ch)
+                let next_lp = match lp {
+                  LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: b + add)
+                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: b + add)
+                }
+                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+              }
+              tui.KeyEvent.Paste(text: ptxt) => {
+                let add = strip_newlines_single(ptxt)
+                let next_lp = match lp {
+                  LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: b + add)
+                  LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: b + add)
+                }
+                let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
+                scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+              }
+              tui.KeyEvent.CtrlV => {
+                let add = strip_newlines_single(try_read_clipboard_text(os))
+                if add != "" {
+                  let next_lp = match lp {
+                    LoginPrompt.PickProvider(buf: b) => LoginPrompt.PickProvider(buf: b + add)
+                    LoginPrompt.PasteKey(provider: p, env_name: en, buf: b) => LoginPrompt.PasteKey(provider: p, env_name: en, buf: b + add)
+                  }
+                  let _ = pending_login.with(fn(var st_l: LoginPrompt?) -> Int { st_l = Some(next_lp); 0 })
+                  scr.set_approval_prompt(os.stdio, pal, format_login_prompt_line(next_lp))
+                }
+              }
+              _ => {}
+            }
+            continue
+          }
+          None => {}
+        }
         // Handle inline approval keystroke if an approval prompt is active.
         let ap_opt = pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
         match ap_opt {
@@ -1585,8 +2086,9 @@ fn run_chat_tui(
                   break
                 }
                 if tr_exp != "" || !sp.image_paths.is_empty() {
+                  let safe_disp = if tr_disp != "" { sanitize_login_echo(tr_disp) } else { "[Image]" }
                   scr.println(os.stdio, pal, "")
-                  scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, if tr_disp != "" { tr_disp } else { "[Image]" }, scr.cols()))
+                  scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
                   scr.println(os.stdio, pal, "")
                   var steered = false
                   if busy.get() && !tr_exp.starts_with("/") {
@@ -1697,6 +2199,39 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist on exit")
         print_resume_hint(os, pal, sid)
         break
+      }
+      if (raw_ln == "/login" || raw_ln.starts_with("/login ")) && os.stdio.stdin_is_tty() {
+        let arg = if raw_ln == "/login" { "" } else { raw_ln["/login ".len()..raw_ln.len()].trim() }
+        if arg == "" || arg.find(" ").is_none() {
+          var chosen = arg
+          if chosen == "" {
+            os.stdio.eprintln(format_provider_auth_summary(os.env, read_cfg_box(cfg_box), rt))
+            os.stdio.eprint("Select provider [1-N or name, blank to cancel]: ")
+            chosen = match (os.stdio.read_line() ?? _ => None) {
+              Some(s) => s.trim()
+              None => ""
+            }
+          }
+          if chosen != "" {
+            match find_llm_preset(rt, chosen) {
+              Some(pr) => {
+                var pasted = ""
+                if pr.api_key_env != "" {
+                  os.stdio.eprint("Paste API key for ${pr.api_key_env} (leave blank to keep existing): ")
+                  pasted = match (os.stdio.read_line() ?? _ => None) {
+                    Some(s) => s.trim()
+                    None => ""
+                  }
+                }
+                let eff_arg = if pasted != "" { "${pr.name} ${pasted}" } else { pr.name }
+                let (_, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, eff_arg)
+                os.stdio.eprintln(msg)
+              }
+              None => os.stdio.eprintln("[login] unknown provider '${chosen}'")
+            }
+          }
+          continue
+        }
       }
       let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, sid, raw_ln, true)
       if cmd_handled {
@@ -1901,7 +2436,14 @@ pub fn build_init_config_json(
   if key_clean != "" {
     key_hint = "saved in config (chmod 600)"
   }
-  let raw = "{\n  \"provider\": \"${pr.name}\",\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",${key_env_line}\n  \"model\": \"${model}\",\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,${env_block}\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
+  var mlist: List[Str] = [model]
+  for m in pr.models {
+    if !str_list_contains(mlist, m) { mlist.push(m) }
+  }
+  var mjson_lines: List[Str] = []
+  for m in mlist { mjson_lines.push("    ${json.encode_str(m)}") }
+  let models_block = "\n  \"models\": [\n${mjson_lines.join(",\n")}\n  ],"
+  let raw = "{\n  \"provider\": \"${pr.name}\",\n  \"llm_url\": \"${llm_url}\",\n  \"api\": \"${api_fmt}\",${key_env_line}\n  \"model\": \"${model}\",${models_block}\n  \"mode\": \"${mode}\",${stateful_line}\n  \"max_tokens\": ${max_tok},\n  \"compact_budget_tokens\": ${budget_tok},\n  \"stream\": true,${env_block}\n  \"permissions\": {\n    \"allow\": [\n      \"Bash(git status*)\",\n      \"Bash(git diff*)\"\n    ],\n    \"deny\": [\n      \"Bash(rm -rf /*)\"\n    ]\n  }\n}\n"
   Ok((raw, key_hint))
 }
 

@@ -185,9 +185,16 @@ pub fn run_cmd_bridge(
           }
         } else if name == "diff" {
           cmd_ok(format_workspace_diff(os, cur_cfg.workspace, pal))
-        } else if name == "model" {
-          let (ok, msg) = apply_live_model_switch(os.env, os.fs, rt, cfg_box, st, sid, arg)
+        } else if name == "model" || name == "models" {
+          let eff_arg = if name == "models" && arg == "" { "refresh" } else { arg }
+          let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, sid, eff_arg)
           if ok { cmd_ok(msg) } else { cmd_err("[model] ${msg}") }
+        } else if name == "login" {
+          let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
+          if ok { cmd_ok(msg) } else { cmd_err("[login] ${msg}") }
+        } else if name == "logout" {
+          let (ok, msg) = apply_logout_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
+          if ok { cmd_ok(msg) } else { cmd_err("[logout] ${msg}") }
         } else if name == "clear" {
           match st.get_session(sid) {
             Some(s0) => {
@@ -263,7 +270,10 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("context", "Show visual context window usage breakdown vs budget", false),
         ("edit", "Switch to edit mode (allows file edits and shell commands)", false),
         ("help", "Show available slash commands and keyboard shortcuts", false),
-        ("model", "Show or switch the active model/profile live (/model [name|path.json])", false),
+        ("login", "Pick a provider and save its API key to ~/.hxo/config.json (/login [provider] [key])", false),
+        ("logout", "Remove saved API key for the active or named provider (/logout [provider])", false),
+        ("model", "List or switch models/providers live (/model [#|id|provider|refresh|save])", false),
+        ("models", "Auto-discover live models from the active provider's /models endpoint", false),
         ("msg", "Send a message to another agent session (/msg <name|id|*> <text>)", true),
         ("plan", "Switch to read-only plan mode (blocks edits and writes)", false),
         ("plugins", "List active Ambient plugins, tools, and coeffects", false),

@@ -14,6 +14,7 @@ use std/json
 
 pub const LLM_PROVIDER_PREFIX: Str = "llm:provider:"
 pub const LLM_PRESET_PREFIX: Str = "llm:preset:"
+pub const LLM_MODELS_PREFIX: Str = "llm:models:"
 
 /// Declarative LLM vendor preset provided by an `llm:preset:<name>` Ambient plugin.
 pub struct LlmPreset {
@@ -23,6 +24,8 @@ pub struct LlmPreset {
   pub llm_url: Str
   pub api_format: Str
   pub model: Str
+  pub models: List[Str] = []
+  pub models_endpoint: Str = "/models"
   pub api_key_env: Str = ""
   pub responses_stateful: Bool = false
   pub max_tokens: Int = 16384
@@ -33,6 +36,8 @@ pub struct LlmPreset {
 pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
   var av: List[json.Value] = []
   for a in p.aliases { av.push(ambient.jstr(a)) }
+  var mv: List[json.Value] = []
+  for m in p.models { mv.push(ambient.jstr(m)) }
   ambient.jobj([
     ("name", ambient.jstr(p.name)),
     ("aliases", ambient.jlist(av)),
@@ -40,6 +45,8 @@ pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
     ("llm_url", ambient.jstr(p.llm_url)),
     ("api", ambient.jstr(p.api_format)),
     ("model", ambient.jstr(p.model)),
+    ("models", ambient.jlist(mv)),
+    ("models_endpoint", ambient.jstr(p.models_endpoint)),
     ("api_key_env", ambient.jstr(p.api_key_env)),
     ("responses_stateful", ambient.jbool(p.responses_stateful)),
     ("max_tokens", ambient.jint(p.max_tokens)),
@@ -61,8 +68,24 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     }
     _ => {}
   }
+  var models: List[Str] = []
+  match v.get("models") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { models.push(s.trim()) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
   let api0 = ambient.get_str(v, "api").trim()
   let api1 = if api0 != "" { api0 } else { ambient.get_str(v, "api_format").trim() }
+  let mep = match v.get("models_endpoint") {
+    Some(json.Value.Str(s)) => s.trim()
+    _ => "/models"
+  }
   LlmPreset{
     name: ambient.get_str(v, "name").trim().to_lower(),
     aliases: aliases,
@@ -70,6 +93,8 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     llm_url: ambient.get_str(v, "llm_url").trim(),
     api_format: api1,
     model: ambient.get_str(v, "model").trim(),
+    models: models,
+    models_endpoint: mep,
     api_key_env: ambient.get_str(v, "api_key_env").trim(),
     responses_stateful: ambient.get_bool(v, "responses_stateful", false),
     max_tokens: ambient.get_int(v, "max_tokens", 16384),
@@ -97,6 +122,12 @@ pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
     llm_url: "https://api.subconscious.dev/v1",
     api_format: "responses",
     model: "subconscious/deepseek-v4.1-flash-marathon",
+    models: [
+      "subconscious/deepseek-v4.1-flash-marathon",
+      "subconscious/tim-gpt",
+      "subconscious/tim-large",
+    ],
+    models_endpoint: "/models",
     api_key_env: "SUBCONSCIOUS_API_KEY",
     responses_stateful: false,
     max_tokens: 32768,
@@ -113,6 +144,12 @@ pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
     llm_url: "https://api.anthropic.com/v1",
     api_format: "anthropic",
     model: "claude-sonnet-4-6",
+    models: [
+      "claude-sonnet-4-6",
+      "claude-opus-4-6",
+      "claude-haiku-4-5",
+    ],
+    models_endpoint: "/models",
     api_key_env: "ANTHROPIC_API_KEY",
     responses_stateful: false,
     max_tokens: 16384,
@@ -129,6 +166,13 @@ pub fn openai_preset_plugin() -> ambient.PluginSpec {
     llm_url: "https://api.openai.com/v1",
     api_format: "responses",
     model: "gpt-4.1",
+    models: [
+      "gpt-4.1",
+      "gpt-4.1-mini",
+      "o4-mini",
+      "o3",
+    ],
+    models_endpoint: "/models",
     api_key_env: "OPENAI_API_KEY",
     responses_stateful: true,
     max_tokens: 16384,
@@ -145,6 +189,8 @@ pub fn local_preset_plugin() -> ambient.PluginSpec {
     llm_url: "http://127.0.0.1:18789/v1",
     api_format: "anthropic",
     model: "qwen4",
+    models: ["qwen4"],
+    models_endpoint: "/models",
     api_key_env: "",
     responses_stateful: false,
     max_tokens: 8192,
@@ -241,6 +287,10 @@ pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: AgentxConfig) {
   if p.llm_url != "" { cfg.llm_url = p.llm_url }
   if p.api_format != "" { cfg.api_format = p.api_format }
   if p.model != "" { cfg.model = p.model }
+  var ms: List[Str] = []
+  for m in p.models { ms.push(m) }
+  cfg.models = ms
+  cfg.fetched_models = []
   cfg.api_key_env = p.api_key_env
   cfg.responses_stateful = p.responses_stateful
   if p.max_tokens > 0 { cfg.max_tokens = p.max_tokens }
@@ -262,6 +312,7 @@ pub struct LlmRequestPayload {
 
 pub enum LlmOp {
   Call(req: LlmRequestPayload, reply: Chan[Result[LlmReply, Str]])
+  ListModels(api_format: Str, llm_url: Str, api_key: Str, models_endpoint: Str, reply: Chan[Result[List[Str], Str]])
   Stop
 }
 
@@ -422,6 +473,24 @@ pub fn (lb: LlmBridge) exec_provider(api_fmt: Str, inp: json.Value) -> json.Valu
   }
 }
 
+pub fn (lb: LlmBridge) list_models(api_fmt: Str, inp: json.Value) -> json.Value ! Str uses sync {
+  let llm_url = ambient.get_str(inp, "llm_url")
+  let api_key = ambient.get_str(inp, "api_key")
+  let ep0 = ambient.get_str(inp, "models_endpoint").trim()
+  let ep = if ep0 != "" { ep0 } else { "/models" }
+  let rch: Chan[Result[List[Str], Str]] = Chan.new(1)
+  lb.ch.send(LlmOp.ListModels(api_format: api_fmt, llm_url: llm_url, api_key: api_key, models_endpoint: ep, reply: rch))
+  match rch.recv() {
+    Some(Ok(ms)) => {
+      var vals: List[json.Value] = []
+      for m in ms { vals.push(ambient.jstr(m)) }
+      Ok(ambient.jobj([("models", ambient.jlist(vals))]))
+    }
+    Some(Err(e)) => Err(e)
+    None => Err("llm bridge closed")
+  }
+}
+
 /// Actor loop owning `net.dial` + `clock` effects for built-in LLM provider plugins.
 /// Spawns each call inside a structured scope so parallel subagents & daemon sessions
 /// stream concurrently without blocking one another.
@@ -453,10 +522,86 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
             rch.send(res)
           })
         }
+        Some(LlmOp.ListModels(api_format: api_fmt, llm_url: url, api_key: key, models_endpoint: ep, reply: rch)) => {
+          lsc.spawn(fn() {
+            let res = fetch_provider_models(os.net, api_fmt, url, key, ep, 5)
+            rch.send(res)
+          })
+        }
         Some(LlmOp.Stop) | None => break
       }
     }
   }
+}
+
+/// Discover live models through the mounted `llm:models:<api_format>` Ambient service.
+pub fn discover_models_via_ambient(rt: ambient.Ambient, cfg: AgentxConfig) -> List[Str] ! Str uses sync {
+  var ep = "/models"
+  if cfg.provider.trim() != "" {
+    match find_llm_preset(rt, cfg.provider) {
+      Some(pr) => ep = pr.models_endpoint
+      None => {}
+    }
+  } else {
+    match find_llm_preset_by_url(rt, cfg.llm_url) {
+      Some(pr) => ep = pr.models_endpoint
+      None => {}
+    }
+  }
+  let svc = "${LLM_MODELS_PREFIX}${cfg.api_format}"
+  if !rt_has_service(rt, svc) {
+    return Err("no model-discovery plugin mounted for '${cfg.api_format}'")
+  }
+  let inp = ambient.jobj([
+    ("llm_url", ambient.jstr(cfg.llm_url)),
+    ("api_key", ambient.jstr(cfg.api_key)),
+    ("models_endpoint", ambient.jstr(ep)),
+  ])
+  let v = rt.call_service(svc, inp)?
+  var out: List[Str] = []
+  match v.get("models") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { out.push(s.trim()) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  Ok(out)
+}
+
+fn push_unique_str(var out: List[Str], s: Str) {
+  let tr = s.trim()
+  if tr == "" { return }
+  for x in out {
+    if x == tr { return }
+  }
+  out.push(tr)
+}
+
+/// Ordered deduplicated list of selectable models: active model, configured/preset models, then live fetched models.
+pub fn merged_available_models(cfg: AgentxConfig, rt: ambient.Ambient) -> List[Str] uses sync {
+  var out: List[Str] = []
+  push_unique_str(out, cfg.model)
+  for m in cfg.models { push_unique_str(out, m) }
+  if cfg.models.is_empty() {
+    let pr_opt: LlmPreset? = if cfg.provider.trim() != "" {
+      find_llm_preset(rt, cfg.provider)
+    } else {
+      find_llm_preset_by_url(rt, cfg.llm_url)
+    }
+    match pr_opt {
+      Some(pr) => {
+        for m in pr.models { push_unique_str(out, m) }
+      }
+      None => {}
+    }
+  }
+  for m in cfg.fetched_models { push_unique_str(out, m) }
+  out
 }
 
 /// True when at least one `llm:provider:*` plugin is mounted in `rt`.
@@ -519,6 +664,9 @@ pub fn anthropic_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}anthropic", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("anthropic", inp)
       }, 10)
+      let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}anthropic", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.list_models("anthropic", inp)
+      }, 10)
       Ok(())
     },
   }
@@ -532,6 +680,9 @@ pub fn openai_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}openai", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("openai", inp)
       }, 10)
+      let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}openai", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.list_models("openai", inp)
+      }, 10)
       Ok(())
     },
   }
@@ -544,6 +695,9 @@ pub fn responses_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}responses", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("responses", inp)
+      }, 10)
+      let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}responses", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.list_models("responses", inp)
       }, 10)
       Ok(())
     },
