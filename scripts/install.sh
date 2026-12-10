@@ -14,7 +14,9 @@ fi
 echo "Building hxo with $XO_BIN ($("$XO_BIN" version))..."
 mkdir -p "$ROOT/bin" "$INSTALL_DIR"
 (cd "$ROOT" && "$XO_BIN" build -o "$ROOT/bin/hxo" .)
-cp -f "$ROOT/bin/hxo" "$INSTALL_DIR/hxo"
+# Atomic unlink+copy so macOS arm64 code-signature vnode cache stays valid.
+rm -f "$INSTALL_DIR/hxo"
+cp "$ROOT/bin/hxo" "$INSTALL_DIR/hxo"
 chmod +x "$INSTALL_DIR/hxo"
 
 echo "Installed: $INSTALL_DIR/hxo"

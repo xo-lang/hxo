@@ -1123,6 +1123,9 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
     let doc = parse_agentx_profile("init-${prov}", raw)?
     expect(doc.has_llm_url) == true
     expect(doc.has_model) == true
+    if prov == "subconscious" {
+      expect(doc.responses_stateful) == false
+    }
     expect(doc.permissions.allow.len() >= 1) == true
     expect(doc.permissions.deny.len() >= 1) == true
   }
