@@ -1109,6 +1109,12 @@ pub fn list_saved_sessions(fs: Fs, state_dir: Str, limit: Int = 15) -> List[Save
   sorted
 }
 
+pub struct ContextItem {
+  pub name: Str
+  pub tokens: Int
+  pub group: Str = ""
+} derive Json
+
 /// Token/character breakdown of a session's active context window (for `/context`).
 pub struct ContextBreakdown {
   pub system_tokens: Int
@@ -1122,29 +1128,125 @@ pub struct ContextBreakdown {
   pub percent_used: Int
   pub message_count: Int
   pub tool_count: Int
+  pub system_prompt_tokens: Int = 0
+  pub system_tools_tokens: Int = 0
+  pub mcp_tools_tokens: Int = 0
+  pub mcp_instructions_tokens: Int = 0
+  pub memory_files_tokens: Int = 0
+  pub skills_tokens: Int = 0
+  pub free_tokens: Int = 0
+  pub autocompact_buffer_tokens: Int = 0
+  pub auto_compact_enabled: Bool = true
+  pub mcp_tool_items: List[ContextItem] = []
+  pub memory_file_items: List[ContextItem] = []
+  pub skill_items: List[ContextItem] = []
 } derive Json
+
+fn collect_memory_file_items(fs: Fs, workspace: Str, home_dir: Str, max_bytes: Int = 16384) -> (List[ContextItem], Int) uses fs.read {
+  let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  let ws_slash = if ws.ends_with("/") { ws } else { "${ws}/" }
+  var items: List[ContextItem] = []
+  var total_chars = 0
+  let home = home_dir.trim()
+  if home != "" {
+    let gpath = if home.ends_with("/") { "${home}.hxo/HXO.md" } else { "${home}/.hxo/HXO.md" }
+    match fs.read_text(gpath) {
+      Ok(raw) => {
+        let tr = raw.trim()
+        if tr != "" {
+          let clipped = truncate_head_tail(tr, max_bytes)
+          total_chars = total_chars + clipped.len()
+          items.push(ContextItem{name: "~/.hxo/HXO.md", tokens: (clipped.len() + 3) / 4, group: "Global"})
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  for fname in ["AGENTS.md", "CLAUDE.md"] {
+    match fs.read_text("${ws_slash}${fname}") {
+      Ok(raw) => {
+        let tr = raw.trim()
+        if tr != "" {
+          let clipped = truncate_head_tail(tr, max_bytes)
+          total_chars = total_chars + clipped.len()
+          items.push(ContextItem{name: fname, tokens: (clipped.len() + 3) / 4, group: "Project"})
+          break
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  for lfname in [".hxo/HXO.md", "AGENTS.local.md"] {
+    match fs.read_text("${ws_slash}${lfname}") {
+      Ok(raw) => {
+        let tr = raw.trim()
+        if tr != "" {
+          let clipped = truncate_head_tail(tr, max_bytes)
+          total_chars = total_chars + clipped.len()
+          items.push(ContextItem{name: lfname, tokens: (clipped.len() + 3) / 4, group: "Local"})
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  (items, total_chars)
+}
 
 pub fn compute_context_breakdown(
   fs: Fs,
   rt: ambient.Ambient,
   sess: Session,
   cfg: AgentxConfig,
+  home_dir: Str = "",
 ) -> ContextBreakdown uses (fs.read, sync) {
   let tools = active_tool_defs(rt)
-  let proj_raw = load_workspace_instructions(fs, sess.workspace)
+  let base_sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, "").len()
+  let (mem_items, mem_chars) = collect_memory_file_items(fs, sess.workspace, home_dir)
   let mcp_raw = active_mcp_instructions(rt)
-  let proj = if proj_raw != "" && mcp_raw != "" {
-    "${proj_raw}\n\n${mcp_raw}"
-  } else if proj_raw != "" {
-    proj_raw
-  } else {
-    mcp_raw
-  }
-  let sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, proj).len()
-  var tools_chars = 0
+  let mcp_inst_chars = mcp_raw.len()
+  let sys_prompt_tok = (base_sys_chars + 3) / 4
+  let mem_tok = (mem_chars + 3) / 4
+  let mcp_inst_tok = (mcp_inst_chars + 3) / 4
+  let sys_tok = sys_prompt_tok + mem_tok + mcp_inst_tok
+
+  var sys_tools_chars = 0
+  var mcp_tools_chars = 0
+  var mcp_items: List[ContextItem] = []
   for td in tools {
-    tools_chars = tools_chars + td.name.len() + td.description.len() + td.input_schema.encode().len() + 32
+    let c = td.name.len() + td.description.len() + td.input_schema.encode().len() + 32
+    if td.name.starts_with("mcp__") {
+      mcp_tools_chars = mcp_tools_chars + c
+      mcp_items.push(ContextItem{name: td.name, tokens: (c + 3) / 4, group: "Loaded"})
+    } else {
+      sys_tools_chars = sys_tools_chars + c
+    }
   }
+  let sys_tools_tok = (sys_tools_chars + 3) / 4
+  let mcp_tools_tok = (mcp_tools_chars + 3) / 4
+  let tools_tok = sys_tools_tok + mcp_tools_tok
+
+  var skill_items: List[ContextItem] = []
+  var skills_chars = 0
+  for svc in rt.active_services().sort() {
+    if !svc.starts_with("skill_body:") { continue }
+    match rt.get_service(svc) {
+      Some(v) => {
+        let sn = ambient.get_str(v, "name")
+        let sd = ambient.get_str(v, "description")
+        let sb = ambient.get_str(v, "body")
+        let sc = sn.len() + sd.len() + sb.len() + 16
+        skills_chars = skills_chars + sc
+        skill_items.push(ContextItem{
+          name: if sn != "" { sn } else { svc["skill_body:".len()..svc.len()] },
+          tokens: (sc + 3) / 4,
+          group: "Loaded",
+        })
+      }
+      None => {}
+    }
+  }
+  let skills_tok = (skills_chars + 3) / 4
+
   var text_chars = 0
   var tool_res_chars = 0
   var img_cnt = 0
@@ -1166,13 +1268,19 @@ pub fn compute_context_breakdown(
       other => text_chars = text_chars + other.encode().len()
     }
   }
-  let sys_tok = (sys_chars + 3) / 4
-  let tools_tok = (tools_chars + 3) / 4
   let msg_tok = (text_chars + 3) / 4
   let tr_tok = (tool_res_chars + 3) / 4
   let img_tok = img_cnt * 1500
-  let total_tok = sys_tok + tools_tok + msg_tok + tr_tok + img_tok
-  let budget_tok = if cfg.compact_budget_chars > 0 { cfg.compact_budget_chars / 4 } else { 40000 }
+  let total_tok = sys_tok + tools_tok + skills_tok + msg_tok + tr_tok + img_tok
+  let auto_compact = cfg.compact_budget_chars > 0
+  let budget_tok = if auto_compact { cfg.compact_budget_chars / 4 } else { 0 }
+  let buf_tok = if auto_compact && budget_tok >= 32000 {
+    let est_b = budget_tok / 12
+    if est_b > 33000 { 33000 } else { est_b }
+  } else {
+    0
+  }
+  let free_tok = if budget_tok > total_tok + buf_tok { budget_tok - total_tok - buf_tok } else { 0 }
   let pct = if budget_tok > 0 { (total_tok * 100) / budget_tok } else { 0 }
   ContextBreakdown{
     system_tokens: sys_tok,
@@ -1186,6 +1294,18 @@ pub fn compute_context_breakdown(
     percent_used: pct,
     message_count: sess.messages.len(),
     tool_count: tools.len(),
+    system_prompt_tokens: sys_prompt_tok,
+    system_tools_tokens: sys_tools_tok,
+    mcp_tools_tokens: mcp_tools_tok,
+    mcp_instructions_tokens: mcp_inst_tok,
+    memory_files_tokens: mem_tok,
+    skills_tokens: skills_tok,
+    free_tokens: free_tok,
+    autocompact_buffer_tokens: buf_tok,
+    auto_compact_enabled: auto_compact,
+    mcp_tool_items: mcp_items,
+    memory_file_items: mem_items,
+    skill_items: skill_items,
   }
 }
 

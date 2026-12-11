@@ -179,7 +179,8 @@ pub fn run_cmd_bridge(
         } else if name == "context" {
           match st.get_session(sid) {
             Some(s) => {
-              let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg)
+              let home_d = os.env.get("HOME") ?? ""
+              let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg, home_d)
               cmd_ok(format_context_report(bd, cur_cfg.model, pal))
             }
             None => cmd_err("[context] session not found")

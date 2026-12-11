@@ -1067,23 +1067,184 @@ fn write_cfg_box(m: Mutex[AgentxConfig], next: AgentxConfig) {
   let _ = m.with(fn(var c: AgentxConfig) -> Int { c = next; 0 })
 }
 
-fn format_context_report(cb: ContextBreakdown, model: Str, pal: tui.CliPalette) -> Str {
-  let bar_w = 24
-  let clamped = if cb.percent_used > 100 { 100 } else if cb.percent_used < 0 { 0 } else { cb.percent_used }
-  let fill = (clamped * bar_w) / 100
-  var bar = StrBuilder.new()
-  var i = 0
-  while i < bar_w {
-    if i < fill { bar.write("█") } else { bar.write("░") }
-    i = i + 1
+fn fmt_ctx_tokens(n: Int) -> Str {
+  if n >= 1000000 {
+    let whole = n / 1000000
+    let tenths = (n % 1000000) / 100000
+    if tenths == 0 { "${whole}M" } else { "${whole}.${tenths}M" }
+  } else if n >= 1000 {
+    let whole = n / 1000
+    let tenths = (n % 1000) / 100
+    if tenths == 0 { "${whole}k" } else { "${whole}.${tenths}k" }
+  } else {
+    "${n}"
   }
-  let bar_col = if clamped >= 85 { pal.err } else if clamped >= 65 { pal.warn } else { pal.ok }
-  let lines = [
-    "${pal.bold}Context window${pal.reset} ${pal.muted}(${model})${pal.reset}",
-    "  ${bar_col}${bar.freeze()}${pal.reset} ${pal.bold}${cb.percent_used}%${pal.reset} ${pal.muted}(${cb.total_tokens} / ${cb.budget_tokens} est. tokens)${pal.reset}",
-    "  ${pal.muted}System + AGENTS.md:${pal.reset} ${cb.system_tokens}t  ${pal.muted}· Tools (${cb.tool_count}):${pal.reset} ${cb.tools_tokens}t",
-    "  ${pal.muted}Messages (${cb.message_count}):${pal.reset} ${cb.messages_tokens}t  ${pal.muted}· Tool results:${pal.reset} ${cb.tool_results_tokens}t  ${pal.muted}· Images (${cb.images_count}):${pal.reset} ${cb.images_tokens}t",
+}
+
+fn fmt_ctx_pct(part: Int, denom: Int) -> Str {
+  if denom <= 0 || part <= 0 { return "0%" }
+  let tenths = (part * 1000) / denom
+  if tenths == 0 { return "<0.1%" }
+  if tenths < 10 { return "0.${tenths}%" }
+  let whole = (part * 100 + (denom / 2)) / denom
+  "${whole}%"
+}
+
+fn push_tree_items(var lines: List[Str], items: List[ContextItem], pal: tui.CliPalette, approx: Bool) {
+  let n = items.len()
+  for (idx, it) in items.indexed() {
+    let branch = if idx + 1 == n { "└" } else { "├" }
+    let tpfx = if approx { "~" } else { "" }
+    lines.push("${pal.muted}${branch}${pal.reset} ${it.name}: ${pal.muted}${tpfx}${fmt_ctx_tokens(it.tokens)} tokens${pal.reset}")
+  }
+}
+
+pub fn format_context_report(cb: ContextBreakdown, model: Str, pal: tui.CliPalette) -> Str {
+  let c_sys = if pal.ansi { "\x1b[38;2;156;163;175m" } else { "" }
+  let c_st = if pal.ansi { "\x1b[38;2;130;148;176m" } else { "" }
+  let c_mcp = if pal.ansi { "\x1b[38;2;86;212;221m" } else { "" }
+  let c_mcpi = if pal.ansi { "\x1b[38;2;107;191;138m" } else { "" }
+  let c_mem = if pal.ansi { "\x1b[38;2;217;119;87m" } else { "" }
+  let c_sk = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+  let c_msg = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
+  let chip = "⛁"
+  let empty_sq = "⛶"
+  let buf_sq = "⛝"
+
+  let msgs_all_tok = cb.messages_tokens + cb.tool_results_tokens + cb.images_tokens
+  let denom = if cb.budget_tokens > 0 {
+    cb.budget_tokens
+  } else if cb.total_tokens > 0 {
+    cb.total_tokens
+  } else {
+    1
+  }
+
+  // Build the 100-cell (10x10) visual grid: category chips -> free cells -> autocompact buffer.
+  let cats: List[(Int, Str)] = [
+    (cb.system_prompt_tokens, c_sys),
+    (cb.system_tools_tokens, c_st),
+    (cb.mcp_tools_tokens, c_mcp),
+    (cb.mcp_instructions_tokens, c_mcpi),
+    (cb.memory_files_tokens, c_mem),
+    (cb.skills_tokens, c_sk),
+    (msgs_all_tok, c_msg),
   ]
+  var buf_cells = if cb.auto_compact_enabled && cb.autocompact_buffer_tokens > 0 && denom > 0 {
+    let b = (cb.autocompact_buffer_tokens * 100 + (denom / 2)) / denom
+    if b < 1 { 1 } else if b > 20 { 20 } else { b }
+  } else {
+    0
+  }
+  let max_used_cells = 100 - buf_cells
+  var cells: List[Str] = []
+  for (toks, col) in cats {
+    if toks <= 0 || cells.len() >= max_used_cells { continue }
+    var cnt = (toks * 100 + (denom / 2)) / denom
+    if cnt < 1 { cnt = 1 }
+    var k = 0
+    while k < cnt && cells.len() < max_used_cells {
+      cells.push("${col}${chip}${pal.reset}")
+      k = k + 1
+    }
+  }
+  while cells.len() < max_used_cells {
+    cells.push("${pal.muted}${empty_sq}${pal.reset}")
+  }
+  while cells.len() < 100 {
+    cells.push("${pal.muted}${buf_sq}${pal.reset}")
+  }
+
+  // Right-hand legend lines aligned beside the 10x10 grid.
+  let budget_hdr = if cb.budget_tokens > 0 {
+    "${fmt_ctx_tokens(cb.total_tokens)}/${fmt_ctx_tokens(cb.budget_tokens)} tokens (${cb.percent_used}%)"
+  } else {
+    "${fmt_ctx_tokens(cb.total_tokens)} tokens (auto-compact disabled)"
+  }
+  var right: List[Str] = [
+    "${pal.bold}${model}${pal.reset}",
+    "${pal.muted}${budget_hdr}${pal.reset}",
+    "",
+    "${pal.muted}Estimated tokens by category${pal.reset}",
+    "${c_sys}${chip}${pal.reset} System prompt: ${fmt_ctx_tokens(cb.system_prompt_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.system_prompt_tokens, denom)})${pal.reset}",
+    "${c_st}${chip}${pal.reset} System tools: ${fmt_ctx_tokens(cb.system_tools_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.system_tools_tokens, denom)})${pal.reset}",
+  ]
+  if cb.mcp_tools_tokens > 0 || !cb.mcp_tool_items.is_empty() {
+    right.push("${c_mcp}${chip}${pal.reset} MCP tools: ${fmt_ctx_tokens(cb.mcp_tools_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.mcp_tools_tokens, denom)})${pal.reset}")
+  }
+  if cb.mcp_instructions_tokens > 0 {
+    right.push("${c_mcpi}${chip}${pal.reset} MCP server instructions: ${fmt_ctx_tokens(cb.mcp_instructions_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.mcp_instructions_tokens, denom)})${pal.reset}")
+  }
+  if cb.memory_files_tokens > 0 || !cb.memory_file_items.is_empty() {
+    right.push("${c_mem}${chip}${pal.reset} Memory files: ${fmt_ctx_tokens(cb.memory_files_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.memory_files_tokens, denom)})${pal.reset}")
+  }
+  if cb.skills_tokens > 0 || !cb.skill_items.is_empty() {
+    right.push("${c_sk}${chip}${pal.reset} Skills: ${fmt_ctx_tokens(cb.skills_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.skills_tokens, denom)})${pal.reset}")
+  }
+  let msg_extra = if cb.tool_results_tokens > 0 || cb.images_count > 0 {
+    var sub: List[Str] = []
+    if cb.tool_results_tokens > 0 { sub.push("tools ${fmt_ctx_tokens(cb.tool_results_tokens)}") }
+    if cb.images_count > 0 { sub.push("${cb.images_count} img") }
+    " · ${sub.join(", ")}"
+  } else {
+    ""
+  }
+  right.push("${c_msg}${chip}${pal.reset} Messages (${cb.message_count}): ${fmt_ctx_tokens(msgs_all_tok)} ${pal.muted}(${fmt_ctx_pct(msgs_all_tok, denom)}${msg_extra})${pal.reset}")
+  if cb.budget_tokens > 0 {
+    right.push("${pal.muted}${empty_sq} Free space: ${fmt_ctx_tokens(cb.free_tokens)} (${fmt_ctx_pct(cb.free_tokens, denom)})${pal.reset}")
+    if cb.auto_compact_enabled && cb.autocompact_buffer_tokens > 0 {
+      right.push("${pal.muted}${buf_sq} Autocompact buffer: ${fmt_ctx_tokens(cb.autocompact_buffer_tokens)} (${fmt_ctx_pct(cb.autocompact_buffer_tokens, denom)})${pal.reset}")
+    }
+  }
+
+  var lines: List[Str] = ["${pal.bold}Context usage${pal.reset}"]
+  let total_rows = if right.len() > 10 { right.len() } else { 10 }
+  var row = 0
+  while row < total_rows {
+    var left_s = "                    " // 20 spaces matching 10 cells * 2 cols
+    if row < 10 {
+      var sb = StrBuilder.new()
+      var c = 0
+      while c < 10 {
+        if c > 0 { sb.write(" ") }
+        sb.write(cells[row * 10 + c])
+        c = c + 1
+      }
+      left_s = sb.freeze()
+    }
+    let rhs = if row < right.len() { right[row] } else { "" }
+    if rhs != "" {
+      lines.push("  ${left_s}   ${rhs}")
+    } else if row < 10 {
+      lines.push("  ${left_s}")
+    }
+    row = row + 1
+  }
+
+  lines.push("")
+  let ac_desc = if cb.auto_compact_enabled && cb.budget_tokens > 0 {
+    "auto (${fmt_ctx_tokens(cb.budget_tokens)} tokens)"
+  } else {
+    "disabled"
+  }
+  lines.push("${pal.bold}Auto-compact window:${pal.reset}  ${pal.muted}${ac_desc}${pal.reset}")
+
+  if !cb.mcp_tool_items.is_empty() {
+    lines.push("")
+    lines.push("${pal.bold}MCP tools${pal.reset} ${pal.muted}· /plugins${pal.reset}")
+    lines.push("${pal.muted}Loaded${pal.reset}")
+    push_tree_items(lines, cb.mcp_tool_items, pal, false)
+  }
+  if !cb.memory_file_items.is_empty() {
+    lines.push("")
+    lines.push("${pal.bold}Memory files${pal.reset}")
+    push_tree_items(lines, cb.memory_file_items, pal, true)
+  }
+  if !cb.skill_items.is_empty() {
+    lines.push("")
+    lines.push("${pal.bold}Skills${pal.reset}")
+    push_tree_items(lines, cb.skill_items, pal, true)
+  }
   lines.join("\n")
 }
 
