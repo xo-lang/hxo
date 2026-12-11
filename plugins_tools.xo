@@ -433,7 +433,7 @@ fn exec_bash_cmd(os: Os, ws: Str, args: json.Value, default_timeout_s: Int, max_
       } else if out.code != 0 {
         "exit ${out.code}\n${body}"
       } else if body.trim() == "" {
-        "(ok, no output)"
+        "(No output)"
       } else {
         body
       }

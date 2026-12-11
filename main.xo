@@ -14,7 +14,7 @@ use std/path
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo init [--provider NAME] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
@@ -86,7 +86,7 @@ struct CliParsed {
   standalone: Bool = false
   no_tui: Bool = false
   json_out: Bool = false
-  watch_inbox: Bool = false
+  watch_inbox: Bool = true
 }
 
 fn parse_cli_flags(args: List[Str]) -> CliParsed {
@@ -196,6 +196,9 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       i = i + 1
     } else if a == "--watch" {
       p.watch_inbox = true
+      i = i + 1
+    } else if a == "--no-watch" {
+      p.watch_inbox = false
       i = i + 1
     } else if a == "--plugin" {
       match parse_cli_plugin_spec(flag_val(args, i), p.cfg.workspace) {
@@ -887,6 +890,17 @@ fn flush_assistant_md(
 ) uses (stdio, sync) {
   let lines = md_st.flush(p, scr.cols())
   emit_md_lines(io, scr, lines, p, assistant_open)
+}
+
+fn emit_tui_cmd_output(
+  io: Stdio,
+  scr: tui.TuiScreen,
+  pal: tui.CliPalette,
+  output: Str,
+  ok: Bool = true,
+) uses (stdio, sync) {
+  scr.println(io, pal, tui.format_cmd_output_block(output, ok, pal, scr.cols()))
+  scr.println(io, pal, "")
 }
 
 /// Claude Code-style pinned-bottom TUI REPL loop: normal scrollback above +
@@ -1654,7 +1668,7 @@ fn run_chat_tui(
         }
         inbox_tick = inbox_tick + 1
         if inbox_tick % 6 != 0 { continue }
-        if busy.get() { continue }
+        if busy.get() || remote_busy.get() { continue }
         let cur_sid = read_active_sid(active_sid)
         let incoming = drain_all_agent_messages(os.fs, st, cur_sid)
         if incoming.is_empty() { continue }
@@ -1662,6 +1676,7 @@ fn run_chat_tui(
         for am in incoming {
           let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
           scr.print_gutter(os.stdio, p_in, "${p_in.accent}✉${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
+          scr.println(os.stdio, p_in, "")
         }
         let formatted = format_agent_messages_for_prompt(incoming)
         if watch_auto.get() {
@@ -1755,6 +1770,10 @@ fn run_chat_tui(
                 }
               } else if ev.kind == "text" {
                 if !r_saw_stream && ev.message != "" {
+                  if r_after_tool {
+                    scr.println(os.stdio, p2, "")
+                    r_after_tool = false
+                  }
                   for ln in ev.message.split("\n") {
                     emit_assistant_md_line(os.stdio, scr, ln, p2, r_md_st, r_assistant_open)
                   }
@@ -1766,6 +1785,10 @@ fn run_chat_tui(
                   r_md_buf = ""
                 }
                 flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                if r_after_tool {
+                  scr.println(os.stdio, p2, "")
+                  r_after_tool = false
+                }
                 r_assistant_open = false
                 let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
                 let aid = ambient.get_str(av, "id")
@@ -1800,6 +1823,10 @@ fn run_chat_tui(
                   r_md_buf = ""
                 }
                 flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                if r_after_tool {
+                  scr.println(os.stdio, p2, "")
+                  r_after_tool = false
+                }
                 r_assistant_open = false
                 scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
               } else if ev.kind == "policy_hint" {
@@ -1808,6 +1835,10 @@ fn run_chat_tui(
                   r_md_buf = ""
                 }
                 flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                if r_after_tool {
+                  scr.println(os.stdio, p2, "")
+                  r_after_tool = false
+                }
                 r_assistant_open = false
                 let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
                 scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
@@ -1899,14 +1930,14 @@ fn run_chat_tui(
           let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist new /clear session")
           write_active_sid(active_sid, ns.id)
           shared_cursor.set(latest_event_seq(st, ns.id))
-          scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Started new session ${pal.bold}${ns.id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
+          emit_tui_cmd_output(os.stdio, scr, pal, "Started new session ${pal.bold}${ns.id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
           continue
         }
         // TUI-local session switcher & watch toggle (mutate local TUI state).
         if raw_ln == "/resume" || raw_ln.starts_with("/resume ") {
           let arg = if raw_ln == "/resume" { "" } else { raw_ln["/resume ".len()..raw_ln.len()].trim() }
           if arg == "" {
-            scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, format_saved_sessions(os.fs, cfg.state_dir, cur_sid, pal))
+            emit_tui_cmd_output(os.stdio, scr, pal, format_saved_sessions(os.fs, cfg.state_dir, cur_sid, pal))
           } else {
             let tgt = resolve_resume_target(os.fs, cfg.state_dir, arg)
             match load_session_via_ambient(rt, os.fs, st, tgt) {
@@ -1916,9 +1947,9 @@ fn run_chat_tui(
                 shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
                 scr.set_mode(os.stdio, pal, loaded.mode)
-                scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
+                emit_tui_cmd_output(os.stdio, scr, pal, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
               }
-              Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[resume] ${e}${pal.reset}")
+              Err(e) => emit_tui_cmd_output(os.stdio, scr, pal, "[resume] ${e}", false)
             }
           }
           continue
@@ -1934,7 +1965,7 @@ fn run_chat_tui(
           }
           watch_auto.set(next_w)
           let stxt = if next_w { "ON (autonomous responses to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
-          scr.print_gutter(os.stdio, pal, "${pal.ok}✉${pal.reset} ", "  ", 2, 2, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
+          emit_tui_cmd_output(os.stdio, scr, pal, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
           continue
         }
         // Interactive Claude-style arrow picker for `/login` (no args) or `/login <provider>` (key paste).
@@ -1987,13 +2018,6 @@ fn run_chat_tui(
           let p_now = active_cli_palette(rt)
           let ok = ambient.get_bool(cmd_res, "ok", true)
           let out_s = ambient.get_str(cmd_res, "output")
-          if out_s != "" {
-            if ok {
-              scr.print_gutter(os.stdio, p_now, "${p_now.ok}✓${p_now.reset} ", "  ", 2, 2, out_s)
-            } else {
-              scr.print_gutter(os.stdio, p_now, "${p_now.err}✕${p_now.reset} ", "  ", 2, 2, "${p_now.err}${out_s}${p_now.reset}")
-            }
-          }
           if ambient.get_bool(cmd_res, "refresh_slash", false) {
             scr.set_slash_commands(collect_slash_commands(rt))
           }
@@ -2001,6 +2025,14 @@ fn run_chat_tui(
           if next_mode != "" {
             scr.set_mode(os.stdio, p_now, next_mode)
           }
+          let eff_out = if out_s.trim() != "" {
+            out_s
+          } else if next_mode != "" {
+            "Switched mode -> ${next_mode}"
+          } else {
+            ""
+          }
+          emit_tui_cmd_output(os.stdio, scr, p_now, eff_out, ok)
           continue
         }
 
@@ -2008,10 +2040,14 @@ fn run_chat_tui(
         var turn_prompt = raw_ln
         match expand_skill_command(rt, raw_ln) {
           Some((sk_name, expanded)) => {
-            scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}[skill] /${sk_name}${pal.reset}")
+            emit_tui_cmd_output(os.stdio, scr, pal, "[skill] /${sk_name}")
             turn_prompt = expanded
           }
-          None => {}
+          None => {
+            if raw_ln.starts_with("/") {
+              scr.println(os.stdio, pal, "")
+            }
+          }
         }
 
         // Auto-recover if the active session was deleted from the Web UI while CLI was open.
@@ -2088,6 +2124,10 @@ fn run_chat_tui(
                         md_buf = ""
                       }
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
                       let aid = ambient.get_str(av, "id")
@@ -2125,6 +2165,10 @@ fn run_chat_tui(
                         md_buf = ""
                       }
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
                     } else if ev.kind == "policy_hint" {
@@ -2133,6 +2177,10 @@ fn run_chat_tui(
                         md_buf = ""
                       }
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
                       scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
@@ -2142,6 +2190,10 @@ fn run_chat_tui(
                         md_buf = ""
                       }
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       scr.set_status_line2(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.accent}↳${p2.reset} ", "  ", 2, 2, "${p2.muted}[steering delivered]${p2.reset}")
@@ -2151,6 +2203,10 @@ fn run_chat_tui(
                         md_buf = ""
                       }
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       scr.print_gutter(os.stdio, p2, "${p2.accent}◎${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
                     } else if ev.kind == "agent_msg" {
@@ -2159,10 +2215,18 @@ fn run_chat_tui(
                         md_buf = ""
                       }
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       scr.print_gutter(os.stdio, p2, "${p2.accent}✉${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
                       assistant_open = false
                       scr.print_gutter(os.stdio, p2, "${p2.muted}✳${p2.reset} ", "  ", 2, 2, "${p2.muted}[t${ev.turn} ${ev.kind}] ${ev.message}${p2.reset}")
                     }
@@ -2272,24 +2336,21 @@ fn run_chat_tui(
               tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
                 let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
                 scr.set_picker(os.stdio, pal, None)
-                scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
+                emit_tui_cmd_output(os.stdio, scr, pal, "[login] canceled")
               }
               tui.KeyEvent.Enter => {
                 let chosen = scr.picker_selected_value() ?? ""
                 scr.set_picker(os.stdio, pal, None)
                 if chosen == "" {
                   let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                  emit_tui_cmd_output(os.stdio, scr, pal, "")
                 } else {
                   match find_llm_preset(rt, chosen) {
                     Some(pr) => {
                       if pr.api_key_env == "" {
                         let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
                         let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, pr.name)
-                        if ok {
-                          scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
-                        } else {
-                          scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
-                        }
+                        emit_tui_cmd_output(os.stdio, scr, pal, msg, ok)
                       } else {
                         let next_ov = TuiOverlay.PasteKey(provider: pr.name, env_name: pr.api_key_env, buf: "")
                         let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(next_ov); 0 })
@@ -2298,7 +2359,7 @@ fn run_chat_tui(
                     }
                     None => {
                       let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
-                      scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[login] unknown provider '${chosen}'${pal.reset}")
+                      emit_tui_cmd_output(os.stdio, scr, pal, "[login] unknown provider '${chosen}'", false)
                     }
                   }
                 }
@@ -2319,6 +2380,7 @@ fn run_chat_tui(
               tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
                 let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
                 scr.set_picker(os.stdio, pal, None)
+                emit_tui_cmd_output(os.stdio, scr, pal, "[model] canceled")
               }
               tui.KeyEvent.Enter => {
                 let chosen = scr.picker_selected_value() ?? ""
@@ -2328,10 +2390,12 @@ fn run_chat_tui(
                   let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, chosen)
                   if ok {
                     let (_, save_msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, "save")
-                    scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "${msg}\n${save_msg}")
+                    emit_tui_cmd_output(os.stdio, scr, pal, "${msg}\n${save_msg}")
                   } else {
-                    scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
+                    emit_tui_cmd_output(os.stdio, scr, pal, msg, false)
                   }
+                } else {
+                  emit_tui_cmd_output(os.stdio, scr, pal, "")
                 }
               }
               tui.KeyEvent.Char(s: ch) => {
@@ -2347,10 +2411,12 @@ fn run_chat_tui(
                   if chosen != "" {
                     let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, chosen)
                     if ok {
-                      scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "${msg} (this session only)")
+                      emit_tui_cmd_output(os.stdio, scr, pal, "${msg} (this session only)")
                     } else {
-                      scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
+                      emit_tui_cmd_output(os.stdio, scr, pal, msg, false)
                     }
+                  } else {
+                    emit_tui_cmd_output(os.stdio, scr, pal, "")
                   }
                 } else if lc == "r" {
                   var cur_m = read_cfg_box(cfg_box)
@@ -2380,7 +2446,7 @@ fn run_chat_tui(
               tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
                 let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
                 scr.set_approval_prompt(os.stdio, pal, "")
-                scr.println(os.stdio, pal, "${pal.muted}[login] canceled${pal.reset}")
+                emit_tui_cmd_output(os.stdio, scr, pal, "[login] canceled")
               }
               tui.KeyEvent.Enter => {
                 let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
@@ -2388,11 +2454,7 @@ fn run_chat_tui(
                 let clean_k = b.trim()
                 let cmd_arg = if clean_k != "" { "${prov} ${clean_k}" } else { prov }
                 let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, kb_sid, cmd_arg)
-                if ok {
-                  scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, msg)
-                } else {
-                  scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${msg}${pal.reset}")
-                }
+                emit_tui_cmd_output(os.stdio, scr, pal, msg, ok)
               }
               tui.KeyEvent.Backspace => {
                 let nb = pop_last_ascii_or_utf8(b)
@@ -2556,7 +2618,9 @@ fn run_chat_tui(
                   let safe_disp = if tr_disp != "" { sanitize_login_echo(tr_disp) } else { "[Image]" }
                   scr.println(os.stdio, pal, "")
                   scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
-                  scr.println(os.stdio, pal, "")
+                  if !tr_exp.starts_with("/") {
+                    scr.println(os.stdio, pal, "")
+                  }
                   var steered = false
                   if (busy.get() || remote_busy.get()) && !tr_exp.starts_with("/") {
                     steered = st.enqueue_steer_if_running(kb_sid, tr_exp, sp.image_paths)
@@ -2838,6 +2902,10 @@ fn run_attached_tui(
                     }
                   } else if kind == "text" {
                     if !saw_stream && msg != "" {
+                      if after_tool {
+                        scr.println(os.stdio, pal, "")
+                        after_tool = false
+                      }
                       for ln in msg.split("\n") {
                         emit_assistant_md_line(os.stdio, scr, ln, pal, md_st, assistant_open)
                       }
@@ -2849,6 +2917,10 @@ fn run_attached_tui(
                       md_buf = ""
                     }
                     flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    if after_tool {
+                      scr.println(os.stdio, pal, "")
+                      after_tool = false
+                    }
                     assistant_open = false
                     let av = json.parse_value(msg) ?? _ => ambient.jobj([])
                     let aid = ambient.get_str(av, "id")
@@ -2881,6 +2953,10 @@ fn run_attached_tui(
                       md_buf = ""
                     }
                     flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    if after_tool {
+                      scr.println(os.stdio, pal, "")
+                      after_tool = false
+                    }
                     assistant_open = false
                     scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
                   } else if kind == "policy_hint" {
@@ -2889,6 +2965,10 @@ fn run_attached_tui(
                       md_buf = ""
                     }
                     flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
+                    if after_tool {
+                      scr.println(os.stdio, pal, "")
+                      after_tool = false
+                    }
                     assistant_open = false
                     let yel = "\x1b[38;2;242;204;96m"
                     scr.print_gutter(os.stdio, pal, "${yel}◆${pal.reset} ", "  ", 2, 2, "${yel}${pal.bold}Tool Hint:${pal.reset} ${pal.muted}${msg}${pal.reset}")
@@ -3052,7 +3132,9 @@ fn run_attached_tui(
                   let safe_disp = sanitize_login_echo(if tr_disp != "" { tr_disp } else { tr_exp })
                   scr.println(os.stdio, pal, "")
                   scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
-                  scr.println(os.stdio, pal, "")
+                  if !tr_exp.starts_with("/") {
+                    scr.println(os.stdio, pal, "")
+                  }
                   if tr_exp == "/clear" || tr_exp == "/new" {
                     let cm = cur_mode.with(fn(m: Str) -> Str { m })
                     let nb = ambient.jobj([("mode", ambient.jstr(cm))]).encode()
@@ -3062,12 +3144,12 @@ fn run_attached_tui(
                         if sc_c >= 200 && sc_c < 300 && new_id != "" {
                           write_active_sid(active_sid, new_id)
                           ev_cursor.set(0)
-                          scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
+                          emit_tui_cmd_output(os.stdio, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
                         } else {
-                          scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}failed to create new session (HTTP ${sc_c})${pal.reset}")
+                          emit_tui_cmd_output(os.stdio, scr, pal, "failed to create new session (HTTP ${sc_c})", false)
                         }
                       }
-                      Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                      Err(e) => emit_tui_cmd_output(os.stdio, scr, pal, e, false)
                     }
                   } else if tr_exp.starts_with("/") {
                     let cb = ambient.jobj([("command", ambient.jstr(tr_exp))]).encode()
@@ -3082,22 +3164,24 @@ fn run_attached_tui(
                             let _ = cur_mode.with(fn(var m: Str) -> Int { m = nm; 0 })
                             scr.set_mode(os.stdio, pal, nm)
                           }
-                          if out_s != "" {
-                            if ok {
-                              scr.print_gutter(os.stdio, pal, "${pal.ok}✓${pal.reset} ", "  ", 2, 2, out_s)
-                            } else {
-                              scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${out_s}${pal.reset}")
-                            }
+                          let eff_out = if out_s.trim() != "" {
+                            out_s
+                          } else if nm != "" {
+                            "Switched mode -> ${nm}"
+                          } else {
+                            ""
                           }
+                          emit_tui_cmd_output(os.stdio, scr, pal, eff_out, ok)
                         } else {
+                          scr.println(os.stdio, pal, "")
                           // xo:allow XO0804 records last locally echoed prompt for remote echo dedupe
                           let _ = last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
                           let mb = ambient.jobj([("prompt", ambient.jstr(tr_exp))]).encode()
                           let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb).ignore_err("remote slash prompt")
                         }
                       }
-                      Ok((sc_c, v)) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}HTTP ${sc_c}: ${ambient.get_str(v, "error")}${pal.reset}")
-                      Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                      Ok((sc_c, v)) => emit_tui_cmd_output(os.stdio, scr, pal, "HTTP ${sc_c}: ${ambient.get_str(v, "error")}", false)
+                      Err(e) => emit_tui_cmd_output(os.stdio, scr, pal, e, false)
                     }
                   } else {
                     // xo:allow XO0804 records last locally echoed prompt for remote echo dedupe

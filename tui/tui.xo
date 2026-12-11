@@ -968,8 +968,8 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
       lines.push(ln)
     }
   }
-  if lines.is_empty() {
-    lines.push("(ok)")
+  if lines.is_empty() || (lines.len() == 1 && (lines[0].trim() == "(ok, no output)" || lines[0].trim() == "(ok)" || lines[0].trim().to_lower() == "(no output)")) {
+    lines = ["(No output)"]
   }
   var is_diff = false
   for ln in lines {
@@ -1007,6 +1007,44 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
   }
   if lines.len() > max_show {
     out.push("     ${pal.muted}… (+${lines.len() - max_show} more lines)${pal.reset}")
+  }
+  out.join("\n")
+}
+
+/// Format indented slash-command output at one level below the command (`  ⎿  <line>`),
+/// showing `(No output)` when the command produced no output.
+pub fn format_cmd_output_block(output: Str, ok: Bool, pal: CliPalette, cols: Int) -> Str {
+  let raw_lines = output.replace("\r\n", "\n").split("\n")
+  var lines: List[Str] = []
+  for ln in raw_lines {
+    if ln.trim() != "" || !lines.is_empty() {
+      lines.push(ln)
+    }
+  }
+  while !lines.is_empty() && lines[lines.len() - 1].trim() == "" {
+    let _ = lines.pop()
+  }
+  let is_empty = lines.is_empty() || (lines.len() == 1 && (lines[0].trim() == "(ok, no output)" || lines[0].trim() == "(ok)" || lines[0].trim().to_lower() == "(no output)"))
+  if is_empty {
+    let pfx = "  ${pal.muted}⎿${pal.reset}  "
+    return "${pfx}${pal.muted}(No output)${pal.reset}"
+  }
+  var out: List[Str] = []
+  var i = 0
+  while i < lines.len() {
+    let pfx = if i == 0 { "  ${pal.muted}⎿${pal.reset}  " } else { "     " }
+    let ln = lines[i]
+    let styled = if !ok && pal.ansi {
+      "${pal.err}${ln}${pal.reset}"
+    } else if ln.contains("\x1b[") {
+      "${ln}${pal.reset}"
+    } else {
+      "${pal.muted}${ln}${pal.reset}"
+    }
+    for wln in wrap_gutter_line(pfx, "     ", 5, 5, styled, cols) {
+      out.push(wln)
+    }
+    i = i + 1
   }
   out.join("\n")
 }
