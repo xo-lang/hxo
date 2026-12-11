@@ -2465,6 +2465,8 @@ fn run_chat_tui(
                 let sp = ev.message.find(" ") ?? ev.message.len()
                 r_detail = "running ${ev.message[0..sp]}"
                 scr.println(os.stdio, p2, tui.format_tool_start_block(ev.message, p2, scr.cols()))
+              } else if ev.kind == "tool_progress" {
+                r_detail = ev.message
               } else if ev.kind == "tool_done" {
                 r_detail = ""
                 r_in_tool = false
@@ -2915,6 +2917,8 @@ fn run_chat_tui(
                       let tname = ev.message[0..sp]
                       detail = "running ${tname}"
                       scr.println(os.stdio, p2, tui.format_tool_start_block(ev.message, p2, scr.cols()))
+                    } else if ev.kind == "tool_progress" {
+                      detail = ev.message
                     } else if ev.kind == "tool_done" {
                       detail = ""
                       in_tool = false
@@ -3964,6 +3968,8 @@ fn run_attached_tui(
                     let sp = msg.find(" ") ?? msg.len()
                     detail = "running ${msg[0..sp]}"
                     scr.println(os.stdio, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
+                  } else if kind == "tool_progress" {
+                    detail = msg
                   } else if kind == "tool_done" {
                     detail = ""
                     scr.println(os.stdio, pal, tui.format_tool_done_block(msg, pal, scr.cols()))

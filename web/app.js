@@ -1178,6 +1178,8 @@ function renderEvent(ev) {
     d.className = 'card';
     d.innerHTML = `<span style="color:var(--accent);font-weight:600;">⚙ Background Task:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
+  } else if (ev.kind === 'tool_progress') {
+    showThinking(ev.message);
   } else if (ev.kind === 'llm_retry') {
     const d = document.createElement('div');
     d.className = 'card';

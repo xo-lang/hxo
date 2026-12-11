@@ -737,7 +737,54 @@ pub fn build_session_env_pairs(
   pairs
 }
 
-fn exec_bash_cmd(
+fn last_non_empty_line(raw: Str) -> Str {
+  let ls = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  var i = ls.len() - 1
+  while i >= 0 {
+    let t = ls[i].trim()
+    if t != "" { return t }
+    i = i - 1
+  }
+  ""
+}
+
+fn fs_is_dir(fs: Fs, p: Str) -> Bool uses fs.read {
+  match fs.stat(p) {
+    Ok(Some(info)) => info.is_dir
+    _ => false
+  }
+}
+
+fn resolve_session_bash_cwd(
+  fs: Fs,
+  env: Env,
+  ws: Str,
+  sub: Str,
+  session_cwds: Mutex[Map[Str, Str]],
+  sid: Str,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str],
+) -> Str ! Str uses (env, fs.read, sync) {
+  if sub != "" {
+    return resolve_tool_path(fs, env, ws, sub, allowed_dirs, disallowed_dirs)
+  }
+  if sid != "" {
+    let saved = session_cwds.with(fn(m: Map[Str, Str]) -> Str { m.get(sid) ?? "" })
+    if saved != "" {
+      match resolve_tool_path(fs, env, ws, saved, allowed_dirs, disallowed_dirs) {
+        Ok(valid_p) => {
+          if fs_is_dir(fs, valid_p) {
+            return Ok(valid_p)
+          }
+        }
+        Err(_) => {}
+      }
+    }
+  }
+  Ok(canonicalize_path(fs, ws))
+}
+
+fn exec_bash_cmd_ex(
   os: Os,
   ws: Str,
   args: json.Value,
@@ -746,33 +793,63 @@ fn exec_bash_cmd(
   env_pairs: List[(Str, Str)] = [],
   allowed_dirs: List[Str] = [],
   disallowed_dirs: List[Str] = [],
-) -> Str uses (clock, env, fs.read, proc) {
+  default_cwd: Str = "",
+  pid_path: Str = "",
+  log_path: Str = "",
+  cwd_path: Str = "",
+) -> (Str, Str) uses (clock, env, fs.read, proc) {
   let cmd_s = ambient.get_str(args, "command").trim()
   if cmd_s == "" {
-    return "error: Bash requires non-empty command"
+    return ("error: Bash requires non-empty command", "")
   }
   let sub = ambient.get_str(args, "workdir").trim()
   let run_dir = if sub != "" {
-    resolve_tool_path(os.fs, os.env, ws, sub, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
+    resolve_tool_path(os.fs, os.env, ws, sub, allowed_dirs, disallowed_dirs) ?? e => return ("error: ${e}", "")
+  } else if default_cwd != "" {
+    default_cwd
   } else {
     canonicalize_path(os.fs, ws)
   }
   let t_req = ambient.get_int(args, "timeout", default_timeout_s)
   let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
-  // Run inside its own process group (`set -m`) so timeout kills EVERY process
-  // in a pipeline (e.g. `grep | grep | head` or `sleep 30 | cat`) atomically,
-  // while silencing outer shell job-control `[1] Done` messages on stderr.
-  let wrapped = "exec 3>&1 4>&2\nexec 2>/dev/null\nset -m\n( ${cmd_s} ) >&3 2>&4 3>&- 4>&- &\nP=$!\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 3>&- 4>&- &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+  let trap_line = if cwd_path != "" {
+    "trap 'pwd -P > \"${cwd_path}\" 2>/dev/null' EXIT\n"
+  } else {
+    ""
+  }
+  let pid_line = if pid_path != "" {
+    "echo $P > \"${pid_path}\"\n"
+  } else {
+    ""
+  }
+  // Run under `bash -c` inside its own process group (`set -m`) so full bash syntax
+  // works and timeout/cancel kills the entire pipeline atomically. When `log_path` is
+  // provided, output streams to a regular file (avoiding pipe-EOF hangs on detached
+  // children and enabling live progress polling).
+  let wrapped = if log_path != "" {
+    "exec 2>/dev/null\nset -m\n( ${trap_line}${cmd_s} ) > \"${log_path}\" 2>&1 &\nP=$!\n${pid_line}( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+  } else {
+    "exec 3>&1 4>&2\nexec 2>/dev/null\nset -m\n( ${trap_line}${cmd_s} ) >&3 2>&4 3>&- 4>&- &\nP=$!\n${pid_line}( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 3>&- 4>&- &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+  }
   let t0 = os.clock.now().unix_millis()
-  var cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
+  var cmd = os.proc.cmd("bash", ["-c", wrapped]).dir(run_dir)
   for (ek, ev) in env_pairs {
     cmd = cmd.set_env(ek, ev)
   }
   let res = cmd.output()
   let elapsed_ms = os.clock.now().unix_millis() - t0
-  match res {
+  let captured_cwd = if cwd_path != "" {
+    (os.fs.read_text(cwd_path) ?? _ => "").trim()
+  } else {
+    ""
+  }
+  let text_out = match res {
     Ok(out) => {
-      let combined = out.stdout.to_str_lossy() + out.stderr.to_str_lossy()
+      let combined = if log_path != "" {
+        os.fs.read_text(log_path) ?? _ => (out.stdout.to_str_lossy() + out.stderr.to_str_lossy())
+      } else {
+        out.stdout.to_str_lossy() + out.stderr.to_str_lossy()
+      }
       let body = truncate_head_tail(combined, max_bytes)
       if out.code == 137 && elapsed_ms >= (timeout_s * 1000) - 250 {
         if body.trim() == "" {
@@ -790,6 +867,21 @@ fn exec_bash_cmd(
     }
     Err(e) => "error: bash failed: ${e}"
   }
+  (text_out, captured_cwd)
+}
+
+fn exec_bash_cmd(
+  os: Os,
+  ws: Str,
+  args: json.Value,
+  default_timeout_s: Int,
+  max_bytes: Int,
+  env_pairs: List[(Str, Str)] = [],
+  allowed_dirs: List[Str] = [],
+  disallowed_dirs: List[Str] = [],
+) -> Str uses (clock, env, fs.read, proc) {
+  let (out_s, _) = exec_bash_cmd_ex(os, ws, args, default_timeout_s, max_bytes, env_pairs, allowed_dirs, disallowed_dirs)
+  out_s
 }
 
 fn tail_lines_text(raw: Str, max_lines: Int) -> Str {
@@ -839,15 +931,20 @@ fn kill_bg_pid_file(os: Os, pid_path: Str) uses (fs.read, proc) {
 pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, env, fs, proc, sync) {
   let bg_tasks = b.bg_tasks
   let bg_seq = Atomic.new(0)
+  let fg_seq = Atomic.new(0)
+  let session_cwds: Mutex[Map[Str, Str]] = Mutex.new({})
+  let fg_pids: Mutex[Map[Str, Str]] = Mutex.new({})
   let run_nonce = os.clock.now().unix_millis()
-  var eff_allowed: List[Str] = []
-  for d in cfg.allowed_dirs { eff_allowed.push(d) }
+  var eff_allowed_mut: List[Str] = []
+  for d in cfg.allowed_dirs { eff_allowed_mut.push(d) }
   let mem_dir = project_memory_dir(cfg.state_dir)
-  if mem_dir != "" { eff_allowed.push(mem_dir) }
+  if mem_dir != "" { eff_allowed_mut.push(mem_dir) }
+  let eff_allowed = eff_allowed_mut
   scope bg_sc {
     while true {
       match b.ch.recv() {
         Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
+          bg_sc.spawn(fn() uses (clock, env, fs, proc, sync) {
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
@@ -951,11 +1048,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                 "error: Bash requires non-empty command"
               } else {
                 let sub = ambient.get_str(args, "workdir").trim()
-                let run_dir_res = if sub != "" {
-                  resolve_tool_path(os.fs, os.env, ws, sub, cfg.allowed_dirs, cfg.disallowed_dirs)
-                } else {
-                  Ok(canonicalize_path(os.fs, ws))
-                }
+                let run_dir_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, sid, eff_allowed, cfg.disallowed_dirs)
                 match run_dir_res {
                   Err(e) => "error: ${e}"
                   Ok(run_dir) => {
@@ -988,7 +1081,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                     let bg_env = bash_env
                     let owner_sid = sid
                     bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
-                      var bg_cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
+                      var bg_cmd = os.proc.cmd("bash", ["-c", wrapped]).dir(run_dir)
                       for (ek, ev) in bg_env {
                         bg_cmd = bg_cmd.set_env(ek, ev)
                       }
@@ -1047,39 +1140,100 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
               if cflag.get() {
                 "canceled"
               } else {
-                let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
-                let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
-                let hard_deadline_ms = os.clock.now().unix_millis() + (timeout_s + 5) * 1000
-                let res_box: Mutex[Str] = Mutex.new("canceled")
-                let done = Atomic.new(false)
-                let timed_out = Atomic.new(false)
-                scope bsc {
-                  bsc.spawn(fn() uses (clock, sync) {
-                    while !done.get() {
-                      if cflag.get() {
-                        bsc.cancel()
-                        break
-                      }
-                      if os.clock.now().unix_millis() >= hard_deadline_ms {
-                        timed_out.set(true)
-                        bsc.cancel()
-                        break
-                      }
-                      os.clock.sleep(20ms)
+                let sub = ambient.get_str(args, "workdir").trim()
+                let cwd_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, sid, eff_allowed, cfg.disallowed_dirs)
+                match cwd_res {
+                  Err(e) => "error: ${e}"
+                  Ok(eff_cwd) => {
+                    let fgn = fg_seq.add(1)
+                    let fg_key = "fg-${fgn}"
+                    let fg_pid_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.pid"
+                    let fg_log_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.log"
+                    let fg_cwd_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.cwd"
+                    let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { m.put(fg_key, fg_pid_p); 0 })
+                    let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
+                    let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
+                    let hard_deadline_ms = os.clock.now().unix_millis() + (timeout_s + 5) * 1000
+                    let res_box: Mutex[Str] = Mutex.new("canceled")
+                    let cwd_box: Mutex[Str] = Mutex.new("")
+                    let done = Atomic.new(false)
+                    let timed_out = Atomic.new(false)
+                    scope bsc {
+                      bsc.spawn(fn() uses (clock, fs.read, proc, sync) {
+                        var ptick = 0
+                        var last_prog = ""
+                        while !done.get() {
+                          if cflag.get() {
+                            kill_bg_pid_file(os, fg_pid_p)
+                            bsc.cancel()
+                            break
+                          }
+                          if os.clock.now().unix_millis() >= hard_deadline_ms {
+                            timed_out.set(true)
+                            kill_bg_pid_file(os, fg_pid_p)
+                            bsc.cancel()
+                            break
+                          }
+                          ptick = ptick + 1
+                          if sid != "" && ptick % 25 == 0 {
+                            let live_raw = os.fs.read_text(fg_log_p) ?? _ => ""
+                            let ll = last_non_empty_line(live_raw)
+                            if ll != "" {
+                              let pv = "Bash: ${single_line_cmd_preview(ll, 56)}"
+                              if pv != last_prog {
+                                last_prog = pv
+                                st.push_event(os.clock, sid, "tool_progress", turn, pv)
+                              }
+                            }
+                          }
+                          os.clock.sleep(20ms)
+                        }
+                      })
+                      bsc.spawn(fn() uses (clock, env, fs.read, proc, sync) {
+                        let (r, new_cwd) = exec_bash_cmd_ex(
+                          os,
+                          ws,
+                          args,
+                          cfg.bash_timeout_s,
+                          cfg.bash_max_bytes,
+                          bash_env,
+                          eff_allowed,
+                          cfg.disallowed_dirs,
+                          eff_cwd,
+                          fg_pid_p,
+                          fg_log_p,
+                          fg_cwd_p,
+                        )
+                        let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
+                        let _ = cwd_box.with(fn(var c: Str) -> Int { c = new_cwd; 0 })
+                        done.set(true)
+                      })
                     }
-                  })
-                  bsc.spawn(fn() uses (clock, env, fs, proc, sync) {
-                    let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes, bash_env, cfg.allowed_dirs, cfg.disallowed_dirs)
-                    let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
-                    done.set(true)
-                  })
-                }
-                if cflag.get() {
-                  "canceled"
-                } else if timed_out.get() {
-                  "error: bash command timed out after ${timeout_s}s"
-                } else {
-                  res_box.with(fn(v: Str) -> Str { v })
+                    let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { let _ = m.remove(fg_key); 0 })
+                    let _ = os.fs.remove(fg_pid_p).ignore_err("cleanup fg pid")
+                    let _ = os.fs.remove(fg_log_p).ignore_err("cleanup fg log")
+                    let _ = os.fs.remove(fg_cwd_p).ignore_err("cleanup fg cwd")
+                    if cflag.get() {
+                      "canceled"
+                    } else if timed_out.get() {
+                      "error: bash command timed out after ${timeout_s}s"
+                    } else {
+                      if sid != "" {
+                        let nc = cwd_box.with(fn(c: Str) -> Str { c })
+                        if nc != "" {
+                          match resolve_tool_path(os.fs, os.env, ws, nc, eff_allowed, cfg.disallowed_dirs) {
+                            Ok(valid_dir) => {
+                              if fs_is_dir(os.fs, valid_dir) {
+                                let _ = session_cwds.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, valid_dir); 0 })
+                              }
+                            }
+                            Err(_) => {}
+                          }
+                        }
+                      }
+                      res_box.with(fn(v: Str) -> Str { v })
+                    }
+                  }
                 }
               }
             }
@@ -1087,6 +1241,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
             "error: unknown tool '${kind}'"
           }
           let _ = rch.send(Ok(ambient.jstr(out_txt)))
+          })
         }
         Some(OsToolOp.RewindFiles(workspace: ws, snaps: snaps, reply: rch)) => {
           var restored = 0
@@ -1111,6 +1266,15 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
           let _ = rch.send(Ok(restored))
         }
         Some(OsToolOp.Shutdown) | None => {
+          let active_fgs = fg_pids.with(fn(m: Map[Str, Str]) -> List[Str] {
+            var ps: List[Str] = []
+            for (_, p) in m { ps.push(p) }
+            ps
+          })
+          for fp in active_fgs {
+            kill_bg_pid_file(os, fp)
+            let _ = os.fs.remove(fp).ignore_err("cleanup fg pid shutdown")
+          }
           for tk in bg_task_list_ids(bg_tasks) {
             if tk.status == "running" {
               kill_bg_pid_file(os, tk.pid_path)
@@ -1207,7 +1371,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Bash",
-    description: "Execute a shell command inside the workspace (foreground max 600s). Pass background=true for long-running builds/tests/servers with no default timeout (optional timeout in seconds); you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
+    description: "Execute a bash command (`bash -c`, foreground max 600s). Working directory (`cd`) persists across calls within the session (inside allowed dirs); pass workdir to override. Pass background=true for long-running builds/tests/servers with no default timeout (optional timeout in seconds); you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([

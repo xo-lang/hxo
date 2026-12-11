@@ -2704,3 +2704,128 @@ test "before_turn and user_prompt declarative hooks inject context with session 
   expect(synth_hc[4].kind) == "tool_done"
   expect(synth_hc[4].message.contains("out2")) == true
 }
+
+test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills process group on cancel" uses (clock, env, fs, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo-bash-v2-${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${ws}/sub")?
+    o.fs.write("${ws}/hello.txt", "fast-read-body\n".bytes())?
+    let st = new_session_store(ws)
+    let s = st.create_session(o.clock, ws, "edit")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let br = new_os_bridge()
+    let cfg = AgentxConfig{workspace: ws, state_dir: "${ws}/.state", bash_timeout_s: 30}
+    let _ = rt.mount(fs_read_tools_plugin(br))?
+    let _ = rt.mount(bash_tools_plugin(br))?
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, br) })
+
+      // 1. bash -c syntax (process substitution + pipefail)
+      let r_bash = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("set -o pipefail; cat <(echo bash-proc-sub)"))])),
+      ])) ?? e => fault(e)
+      expect(r_bash.encode().contains("bash-proc-sub")) == true
+
+      // 2. Persisted cwd across Bash calls (within allowed dirs)
+      let _ = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("cd sub"))])),
+      ])) ?? e => fault(e)
+      let r_pwd = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("pwd -P"))])),
+      ])) ?? e => fault(e)
+      expect(r_pwd.encode().contains("/sub")) == true
+
+      // Disallowed/outside cd (/etc) must NOT hijack persisted cwd
+      let _ = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("cd /etc"))])),
+      ])) ?? e => fault(e)
+      let r_pwd2 = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("pwd -P"))])),
+      ])) ?? e => fault(e)
+      expect(r_pwd2.encode().contains("/sub")) == true
+
+      // 3. Concurrent OsBridge: Read finishes fast while a 1.2s Bash runs in parallel
+      let read_ms = Atomic.new(9999)
+      let read_ok = Atomic.new(false)
+      scope psc {
+        psc.spawn(fn() {
+          let _ = rt.call_service("tool:Bash", ambient.jobj([
+            ("session_id", ambient.jstr(s.id)),
+            ("workspace", ambient.jstr(ws)),
+            ("args", ambient.jobj([("command", ambient.jstr("sleep 1.2 && echo slow-done"))])),
+          ])).ignore_err("slow bash")
+        })
+        psc.spawn(fn() {
+          o.clock.sleep(80ms)
+          let t0 = o.clock.now().unix_millis()
+          match rt.call_service("tool:Read", ambient.jobj([
+            ("session_id", ambient.jstr(s.id)),
+            ("workspace", ambient.jstr(ws)),
+            ("args", ambient.jobj([("file_path", ambient.jstr("hello.txt"))])),
+          ])) {
+            Ok(rv) => {
+              read_ms.set(o.clock.now().unix_millis() - t0)
+              if rv.encode().contains("fast-read-body") { read_ok.set(true) }
+            }
+            Err(_) => {}
+          }
+        })
+      }
+      expect(read_ok.get()) == true
+      expect(read_ms.get() < 600) == true
+
+      // 4. Cancel immediately kills foreground Bash process group + live tool_progress emitted
+      let marker_pid_file = "${ws}/child.pid"
+      let cancel_res: Mutex[Str] = Mutex.new("")
+      scope csc {
+        csc.spawn(fn() {
+          match rt.call_service("tool:Bash", ambient.jobj([
+            ("session_id", ambient.jstr(s.id)),
+            ("workspace", ambient.jstr(ws)),
+            ("args", ambient.jobj([("command", ambient.jstr("echo step-live-1; sleep 30 & echo $! > ${marker_pid_file}; wait"))])),
+          ])) {
+            Ok(json.Value.Str(x)) => {
+              let _ = cancel_res.with(fn(var out: Str) -> Int { out = x; 0 })
+            }
+            _ => {}
+          }
+        })
+        csc.spawn(fn() {
+          o.clock.sleep(700ms)
+          s.cancel_flag.set(true)
+        })
+      }
+      expect(cancel_res.with(fn(x: Str) -> Str { x })) == "canceled"
+      let (evs, _) = st.events_after(s.id, 0) ?? fault("missing events")
+      var saw_prog = false
+      for ev in evs {
+        if ev.kind == "tool_progress" && ev.message.contains("step-live-1") { saw_prog = true }
+      }
+      expect(saw_prog) == true
+      let cpid = (o.fs.read_text(marker_pid_file) ?? _ => "").trim()
+      expect(cpid != "") == true
+      o.clock.sleep(100ms)
+      let alive_rc = match o.proc.cmd("sh", ["-c", "kill -0 ${cpid} 2>/dev/null"]).output() {
+        Ok(po) => po.code
+        Err(_) => 1
+      }
+      expect(alive_rc != 0) == true
+
+      br.stop()
+    }
+    rt.shutdown()
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup bash v2 test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
