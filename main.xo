@@ -2288,7 +2288,8 @@ fn run_chat_tui(
         if incoming.is_empty() { continue }
         for am in incoming {
           if !am.from_id.starts_with("bg:") {
-            let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
+            let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
+            scr.println(os.stdio, p_in, "")
             scr.print_gutter(os.stdio, p_in, "${p_in.accent}⇄${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
             scr.println(os.stdio, p_in, "")
           }
@@ -2310,6 +2311,8 @@ fn run_chat_tui(
       var r_md_st = tui.CliMdStreamState{}
       var r_assistant_open = false
       var r_after_tool = false
+      var r_in_tool = false
+      var r_deferred_bg: List[Str] = []
       var r_saw_stream = false
       var r_word = ""
       var r_detail = ""
@@ -2424,15 +2427,27 @@ fn run_chat_tui(
                 if r_assistant_open || r_after_tool { scr.println(os.stdio, p2, "") }
                 r_assistant_open = false
                 r_after_tool = false
+                r_in_tool = true
                 let sp = ev.message.find(" ") ?? ev.message.len()
                 r_detail = "running ${ev.message[0..sp]}"
                 scr.println(os.stdio, p2, tui.format_tool_start_block(ev.message, p2, scr.cols()))
               } else if ev.kind == "tool_done" {
                 r_detail = ""
+                r_in_tool = false
                 scr.println(os.stdio, p2, tui.format_tool_done_block(ev.message, p2, scr.cols()))
                 r_after_tool = true
                 r_assistant_open = false
+                if !r_deferred_bg.is_empty() {
+                  for bm in r_deferred_bg {
+                    scr.println(os.stdio, p2, "")
+                    scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${bm}${p2.reset}")
+                    scr.println(os.stdio, p2, "")
+                  }
+                  r_deferred_bg = []
+                  r_after_tool = false
+                }
               } else if ev.kind == "error" || ev.kind == "policy_denied" {
+                r_in_tool = false
                 if r_md_buf != "" {
                   emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
                   r_md_buf = ""
@@ -2443,7 +2458,9 @@ fn run_chat_tui(
                   r_after_tool = false
                 }
                 r_assistant_open = false
+                scr.println(os.stdio, p2, "")
                 scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
+                scr.println(os.stdio, p2, "")
               } else if ev.kind == "policy_hint" {
                 if r_md_buf != "" {
                   emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
@@ -2456,21 +2473,27 @@ fn run_chat_tui(
                 }
                 r_assistant_open = false
                 let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                scr.println(os.stdio, p2, "")
                 scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
+                scr.println(os.stdio, p2, "")
               } else if ev.kind == "bg_done" {
-                if r_md_buf != "" {
-                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
-                  r_md_buf = ""
-                }
-                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
-                if r_after_tool {
+                if r_in_tool {
+                  r_deferred_bg.push(ev.message)
+                } else {
+                  if r_md_buf != "" {
+                    emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                    r_md_buf = ""
+                  }
+                  flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                  if r_after_tool {
+                    scr.println(os.stdio, p2, "")
+                    r_after_tool = false
+                  }
+                  r_assistant_open = false
                   scr.println(os.stdio, p2, "")
-                  r_after_tool = false
+                  scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                  scr.println(os.stdio, p2, "")
                 }
-                r_assistant_open = false
-                scr.println(os.stdio, p2, "")
-                scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
-                scr.println(os.stdio, p2, "")
               } else if ev.kind == "llm_retry" {
                 if r_md_buf != "" {
                   emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
@@ -2484,11 +2507,22 @@ fn run_chat_tui(
                 r_assistant_open = false
                 r_detail = ev.message
                 let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                scr.println(os.stdio, p2, "")
                 scr.print_gutter(os.stdio, p2, "${yel}↻${p2.reset} ", "  ", 2, 2, "${yel}${ev.message}${p2.reset}")
+                scr.println(os.stdio, p2, "")
               } else if ev.kind == "todo_update" {
                 let steps = parse_todo_steps_json(ev.message)
                 scr.set_todos(os.stdio, p2, to_tui_todos(steps))
               } else if ev.kind == "done" || ev.kind == "canceled" {
+                r_in_tool = false
+                if !r_deferred_bg.is_empty() {
+                  for bm in r_deferred_bg {
+                    scr.println(os.stdio, p2, "")
+                    scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${bm}${p2.reset}")
+                    scr.println(os.stdio, p2, "")
+                  }
+                  r_deferred_bg = []
+                }
                 if r_md_buf != "" {
                   for ln in r_md_buf.split("\n") {
                     emit_assistant_md_line(os.stdio, scr, ln, p2, r_md_st, r_assistant_open)
@@ -2775,6 +2809,8 @@ fn run_chat_tui(
             var md_st = tui.CliMdStreamState{}
             var saw_stream = false
             var after_tool = false
+            var in_tool = false
+            var deferred_bg: List[Str] = []
             var assistant_open = false
             var tick = 0
             var frame = 0
@@ -2838,16 +2874,28 @@ fn run_chat_tui(
                       }
                       assistant_open = false
                       after_tool = false
+                      in_tool = true
                       let sp = ev.message.find(" ") ?? ev.message.len()
                       let tname = ev.message[0..sp]
                       detail = "running ${tname}"
                       scr.println(os.stdio, p2, tui.format_tool_start_block(ev.message, p2, scr.cols()))
                     } else if ev.kind == "tool_done" {
                       detail = ""
+                      in_tool = false
                       scr.println(os.stdio, p2, tui.format_tool_done_block(ev.message, p2, scr.cols()))
                       after_tool = true
                       assistant_open = false
+                      if !deferred_bg.is_empty() {
+                        for bm in deferred_bg {
+                          scr.println(os.stdio, p2, "")
+                          scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${bm}${p2.reset}")
+                          scr.println(os.stdio, p2, "")
+                        }
+                        deferred_bg = []
+                        after_tool = false
+                      }
                     } else if ev.kind == "error" || ev.kind == "policy_denied" {
+                      in_tool = false
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
                         md_buf = ""
@@ -2858,7 +2906,9 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "policy_hint" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -2871,7 +2921,9 @@ fn run_chat_tui(
                       }
                       assistant_open = false
                       let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "user_steer" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -2884,7 +2936,9 @@ fn run_chat_tui(
                       }
                       assistant_open = false
                       scr.set_status_line2(os.stdio, p2, "")
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.accent}↳${p2.reset} ", "  ", 2, 2, "${p2.muted}[steering delivered]${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "subagent_start" || ev.kind == "subagent_done" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -2896,7 +2950,9 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.accent}◎${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "agent_msg" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -2908,21 +2964,27 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.accent}⇄${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "bg_done" {
-                      if md_buf != "" {
-                        emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
-                        md_buf = ""
-                      }
-                      flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
-                      if after_tool {
+                      if in_tool {
+                        deferred_bg.push(ev.message)
+                      } else {
+                        if md_buf != "" {
+                          emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
+                          md_buf = ""
+                        }
+                        flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                        if after_tool {
+                          scr.println(os.stdio, p2, "")
+                          after_tool = false
+                        }
+                        assistant_open = false
                         scr.println(os.stdio, p2, "")
-                        after_tool = false
+                        scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                        scr.println(os.stdio, p2, "")
                       }
-                      assistant_open = false
-                      scr.println(os.stdio, p2, "")
-                      scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
-                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "llm_retry" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -2936,7 +2998,9 @@ fn run_chat_tui(
                       assistant_open = false
                       detail = ev.message
                       let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${yel}↻${p2.reset} ", "  ", 2, 2, "${yel}${ev.message}${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "todo_update" {
                       let steps = parse_todo_steps_json(ev.message)
                       scr.set_todos(os.stdio, p2, to_tui_todos(steps))
@@ -2947,7 +3011,9 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.muted}✳${p2.reset} ", "  ", 2, 2, "${p2.muted}[t${ev.turn} ${ev.kind}] ${ev.message}${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     }
                   }
                 }
@@ -2987,6 +3053,14 @@ fn run_chat_tui(
               }
             }
             flush_assistant_md(os.stdio, scr, p3, md_st, assistant_open)
+            if !deferred_bg.is_empty() {
+              for bm in deferred_bg {
+                scr.println(os.stdio, p3, "")
+                scr.print_gutter(os.stdio, p3, "${p3.accent}⚙${p3.reset} ", "  ", 2, 2, "${p3.muted}${bm}${p3.reset}")
+                scr.println(os.stdio, p3, "")
+              }
+              deferred_bg = []
+            }
             if saw_stream { turn_streamed.set(true) }
           })
           out = run_agentx_turn(os, rt, st, eff_sid, turn_prompt, cur_cfg, sub_p.image_paths)

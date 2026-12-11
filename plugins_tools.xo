@@ -1035,7 +1035,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                       }
                     })
                     let to_note = if timeout_s > 0 { ", timeout=${timeout_s}s" } else { ", no timeout" }
-                    "Started background task ${tid} (${truncate_head_tail(cmd_s, 120)}${to_note}). You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
+                    "Started background task ${tid} (${single_line_cmd_preview(cmd_s, 64)}${to_note}). You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
                   }
                 }
               }

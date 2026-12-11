@@ -499,8 +499,8 @@ pub fn run_agentx_turn(
     if !pre_mail.is_empty() {
       for am in pre_mail {
         if !am.from_id.starts_with("bg:") {
-          let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
-          st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${truncate_head_tail(am.body, 220)}")
+          let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
+          st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${single_line_cmd_preview(am.body, 180)}")
         }
       }
       s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(pre_mail))})
@@ -754,8 +754,8 @@ pub fn run_agentx_turn(
       if !post_mail.is_empty() && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
         for am in post_mail {
           if !am.from_id.starts_with("bg:") {
-            let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
-            st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${truncate_head_tail(am.body, 220)}")
+            let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
+            st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${single_line_cmd_preview(am.body, 180)}")
           }
         }
         s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(post_mail))})
