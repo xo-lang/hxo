@@ -2411,6 +2411,8 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
     o.fs.write("${ws}/.hxo/HXO.md", "Local notes for context breakdown.\n".bytes())?
 
     let rt = ambient.new_ambient({"mode": "edit"})
+    let br = new_os_bridge()
+    let _ = rt.mount(fs_read_tools_plugin(br))?
     let _ = rt.mount(skills_plugin([SkillDef{name: "review", description: "Review diff", body: "Inspect every changed line carefully.", file_path: "review.md"}]))?
     let st = new_session_store(ws)
     let s0 = st.create_session(o.clock, ws, "edit")
@@ -2419,6 +2421,7 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
     let cfg = AgentxConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", compact_budget_chars: 1600000}
 
     let bd = compute_context_breakdown(o.fs, rt, s, cfg, fake_home)
+    expect(bd.system_tool_items.len()) == 3
     expect(bd.memory_file_items.len()) == 2
     expect(bd.skill_items.len()) == 1
     expect(bd.budget_tokens) == 400000
@@ -2431,6 +2434,8 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
     expect(txt.contains("⛝")) == true
     expect(txt.contains("Estimated tokens by category")) == true
     expect(txt.contains("System prompt:")) == true
+    expect(txt.contains("System tools")) == true
+    expect(txt.contains("Read:")) == true
     expect(txt.contains("Memory files:")) == true
     expect(txt.contains("Skills:")) == true
     expect(txt.contains("Autocompact buffer:")) == true

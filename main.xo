@@ -1229,6 +1229,11 @@ pub fn format_context_report(cb: ContextBreakdown, model: Str, pal: tui.CliPalet
   }
   lines.push("${pal.bold}Auto-compact window:${pal.reset}  ${pal.muted}${ac_desc}${pal.reset}")
 
+  if !cb.system_tool_items.is_empty() {
+    lines.push("")
+    lines.push("${pal.bold}System tools${pal.reset} ${pal.muted}· /plugins (${cb.system_tool_items.len()})${pal.reset}")
+    push_tree_items(lines, cb.system_tool_items, pal, true)
+  }
   if !cb.mcp_tool_items.is_empty() {
     lines.push("")
     lines.push("${pal.bold}MCP tools${pal.reset} ${pal.muted}· /plugins${pal.reset}")
@@ -1240,9 +1245,11 @@ pub fn format_context_report(cb: ContextBreakdown, model: Str, pal: tui.CliPalet
     lines.push("${pal.bold}Memory files${pal.reset}")
     push_tree_items(lines, cb.memory_file_items, pal, true)
   }
-  if !cb.skill_items.is_empty() {
-    lines.push("")
-    lines.push("${pal.bold}Skills${pal.reset}")
+  lines.push("")
+  lines.push("${pal.bold}Skills${pal.reset}")
+  if cb.skill_items.is_empty() {
+    lines.push("${pal.muted}└ (none loaded — add .hxo/skills/*.md or ~/.hxo/skills/*.md)${pal.reset}")
+  } else {
     push_tree_items(lines, cb.skill_items, pal, true)
   }
   lines.join("\n")

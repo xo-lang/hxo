@@ -1137,6 +1137,7 @@ pub struct ContextBreakdown {
   pub free_tokens: Int = 0
   pub autocompact_buffer_tokens: Int = 0
   pub auto_compact_enabled: Bool = true
+  pub system_tool_items: List[ContextItem] = []
   pub mcp_tool_items: List[ContextItem] = []
   pub memory_file_items: List[ContextItem] = []
   pub skill_items: List[ContextItem] = []
@@ -1211,6 +1212,7 @@ pub fn compute_context_breakdown(
 
   var sys_tools_chars = 0
   var mcp_tools_chars = 0
+  var sys_tool_items: List[ContextItem] = []
   var mcp_items: List[ContextItem] = []
   for td in tools {
     let c = td.name.len() + td.description.len() + td.input_schema.encode().len() + 32
@@ -1219,6 +1221,7 @@ pub fn compute_context_breakdown(
       mcp_items.push(ContextItem{name: td.name, tokens: (c + 3) / 4, group: "Loaded"})
     } else {
       sys_tools_chars = sys_tools_chars + c
+      sys_tool_items.push(ContextItem{name: td.name, tokens: (c + 3) / 4, group: "Built-in"})
     }
   }
   let sys_tools_tok = (sys_tools_chars + 3) / 4
@@ -1303,6 +1306,7 @@ pub fn compute_context_breakdown(
     free_tokens: free_tok,
     autocompact_buffer_tokens: buf_tok,
     auto_compact_enabled: auto_compact,
+    system_tool_items: sys_tool_items,
     mcp_tool_items: mcp_items,
     memory_file_items: mem_items,
     skill_items: skill_items,
