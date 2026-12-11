@@ -1460,7 +1460,7 @@ async function handleWebSlash(txt) {
         const gridRows = [];
         for (let rIdx = 0; rIdx < 10; rIdx++) gridRows.push(cells.slice(rIdx * 10, rIdx * 10 + 10).join(' '));
         const legendRows = [
-          `<div style="font-weight:600">${esc(state.model || 'model')}</div>`,
+          `<div style="font-weight:600">${esc(state.serverModel || state.draftModel || 'model')}</div>`,
           `<div style="color:var(--muted);margin-bottom:6px">${c.budget_tokens > 0 ? `${fmtK(c.total_tokens)}/${fmtK(c.budget_tokens)} tokens (${c.percent_used}%)` : `${fmtK(c.total_tokens)} tokens (auto-compact disabled)`}</div>`,
           `<div style="color:var(--muted)">Estimated tokens by category</div>`,
           ...cats.filter((x) => x.show).map((x) => `<div><span style="color:${x.color}">⛁</span> ${esc(x.label)}: ${fmtK(x.tok)} <span style="color:var(--muted)">(${fmtPct(x.tok)})</span></div>`),
@@ -1580,6 +1580,15 @@ async function handleWebSlash(txt) {
   return false;
 }
 
+function scrollChatToBottom() {
+  const chat = el('chat');
+  if (!chat) return;
+  chat.scrollTop = chat.scrollHeight;
+  requestAnimationFrame(() => {
+    chat.scrollTop = chat.scrollHeight;
+  });
+}
+
 async function sendPrompt() {
   const ta = el('prompt-input');
   const txt = ta.value.trim();
@@ -1591,6 +1600,7 @@ async function sendPrompt() {
   updateSlashMenu();
 
   if (txt.startsWith('/') && !imgs.length && (await handleWebSlash(txt))) {
+    scrollChatToBottom();
     return;
   }
   const sid = await ensureSession(true);
