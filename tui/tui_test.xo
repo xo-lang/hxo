@@ -603,4 +603,10 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(tw.contains("TodoWrite(2 steps)")) == true
   let tw_clr = format_tool_start_block("TodoWrite {\"steps\":[]}", pal, 80)
   expect(tw_clr.contains("TodoWrite(clear)")) == true
+
+  // Indented Tool Hint / Policy Denied formatting inside `format_tool_done_block`
+  let th_blk = format_tool_done_block("Bash -> Tool hint: use built-in Grep", CliPalette{ansi: false}, 80)
+  expect(th_blk.contains("⎿  ◆ Tool Hint: use built-in Grep")) == true
+  let pd_blk = format_tool_done_block("Bash -> Policy denied: blocked", CliPalette{ansi: false}, 80)
+  expect(pd_blk.contains("⎿  ✕ Policy Denied: blocked")) == true
 }

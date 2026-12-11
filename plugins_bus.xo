@@ -288,7 +288,7 @@ pub fn format_agent_messages_for_prompt(msgs: List[AgentMessage]) -> Str {
       let tid = if m.from_name != "" { m.from_name } else { m.from_id[3..m.from_id.len()] }
       lines.push("[Background task completed — ${tid}]:\n${m.body}")
     } else {
-      let who = if m.from_name != "" { "${m.from_name} (${m.from_id})" } else { m.from_id }
+      let who = if m.from_name != "" && m.from_name != m.from_id { "${m.from_name} (${m.from_id})" } else if m.from_name != "" { m.from_name } else { m.from_id }
       lines.push("[Incoming message from agent ${who}]:\n${m.body}")
     }
   }

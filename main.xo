@@ -2446,7 +2446,7 @@ fn run_chat_tui(
                   r_deferred_bg = []
                   r_after_tool = false
                 }
-              } else if ev.kind == "error" || ev.kind == "policy_denied" {
+              } else if ev.kind == "error" || (ev.kind == "policy_denied" && !r_in_tool) {
                 r_in_tool = false
                 if r_md_buf != "" {
                   emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
@@ -2461,7 +2461,7 @@ fn run_chat_tui(
                 scr.println(os.stdio, p2, "")
                 scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
                 scr.println(os.stdio, p2, "")
-              } else if ev.kind == "policy_hint" {
+              } else if ev.kind == "policy_hint" && !r_in_tool {
                 if r_md_buf != "" {
                   emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
                   r_md_buf = ""
@@ -2476,6 +2476,8 @@ fn run_chat_tui(
                 scr.println(os.stdio, p2, "")
                 scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
                 scr.println(os.stdio, p2, "")
+              } else if ev.kind == "policy_hint" || ev.kind == "policy_denied" {
+                // Rendered inline as indented `⎿  ◆ Tool Hint:` / `⎿  ✕ Policy Denied:` on the matching `tool_done`.
               } else if ev.kind == "bg_done" {
                 if r_in_tool {
                   r_deferred_bg.push(ev.message)
@@ -2894,7 +2896,7 @@ fn run_chat_tui(
                         deferred_bg = []
                         after_tool = false
                       }
-                    } else if ev.kind == "error" || ev.kind == "policy_denied" {
+                    } else if ev.kind == "error" || (ev.kind == "policy_denied" && !in_tool) {
                       in_tool = false
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -2909,7 +2911,7 @@ fn run_chat_tui(
                       scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.err}✕${p2.reset} ", "  ", 2, 2, "${p2.err}[t${ev.turn} ${ev.kind}]${p2.reset} ${ev.message}")
                       scr.println(os.stdio, p2, "")
-                    } else if ev.kind == "policy_hint" {
+                    } else if ev.kind == "policy_hint" && !in_tool {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
                         md_buf = ""
@@ -2924,6 +2926,8 @@ fn run_chat_tui(
                       scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
                       scr.println(os.stdio, p2, "")
+                    } else if ev.kind == "policy_hint" || ev.kind == "policy_denied" {
+                      // Rendered inline as indented `⎿  ◆ Tool Hint:` / `⎿  ✕ Policy Denied:` on the matching `tool_done`.
                     } else if ev.kind == "user_steer" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -3931,7 +3935,7 @@ fn run_attached_tui(
                     scr.println(os.stdio, pal, tui.format_tool_done_block(msg, pal, scr.cols()))
                     after_tool = true
                     assistant_open = false
-                  } else if kind == "error" || kind == "policy_denied" {
+                  } else if kind == "error" {
                     if md_buf != "" {
                       emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)
                       md_buf = ""
@@ -3942,23 +3946,14 @@ fn run_attached_tui(
                       after_tool = false
                     }
                     assistant_open = false
+                    scr.println(os.stdio, pal, "")
                     scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
+                    scr.println(os.stdio, pal, "")
                   } else if kind == "todo_update" {
                     let steps = parse_todo_steps_json(msg)
                     scr.set_todos(os.stdio, pal, to_tui_todos(steps))
-                  } else if kind == "policy_hint" {
-                    if md_buf != "" {
-                      emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)
-                      md_buf = ""
-                    }
-                    flush_assistant_md(os.stdio, scr, pal, md_st, assistant_open)
-                    if after_tool {
-                      scr.println(os.stdio, pal, "")
-                      after_tool = false
-                    }
-                    assistant_open = false
-                    let yel = "\x1b[38;2;242;204;96m"
-                    scr.print_gutter(os.stdio, pal, "${yel}◆${pal.reset} ", "  ", 2, 2, "${yel}${pal.bold}Tool Hint:${pal.reset} ${pal.muted}${msg}${pal.reset}")
+                  } else if kind == "policy_hint" || kind == "policy_denied" {
+                    // Rendered inline under the matching tool call via `tool_done`.
                   } else if kind == "done" || kind == "canceled" {
                     if md_buf != "" {
                       for ln in md_buf.split("\n") {

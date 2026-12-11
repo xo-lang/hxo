@@ -1007,13 +1007,20 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
     }
   }
   let max_show = if is_diff { 18 } else { 5 }
+  let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
   var out: List[Str] = []
   let show_n = if lines.len() < max_show { lines.len() } else { max_show }
   var i = 0
   while i < show_n {
     let pfx = if i == 0 { "  ${pal.muted}⎿${pal.reset}  " } else { "     " }
     let ln = lines[i]
-    let styled = if is_diff && pal.ansi {
+    let styled = if i == 0 && ln.starts_with("Tool hint:") {
+      let rest = ln[10..ln.len()].trim()
+      "${yel}◆ ${pal.bold}Tool Hint:${pal.reset} ${pal.muted}${rest}${pal.reset}"
+    } else if i == 0 && ln.starts_with("Policy denied:") {
+      let rest = ln[14..ln.len()].trim()
+      "${pal.err}✕ ${pal.bold}Policy Denied:${pal.reset} ${pal.muted}${rest}${pal.reset}"
+    } else if is_diff && pal.ansi {
       if ln.starts_with("+++ ") || ln.starts_with("--- ") {
         "${pal.bold}${ln}${pal.reset}"
       } else if ln.starts_with("@@ ") {
