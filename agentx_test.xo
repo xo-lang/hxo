@@ -1691,7 +1691,8 @@ test "Bash forwards cfg.env + live HXO_SESSION_NAME interpolation and agent_bus 
         json.Value.Str(x) => x
         _ => ""
       }
-      expect(out1.contains("${s.id}|worker-a|worker-a|demo-123")) == true
+      expect(out1.trim()) == "${s.id}|worker-a|worker-a|demo-123"
+      expect(out1.contains("Done")) == false
 
       // 2. Live rename immediately updates `HXO_SESSION_NAME` and `${session_name}` on the very next Bash call.
       let _ = st.rename_session(s.id, "worker-b")
@@ -1704,7 +1705,7 @@ test "Bash forwards cfg.env + live HXO_SESSION_NAME interpolation and agent_bus 
         json.Value.Str(x) => x
         _ => ""
       }
-      expect(out2.contains("worker-b|worker-b")) == true
+      expect(out2.trim()) == "worker-b|worker-b"
 
       // 3. ListAgents merges peers from `bus:external_agents`.
       let la = rt.call_service("tool:ListAgents", ambient.jobj([("session_id", ambient.jstr(s.id))])) ?? e => fault(e)
@@ -1731,6 +1732,87 @@ test "Bash forwards cfg.env + live HXO_SESSION_NAME interpolation and agent_bus 
     }
     rt.shutdown()
     let _ = o.fs.remove_all(ws).ignore_err("cleanup env bus test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "mailbox append + atomic rename drain delivers 1000 concurrent messages exactly once and recovers leftover .draining" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st_dir = "/tmp/hxo_mbox_race_test_${o.clock.now().unix_millis()}"
+    let sid = "sess-race-1"
+    let mdir = "${st_dir}/mailboxes"
+    o.fs.create_dir_all(mdir)?
+
+    // Seed a leftover `.draining` file to verify crash recovery drains it first.
+    let leftover = AgentMessage{id: "leftover-0", from_id: "f", from_name: "lead", to_id: sid, to_name: "w", body: "recovered", ts_ms: 1}
+    o.fs.write("${mdir}/${sid}.jsonl.draining", (json.encode_str(leftover) + "\n").bytes())?
+
+    let total = 1000
+    let writer_done = Atomic.new(false)
+    let seen: Mutex[Map[Str, Int]] = Mutex.new({})
+    scope sc {
+      sc.spawn(fn() uses (fs, sync) {
+        var i = 0
+        while i < total {
+          let m = AgentMessage{
+            id: "m-${i}",
+            from_id: "sender",
+            from_name: "lead",
+            to_id: sid,
+            to_name: "worker",
+            body: "payload-${i}",
+            ts_ms: i,
+          }
+          append_mailbox_file(o.fs, st_dir, sid, m)
+          i = i + 1
+        }
+        writer_done.set(true)
+      })
+      sc.spawn(fn() uses (clock, fs, sync) {
+        while true {
+          let batch = drain_mailbox_file(o.fs, st_dir, sid)
+          if !batch.is_empty() {
+            let _ = seen.with(fn(var mp: Map[Str, Int]) -> Int {
+              for item in batch {
+                let c = mp.get(item.id) ?? 0
+                mp.put(item.id, c + 1)
+              }
+              0
+            })
+          }
+          if writer_done.get() {
+            // One final drain after writer finishes to catch the tail.
+            let tail = drain_mailbox_file(o.fs, st_dir, sid)
+            if !tail.is_empty() {
+              let _ = seen.with(fn(var mp: Map[Str, Int]) -> Int {
+                for item in tail {
+                  let c = mp.get(item.id) ?? 0
+                  mp.put(item.id, c + 1)
+                }
+                0
+              })
+            }
+            break
+          }
+          o.clock.sleep(1ms)
+        }
+      })
+    }
+    let counts = seen.with(fn(mp: Map[Str, Int]) -> Map[Str, Int] { mp })
+    expect(counts.get("leftover-0") ?? 0) == 1
+    var missing = 0
+    var dupes = 0
+    var j = 0
+    while j < total {
+      let c = counts.get("m-${j}") ?? 0
+      if c == 0 { missing = missing + 1 }
+      if c > 1 { dupes = dupes + 1 }
+      j = j + 1
+    }
+    expect(missing) == 0
+    expect(dupes) == 0
+    let _ = o.fs.remove_all(st_dir).ignore_err("cleanup mbox race test")
     Ok(())
   }, os)
   expect(rc) == 0

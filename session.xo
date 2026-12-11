@@ -411,25 +411,17 @@ pub fn (st: SessionStore) drain_agent_inbox(sid: Str) -> List[AgentMessage] {
   })
 }
 
-/// Append an agent message to `<state_dir>/mailboxes/<to_sid>.jsonl` for cross-process delivery.
+/// Atomically append an agent message to `<state_dir>/mailboxes/<to_sid>.jsonl` for cross-process delivery.
 pub fn append_mailbox_file(fs: Fs, state_dir: Str, to_sid: Str, msg: AgentMessage) uses fs {
   if state_dir == "" || state_dir == ":memory:" || to_sid == "" { return }
   let mdir = path.join(state_dir, "mailboxes")
   let _ = fs.create_dir_all(mdir).ignore_err("mkdir mailboxes")
   let fp = path.join(mdir, "${to_sid}.jsonl")
-  let prev = fs.read_text(fp) ?? _ => ""
   let line = json.encode_str(msg) + "\n"
-  let _ = fs.write(fp, (prev + line).bytes()).ignore_err("write mailbox")
+  let _ = fs.append(fp, line.bytes()).ignore_err("append mailbox")
 }
 
-/// Drain and clear any cross-process messages in `<state_dir>/mailboxes/<sid>.jsonl`.
-pub fn drain_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage] uses fs {
-  if state_dir == "" || state_dir == ":memory:" || sid == "" { return [] }
-  let fp = path.join(path.join(state_dir, "mailboxes"), "${sid}.jsonl")
-  let raw = fs.read_text(fp) ?? _ => return []
-  if raw.trim() == "" { return [] }
-  let _ = fs.write(fp, b"").ignore_err("clear mailbox")
-  var out: List[AgentMessage] = []
+fn parse_mailbox_jsonl(raw: Str, var out: List[AgentMessage]) {
   for ln in raw.split("\n") {
     let tr = ln.trim()
     if tr == "" { continue }
@@ -447,6 +439,31 @@ pub fn drain_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage
       }
       Err(_) => {}
     }
+  }
+}
+
+/// Atomically drain any cross-process messages in `<state_dir>/mailboxes/<sid>.jsonl`
+/// via `rename` to `<sid>.jsonl.draining`, reading any leftover `.draining` file first
+/// so concurrently appended messages are never dropped.
+pub fn drain_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage] uses fs {
+  if state_dir == "" || state_dir == ":memory:" || sid == "" { return [] }
+  let mdir = path.join(state_dir, "mailboxes")
+  let fp = path.join(mdir, "${sid}.jsonl")
+  let drain_fp = path.join(mdir, "${sid}.jsonl.draining")
+  var out: List[AgentMessage] = []
+  match fs.read_text(drain_fp) {
+    Ok(prev_raw) => {
+      parse_mailbox_jsonl(prev_raw, out)
+      let _ = fs.remove(drain_fp).ignore_err("remove leftover draining mailbox")
+    }
+    Err(_) => {}
+  }
+  if fs.rename(fp, drain_fp).is_ok() {
+    match fs.read_text(drain_fp) {
+      Ok(raw) => parse_mailbox_jsonl(raw, out)
+      Err(_) => {}
+    }
+    let _ = fs.remove(drain_fp).ignore_err("remove drained mailbox")
   }
   out
 }

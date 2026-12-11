@@ -651,7 +651,7 @@ pub fn run_agentx_turn(
           let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
           out_txt = ambient.get_str(at_out, "output")
           let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
-          let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
+          let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 800 }
           st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
           rt.emit("tool_call", ambient.jobj([
             ("kind", ambient.jstr("tool_call")),
@@ -766,7 +766,7 @@ pub fn run_agentx_turn(
       let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
       out_txt = ambient.get_str(at_out, "output")
       let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
-      let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 240 }
+      let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 800 }
       st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
       rt.emit("tool_call", ambient.jobj([
         ("kind", ambient.jstr("tool_call")),

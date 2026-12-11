@@ -907,8 +907,8 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
   let sp = msg.find(" ") ?? msg.len()
   let tname = msg[0..sp].trim()
   let raw_arg = if sp + 1 < msg.len() { msg[sp + 1..msg.len()].trim() } else { "" }
-  var arg_summary = raw_arg
-  if raw_arg.starts_with("{") {
+  var arg_summary = if raw_arg == "{}" { "" } else { raw_arg }
+  if raw_arg.starts_with("{") && raw_arg != "{}" {
     match json.parse_value(raw_arg) {
       Ok(v) => {
         let cmd = json_str_field(v, "command")

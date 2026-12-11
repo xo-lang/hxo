@@ -186,6 +186,10 @@ test "gutter wrapping keeps icon column reserved across wrapped lines and tool b
   expect(ts.contains("Bash")) == true
   expect(ts.contains("(git status)")) == true
 
+  let ts_empty_obj = format_tool_start_block("ListAgents {}", pal, 80)
+  expect(ts_empty_obj.contains("ListAgents")) == true
+  expect(ts_empty_obj.contains("{}")) == false
+
   let td = format_tool_done_block("Bash -> line one\nline two", pal, 80)
   let td_lines = td.split("\n")
   expect(td_lines.len()) == 2

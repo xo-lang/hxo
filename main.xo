@@ -410,7 +410,7 @@ fn print_live_events(
     } else if ev.kind == "agent_msg" {
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
-      os.stdio.eprintln("${pal.accent}✉ [agent]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
+      os.stdio.eprintln("${pal.accent}⇄ [agent]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
@@ -1675,7 +1675,7 @@ fn run_chat_tui(
         let p_in = active_cli_palette(rt)
         for am in incoming {
           let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
-          scr.print_gutter(os.stdio, p_in, "${p_in.accent}✉${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
+          scr.print_gutter(os.stdio, p_in, "${p_in.accent}⇄${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
           scr.println(os.stdio, p_in, "")
         }
         let formatted = format_agent_messages_for_prompt(incoming)
@@ -2220,7 +2220,7 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
-                      scr.print_gutter(os.stdio, p2, "${p2.accent}✉${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                      scr.print_gutter(os.stdio, p2, "${p2.accent}⇄${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
                       if after_tool {

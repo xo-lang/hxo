@@ -701,7 +701,7 @@ async function loadTeamPanel() {
       const fr = m.from_name || m.from_id;
       const to = m.to_name || m.to_id;
       return `<div class="card" style="margin-bottom:6px;padding:6px 8px;font-size:12px;">` +
-        `<div style="color:var(--accent);font-weight:600;">✉ ${esc(fr)} → ${esc(to)}</div>` +
+        `<div style="color:var(--accent);font-weight:600;">⇄ ${esc(fr)} → ${esc(to)}</div>` +
         `<div style="white-space:pre-wrap;margin-top:2px;">${esc(m.body)}</div></div>`;
     }).join('');
   }
@@ -1145,7 +1145,7 @@ function renderEvent(ev) {
   } else if (ev.kind === 'agent_msg') {
     const d = document.createElement('div');
     d.className = 'card';
-    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">✉ Agent Message:</span> ${esc(ev.message)}`;
+    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">⇄ Agent Message:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
     if (state.rightTab === 'team') loadTeamPanel();
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
@@ -1359,7 +1359,7 @@ async function handleWebSlash(txt) {
       });
       const d = document.createElement('div');
       d.className = 'card';
-      d.textContent = r.ok ? `✉ ${(r.data && r.data.result) || 'Message delivered'}` : `✕ ${(r.data && r.data.error) || 'Delivery failed'}`;
+      d.textContent = r.ok ? `⇄ ${(r.data && r.data.result) || 'Message delivered'}` : `✕ ${(r.data && r.data.error) || 'Delivery failed'}`;
       el('chat').appendChild(d);
     }
     return true;

@@ -16,9 +16,8 @@ pub fn append_trace_record(fs: Fs, state_dir: Str, sid: Str, rec: json.Value) us
   let dir = path.join(state_dir, "traces")
   let _ = fs.create_dir_all(dir).ignore_err("mkdir traces")
   let fp = path.join(dir, "${sid}.jsonl")
-  let prev = fs.read_text(fp) ?? _ => ""
   let line = rec.encode() + "\n"
-  let _ = fs.write(fp, (prev + line).bytes()).ignore_err("append trace record")
+  let _ = fs.append(fp, line.bytes()).ignore_err("append trace record")
 }
 
 pub enum TraceOp {
@@ -250,7 +249,7 @@ pub fn format_trace_report(sid: Str, recs: List[json.Value], pal: tui.CliPalette
       let tid = ambient.get_str(r, "to_id")
       let fl = if frm != "" { frm } else { fid }
       let tl = if to_n != "" { to_n } else { tid }
-      lines.push("  ${pal.accent}✉ peer${pal.reset}   ${fl} → ${tl} (${ambient.get_int(r, "body_bytes", 0)}B)")
+      lines.push("  ${pal.accent}⇄ peer${pal.reset}   ${fl} → ${tl} (${ambient.get_int(r, "body_bytes", 0)}B)")
     } else if kind == "run_summary" {
       lines.push("  ${pal.muted}── run done: stopped=${ambient.get_str(r, "stopped_by")} wall=${ambient.get_int(r, "elapsed_ms", 0)}ms ──${pal.reset}")
     }

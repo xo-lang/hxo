@@ -467,8 +467,9 @@ fn exec_bash_cmd(
   let t_req = ambient.get_int(args, "timeout", default_timeout_s)
   let timeout_s = if t_req < 1 { 1 } else if t_req > 300 { 300 } else { t_req }
   // Run inside its own process group (`set -m`) so timeout kills EVERY process
-  // in a pipeline (e.g. `grep | grep | head` or `sleep 30 | cat`) atomically.
-  let wrapped = "set -m\n( ${cmd_s} ) &\nP=$!\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+  // in a pipeline (e.g. `grep | grep | head` or `sleep 30 | cat`) atomically,
+  // while silencing outer shell job-control `[1] Done` messages on stderr.
+  let wrapped = "exec 3>&1 4>&2\nexec 2>/dev/null\nset -m\n( ${cmd_s} ) >&3 2>&4 &\nP=$!\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
   let t0 = os.clock.now().unix_millis()
   var cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
   for (ek, ev) in env_pairs {
@@ -649,7 +650,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                       started_ms: os.clock.now().unix_millis(),
                     }
                     bg_task_put(bg_tasks, tid, tk0)
-                    let wrapped = "set -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+                    let wrapped = "exec 2>/dev/null\nset -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
                     let bg_env = bash_env
                     bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
                       var bg_cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
