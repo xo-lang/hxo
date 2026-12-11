@@ -1894,8 +1894,9 @@ test "allowed_dirs hot-reloads from workspace .hxo.json without restarting tools
       }
       expect(w0_s.contains("path escapes workspace")) == true
 
-      // 2. Write `<ws>/.hxo.json` live mid-session -> immediately hot-reloads on next tool call!
-      o.fs.write("${ws}/.hxo.json", "{\"allowed_dirs\":[\"${ext}\"]}\n".bytes())?
+      // 2. Write `<ws>/.hxo/config.json` live mid-session -> immediately hot-reloads on next tool call!
+      o.fs.create_dir_all("${ws}/.hxo")?
+      o.fs.write("${ws}/.hxo/config.json", "{\"allowed_dirs\":[\"${ext}\"]}\n".bytes())?
       let w1 = rt.call_service("tool:Write", ambient.jobj([
         ("session_id", ambient.jstr(s.id)),
         ("workspace", ambient.jstr(ws)),
@@ -1906,6 +1907,21 @@ test "allowed_dirs hot-reloads from workspace .hxo.json without restarting tools
         _ => ""
       }
       expect(w1_s.contains("Wrote")) == true
+
+      // 2b. Verify `.hxo/config.local.json` also layers over `.hxo/config.json`.
+      let ext2 = "${base}/worktrees"
+      o.fs.create_dir_all(ext2)?
+      o.fs.write("${ws}/.hxo/config.local.json", "{\"allowed_dirs\":[\"${ext2}\"]}\n".bytes())?
+      let w2 = rt.call_service("tool:Write", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("${ext2}/wt.txt")), ("content", ambient.jstr("local ok\n"))])),
+      ])) ?? e => fault(e)
+      let w2_s = match w2 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(w2_s.contains("Wrote")) == true
 
       let r1 = rt.call_service("tool:Read", ambient.jobj([
         ("session_id", ambient.jstr(s.id)),

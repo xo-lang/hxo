@@ -344,9 +344,11 @@ pub fn apply_profile_doc_defaults(
 
 /// Discover and load layered profile files in order (lowest → highest priority):
 /// 1. `<home>/.hxo/config.json` (user-global defaults, if `home_dir != ""`)
-/// 2. `<workspace>/.agentx.json` (if it exists)
-/// 3. `<workspace>/.hxo.json` (if it exists)
-/// 4. Each explicit `--profile <path>` file in CLI order
+/// 2. `<workspace>/.agentx.json` (legacy fallback)
+/// 3. `<workspace>/.hxo.json` (fallback)
+/// 4. `<workspace>/.hxo/config.json` (shared project config)
+/// 5. `<workspace>/.hxo/config.local.json` (machine-local project overrides)
+/// 6. Each explicit `--profile <path>` file in CLI order
 pub fn load_profile_docs(
   fs: Fs,
   workspace: Str,
@@ -361,7 +363,7 @@ pub fn load_profile_docs(
       Err(_) => {}
     }
   }
-  for fname in [".agentx.json", ".hxo.json"] {
+  for fname in [".agentx.json", ".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
     let proj_path = path.join(workspace, fname)
     match fs.read_text(proj_path) {
       Ok(raw) => docs.push(parse_agentx_profile(proj_path, raw, workspace)?)
@@ -1044,7 +1046,8 @@ fn read_allowed_dirs_from_file(fs: Fs, fp: Str, home: Str, base_ws: Str, var out
 }
 
 /// Hot-reload effective extra allowed directories from static config/CLI `--add-dir`,
-/// `~/.hxo/config.json`, and `<workspace>/.hxo.json` (plus `.agentx.json`), expanding `~/`.
+/// `~/.hxo/config.json`, `<workspace>/.hxo/config.json`, `<workspace>/.hxo/config.local.json`,
+/// and legacy `<workspace>/.hxo.json` / `.agentx.json`, expanding `~/`.
 pub fn read_live_allowed_dirs(
   fs: Fs,
   env: Env,
@@ -1060,7 +1063,8 @@ pub fn read_live_allowed_dirs(
   if home != "" {
     read_allowed_dirs_from_file(fs, path.join(path.join(home, ".hxo"), "config.json"), home, home, out)
   }
-  read_allowed_dirs_from_file(fs, path.join(ws_abs, ".hxo.json"), home, ws_abs, out)
-  read_allowed_dirs_from_file(fs, path.join(ws_abs, ".agentx.json"), home, ws_abs, out)
+  for fname in [".agentx.json", ".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
+    read_allowed_dirs_from_file(fs, path.join(ws_abs, fname), home, ws_abs, out)
+  }
   out
 }

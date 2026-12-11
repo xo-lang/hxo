@@ -3782,11 +3782,11 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio, sync) {
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
   let target_path = if is_project {
-    path.join(workspace, ".hxo.json")
+    path.join(path.join(workspace, ".hxo"), "config.json")
   } else {
     let home = (os.env.get("HOME") ?? "").trim()
     if home == "" {
-      os.stdio.eprintln("error: HOME is not set; pass --project to write ./.hxo.json")
+      os.stdio.eprintln("error: HOME is not set; pass --project to write ./.hxo/config.json")
       return 1
     }
     path.join(path.join(home, ".hxo"), "config.json")
