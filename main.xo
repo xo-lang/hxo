@@ -435,6 +435,15 @@ fn print_live_events(
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
       os.stdio.eprintln("${pal.accent}⇄ [agent]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
+    } else if ev.kind == "bg_done" {
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
+      os.stdio.eprintln("${pal.accent}⚙ [bg]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
+    } else if ev.kind == "llm_retry" {
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
+      let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+      os.stdio.eprintln("${yel}↻ [t${ev.turn} retry]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
@@ -1709,9 +1718,11 @@ fn run_chat_tui(
         if incoming.is_empty() { continue }
         let p_in = active_cli_palette(rt)
         for am in incoming {
-          let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
-          scr.print_gutter(os.stdio, p_in, "${p_in.accent}⇄${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
-          scr.println(os.stdio, p_in, "")
+          if !am.from_id.starts_with("bg:") {
+            let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
+            scr.print_gutter(os.stdio, p_in, "${p_in.accent}⇄${p_in.reset} ", "  ", 2, 2, "${p_in.bold}${who}:${p_in.reset} ${am.body}")
+            scr.println(os.stdio, p_in, "")
+          }
         }
         let formatted = format_agent_messages_for_prompt(incoming)
         if watch_auto.get() {
@@ -1877,6 +1888,33 @@ fn run_chat_tui(
                 r_assistant_open = false
                 let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
                 scr.print_gutter(os.stdio, p2, "${yel}◆${p2.reset} ", "  ", 2, 2, "${yel}${p2.bold}Tool Hint:${p2.reset} ${p2.muted}${ev.message}${p2.reset}")
+              } else if ev.kind == "bg_done" {
+                if r_md_buf != "" {
+                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                if r_after_tool {
+                  scr.println(os.stdio, p2, "")
+                  r_after_tool = false
+                }
+                r_assistant_open = false
+                scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                scr.println(os.stdio, p2, "")
+              } else if ev.kind == "llm_retry" {
+                if r_md_buf != "" {
+                  emit_assistant_md_line(os.stdio, scr, r_md_buf, p2, r_md_st, r_assistant_open)
+                  r_md_buf = ""
+                }
+                flush_assistant_md(os.stdio, scr, p2, r_md_st, r_assistant_open)
+                if r_after_tool {
+                  scr.println(os.stdio, p2, "")
+                  r_after_tool = false
+                }
+                r_assistant_open = false
+                r_detail = ev.message
+                let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                scr.print_gutter(os.stdio, p2, "${yel}↻${p2.reset} ", "  ", 2, 2, "${yel}${ev.message}${p2.reset}")
               } else if ev.kind == "done" || ev.kind == "canceled" {
                 if r_md_buf != "" {
                   for ln in r_md_buf.split("\n") {
@@ -2262,6 +2300,32 @@ fn run_chat_tui(
                       }
                       assistant_open = false
                       scr.print_gutter(os.stdio, p2, "${p2.accent}⇄${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                    } else if ev.kind == "bg_done" {
+                      if md_buf != "" {
+                        emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
+                        md_buf = ""
+                      }
+                      flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
+                      assistant_open = false
+                      scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                    } else if ev.kind == "llm_retry" {
+                      if md_buf != "" {
+                        emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
+                        md_buf = ""
+                      }
+                      flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
+                      if after_tool {
+                        scr.println(os.stdio, p2, "")
+                        after_tool = false
+                      }
+                      assistant_open = false
+                      detail = ev.message
+                      let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+                      scr.print_gutter(os.stdio, p2, "${yel}↻${p2.reset} ", "  ", 2, 2, "${yel}${ev.message}${p2.reset}")
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
                       if after_tool {
@@ -3370,6 +3434,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         }
         let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), Some(active_sid_box))
         let stopper = http.stopper()
+        let waker_alive = Atomic.new(true)
         scope wsc {
           for _ in 0..2 {
             wsc.spawn(fn() {
@@ -3388,6 +3453,9 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
             })
           }
           wsc.spawn(fn() {
+            run_daemon_inbox_waker(os, st, jobs, waker_alive, Some(active_sid_box))
+          })
+          wsc.spawn(fn() {
             let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("embedded web stop")
           })
           if will_tui {
@@ -3400,6 +3468,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
           } else {
             exit_rc = run_chat_plain(os, rt, st, sid, cfg_box, init_prompt, interactive_ap)
           }
+          waker_alive.set(false)
           stopper.stop()
           jobs.close()
         }
@@ -3518,6 +3587,30 @@ fn run_chat_plain(
     0
 }
 
+fn run_daemon_inbox_waker(
+  os: Os,
+  st: SessionStore,
+  jobs: Chan[WorkJob],
+  alive: Atomic[Bool],
+  skip_sid_box: Mutex[Str]? = None,
+) uses (clock, fs, sync) {
+  while alive.get() {
+    os.clock.sleep(250ms)
+    if !alive.get() { break }
+    let skip_sid = match skip_sid_box {
+      Some(m) => read_active_sid(m)
+      None => ""
+    }
+    for ss in st.list_sessions() {
+      if ss.status != "idle" || ss.id == skip_sid { continue }
+      let msgs = drain_all_agent_messages(os.fs, st, ss.id)
+      if !msgs.is_empty() && alive.get() {
+        jobs.send(WorkJob{sid: ss.id, prompt: format_agent_messages_for_prompt(msgs)})
+      }
+    }
+  }
+}
+
 fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let cli = parse_cli_flags(args)
   let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
@@ -3538,6 +3631,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
     write_daemon_info(os.fs, cfg.state_dir, base_url, "", cfg.workspace)
     defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url) }
     os.stdio.println("hxo daemon listening on ${base_url} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
+    let waker_alive = Atomic.new(true)
     scope wsc {
       for _ in 0..2 {
         wsc.spawn(fn() {
@@ -3555,7 +3649,11 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
           }
         })
       }
+      wsc.spawn(fn() {
+        run_daemon_inbox_waker(os, st, jobs, waker_alive, None)
+      })
       let _ = http.server(ln, r).serve().ignore_err("agentx daemon stop")
+      waker_alive.set(false)
       jobs.close()
     }
     0

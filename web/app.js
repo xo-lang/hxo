@@ -1148,6 +1148,17 @@ function renderEvent(ev) {
     d.innerHTML = `<span style="color:var(--accent);font-weight:600;">⇄ Agent Message:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
     if (state.rightTab === 'team') loadTeamPanel();
+  } else if (ev.kind === 'bg_done') {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">⚙ Background Task:</span> ${esc(ev.message)}`;
+    chat.appendChild(d);
+  } else if (ev.kind === 'llm_retry') {
+    const d = document.createElement('div');
+    d.className = 'card';
+    d.innerHTML = `<span style="color:#f2cc60;font-weight:600;">↻ Retry:</span> ${esc(ev.message)}`;
+    chat.appendChild(d);
+    showThinking(ev.message);
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
     hideThinking();
     if (ev.kind !== 'done' && thinkStartMs > 0) {

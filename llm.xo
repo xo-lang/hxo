@@ -1098,7 +1098,9 @@ pub fn call_llm[fx: Effects](
     let resp = cli.send(req) ?? e => return Err("HTTP call to ${url} failed: ${e}")
     let raw = resp.body.to_str_lossy()
     if resp.status < 200 || resp.status >= 300 {
-      return Err("LLM HTTP ${resp.status}: ${truncate_head_tail(raw, 400)}")
+      let ra = header_ci(resp.headers, "retry-after").trim()
+      let ra_note = if ra != "" && !raw.contains("retry_after") { " (retry-after: ${ra})" } else { "" }
+      return Err("LLM HTTP ${resp.status}${ra_note}: ${truncate_head_tail(raw, 400)}")
     }
     return if is_resp {
       parse_responses_response(raw)
@@ -1113,7 +1115,9 @@ pub fn call_llm[fx: Effects](
   let head = stream.head()
   if head.status < 200 || head.status >= 300 {
     let raw = (stream.read_all(262144) ?? _ => "".bytes()).to_str_lossy()
-    return Err("LLM HTTP ${head.status}: ${truncate_head_tail(raw, 400)}")
+    let ra = header_ci(head.headers, "retry-after").trim()
+    let ra_note = if ra != "" && !raw.contains("retry_after") { " (retry-after: ${ra})" } else { "" }
+    return Err("LLM HTTP ${head.status}${ra_note}: ${truncate_head_tail(raw, 400)}")
   }
   let ctype = header_ci(head.headers, "content-type").to_lower()
   if ctype != "" && !ctype.contains("text/event-stream") {

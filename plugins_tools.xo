@@ -523,7 +523,7 @@ fn exec_bash_cmd(
     canonicalize_path(os.fs, ws)
   }
   let t_req = ambient.get_int(args, "timeout", default_timeout_s)
-  let timeout_s = if t_req < 1 { 1 } else if t_req > 300 { 300 } else { t_req }
+  let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
   // Run inside its own process group (`set -m`) so timeout kills EVERY process
   // in a pipeline (e.g. `grep | grep | head` or `sleep 30 | cat`) atomically,
   // while silencing outer shell job-control `[1] Done` messages on stderr.
@@ -559,6 +559,7 @@ fn exec_bash_cmd(
 
 struct BgTask {
   id: Str
+  owner_sid: Str
   command: Str
   workdir: Str
   log_path: Str
@@ -567,6 +568,14 @@ struct BgTask {
   exit_code: Int
   output: Str
   started_ms: Int
+  finished_ms: Int = 0
+  active_waiters: Int = 0
+}
+
+fn bg_task_elapsed_s(tk: BgTask, now_ms: Int) -> Int {
+  let end_ms = if tk.finished_ms > 0 { tk.finished_ms } else { now_ms }
+  let d = (end_ms - tk.started_ms) / 1000
+  if d < 0 { 0 } else { d }
 }
 
 fn tail_lines_text(raw: Str, max_lines: Int) -> Str {
@@ -581,6 +590,21 @@ fn bg_task_get(m: Mutex[Map[Str, BgTask]], id: Str) -> BgTask? {
 
 fn bg_task_put(m: Mutex[Map[Str, BgTask]], id: Str, t: BgTask) {
   let _ = m.with(fn(var tbl: Map[Str, BgTask]) -> Int { tbl.put(id, t); 0 })
+}
+
+fn bg_task_bump_waiter(m: Mutex[Map[Str, BgTask]], id: Str, delta: Int) {
+  let _ = m.with(fn(var tbl: Map[Str, BgTask]) -> Int {
+    match tbl.get(id) {
+      Some(t0) => {
+        var t = t0
+        t.active_waiters = t.active_waiters + delta
+        if t.active_waiters < 0 { t.active_waiters = 0 }
+        tbl.put(id, t)
+      }
+      None => {}
+    }
+    0
+  })
 }
 
 fn bg_task_list_ids(m: Mutex[Map[Str, BgTask]]) -> List[BgTask] {
@@ -623,9 +647,16 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
               if all.is_empty() {
                 "(no background tasks)"
               } else {
+                let now_ms = os.clock.now().unix_millis()
                 var rows: List[Str] = []
                 for tk in all {
-                  rows.push("${tk.id} [${tk.status} exit=${tk.exit_code}] ${truncate_head_tail(tk.command, 80)}")
+                  let el = bg_task_elapsed_s(tk, now_ms)
+                  let meta = if tk.status == "running" {
+                    "running ${el}s"
+                  } else {
+                    "${tk.status} exit=${tk.exit_code} ${el}s"
+                  }
+                  rows.push("${tk.id} [${meta}] ${truncate_head_tail(tk.command, 80)}")
                 }
                 rows.join("\n")
               }
@@ -634,6 +665,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
               let wait_s = if wait_req < 0 { 0 } else if wait_req > 30 { 30 } else { wait_req }
               let tail_n = ambient.get_int(args, "tail_lines", 80)
               let deadline = os.clock.now().unix_millis() + wait_s * 1000
+              if wait_s > 0 { bg_task_bump_waiter(bg_tasks, tid, 1) }
               var cur_opt = bg_task_get(bg_tasks, tid)
               while wait_s > 0 && os.clock.now().unix_millis() < deadline {
                 match cur_opt {
@@ -643,12 +675,20 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                 os.clock.sleep(100ms)
                 cur_opt = bg_task_get(bg_tasks, tid)
               }
+              if wait_s > 0 { bg_task_bump_waiter(bg_tasks, tid, -1) }
               match cur_opt {
                 Some(tk) => {
+                  let now_ms = os.clock.now().unix_millis()
+                  let el = bg_task_elapsed_s(tk, now_ms)
                   let live_log = os.fs.read_text(tk.log_path) ?? _ => tk.output
                   let body = truncate_head_tail(tail_lines_text(live_log, if tail_n > 0 { tail_n } else { 80 }), cfg.bash_max_bytes)
                   let shown = if body.trim() == "" { "(no output yet)" } else { body }
-                  "task=${tk.id} status=${tk.status} exit=${tk.exit_code}\n${shown}"
+                  let hdr = if tk.status == "running" {
+                    "task=${tk.id} status=running elapsed=${el}s"
+                  } else {
+                    "task=${tk.id} status=${tk.status} exit=${tk.exit_code} elapsed=${el}s"
+                  }
+                  "${hdr}\n${shown}"
                 }
                 None => "error: background task not found: ${tid}"
               }
@@ -658,13 +698,24 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
             match bg_task_get(bg_tasks, tid) {
               Some(tk0) => {
                 kill_bg_pid_file(os, tk0.pid_path)
-                var tk = tk0
-                if tk.status == "running" {
-                  tk.status = "stopped"
-                  tk.exit_code = 137
-                  tk.output = os.fs.read_text(tk.log_path) ?? _ => tk.output
-                  bg_task_put(bg_tasks, tid, tk)
-                }
+                let stop_ms = os.clock.now().unix_millis()
+                let stop_log = os.fs.read_text(tk0.log_path) ?? _ => tk0.output
+                let _ = bg_tasks.with(fn(var tbl: Map[Str, BgTask]) -> Int {
+                  match tbl.get(tid) {
+                    Some(cur0) => {
+                      var tk = cur0
+                      if tk.status == "running" {
+                        tk.status = "stopped"
+                        tk.exit_code = 137
+                        tk.finished_ms = stop_ms
+                        tk.output = stop_log
+                        tbl.put(tid, tk)
+                      }
+                    }
+                    None => {}
+                  }
+                  0
+                })
                 "Stopped background task ${tid}"
               }
               None => "error: background task not found: ${tid}"
@@ -694,10 +745,11 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                     let tid = "bg-${n}"
                     let log_p = "/tmp/hxo-bg-${run_nonce}-${n}.log"
                     let pid_p = "/tmp/hxo-bg-${run_nonce}-${n}.pid"
-                    let t_req = ambient.get_int(args, "timeout", 300)
-                    let timeout_s = if t_req < 5 { 5 } else if t_req > 600 { 600 } else { t_req }
+                    let t_req = ambient.get_int(args, "timeout", 0)
+                    let timeout_s = if t_req <= 0 { 0 } else { t_req }
                     let tk0 = BgTask{
                       id: tid,
+                      owner_sid: sid,
                       command: cmd_s,
                       workdir: run_dir,
                       log_path: log_p,
@@ -706,10 +758,17 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                       exit_code: 0,
                       output: "",
                       started_ms: os.clock.now().unix_millis(),
+                      finished_ms: 0,
+                      active_waiters: 0,
                     }
                     bg_task_put(bg_tasks, tid, tk0)
-                    let wrapped = "exec 2>/dev/null\nset -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+                    let wrapped = if timeout_s > 0 {
+                      "exec 2>/dev/null\nset -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+                    } else {
+                      "exec 2>/dev/null\nset -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\nwait $P\nexit $?"
+                    }
                     let bg_env = bash_env
+                    let owner_sid = sid
                     bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
                       var bg_cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
                       for (ek, ev) in bg_env {
@@ -719,21 +778,46 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                         Ok(out) => out.code
                         Err(_) => 1
                       }
+                      let done_ms = os.clock.now().unix_millis()
                       let final_out = os.fs.read_text(log_p) ?? _ => ""
-                      match bg_task_get(bg_tasks, tid) {
-                        Some(cur0) => {
-                          var cur = cur0
-                          if cur.status == "running" {
-                            cur.status = "done"
-                            cur.exit_code = rc
+                      let (was_running, had_waiter, elapsed_s) = bg_tasks.with(fn(var tbl: Map[Str, BgTask]) -> (Bool, Bool, Int) {
+                        match tbl.get(tid) {
+                          Some(cur0) => {
+                            var cur = cur0
+                            let run_now = cur.status == "running"
+                            let waited = cur.active_waiters > 0
+                            if run_now {
+                              cur.status = "done"
+                              cur.exit_code = rc
+                              cur.finished_ms = done_ms
+                            }
+                            cur.output = final_out
+                            tbl.put(tid, cur)
+                            (run_now, waited, bg_task_elapsed_s(cur, done_ms))
                           }
-                          cur.output = final_out
-                          bg_task_put(bg_tasks, tid, cur)
+                          None => (false, false, 0)
                         }
-                        None => {}
+                      })
+                      if was_running && owner_sid != "" {
+                        let cmd_short = truncate_head_tail(cmd_s, 100)
+                        st.push_event(os.clock, owner_sid, "bg_done", 0, "${tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
+                        if !had_waiter {
+                          let tail_out = truncate_head_tail(tail_lines_text(final_out, 40), 2000)
+                          let shown = if tail_out.trim() == "" { "(No output)" } else { tail_out }
+                          let body = "task=${tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\n${shown}"
+                          let _ = st.enqueue_agent_message(owner_sid, AgentMessage{
+                            id: "bg-${tid}-${done_ms}",
+                            from_id: "bg:${tid}",
+                            from_name: tid,
+                            to_id: owner_sid,
+                            body: body,
+                            ts_ms: done_ms,
+                          })
+                        }
                       }
                     })
-                    "Started background task ${tid} (command: ${truncate_head_tail(cmd_s, 120)}). Call TaskOutput(task_id='${tid}') to inspect output or TaskStop(task_id='${tid}') to stop it."
+                    let to_note = if timeout_s > 0 { ", timeout=${timeout_s}s" } else { ", no timeout" }
+                    "Started background task ${tid} (${truncate_head_tail(cmd_s, 120)}${to_note}). You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
                   }
                 }
               }
@@ -746,7 +830,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                 "canceled"
               } else {
                 let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
-                let timeout_s = if t_req < 1 { 1 } else if t_req > 300 { 300 } else { t_req }
+                let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
                 let hard_deadline_ms = os.clock.now().unix_millis() + (timeout_s + 5) * 1000
                 let res_box: Mutex[Str] = Mutex.new("canceled")
                 let done = Atomic.new(false)
@@ -905,7 +989,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Bash",
-    description: "Execute a shell command inside the workspace with bounded timeout and output. Pass background=true to run a long-lived build/server asynchronously and inspect it via TaskOutput.",
+    description: "Execute a shell command inside the workspace (foreground max 600s). Pass background=true for long-running builds/tests/servers with no default timeout (optional timeout in seconds); you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([

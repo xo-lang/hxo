@@ -284,8 +284,13 @@ pub fn drain_all_agent_messages(fs: Fs, st: SessionStore, sid: Str) -> List[Agen
 pub fn format_agent_messages_for_prompt(msgs: List[AgentMessage]) -> Str {
   var lines: List[Str] = []
   for m in msgs {
-    let who = if m.from_name != "" { "${m.from_name} (${m.from_id})" } else { m.from_id }
-    lines.push("[Incoming message from agent ${who}]:\n${m.body}")
+    if m.from_id.starts_with("bg:") {
+      let tid = if m.from_name != "" { m.from_name } else { m.from_id[3..m.from_id.len()] }
+      lines.push("[Background task completed — ${tid}]:\n${m.body}")
+    } else {
+      let who = if m.from_name != "" { "${m.from_name} (${m.from_id})" } else { m.from_id }
+      lines.push("[Incoming message from agent ${who}]:\n${m.body}")
+    }
   }
   lines.join("\n\n")
 }

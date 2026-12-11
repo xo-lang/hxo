@@ -298,6 +298,90 @@ fn call_llm_cancellable(
   out_r
 }
 
+/// True when an LLM error represents a transient rate limit or gateway error that should be retried.
+pub fn is_retryable_llm_error(err: Str) -> Bool {
+  let lo = err.to_lower()
+  lo.contains("llm http 429") ||
+    lo.contains("llm http 529") ||
+    lo.contains("llm http 502") ||
+    lo.contains("llm http 503") ||
+    lo.contains("llm http 504") ||
+    lo.contains("rate_limit_error") ||
+    lo.contains("overloaded_error") ||
+    lo.contains("http stream call to ") ||
+    lo.contains("http call to ")
+}
+
+fn parse_leading_pos_int(s: Str) -> Int {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() {
+    let c = Int(bs[i])
+    if c == 32 || c == 9 || c == 58 || c == 34 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  var val = 0
+  var digits = 0
+  while i < bs.len() {
+    let c = Int(bs[i])
+    if c >= 48 && c <= 57 {
+      val = val * 10 + (c - 48)
+      digits = digits + 1
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if digits == 0 { 0 } else { val }
+}
+
+/// Extract server-requested retry delay (from `"retry_after_seconds": N` or `retry-after: N`),
+/// falling back to exponential backoff (`2s, 4s, 8s, 16s, 30s, 45s`, capped at `60s`).
+pub fn compute_llm_retry_delay_ms(err: Str, attempt: Int) -> Int {
+  let lo = err.to_lower()
+  var parsed_s = 0
+  match lo.find("retry_after_seconds") {
+    Some(idx) => {
+      let rest = lo[idx + 19..lo.len()]
+      let v = parse_leading_pos_int(rest)
+      if v > 0 { parsed_s = v }
+    }
+    None => {}
+  }
+  if parsed_s == 0 {
+    match lo.find("retry-after:") {
+      Some(idx) => {
+        let rest = lo[idx + 12..lo.len()]
+        let v = parse_leading_pos_int(rest)
+        if v > 0 { parsed_s = v }
+      }
+      None => {}
+    }
+  }
+  if parsed_s > 0 {
+    let ms = parsed_s * 1000 + 500
+    return if ms > 60000 { 60000 } else { ms }
+  }
+  if attempt <= 0 { return 2000 }
+  if attempt == 1 { return 4000 }
+  if attempt == 2 { return 8000 }
+  if attempt == 3 { return 16000 }
+  if attempt == 4 { return 30000 }
+  45000
+}
+
+fn sleep_cancelable_ms(os: Os, cancel_flag: Atomic[Bool], total_ms: Int) uses (clock, sync) {
+  var rem = total_ms
+  while rem > 0 && !cancel_flag.get() {
+    let step = if rem > 100 { 100 } else { rem }
+    os.clock.sleep(Duration.from_millis(step))
+    rem = rem - step
+  }
+}
+
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
 /// tool execution, compaction, policy, loop guards, auto-continue, and finish
 /// nudges to the live `ambient.Ambient` runtime!
@@ -368,8 +452,10 @@ pub fn run_agentx_turn(
     let pre_mail = drain_all_agent_messages(os.fs, st, sid)
     if !pre_mail.is_empty() {
       for am in pre_mail {
-        let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
-        st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${truncate_head_tail(am.body, 220)}")
+        if !am.from_id.starts_with("bg:") {
+          let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
+          st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${truncate_head_tail(am.body, 220)}")
+        }
       }
       s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(pre_mail))})
       let _ = st.save_session_preserving_live(sid, s)
@@ -440,15 +526,52 @@ pub fn run_agentx_turn(
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
     let prev_rid = if use_delta { s.last_response_id } else { "" }
     let llm_t0 = os.clock.now().unix_millis()
-    let call_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, send_msgs, tools, cfg.seed + s.turns, prev_rid)
-    let call_res2 = match call_res {
-      Ok(r) => Ok(r)
-      Err(e) => if !s.cancel_flag.get() && use_delta && (e.contains("404") || e.contains("previous_response_id")) {
-        s.last_response_id = ""
-        s.synced_msg_count = 0
-        call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, s.messages, tools, cfg.seed + s.turns, "")
-      } else {
-        Err(e)
+    var cur_send_msgs = send_msgs
+    var cur_prev_rid = prev_rid
+    var cur_use_delta = use_delta
+    let max_llm_retries = 6
+    var retry_attempt = 0
+    var call_res2: Result[LlmReply, Str] = Err("LLM call not started")
+    while true {
+      s.live_stream_chars.set(0)
+      let attempt_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, cur_send_msgs, tools, cfg.seed + s.turns, cur_prev_rid)
+      match attempt_res {
+        Ok(r) => {
+          call_res2 = Ok(r)
+          break
+        }
+        Err(e) => {
+          if !s.cancel_flag.get() && cur_use_delta && (e.contains("404") || e.contains("previous_response_id")) {
+            s.last_response_id = ""
+            s.synced_msg_count = 0
+            cur_use_delta = false
+            cur_send_msgs = s.messages
+            cur_prev_rid = ""
+            continue
+          }
+          if !s.cancel_flag.get() && retry_attempt < max_llm_retries && is_retryable_llm_error(e) {
+            let delay_ms = compute_llm_retry_delay_ms(e, retry_attempt)
+            let delay_s = (delay_ms + 999) / 1000
+            retry_attempt = retry_attempt + 1
+            let lo_e = e.to_lower()
+            let reason = if lo_e.contains("429") || lo_e.contains("rate_limit") {
+              "Rate limited (HTTP 429)"
+            } else if lo_e.contains("529") || lo_e.contains("overloaded") {
+              "Provider overloaded (HTTP 529)"
+            } else {
+              "Transient LLM error"
+            }
+            st.push_event(os.clock, sid, "llm_retry", s.turns, "${reason} — retrying in ${delay_s}s (${retry_attempt}/${max_llm_retries})")
+            sleep_cancelable_ms(os, s.cancel_flag, delay_ms)
+            if s.cancel_flag.get() {
+              call_res2 = Err("canceled")
+              break
+            }
+            continue
+          }
+          call_res2 = Err(e)
+          break
+        }
       }
     }
     let llm_lat_ms = os.clock.now().unix_millis() - llm_t0
@@ -550,6 +673,18 @@ pub fn run_agentx_turn(
       let post_steers = st.drain_steers(sid)
       if !post_steers.is_empty() && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
         append_steer_messages(os, rt, st, sid, s.turns, s.messages, post_steers)
+        let _ = st.save_session_preserving_live(sid, s)
+        continue
+      }
+      let post_mail = drain_all_agent_messages(os.fs, st, sid)
+      if !post_mail.is_empty() && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
+        for am in post_mail {
+          if !am.from_id.starts_with("bg:") {
+            let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
+            st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${truncate_head_tail(am.body, 220)}")
+          }
+        }
+        s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(post_mail))})
         let _ = st.save_session_preserving_live(sid, s)
         continue
       }

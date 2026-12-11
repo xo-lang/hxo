@@ -2036,3 +2036,101 @@ test "hybrid ~/.hxo layout isolates per-project sessions while sharing global ac
   }, os)
   expect(rc) == 0
 }
+
+test "background bash: no default timeout, hides exit while running, auto-notifies on completion" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo-test-bg-notify-${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    let st = new_session_store(ws)
+    let s = st.create_session(o.clock, ws, "edit")
+    let cfg = AgentxConfig{workspace: ws, state_dir: ws}
+    let bridge = new_os_bridge()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+
+      // Start a quick background task with no timeout specified (defaults to unlimited / no timeout).
+      let start_v = bridge.exec_tool("Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("command", ambient.jstr("sleep 0.35 && echo bg-finished-ok")),
+          ("background", ambient.jbool(true)),
+        ])),
+      ])) ?? e => fault(e)
+      let start_s = match start_v {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(start_s.contains("bg-1")) == true
+      expect(start_s.contains("no timeout")) == true
+
+      // Immediately inspect while running: must NOT show misleading `exit=0`.
+      let mid_v = bridge.exec_tool("TaskOutput", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
+      ])) ?? e => fault(e)
+      let mid_s = match mid_v {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(mid_s.contains("status=running")) == true
+      expect(mid_s.contains("exit=")) == false
+      expect(mid_s.contains("elapsed=")) == true
+
+      // Do NOT poll with wait_s; let it finish on its own and verify auto-notification arrives in inbox + bg_done event!
+      var inbox: List[AgentMessage] = []
+      for _ in 0..40 {
+        inbox = drain_all_agent_messages(o.fs, st, s.id)
+        if !inbox.is_empty() { break }
+        o.clock.sleep(50ms)
+      }
+      expect(inbox.len()) == 1
+      expect(inbox[0].from_id) == "bg:bg-1"
+      expect(inbox[0].body.contains("exit=0")) == true
+      expect(inbox[0].body.contains("bg-finished-ok")) == true
+
+      let fmt = format_agent_messages_for_prompt(inbox)
+      expect(fmt.contains("[Background task completed — bg-1]")) == true
+
+      // Once done, TaskOutput DOES show status=done exit=0.
+      let end_v = bridge.exec_tool("TaskOutput", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
+      ])) ?? e => fault(e)
+      let end_s = match end_v {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(end_s.contains("status=done exit=0")) == true
+      expect(end_s.contains("bg-finished-ok")) == true
+
+      bridge.stop()
+    }
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup bg notify test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "llm retry: detects 429/529/5xx and parses retry_after_seconds and retry-after" {
+  let err_429 = "LLM HTTP 429: {\"error\":{\"code\":\"rate_limited\",\"details\":{\"retry_after_seconds\":2},\"type\":\"rate_limit_error\"}}"
+  expect(is_retryable_llm_error(err_429)) == true
+  expect(compute_llm_retry_delay_ms(err_429, 0)) == 2500
+
+  let err_hdr = "LLM HTTP 429 (retry-after: 5): rate limited"
+  expect(is_retryable_llm_error(err_hdr)) == true
+  expect(compute_llm_retry_delay_ms(err_hdr, 0)) == 5500
+
+  let err_529 = "LLM HTTP 529: {\"type\":\"overloaded_error\"}"
+  expect(is_retryable_llm_error(err_529)) == true
+  expect(compute_llm_retry_delay_ms(err_529, 0)) == 2000
+  expect(compute_llm_retry_delay_ms(err_529, 1)) == 4000
+  expect(compute_llm_retry_delay_ms(err_529, 2)) == 8000
+
+  expect(is_retryable_llm_error("LLM HTTP 503: service unavailable")) == true
+  expect(is_retryable_llm_error("LLM HTTP 400: bad request")) == false
+  expect(is_retryable_llm_error("LLM HTTP 401: unauthorized")) == false
+  expect(is_retryable_llm_error("LLM HTTP 500: internal error")) == false
+}
