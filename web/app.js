@@ -1219,7 +1219,7 @@ function renderEvent(ev) {
         }
         return `<div style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}${label}</div>`;
       }).join('');
-      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">⋮ ${doneN}/${steps.length} steps</div>${rows}`;
+      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">⠿ ${doneN}/${steps.length} steps</div>${rows}`;
       if (anyActive) ensureTodoBrailleTimer();
     }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {

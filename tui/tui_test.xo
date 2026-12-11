@@ -573,7 +573,7 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
     TodoItem{title: "Step three", status: "pending"},
   ]
   let td_plain = build_footer_ansi(st, CliPalette{ansi: false})
-  expect(td_plain.contains("⋮ 1/3 steps")) == true
+  expect(td_plain.contains("⠿ 1/3 steps")) == true
   expect(td_plain.contains("✓ Step one")) == true
   expect(td_plain.contains("⣾ Step two")) == true
   expect(td_plain.contains("○ Step three")) == true
@@ -586,9 +586,9 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(td_f3 != td_f0) == true
   expect(td_f3.contains("\x1b[38;2;130;178;255m")) == true
   expect(td_f3.contains("⢿")) == true
-  // Calm `⋮` header when no step is in_progress
+  // Calm `⠿` header when no step is in_progress
   let td_idle = render_todo_lines([TodoItem{title: "All done", status: "done"}], 80, 3, CliPalette{ansi: false})
-  expect(td_idle[0].contains("⋮ 1/1 steps")) == true
+  expect(td_idle[0].contains("⠿ 1/1 steps")) == true
   // UTF-8 safe sweep shimmer + plain fallback
   expect(render_sweep_shimmer(4, "Flambéing", false)) == "Flambéing"
   expect(render_sweep_shimmer(4, "Flambéing", true).contains("é")) == true
