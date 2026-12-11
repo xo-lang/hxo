@@ -1400,7 +1400,7 @@ fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: Cli
     let pfx = if idx == 0 { "${pal.muted}  └ ${pal.reset}" } else { "    " }
     let clip = utf8_clip_cols(sanitize_terminal_line(td.title), max_t)
     let row = if td.status == "in_progress" {
-      let sp = braille_spinner_glyph(anim_frame + idx)
+      let sp = braille_spinner_glyph(anim_frame)
       let lit = render_sweep_shimmer(anim_frame, clip, pal.ansi)
       "${pfx}${spin_col}${pal.bold}${sp}${pal.reset} ${lit}"
     } else if td.status == "done" {

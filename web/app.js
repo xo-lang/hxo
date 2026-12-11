@@ -344,9 +344,9 @@ function ensureTodoBrailleTimer() {
       return;
     }
     todoBrailleFrame = (todoBrailleFrame + 1) % TODO_BRAILLE.length;
+    const glyph = TODO_BRAILLE[todoBrailleFrame];
     els.forEach((el) => {
-      const off = parseInt(el.dataset.offset || '0', 10) || 0;
-      el.textContent = TODO_BRAILLE[(todoBrailleFrame + off) % TODO_BRAILLE.length];
+      el.textContent = glyph;
     });
   }, 85);
 }
@@ -1206,7 +1206,7 @@ function renderEvent(ev) {
         let icon = '<span style="color:var(--muted)">○</span>';
         let label = `<span style="color:var(--muted)">${esc(s.title || '')}</span>`;
         if (st === 'in_progress') {
-          icon = `<span class="todo-braille" data-offset="${idx}">⣾</span>`;
+          icon = `<span class="todo-braille">${TODO_BRAILLE[todoBrailleFrame]}</span>`;
           label = `<span class="todo-sweep-text">${esc(s.title || '')}</span>`;
         } else if (st === 'done') {
           icon = '<span style="color:var(--ok,#6bbf8a)">✓</span>';
