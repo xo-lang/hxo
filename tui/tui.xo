@@ -939,6 +939,18 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
           arg_summary = pat
         } else if qry != "" {
           arg_summary = qry
+        } else {
+          match v.get("steps") {
+            Some(json.Value.List(xs)) => {
+              if xs.is_empty() {
+                arg_summary = "clear"
+              } else {
+                let w = if xs.len() == 1 { "step" } else { "steps" }
+                arg_summary = "${xs.len()} ${w}"
+              }
+            }
+            _ => {}
+          }
         }
       }
       Err(_) => {}

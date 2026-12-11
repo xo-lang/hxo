@@ -279,7 +279,11 @@ function toolSummary(msg, prefix) {
   if (rest.startsWith('{')) {
     try {
       const o = JSON.parse(rest);
-      brief = o.file_path || o.path || o.pattern || o.command || '';
+      if (Array.isArray(o.steps)) {
+        brief = o.steps.length ? `${o.steps.length} ${o.steps.length === 1 ? 'step' : 'steps'}` : 'clear';
+      } else {
+        brief = o.file_path || o.path || o.pattern || o.command || o.task_id || o.to || '';
+      }
     } catch (_) {}
   } else if (rest.startsWith('->')) {
     brief = rest.slice(2).trim().split('\n')[0];
