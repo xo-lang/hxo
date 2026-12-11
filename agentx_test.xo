@@ -2538,3 +2538,53 @@ test "memory Ambient plugin auto-allows memory dir, injects prompt, shows in /co
   }, os)
   expect(rc) == 0
 }
+
+test "todo Ambient plugin executes TodoWrite, emits todo_update, and persists across resume" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo_todo_plugin_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    let st = new_session_store(ws)
+    let s = st.create_session(o.clock, ws, "edit")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let _ = rt.mount(todo_plugin(st))?
+
+    let res = rt.call_service("tool:TodoWrite", ambient.jobj([
+      ("session_id", ambient.jstr(s.id)),
+      ("turn", ambient.jint(1)),
+      ("args", ambient.jobj([
+        ("steps", ambient.jlist([
+          ambient.jobj([("title", ambient.jstr("Read config")), ("status", ambient.jstr("done"))]),
+          ambient.jobj([("title", ambient.jstr("Edit code")), ("status", ambient.jstr("in_progress"))]),
+          ambient.jobj([("title", ambient.jstr("Run tests")), ("status", ambient.jstr("pending"))]),
+        ])),
+      ])),
+    ])) ?? e => fault(e)
+    let res_s = match res {
+      json.Value.Str(x) => x
+      _ => ""
+    }
+    expect(res_s.contains("1/3 done")) == true
+    expect(st.get_todos(s.id).len()) == 3
+
+    // Verify `todo_update` event was pushed
+    let (evs, _) = st.events_after(s.id, 0) ?? fault("missing events")
+    var saw_todo_ev = false
+    for ev in evs {
+      if ev.kind == "todo_update" && ev.message.contains("Edit code") { saw_todo_ev = true }
+    }
+    expect(saw_todo_ev) == true
+
+    // Persist and reload into fresh SessionStore -> todos + todo_update replay event preserved!
+    st.persist_session_file(o.fs, s.id)?
+    let st2 = new_session_store(ws)
+    let loaded = st2.load_session_file(o.fs, s.id)?
+    expect(loaded.todos.len()) == 3
+    expect(loaded.todos[1].title) == "Edit code"
+    expect(loaded.todos[1].status) == "in_progress"
+
+    rt.shutdown()
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup todo plugin test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

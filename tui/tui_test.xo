@@ -563,4 +563,19 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(dp_out.contains("No output yet")) == true
   expect(dp_out.contains("x to stop")) == true
   expect(footer_cursor_offset(st)) == 0
+
+  // Pinned todo checklist renders above the composer and updates cursor offset accurately
+  st.detail = None
+  st.todos = [
+    TodoItem{title: "Step one", status: "done"},
+    TodoItem{title: "Step two", status: "in_progress"},
+    TodoItem{title: "Step three", status: "pending"},
+  ]
+  let td_out = build_footer_ansi(st, pal)
+  expect(td_out.contains("1/3 steps")) == true
+  expect(td_out.contains("✓ Step one")) == true
+  expect(td_out.contains("● Step two")) == true
+  expect(td_out.contains("○ Step three")) == true
+  // 1 leading blank + 1 header + 3 step rows + 1 trailing blank + 1 top divider = 7
+  expect(footer_cursor_offset(st)) == 7
 }

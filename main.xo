@@ -1692,7 +1692,24 @@ enum TuiOverlay {
   BgTaskDetail(task_id: Str)
 }
 
-pub fn format_bg_runtime(secs: Int) -> Str {
+pub fn to_tui_todos(steps: List[TodoStep]) -> List[tui.TodoItem] {
+  var out: List[tui.TodoItem] = []
+  for s in steps {
+    out.push(tui.TodoItem{title: s.title, status: s.status})
+  }
+  out
+}
+
+fn has_active_todos(steps: List[TodoStep]) -> Bool {
+  for s in steps {
+    if s.status == "pending" || s.status == "in_progress" || s.status == "failed" {
+      return true
+    }
+  }
+  false
+}
+
+fn format_bg_runtime(secs: Int) -> Str {
   let s0 = if secs < 0 { 0 } else { secs }
   if s0 < 60 { return "${s0}s" }
   let m = s0 / 60
@@ -2170,6 +2187,9 @@ fn run_chat_tui(
       if !s0.messages.is_empty() {
         replay_session_history_tui(os.stdio, scr, pal0, s0)
       }
+      if has_active_todos(s0.todos) {
+        scr.set_todos(os.stdio, pal0, to_tui_todos(s0.todos))
+      }
     }
     None => {}
   }
@@ -2461,6 +2481,9 @@ fn run_chat_tui(
                 r_detail = ev.message
                 let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
                 scr.print_gutter(os.stdio, p2, "${yel}↻${p2.reset} ", "  ", 2, 2, "${yel}${ev.message}${p2.reset}")
+              } else if ev.kind == "todo_update" {
+                let steps = parse_todo_steps_json(ev.message)
+                scr.set_todos(os.stdio, p2, to_tui_todos(steps))
               } else if ev.kind == "done" || ev.kind == "canceled" {
                 if r_md_buf != "" {
                   for ln in r_md_buf.split("\n") {
@@ -2551,6 +2574,7 @@ fn run_chat_tui(
           touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), ns)
           write_active_sid(active_sid, ns.id)
           shared_cursor.set(latest_event_seq(st, ns.id))
+          scr.set_todos(os.stdio, pal, [])
           emit_tui_cmd_output(os.stdio, scr, pal, "Started new session ${pal.bold}${ns.id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
           continue
         }
@@ -2570,6 +2594,7 @@ fn run_chat_tui(
                 shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
                 scr.set_mode(os.stdio, pal, loaded.mode)
+                scr.set_todos(os.stdio, pal, if has_active_todos(loaded.todos) { to_tui_todos(loaded.todos) } else { [] })
                 if !loaded.messages.is_empty() {
                   replay_session_history_tui(os.stdio, scr, pal, loaded)
                 } else {
@@ -2906,6 +2931,9 @@ fn run_chat_tui(
                       detail = ev.message
                       let yel = if p2.ansi { "\x1b[38;2;242;204;96m" } else { "" }
                       scr.print_gutter(os.stdio, p2, "${yel}↻${p2.reset} ", "  ", 2, 2, "${yel}${ev.message}${p2.reset}")
+                    } else if ev.kind == "todo_update" {
+                      let steps = parse_todo_steps_json(ev.message)
+                      scr.set_todos(os.stdio, p2, to_tui_todos(steps))
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
                       if after_tool {
@@ -2960,6 +2988,10 @@ fn run_chat_tui(
         }
         let p_end = active_cli_palette(rt)
         scr.set_activity(os.stdio, p_end, "", "")
+        let end_todos = st.get_todos(eff_sid)
+        if !end_todos.is_empty() && !has_active_todos(end_todos) {
+          scr.set_todos(os.stdio, p_end, [])
+        }
         if out.error != "" {
           scr.print_gutter(os.stdio, p_end, "${p_end.err}✕${p_end.reset} ", "  ", 2, 2, "${p_end.err}${out.error}${p_end.reset}")
         } else if !turn_streamed.get() && out.final_text != "" {

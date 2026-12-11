@@ -1160,6 +1160,42 @@ function renderEvent(ev) {
     d.innerHTML = `<span style="color:#f2cc60;font-weight:600;">↻ Retry:</span> ${esc(ev.message)}`;
     chat.appendChild(d);
     showThinking(ev.message);
+  } else if (ev.kind === 'todo_update') {
+    let steps = [];
+    try { steps = JSON.parse(ev.message || '[]'); } catch (_) {}
+    let card = chat.querySelector('.todo-live-card');
+    if (!Array.isArray(steps) || !steps.length) {
+      if (card) card.remove();
+    } else {
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'card todo-live-card';
+        card.style.padding = '10px 14px';
+        chat.appendChild(card);
+      } else {
+        chat.appendChild(card);
+      }
+      const doneN = steps.filter((s) => s.status === 'done').length;
+      const rows = steps.map((s) => {
+        const st = String(s.status || 'pending');
+        let icon = '<span style="color:var(--muted)">○</span>';
+        let txtStyle = 'color:var(--muted)';
+        if (st === 'in_progress') {
+          icon = '<span style="color:#f2cc60">●</span>';
+          txtStyle = 'font-weight:600';
+        } else if (st === 'done') {
+          icon = '<span style="color:var(--ok,#6bbf8a)">✓</span>';
+          txtStyle = 'color:var(--muted);text-decoration:line-through;opacity:0.8';
+        } else if (st === 'failed') {
+          icon = '<span style="color:var(--err,#e06c65)">✕</span>';
+          txtStyle = 'color:var(--err,#e06c65)';
+        } else if (st === 'skipped') {
+          icon = '<span style="color:var(--muted)">–</span>';
+        }
+        return `<div style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}<span style="${txtStyle}">${esc(s.title || '')}</span></div>`;
+      }).join('');
+      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">⋮ ${doneN}/${steps.length} steps</div>${rows}`;
+    }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
     hideThinking();
     if (ev.kind !== 'done' && thinkStartMs > 0) {

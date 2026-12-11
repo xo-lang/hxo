@@ -31,6 +31,11 @@ pub struct ActivePresence {
 
 pub const PRESENCE_TTL_MS: Int = 20000
 
+pub struct TodoStep {
+  pub title: Str
+  pub status: Str = "pending"
+} derive Json
+
 pub struct Session {
   pub id: Str
   pub name: Str = ""
@@ -46,6 +51,7 @@ pub struct Session {
   pub messages: List[ChatMsg] = []
   pub turn_msg_offsets: Map[Int, Int] = {}
   pub snapshots: List[FileSnapshot] = []
+  pub todos: List[TodoStep] = []
   pub events: List[TurnEvent] = []
   pub session_approved_tools: Map[Str, Bool] = {}
   pub pending_steers: List[SteerMsg] = []
@@ -232,6 +238,7 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
         }
         saved.events = prev.events
         saved.snapshots = prev.snapshots
+        saved.todos = prev.todos
         saved.pending_steers = prev.pending_steers
         saved.inbox = prev.inbox
         for (tk, tv) in prev.session_approved_tools {
@@ -269,6 +276,29 @@ pub fn (st: SessionStore) apply_rewind_state(
         Some(s)
       }
       None => None
+    }
+  })
+}
+
+pub fn (st: SessionStore) set_todos(sid: Str, steps: List[TodoStep]) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.todos = steps
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+pub fn (st: SessionStore) get_todos(sid: Str) -> List[TodoStep] {
+  st.sessions.with(fn(m: Map[Str, Session]) -> List[TodoStep] {
+    match m.get(sid) {
+      Some(s) => s.todos
+      None => []
     }
   })
 }
@@ -774,6 +804,10 @@ pub fn encode_session_value(s: Session) -> json.Value {
   for (tk, tv) in s.turn_msg_offsets {
     off_fields.push(("${tk}", ambient.jint(tv)))
   }
+  var todo_vals: List[json.Value] = []
+  for td in s.todos {
+    todo_vals.push(ambient.jobj([("title", ambient.jstr(td.title)), ("status", ambient.jstr(td.status))]))
+  }
   ambient.jobj([
     ("id", ambient.jstr(s.id)),
     ("name", ambient.jstr(s.name)),
@@ -789,6 +823,7 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("messages", ambient.jlist(msg_vals)),
     ("turn_msg_offsets", ambient.jobj(off_fields)),
     ("snapshots", ambient.jlist(snap_vals)),
+    ("todos", ambient.jlist(todo_vals)),
     ("last_response_id", ambient.jstr(s.last_response_id)),
     ("synced_msg_count", ambient.jint(s.synced_msg_count)),
   ])
@@ -939,8 +974,30 @@ pub fn decode_session_value(v: json.Value) -> Session {
     }
     _ => {}
   }
+  var todos: List[TodoStep] = []
+  match v.get("todos") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let title = ambient.get_str(it, "title").trim()
+        let status = ambient.get_str(it, "status").trim()
+        if title != "" {
+          todos.push(TodoStep{title: title, status: if status != "" { status } else { "pending" }})
+        }
+      }
+    }
+    _ => {}
+  }
   let upd_ms = ambient.get_int(v, "updated_ms", 0)
-  let replay_evs = synthesize_events_from_messages(msgs, upd_ms)
+  var replay_evs = synthesize_events_from_messages(msgs, upd_ms)
+  if !todos.is_empty() {
+    replay_evs.push(TurnEvent{
+      seq: replay_evs.len() + 1,
+      kind: "todo_update",
+      turn: ambient.get_int(v, "turns", 1),
+      message: json.encode_str(todos),
+      ts_ms: upd_ms,
+    })
+  }
   Session{
     id: ambient.get_str(v, "id"),
     name: ambient.get_str(v, "name"),
@@ -956,6 +1013,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     messages: msgs,
     turn_msg_offsets: offs,
     snapshots: snaps,
+    todos: todos,
     events: replay_evs,
     last_response_id: ambient.get_str(v, "last_response_id"),
     synced_msg_count: ambient.get_int(v, "synced_msg_count", 0),

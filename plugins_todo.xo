@@ -1,0 +1,138 @@
+// Live task-checklist Ambient plugin (`todo`) providing the `TodoWrite` tool.
+//
+// Lets the agent maintain a live ordered checklist (up to 12 steps) displayed
+// in-place above the CLI TUI composer and as a live card in the Web UI.
+// Toggle anytime via `/profile disable todo` or `/profile enable todo`.
+use github.com/xo-lang/ambient
+use std/json
+
+fn normalize_todo_status(raw: Str) -> Str {
+  let lo = raw.trim().to_lower()
+  if lo == "in_progress" || lo == "in-progress" || lo == "working" || lo == "active" {
+    return "in_progress"
+  }
+  if lo == "done" || lo == "completed" || lo == "complete" {
+    return "done"
+  }
+  if lo == "skipped" || lo == "skip" {
+    return "skipped"
+  }
+  if lo == "failed" || lo == "error" {
+    return "failed"
+  }
+  "pending"
+}
+
+/// Parse a `TodoStep` list from either a JSON array value or JSON-encoded string.
+pub fn parse_todo_steps_value(v: json.Value) -> List[TodoStep] {
+  var out: List[TodoStep] = []
+  match v {
+    json.Value.List(items) => {
+      for it in items {
+        if out.len() >= 12 { break }
+        let title = ambient.get_str(it, "title").trim()
+        if title == "" { continue }
+        let status = normalize_todo_status(ambient.get_str(it, "status"))
+        out.push(TodoStep{title: title, status: status})
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+pub fn parse_todo_steps_json(raw: Str) -> List[TodoStep] {
+  match json.parse_value(raw) {
+    Ok(v) => parse_todo_steps_value(v)
+    Err(_) => []
+  }
+}
+
+/// Format a compact confirmation string returned to the model after `TodoWrite`.
+pub fn summarize_todo_steps(steps: List[TodoStep]) -> Str {
+  if steps.is_empty() {
+    return "Cleared todo checklist."
+  }
+  var done_n = 0
+  var prog_n = 0
+  for s in steps {
+    if s.status == "done" { done_n = done_n + 1 }
+    if s.status == "in_progress" { prog_n = prog_n + 1 }
+  }
+  "Updated checklist: ${done_n}/${steps.len()} done (${prog_n} in progress)."
+}
+
+/// Push a `todo_update` event directly onto `st` without requiring a `Clock` effect
+/// (uses `Session.updated_ms` so Ambient's pure `uses sync` tool handler stays clean).
+fn push_todo_event_sync(st: SessionStore, sid: Str, turn: Int, payload: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        let seq = s.events.len() + 1
+        s.events.push(TurnEvent{
+          seq: seq,
+          kind: "todo_update",
+          turn: turn,
+          message: payload,
+          ts_ms: s.updated_ms,
+        })
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+/// Ambient plugin (`todo`) providing the `TodoWrite` live checklist tool.
+pub fn todo_plugin(st: SessionStore) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "todo",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "TodoWrite",
+        description: "Update the live checklist shown to the user for multi-step work (3-12 steps; skip for simple 1-2 step replies). Always pass the full ordered list; call in parallel with other tools. Pass [] to clear.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("steps", ambient.jobj([
+              ("type", ambient.jstr("array")),
+              ("items", ambient.jobj([
+                ("type", ambient.jstr("object")),
+                ("properties", ambient.jobj([
+                  ("title", ambient.jobj([("type", ambient.jstr("string"))])),
+                  ("status", ambient.jobj([
+                    ("type", ambient.jstr("string")),
+                    ("enum", ambient.jlist([
+                      ambient.jstr("pending"),
+                      ambient.jstr("in_progress"),
+                      ambient.jstr("done"),
+                      ambient.jstr("skipped"),
+                      ambient.jstr("failed"),
+                    ])),
+                  ])),
+                ])),
+                ("required", ambient.jlist([ambient.jstr("title"), ambient.jstr("status")])),
+              ])),
+            ])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("steps")])),
+        ]),
+        read_only: true,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id")
+        let turn = ambient.get_int(inp, "turn", 0)
+        let args = inp.get("args") ?? inp
+        let raw_steps = args.get("steps") ?? ambient.jlist([])
+        let steps = parse_todo_steps_value(raw_steps)
+        if sid != "" {
+          st.set_todos(sid, steps)
+          push_todo_event_sync(st, sid, turn, json.encode_str(steps))
+        }
+        Ok(ambient.jstr(summarize_todo_steps(steps)))
+      })
+      Ok(())
+    },
+  }
+}

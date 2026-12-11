@@ -1219,6 +1219,12 @@ pub struct DetailPanel {
   pub footer_hint: Str = "← to go back · Enter/Space to close · Esc to close"
 }
 
+/// Single checklist item displayed in the live pinned todo block above the composer.
+pub struct TodoItem {
+  pub title: Str
+  pub status: Str = "pending"
+}
+
 struct TuiState {
   rows: Int
   cols: Int
@@ -1231,6 +1237,7 @@ struct TuiState {
   picker: PickerMenu? = None
   detail: DetailPanel? = None
   bg_shell_count: Int = 0
+  todos: List[TodoItem] = []
   editor: LineEditor
   slash_cmds: List[SlashCommand]
   slash_sel: Int
@@ -1360,21 +1367,83 @@ fn wrapped_row_count(line_w: Int, term_cols: Int) -> Int {
   (line_w + term_cols - 1) / term_cols
 }
 
+fn render_todo_lines(todos: List[TodoItem], cols: Int, pal: CliPalette) -> List[Str] {
+  if todos.is_empty() { return [] }
+  var done_n = 0
+  for td in todos {
+    if td.status == "done" { done_n = done_n + 1 }
+  }
+  let max_t = if cols > 10 { cols - 8 } else { 12 }
+  let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+  var lines: List[Str] = ["${pal.muted}⋮ ${done_n}/${todos.len()} steps${pal.reset}"]
+  for (idx, td) in todos.indexed() {
+    let pfx = if idx == 0 { "${pal.muted}  └ ${pal.reset}" } else { "    " }
+    let clip = utf8_clip_cols(sanitize_terminal_line(td.title), max_t)
+    let row = if td.status == "in_progress" {
+      "${pfx}${yel}● ${pal.bold}${clip}${pal.reset}"
+    } else if td.status == "done" {
+      "${pfx}${pal.ok}✓${pal.reset} ${pal.muted}${clip}${pal.reset}"
+    } else if td.status == "failed" {
+      "${pfx}${pal.err}✕ ${clip}${pal.reset}"
+    } else if td.status == "skipped" {
+      "${pfx}${pal.muted}– ${clip}${pal.reset}"
+    } else {
+      "${pfx}${pal.muted}○ ${clip}${pal.reset}"
+    }
+    lines.push(row)
+  }
+  lines
+}
+
+fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
+  let has_act = st.activity_line != ""
+  let has_todos = !st.todos.is_empty()
+  if !has_act && !has_todos { return }
+  if !st.last_was_blank {
+    widths.push(0)
+  }
+  if has_act {
+    widths.push(ansi_vis_cols(st.activity_line))
+    if st.tip_line != "" {
+      widths.push(ansi_vis_cols(st.tip_line))
+    }
+  }
+  if has_todos {
+    let plain_pal = CliPalette{ansi: false}
+    for ln in render_todo_lines(st.todos, st.cols, plain_pal) {
+      widths.push(utf8_col_len(ln))
+    }
+  }
+  widths.push(0)
+}
+
+fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalette) {
+  let has_act = st.activity_line != ""
+  let has_todos = !st.todos.is_empty()
+  if !has_act && !has_todos { return }
+  if !st.last_was_blank {
+    sb.write("\r\x1b[2K\r\n")
+  }
+  if has_act {
+    sb.write("\r\x1b[2K${st.activity_line}\r\n")
+    if st.tip_line != "" {
+      sb.write("\r\x1b[2K${st.tip_line}\r\n")
+    }
+  }
+  if has_todos {
+    for ln in render_todo_lines(st.todos, st.cols, pal) {
+      sb.write("\r\x1b[2K${ln}\r\n")
+    }
+  }
+  sb.write("\r\x1b[2K\r\n")
+}
+
 /// Compute the visual width of each line above the resting cursor plus the
 /// 1-based column on the cursor's own row. Used for exact redraw math even
 /// after the terminal window is shrunk or widened between frames.
 fn compute_above_line_widths(st: TuiState) -> (List[Int], Int) {
   var widths: List[Int] = []
-  if st.activity_line != "" {
-    if !st.last_was_blank {
-      widths.push(0)
-    }
-    widths.push(ansi_vis_cols(st.activity_line))
-    if st.tip_line != "" {
-      widths.push(ansi_vis_cols(st.tip_line))
-    }
-    widths.push(0)
-  }
+  push_activity_and_todos_widths(widths, st)
   if has_overlay_open(st) {
     return (widths, 1)
   }
@@ -1411,16 +1480,7 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
   // Disable auto-wrap (`DECAWM` off) while painting fixed-width rules/rows so a
   // concurrent terminal shrink can never soft-wrap a row and drift cursor-up math.
   sb.write("\x1b[?7l")
-  if st.activity_line != "" {
-    if !st.last_was_blank {
-      sb.write("\r\x1b[2K\r\n")
-    }
-    sb.write("\r\x1b[2K${st.activity_line}\r\n")
-    if st.tip_line != "" {
-      sb.write("\r\x1b[2K${st.tip_line}\r\n")
-    }
-    sb.write("\r\x1b[2K\r\n")
-  }
+  write_activity_and_todos_ansi(sb, st, pal)
   var lines_after_rule = 0
   // Top divider (cursor returns to this row so `cursor_from_top` stays exact).
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}")
@@ -1535,16 +1595,7 @@ fn build_detail_ansi(st: TuiState, dp: DetailPanel, pal: CliPalette) -> Str {
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
   sb.write("\x1b[?7l")
-  if st.activity_line != "" {
-    if !st.last_was_blank {
-      sb.write("\r\x1b[2K\r\n")
-    }
-    sb.write("\r\x1b[2K${st.activity_line}\r\n")
-    if st.tip_line != "" {
-      sb.write("\r\x1b[2K${st.tip_line}\r\n")
-    }
-    sb.write("\r\x1b[2K\r\n")
-  }
+  write_activity_and_todos_ansi(sb, st, pal)
   var lines_after_rule = 0
   let max_w = if st.cols > 4 { st.cols - 4 } else { 16 }
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}")
@@ -1648,16 +1699,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
   sb.write("\x1b[?7l")
-  if st.activity_line != "" {
-    if !st.last_was_blank {
-      sb.write("\r\x1b[2K\r\n")
-    }
-    sb.write("\r\x1b[2K${st.activity_line}\r\n")
-    if st.tip_line != "" {
-      sb.write("\r\x1b[2K${st.tip_line}\r\n")
-    }
-    sb.write("\r\x1b[2K\r\n")
-  }
+  write_activity_and_todos_ansi(sb, st, pal)
   // Top divider
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
   // Inline approval prompt OR multiline composer rows (or dim placeholder)
@@ -1841,13 +1883,9 @@ fn push_transcript_line(var st: TuiState, ln: Str) {
 }
 
 fn footer_visual_rows(st: TuiState) -> Int {
-  var total = 0
-  if st.activity_line != "" {
-    if !st.last_was_blank { total = total + 1 }
-    total = total + 1
-    if st.tip_line != "" { total = total + 1 }
-    total = total + 1
-  }
+  var above_ws: List[Int] = []
+  push_activity_and_todos_widths(above_ws, st)
+  var total = above_ws.len()
   match st.detail {
     Some(dp) => {
       total = total + detail_panel_body_rows(dp)
@@ -2164,6 +2202,23 @@ pub fn (tui: TuiScreen) set_bg_shell_count(io: Stdio, pal: CliPalette, count: In
   })
   if seq != "" {
     let _ = io.write(seq.bytes()).ignore_err("tui bg count")
+  }
+}
+
+/// Update the live pinned checklist block above the composer (pass `[]` to clear).
+pub fn (tui: TuiScreen) set_todos(io: Stdio, pal: CliPalette, items: List[TodoItem]) uses (stdio, sync) {
+  let w_now = io.width()
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = sync_and_erase_locked(st, w_now)
+    st.todos = items
+    if !st.active { return "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui todos")
   }
 }
 
