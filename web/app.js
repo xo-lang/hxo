@@ -1273,6 +1273,8 @@ function addImageFiles(fileList) {
   }
 }
 
+let slashQuery = '';
+
 function updateSlashMenu() {
   const ta = el('prompt-input');
   const menu = el('slash-menu');
@@ -1280,16 +1282,34 @@ function updateSlashMenu() {
   const val = ta.value;
   if (!val.startsWith('/') || val.includes(' ') || val.includes('\n')) {
     slashMatches = [];
+    slashQuery = '';
     menu.hidden = true;
     return;
   }
   const q = val.toLowerCase();
-  slashMatches = WEB_SLASH_CMDS.filter((c) => c.name.startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)));
+  if (q === '/') {
+    slashMatches = WEB_SLASH_CMDS.slice();
+  } else {
+    // Prefer exact & prefix command-name matches so `/context` never matches `/compact` or `/clear` via description.
+    const prefix = WEB_SLASH_CMDS.filter((c) => c.name.toLowerCase().startsWith(q));
+    if (prefix.length) {
+      prefix.sort((a, b) => (a.name.toLowerCase() === q ? -1 : b.name.toLowerCase() === q ? 1 : 0));
+      slashMatches = prefix;
+    } else {
+      const needle = q.slice(1);
+      slashMatches = WEB_SLASH_CMDS.filter(
+        (c) => c.name.toLowerCase().includes(needle) || c.desc.toLowerCase().includes(needle)
+      );
+    }
+  }
   if (!slashMatches.length) {
     menu.hidden = true;
     return;
   }
-  if (slashSel >= slashMatches.length) slashSel = 0;
+  if (q !== slashQuery || slashSel >= slashMatches.length) {
+    slashSel = 0;
+    slashQuery = q;
+  }
   menu.hidden = false;
   menu.innerHTML = slashMatches
     .map(
@@ -1400,13 +1420,80 @@ async function handleWebSlash(txt) {
       d.className = 'card';
       if (r.ok) {
         const c = r.data;
+        const fmtK = (n) => {
+          if (n >= 1000000) return (n % 1000000 === 0 ? `${n / 1000000}M` : `${(n / 1000000).toFixed(1).replace(/\.0$/, '')}M`);
+          if (n >= 1000) return (n % 1000 === 0 ? `${n / 1000}k` : `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`);
+          return String(n);
+        };
+        const denom = c.budget_tokens > 0 ? c.budget_tokens : Math.max(c.total_tokens || 1, 1);
+        const fmtPct = (p) => {
+          if (!p) return '0%';
+          const t = Math.floor((p * 1000) / denom);
+          if (t === 0) return '<0.1%';
+          if (t < 10) return `0.${t}%`;
+          return `${Math.round((p * 100) / denom)}%`;
+        };
+        const msgsAll = (c.messages_tokens || 0) + (c.tool_results_tokens || 0) + (c.images_tokens || 0);
+        const cats = [
+          { label: 'System prompt', tok: c.system_prompt_tokens || 0, color: '#9ca3af', show: true },
+          { label: 'System tools', tok: c.system_tools_tokens || 0, color: '#8294b0', show: true },
+          { label: 'MCP tools', tok: c.mcp_tools_tokens || 0, color: '#56d4dd', show: (c.mcp_tools_tokens || 0) > 0 },
+          { label: 'MCP server instructions', tok: c.mcp_instructions_tokens || 0, color: '#6bbf8a', show: (c.mcp_instructions_tokens || 0) > 0 },
+          { label: 'Memory files', tok: c.memory_files_tokens || 0, color: '#d97757', show: (c.memory_files_tokens || 0) > 0 },
+          { label: 'Skills', tok: c.skills_tokens || 0, color: '#f2cc60', show: (c.skills_tokens || 0) > 0 },
+          { label: `Messages (${c.message_count || 0})`, tok: msgsAll, color: '#a6b0f6', show: true },
+        ];
+        const bufCells = c.auto_compact_enabled && c.autocompact_buffer_tokens > 0
+          ? Math.max(1, Math.min(20, Math.round((c.autocompact_buffer_tokens * 100) / denom)))
+          : 0;
+        const maxUsed = 100 - bufCells;
+        const cells = [];
+        for (const cat of cats) {
+          if (cat.tok <= 0 || cells.length >= maxUsed) continue;
+          const cnt = Math.max(1, Math.round((cat.tok * 100) / denom));
+          for (let i = 0; i < cnt && cells.length < maxUsed; i++) {
+            cells.push(`<span style="color:${cat.color}">⛁</span>`);
+          }
+        }
+        while (cells.length < maxUsed) cells.push('<span style="color:var(--muted)">⛶</span>');
+        while (cells.length < 100) cells.push('<span style="color:var(--muted)">⛝</span>');
+        const gridRows = [];
+        for (let rIdx = 0; rIdx < 10; rIdx++) gridRows.push(cells.slice(rIdx * 10, rIdx * 10 + 10).join(' '));
+        const legendRows = [
+          `<div style="font-weight:600">${esc(state.model || 'model')}</div>`,
+          `<div style="color:var(--muted);margin-bottom:6px">${c.budget_tokens > 0 ? `${fmtK(c.total_tokens)}/${fmtK(c.budget_tokens)} tokens (${c.percent_used}%)` : `${fmtK(c.total_tokens)} tokens (auto-compact disabled)`}</div>`,
+          `<div style="color:var(--muted)">Estimated tokens by category</div>`,
+          ...cats.filter((x) => x.show).map((x) => `<div><span style="color:${x.color}">⛁</span> ${esc(x.label)}: ${fmtK(x.tok)} <span style="color:var(--muted)">(${fmtPct(x.tok)})</span></div>`),
+        ];
+        if (c.budget_tokens > 0) {
+          legendRows.push(`<div style="color:var(--muted)">⛶ Free space: ${fmtK(c.free_tokens || 0)} (${fmtPct(c.free_tokens || 0)})</div>`);
+          if (c.auto_compact_enabled && c.autocompact_buffer_tokens > 0) {
+            legendRows.push(`<div style="color:var(--muted)">⛝ Autocompact buffer: ${fmtK(c.autocompact_buffer_tokens)} (${fmtPct(c.autocompact_buffer_tokens)})</div>`);
+          }
+        }
+        const treeHtml = (title, items, approx) => {
+          if (!items || !items.length) return '';
+          const rows = items.map((it, idx) =>
+            `<div><span style="color:var(--muted)">${idx + 1 === items.length ? '└' : '├'}</span> ${esc(it.name)}: <span style="color:var(--muted)">${approx ? '~' : ''}${fmtK(it.tokens)} tokens</span></div>`
+          ).join('');
+          return `<div style="margin-top:8px"><strong>${esc(title)}</strong><div style="font-family:var(--mono);font-size:12px;margin-top:2px">${rows}</div></div>`;
+        };
         d.innerHTML =
-          `<strong>Context window:</strong> ${c.percent_used}% (${c.total_tokens} / ${c.budget_tokens} est. tokens)<br/>` +
-          `<span style="color:var(--muted)">System: ${c.system_tokens}t · Tools (${c.tool_count}): ${c.tools_tokens}t · Messages (${c.message_count}): ${c.messages_tokens}t · Tool results: ${c.tool_results_tokens}t · Images (${c.images_count}): ${c.images_tokens}t</span>`;
+          `<div style="font-weight:600;margin-bottom:6px">Context usage</div>` +
+          `<div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap;font-family:var(--mono);font-size:12px;line-height:1.45">` +
+          `<div style="white-space:pre">${gridRows.join('\n')}</div>` +
+          `<div>${legendRows.join('')}</div>` +
+          `</div>` +
+          `<div style="margin-top:8px;font-size:12px"><strong>Auto-compact window:</strong> <span style="color:var(--muted)">${c.auto_compact_enabled && c.budget_tokens > 0 ? `auto (${fmtK(c.budget_tokens)} tokens)` : 'disabled'}</span></div>` +
+          treeHtml(`System tools (${(c.system_tool_items || []).length})`, c.system_tool_items, true) +
+          treeHtml('MCP tools', c.mcp_tool_items, false) +
+          treeHtml('Memory files', c.memory_file_items, true) +
+          treeHtml('Skills', c.skill_items, true);
       } else {
         d.textContent = '✕ Failed to read context breakdown';
       }
       el('chat').appendChild(d);
+      el('chat').scrollTop = el('chat').scrollHeight;
     }
     return true;
   }

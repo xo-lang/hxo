@@ -170,7 +170,7 @@ pub fn build_daemon_router(
   cfg_box: Mutex[AgentxConfig]? = None,
   active_sid_box: Mutex[Str]? = None,
   server_alive: Atomic[Bool]? = None,
-) -> http.Router uses (clock, fs, sync) {
+) -> http.Router uses (clock, env, fs, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
 
@@ -621,7 +621,8 @@ pub fn build_daemon_router(
           Some(cb) => read_cfg_box(cb)
           None => cfg
         }
-        let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg)
+        let home_d = os.env.get("HOME") ?? ""
+        let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg, home_d)
         Ok(json_resp(200, json.encode_str(bd)))
       }
       None => Ok(json_err(404, "session not found: ${sid}"))
