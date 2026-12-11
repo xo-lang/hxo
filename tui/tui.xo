@@ -944,7 +944,7 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
       Err(_) => {}
     }
   }
-  let clipped_arg = utf8_clip_cols(arg_summary, 140)
+  let clipped_arg = utf8_clip_cols(arg_summary.replace("\r\n", " ").replace("\n", " "), 140)
   let body = if clipped_arg != "" {
     "${pal.bold}${tname}${pal.reset}${pal.muted}(${clipped_arg})${pal.reset}"
   } else {

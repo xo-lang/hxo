@@ -73,6 +73,17 @@ pub fn (bus: AgentBus) read_messages(inp: json.Value) -> json.Value ! Str uses s
   }
 }
 
+fn single_line_preview(s: Str, max_chars: Int) -> Str {
+  let flat = s.replace("\r\n", " ").replace("\n", " ").trim()
+  if flat.len() <= max_chars { return flat }
+  let bs = flat.bytes()
+  var cut = max_chars
+  while cut > 0 && (Int(bs[cut]) & 0xC0) == 0x80 {
+    cut = cut - 1
+  }
+  "${flat[0..cut]}…"
+}
+
 /// Helper for direct CLI/Web `/msg <target> <text>` delivery from a human or session.
 pub fn deliver_peer_message(
   os: Os,
@@ -100,21 +111,25 @@ pub fn deliver_peer_message(
   let from_label = if from_name != "" { "${from_name} (${from_id})" } else { from_id }
   let now = os.clock.now().unix_millis()
 
-  // Resolve target list: "*" broadcasts to all other known sessions; otherwise resolve one peer.
+  // Resolve target list: "*" broadcasts to all other active/distinct named sessions; otherwise resolve one peer.
   var targets: List[(Str, Str)] = []
   var seen: Map[Str, Bool] = {}
+  var seen_names: Map[Str, Bool] = {}
+  if from_name != "" { seen_names.put(from_name.to_lower(), true) }
   if tgt_ref == "*" {
     for ss in st.list_sessions() {
       if ss.id != from_id && !(seen.get(ss.id) ?? false) {
         seen.put(ss.id, true)
+        if ss.name != "" { seen_names.put(ss.name.to_lower(), true) }
         targets.push((ss.id, ss.name))
       }
     }
     for sv in list_saved_sessions(os.fs, st.state_dir, 50) {
-      if sv.id != from_id && !(seen.get(sv.id) ?? false) {
-        seen.put(sv.id, true)
-        targets.push((sv.id, sv.name))
-      }
+      if sv.id == from_id || (seen.get(sv.id) ?? false) { continue }
+      if sv.name != "" && (seen_names.get(sv.name.to_lower()) ?? false) { continue }
+      seen.put(sv.id, true)
+      if sv.name != "" { seen_names.put(sv.name.to_lower(), true) }
+      targets.push((sv.id, sv.name))
     }
     if targets.is_empty() {
       return "No other peer sessions found to broadcast to."
@@ -184,7 +199,7 @@ pub fn deliver_peer_message(
                   ("body_bytes", ambient.jint(msg_body.len())),
                 ]))
                 if sender_sid != "" {
-                  st.push_event(os.clock, sender_sid, "agent_msg", 0, "to ${tgt_ref} (external): ${truncate_head_tail(msg_body, 220)}")
+                  st.push_event(os.clock, sender_sid, "agent_msg", 0, "to ${tgt_ref} (external): ${single_line_preview(msg_body, 140)}")
                 }
                 return res_txt
               }
@@ -233,7 +248,7 @@ pub fn deliver_peer_message(
       append_mailbox_file(os.fs, st.state_dir, tid, am)
     } else {
       // Push live UI event on recipient session.
-      st.push_event(os.clock, tid, "agent_msg", 0, "from ${from_label}: ${truncate_head_tail(msg_body, 220)}")
+      st.push_event(os.clock, tid, "agent_msg", 0, "from ${from_label}: ${single_line_preview(msg_body, 140)}")
       // If running inside daemon with a job queue and recipient is idle, wake it!
       if wake {
         match wake_jobs {
@@ -253,9 +268,6 @@ pub fn deliver_peer_message(
           None => {}
         }
       }
-    }
-    if sender_sid != "" {
-      st.push_event(os.clock, sender_sid, "agent_msg", 0, "to ${to_label}: ${truncate_head_tail(msg_body, 220)}")
     }
     delivered.push(to_label)
   }

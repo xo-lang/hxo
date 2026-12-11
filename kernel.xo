@@ -612,7 +612,7 @@ pub fn run_agentx_turn(
         let par_t0 = os.clock.now().unix_millis()
         for c in reply.calls {
           s.tool_calls = s.tool_calls + 1
-          st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 200)}")
+          st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
         }
         scope p {
           for (idx, c) in reply.calls.indexed() {
@@ -689,7 +689,7 @@ pub fn run_agentx_turn(
         break
       }
       s.tool_calls = s.tool_calls + 1
-      st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 200)}")
+      st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
 
       let bt_tool_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
