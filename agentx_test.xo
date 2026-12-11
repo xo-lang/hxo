@@ -1860,3 +1860,92 @@ test "mailbox append + atomic rename drain delivers 1000 concurrent messages exa
   }, os)
   expect(rc) == 0
 }
+
+test "allowed_dirs hot-reloads from workspace .hxo.json without restarting tools bridge" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = "/tmp/hxo_allowed_dirs_test_${o.clock.now().unix_millis()}"
+    let ws = "${base}/ws"
+    let ext = "${base}/notes"
+    let forbidden = "${base}/secret"
+    o.fs.create_dir_all(ws)?
+    o.fs.create_dir_all(ext)?
+    o.fs.create_dir_all(forbidden)?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("${ws}/.state")
+    let bridge = new_os_bridge()
+    let cfg = AgentxConfig{workspace: ws, state_dir: "${ws}/.state"}
+    let _ = rt.mount(fs_read_tools_plugin(bridge)).ignore_err("mount read")
+    let _ = rt.mount(fs_edit_tools_plugin(bridge)).ignore_err("mount edit")
+
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      let s = st.create_session(o.clock, ws, "edit")
+      let target = "${ext}/plan.md"
+
+      // 1. Before adding `.hxo.json`, Write outside workspace is rejected.
+      let w0 = rt.call_service("tool:Write", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr(target)), ("content", ambient.jstr("hello"))])),
+      ])) ?? e => fault(e)
+      let w0_s = match w0 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(w0_s.contains("path escapes workspace")) == true
+
+      // 2. Write `<ws>/.hxo.json` live mid-session -> immediately hot-reloads on next tool call!
+      o.fs.write("${ws}/.hxo.json", "{\"allowed_dirs\":[\"${ext}\"]}\n".bytes())?
+      let w1 = rt.call_service("tool:Write", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr(target)), ("content", ambient.jstr("hot reloaded ok\n"))])),
+      ])) ?? e => fault(e)
+      let w1_s = match w1 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(w1_s.contains("Wrote")) == true
+
+      let r1 = rt.call_service("tool:Read", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr(target))])),
+      ])) ?? e => fault(e)
+      let r1_s = match r1 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(r1_s.contains("hot reloaded ok")) == true
+
+      let g1 = rt.call_service("tool:Grep", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("pattern", ambient.jstr("reloaded")), ("path", ambient.jstr(ext))])),
+      ])) ?? e => fault(e)
+      let g1_s = match g1 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(g1_s.contains("plan.md")) == true
+
+      // 3. Unlisted external directory remains strictly blocked.
+      let w_bad = rt.call_service("tool:Write", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("${forbidden}/x.txt")), ("content", ambient.jstr("nope"))])),
+      ])) ?? e => fault(e)
+      let w_bad_s = match w_bad {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(w_bad_s.contains("path escapes workspace")) == true
+
+      bridge.stop()
+    }
+    rt.shutdown()
+    let _ = o.fs.remove_all(base).ignore_err("cleanup allowed_dirs test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

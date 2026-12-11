@@ -35,6 +35,7 @@ pub struct AgentxConfig {
   pub models: List[Str] = []
   pub fetched_models: List[Str] = []
   pub models_strict: Bool = false
+  pub allowed_dirs: List[Str] = []
   pub env: Map[Str, Str] = {}
 }
 
@@ -47,6 +48,8 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
   for m in c.models { models_copy.push(m) }
   var fetched_copy: List[Str] = []
   for m in c.fetched_models { fetched_copy.push(m) }
+  var allowed_copy: List[Str] = []
+  for d in c.allowed_dirs { allowed_copy.push(d) }
   AgentxConfig{
     provider: c.provider,
     llm_url: c.llm_url,
@@ -80,6 +83,7 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
     models: models_copy,
     fetched_models: fetched_copy,
     models_strict: c.models_strict,
+    allowed_dirs: allowed_copy,
     env: env_copy,
   }
 }

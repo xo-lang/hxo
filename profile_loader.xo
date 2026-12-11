@@ -52,6 +52,7 @@ pub struct AgentxProfileDoc {
   pub web_enabled: Bool = true
   pub has_web_addr: Bool = false
   pub web_addr: Str = ""
+  pub allowed_dirs: List[Str] = []
   pub mcps: List[McpSpec] = []
   pub stdio_plugins: List[ambient.StdioPluginConfig] = []
   pub hooks: List[HookRule] = []
@@ -183,6 +184,19 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     doc.has_web_addr = true
     doc.web_addr = ambient.get_str(v, "web_addr").trim()
   }
+  for k_dirs in ["allowed_dirs", "additional_directories"] {
+    match v.get(k_dirs) {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Str(s) => if s.trim() != "" { doc.allowed_dirs.push(s.trim()) }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
   match v.get("mcps") {
     Some(json.Value.List(items)) => {
       for it in items {
@@ -305,6 +319,13 @@ pub fn apply_profile_doc_defaults(
   if doc.has_repeat_breaker { cfg.repeat_breaker = doc.repeat_breaker }
   if doc.has_web { cfg.web_enabled = doc.web_enabled }
   if doc.has_web_addr { cfg.web_addr = doc.web_addr }
+  for ad in doc.allowed_dirs {
+    var seen_d = false
+    for ex in cfg.allowed_dirs {
+      if ex == ad { seen_d = true; break }
+    }
+    if !seen_d { cfg.allowed_dirs.push(ad) }
+  }
   for m in doc.mcps {
     var replaced = false
     var i = 0
@@ -975,4 +996,71 @@ pub fn save_global_models_config(
   root = json_obj_set(root, "models", ambient.jlist(mvals))
   write_global_config_obj(fs, proc, cfg_path, root)?
   Ok(cfg_path)
+}
+
+fn expand_user_dir(home: Str, ws: Str, raw: Str) -> Str {
+  let tr = raw.trim()
+  if tr == "" { return "" }
+  if tr == "~" {
+    return if home != "" { home } else { tr }
+  }
+  if tr.starts_with("~/") && home != "" {
+    return path.clean(path.join(home, tr[2..tr.len()]))
+  }
+  if path.is_abs(tr) {
+    return path.clean(tr)
+  }
+  path.clean(path.join(ws, tr))
+}
+
+fn push_unique_dir(var out: List[Str], d: Str) {
+  let tr = d.trim()
+  if tr == "" { return }
+  for x in out {
+    if x == tr { return }
+  }
+  out.push(tr)
+}
+
+fn read_allowed_dirs_from_file(fs: Fs, fp: Str, home: Str, base_ws: Str, var out: List[Str]) uses fs.read {
+  let raw = fs.read_text(fp) ?? _ => return
+  let v = json.parse_value(raw) ?? _ => return
+  for k_dirs in ["allowed_dirs", "additional_directories"] {
+    match v.get(k_dirs) {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Str(s) => {
+              let exp = expand_user_dir(home, base_ws, s)
+              push_unique_dir(out, exp)
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+/// Hot-reload effective extra allowed directories from static config/CLI `--add-dir`,
+/// `~/.hxo/config.json`, and `<workspace>/.hxo.json` (plus `.agentx.json`), expanding `~/`.
+pub fn read_live_allowed_dirs(
+  fs: Fs,
+  env: Env,
+  workspace: Str,
+  static_dirs: List[Str],
+) -> List[Str] uses (env, fs.read) {
+  let home = (env.get("HOME") ?? "").trim()
+  let ws_abs = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var out: List[Str] = []
+  for d in static_dirs {
+    push_unique_dir(out, expand_user_dir(home, ws_abs, d))
+  }
+  if home != "" {
+    read_allowed_dirs_from_file(fs, path.join(path.join(home, ".hxo"), "config.json"), home, home, out)
+  }
+  read_allowed_dirs_from_file(fs, path.join(ws_abs, ".hxo.json"), home, ws_abs, out)
+  read_allowed_dirs_from_file(fs, path.join(ws_abs, ".agentx.json"), home, ws_abs, out)
+  out
 }
