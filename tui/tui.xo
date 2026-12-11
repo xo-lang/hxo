@@ -1402,7 +1402,7 @@ fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: Cli
     let row = if td.status == "in_progress" {
       let sp = braille_spinner_glyph(anim_frame)
       let lit = render_sweep_shimmer(anim_frame, clip, pal.ansi)
-      "${pfx}${spin_col}${pal.bold}${sp}${pal.reset} ${lit}"
+      "${pfx}${spin_col}${sp}${pal.reset} ${lit}"
     } else if td.status == "done" {
       "${pfx}${pal.ok}✓${pal.reset} ${pal.muted}${clip}${pal.reset}"
     } else if td.status == "failed" {
