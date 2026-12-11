@@ -3667,9 +3667,9 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         if !will_tui {
           os.stdio.eprintln("[hxo] Web UI: ${web_url}")
         }
-        let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), Some(active_sid_box))
-        let stopper = http.stopper()
         let waker_alive = Atomic.new(true)
+        let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), Some(active_sid_box), Some(waker_alive))
+        let stopper = http.stopper()
         scope wsc {
           for _ in 0..2 {
             wsc.spawn(fn() {
@@ -3706,6 +3706,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
           waker_alive.set(false)
           stopper.stop()
           jobs.close()
+          wsc.cancel()
         }
         return exit_rc
       }
@@ -3857,7 +3858,8 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
   let jobs: Chan[WorkJob] = Chan.new(64)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
-    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box))
+    let waker_alive = Atomic.new(true)
+    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive))
     let ln = os.net.listen(addr) ?? e => {
       os.stdio.eprintln("listen ${addr}: ${e}")
       return 1
@@ -3866,7 +3868,6 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
     write_daemon_info(os.fs, cfg.state_dir, base_url, "", cfg.workspace)
     defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url) }
     os.stdio.println("hxo daemon listening on ${base_url} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
-    let waker_alive = Atomic.new(true)
     scope wsc {
       for _ in 0..2 {
         wsc.spawn(fn() {

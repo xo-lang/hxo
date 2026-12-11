@@ -169,6 +169,7 @@ pub fn build_daemon_router(
   prof_ctrl: ProfileController? = None,
   cfg_box: Mutex[AgentxConfig]? = None,
   active_sid_box: Mutex[Str]? = None,
+  server_alive: Atomic[Bool]? = None,
 ) -> http.Router uses (clock, fs, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -449,6 +450,10 @@ pub fn build_daemon_router(
       var live_ticks = 0
       var last_live_tok = 0
       while true {
+        match server_alive {
+          Some(al) => if !al.get() { break }
+          None => {}
+        }
         match st.events_after(sid, cursor) {
           Some((evs, status)) => {
             if !evs.is_empty() {
