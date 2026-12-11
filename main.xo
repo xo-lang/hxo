@@ -2248,7 +2248,7 @@ fn run_chat_tui(
           None => {}
         }
         inbox_tick = inbox_tick + 1
-        if inbox_tick % 2 == 0 && stable_w >= 2 {
+        if inbox_tick % 4 == 0 && stable_w >= 2 {
           scr.tick_todo_anim(os.stdio, active_cli_palette(rt))
         }
         if inbox_tick % 125 == 0 {
@@ -3723,7 +3723,7 @@ fn run_attached_tui(
           None => {}
         }
         anim_tick = anim_tick + 1
-        if anim_tick % 2 == 0 && stable_w >= 2 {
+        if anim_tick % 4 == 0 && stable_w >= 2 {
           scr.tick_todo_anim(os.stdio, pal)
         }
       }
