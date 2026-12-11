@@ -1790,8 +1790,62 @@ enum TuiOverlay {
   PickProvider
   PasteKey(provider: Str, env_name: Str, buf: Str)
   PickModel
+  PickPrefixReuse(sid: Str)
   BgTaskList
   BgTaskDetail(task_id: Str)
+}
+
+fn format_idle_age(idle_ms: Int) -> Str {
+  if idle_ms <= 0 { return "recently" }
+  let secs = idle_ms / 1000
+  if secs < 60 { return "${secs}s ago" }
+  let mins = secs / 60
+  if mins < 60 { return "${mins}m ago" }
+  let hrs = mins / 60
+  let rem_m = mins % 60
+  if hrs < 24 { return "${hrs}h ${rem_m}m ago" }
+  let days = hrs / 24
+  "${days}d ago"
+}
+
+fn build_prefix_reuse_picker(drift: PrefixDrift) -> tui.PickerMenu {
+  let why = drift.reasons.join(", ")
+  let age_s = if drift.idle_ms > 0 { "Last active ${format_idle_age(drift.idle_ms)}" } else { "Resumed session" }
+  let tok_s = if drift.approx_tokens > 0 { " · ~${fmt_ctx_tokens(drift.approx_tokens)} tokens" } else { "" }
+  let warm = drift.idle_ms > 0 && drift.idle_ms < 15 * 60 * 1000
+  let reuse_item = tui.PickerItem{
+    value: "reuse",
+    label: if drift.can_reuse_tools { "Reuse previous prompt & tools" } else { "Reuse previous system prompt only" },
+    description: if !drift.can_reuse_tools {
+      "Mounted tools changed; keeps system prompt text only"
+    } else if warm {
+      "Keep cached prefix (avoids rebuilding prompt cache)"
+    } else {
+      "Keep exact previous prefix (remote cache may have expired)"
+    },
+    active: false,
+  }
+  let fresh_item = tui.PickerItem{
+    value: "fresh",
+    label: "Apply fresh prompt & tools",
+    description: "Use updated instructions/tools (rebuilds prompt cache once)",
+    active: false,
+  }
+  var items: List[tui.PickerItem] = []
+  if drift.can_reuse_tools && warm {
+    items.push(reuse_item)
+    items.push(fresh_item)
+  } else {
+    items.push(fresh_item)
+    items.push(reuse_item)
+  }
+  tui.PickerMenu{
+    title: "Prompt prefix changed (${why})",
+    subtitle: "${age_s}${tok_s}. Apply updates or reuse the cached prefix?",
+    items: items,
+    selected: 0,
+    footer_hint: "↑/↓ to navigate · 1/2 to pick · Enter to confirm · Esc for fresh",
+  }
 }
 
 pub fn to_tui_todos(steps: List[TodoStep]) -> List[tui.TodoItem] {
@@ -2344,6 +2398,24 @@ fn run_chat_tui(
   let tui_alive = Atomic.new(true)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
   let pending_overlay: Mutex[TuiOverlay?] = Mutex.new(None)
+  match init_sess_opt {
+    Some(s0) => {
+      if !s0.messages.is_empty() {
+        let drift = inspect_prefix_drift(os.fs, rt, cfg, s0, os.clock.now().unix_millis())
+        if drift.changed {
+          if init_prompt == "" {
+            let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.PickPrefixReuse(sid: s0.id)); 0 })
+            scr.set_picker(os.stdio, pal0, Some(build_prefix_reuse_picker(drift)))
+          } else {
+            st.set_freeze_prefix(s0.id, false)
+            scr.print_gutter(os.stdio, pal0, "${pal0.accent}✳${pal0.reset} ", "  ", 2, 2, "${pal0.muted}Prompt prefix changed (${drift.reasons.join(", ")}) — applying fresh prompt & tools${pal0.reset}")
+            scr.println(os.stdio, pal0, "")
+          }
+        }
+      }
+    }
+    None => {}
+  }
   match st.get_session(sid) {
     Some(s0) => touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), s0)
     None => {}
@@ -2794,6 +2866,11 @@ fn run_chat_tui(
                 scr.set_todos(os.stdio, pal, if has_active_todos(loaded.todos) { to_tui_todos(loaded.todos) } else { [] })
                 if !loaded.messages.is_empty() {
                   replay_session_history_tui(os.stdio, scr, pal, loaded)
+                  let drift = inspect_prefix_drift(os.fs, rt, cur_cfg, loaded, os.clock.now().unix_millis())
+                  if drift.changed {
+                    let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.PickPrefixReuse(sid: loaded.id)); 0 })
+                    scr.set_picker(os.stdio, pal, Some(build_prefix_reuse_picker(drift)))
+                  }
                 } else {
                   emit_tui_cmd_output(os.stdio, scr, pal, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
                 }
@@ -3408,6 +3485,49 @@ fn run_chat_tui(
                 } else {
                   match Int.parse(ch) {
                     Some(d) => if d >= 1 && d <= 9 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
+                    None => {}
+                  }
+                }
+              }
+              _ => {}
+            }
+            continue
+          }
+          Some(TuiOverlay.PickPrefixReuse(sid: psid)) => {
+            match k {
+              tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => {
+                let _ = scr.move_picker(os.stdio, pal, -1)
+              }
+              tui.KeyEvent.Down | tui.KeyEvent.Tab => {
+                let _ = scr.move_picker(os.stdio, pal, 1)
+              }
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_picker(os.stdio, pal, None)
+                st.set_freeze_prefix(psid, false)
+                emit_tui_cmd_output(os.stdio, scr, pal, "Prompt prefix: ${pal.bold}applying fresh prompt & tools${pal.reset} ${pal.muted}(prompt cache will rebuild once)${pal.reset}")
+              }
+              tui.KeyEvent.Enter => {
+                let chosen = scr.picker_selected_value() ?? "fresh"
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_picker(os.stdio, pal, None)
+                let reuse = chosen == "reuse"
+                st.set_freeze_prefix(psid, reuse)
+                if reuse {
+                  emit_tui_cmd_output(os.stdio, scr, pal, "Prompt prefix: ${pal.bold}reusing cached prefix${pal.reset} ${pal.muted}(keeping previous system prompt & tools)${pal.reset}")
+                } else {
+                  emit_tui_cmd_output(os.stdio, scr, pal, "Prompt prefix: ${pal.bold}applying fresh prompt & tools${pal.reset} ${pal.muted}(prompt cache will rebuild once)${pal.reset}")
+                }
+              }
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "k" {
+                  let _ = scr.move_picker(os.stdio, pal, -1)
+                } else if lc == "j" {
+                  let _ = scr.move_picker(os.stdio, pal, 1)
+                } else {
+                  match Int.parse(ch) {
+                    Some(d) => if d >= 1 && d <= 2 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
                     None => {}
                   }
                 }

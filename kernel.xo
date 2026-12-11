@@ -169,6 +169,183 @@ pub fn base_system_prompt(workspace: Str, mode: Str, tools: List[ToolDef], proj_
   header
 }
 
+pub struct PrefixDrift {
+  pub changed: Bool = false
+  pub reasons: List[Str] = []
+  pub can_reuse_tools: Bool = true
+  pub idle_ms: Int = 0
+  pub approx_tokens: Int = 0
+}
+
+pub fn serialize_tools_canonical(tools: List[ToolDef]) -> Str {
+  var vals: List[json.Value] = []
+  for t in tools {
+    vals.push(ambient.jobj([
+      ("name", ambient.jstr(t.name)),
+      ("description", ambient.jstr(t.description)),
+      ("input_schema", t.input_schema),
+    ]))
+  }
+  ambient.jlist(vals).encode()
+}
+
+pub fn parse_cached_tools(raw: Str) -> List[ToolDef] {
+  if raw.trim() == "" { return [] }
+  match json.parse_value(raw) {
+    Ok(json.Value.List(items)) => {
+      var out: List[ToolDef] = []
+      for it in items {
+        let nm = ambient.get_str(it, "name").trim()
+        if nm != "" {
+          out.push(ToolDef{
+            name: nm,
+            description: ambient.get_str(it, "description"),
+            input_schema: it.get("input_schema") ?? ambient.jobj([]),
+          })
+        }
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+pub fn cached_tools_compatible(cached: List[ToolDef], live: List[ToolDef]) -> Bool {
+  if cached.is_empty() { return false }
+  var live_names: Map[Str, Bool] = {}
+  for t in live { live_names.put(t.name, true) }
+  for ct in cached {
+    if !(live_names.get(ct.name) ?? false) {
+      return false
+    }
+  }
+  true
+}
+
+fn read_prompt_section_body(rt: ambient.Ambient, key: Str) -> Str uses sync {
+  let full_key = "${PROMPT_SECTION_PREFIX}${key}"
+  match rt.get_service(full_key) {
+    Some(v) => match v {
+      json.Value.Str(s) => s.trim()
+      _ => ambient.get_str(v, "body").trim()
+    }
+    None => ""
+  }
+}
+
+fn build_live_proj_instructions(
+  fs: Fs,
+  rt: ambient.Ambient,
+  cfg: HxoConfig,
+  s: Session,
+) -> (Str, Str, Str, Str) uses (fs.read, sync) {
+  let plugin_sections = collect_prompt_sections(rt, ambient.jobj([
+    ("session_id", ambient.jstr(s.id)),
+    ("workspace", ambient.jstr(s.workspace)),
+    ("mode", ambient.jstr(s.mode)),
+  ]))
+  let git_body = read_prompt_section_body(rt, "git_context")
+  let agents_body = read_prompt_section_body(rt, "agents_md")
+  let live_mem_dir = active_memory_dir(rt)
+  let proj_instructions_base = if plugin_sections != "" {
+    plugin_sections
+  } else {
+    let proj_raw = load_workspace_instructions(fs, s.workspace)
+    let mcp_raw = active_mcp_instructions(rt)
+    if proj_raw != "" && mcp_raw != "" {
+      "${proj_raw}\n\n${mcp_raw}"
+    } else if proj_raw != "" {
+      proj_raw
+    } else {
+      mcp_raw
+    }
+  }
+  var mem_body = read_prompt_section_body(rt, "memory")
+  let proj_instructions = if live_mem_dir != "" {
+    let live_idx = read_memory_index(fs, cfg.state_dir)
+    if live_idx != "" {
+      mem_body = format_memory_prompt_section(live_mem_dir, live_idx)
+      if !proj_instructions_base.contains(live_idx) {
+        if proj_instructions_base == "" { mem_body } else { "${proj_instructions_base}\n\n${mem_body}" }
+      } else {
+        proj_instructions_base
+      }
+    } else {
+      proj_instructions_base
+    }
+  } else {
+    proj_instructions_base
+  }
+  (proj_instructions, git_body, agents_body, mem_body)
+}
+
+/// Compare a resumed session's last-sent prompt prefix (`system_prompt`, `tools`,
+/// `model`) against the current runtime state to detect local cache-busting drift.
+pub fn inspect_prefix_drift(
+  fs: Fs,
+  rt: ambient.Ambient,
+  cfg: HxoConfig,
+  s: Session,
+  now_ms: Int,
+) -> PrefixDrift uses (fs.read, sync) {
+  if s.messages.is_empty() || s.cached_system_prompt == "" {
+    return PrefixDrift{changed: false}
+  }
+  let live_tools = active_tool_defs(rt)
+  let live_tools_json = serialize_tools_canonical(live_tools)
+  let (live_proj, git_body, agents_body, mem_body) = build_live_proj_instructions(fs, rt, cfg, s)
+  let live_sys = base_system_prompt(s.workspace, s.mode, live_tools, live_proj)
+
+  var reasons: List[Str] = []
+  if s.cached_model != "" && cfg.model != "" && cfg.model != s.cached_model {
+    reasons.push("model (${s.cached_model} -> ${cfg.model})")
+  }
+  if live_sys != s.cached_system_prompt {
+    var specific = false
+    if git_body != s.cached_git_context {
+      reasons.push("git status")
+      specific = true
+    }
+    if agents_body != s.cached_agents_md {
+      reasons.push("HXO.md / AGENTS.md")
+      specific = true
+    }
+    if mem_body != s.cached_memory {
+      reasons.push("memory")
+      specific = true
+    }
+    if !specific {
+      reasons.push("system prompt")
+    }
+  }
+  let tools_changed = s.cached_tools_json != "" && live_tools_json != s.cached_tools_json
+  if tools_changed {
+    reasons.push("tool definitions")
+  }
+  let can_reuse = if !tools_changed {
+    true
+  } else {
+    cached_tools_compatible(parse_cached_tools(s.cached_tools_json), live_tools)
+  }
+  let idle_ms = if s.last_llm_ms > 0 && now_ms > s.last_llm_ms {
+    now_ms - s.last_llm_ms
+  } else {
+    0
+  }
+  let approx_tok = if s.last_input_tokens > 0 {
+    s.last_input_tokens
+  } else {
+    (s.cached_system_prompt.len() + messages_char_len(s.messages)) / 4
+  }
+  PrefixDrift{
+    changed: !reasons.is_empty(),
+    reasons: reasons,
+    can_reuse_tools: can_reuse,
+    idle_ms: idle_ms,
+    approx_tokens: approx_tok,
+  }
+}
+
 fn image_media_type(p: Str) -> Str {
   let lo = p.to_lower()
   if lo.ends_with(".jpg") || lo.ends_with(".jpeg") {
@@ -445,37 +622,7 @@ pub fn run_hxo_turn(
 
   // Keep Ambient spatial `mode` label synced with session mode (`ask` / `edit` / `plan`).
   rt.set_label("mode", s.mode)
-  let plugin_sections = collect_prompt_sections(rt, ambient.jobj([
-    ("session_id", ambient.jstr(sid)),
-    ("workspace", ambient.jstr(s.workspace)),
-    ("mode", ambient.jstr(s.mode)),
-  ]))
-  // If `memory` plugin is active, refresh MEMORY.md live from disk so mid-session writes apply immediately.
-  let live_mem_dir = active_memory_dir(rt)
-  let proj_instructions_base = if plugin_sections != "" {
-    plugin_sections
-  } else {
-    let proj_raw = load_workspace_instructions(os.fs, s.workspace)
-    let mcp_raw = active_mcp_instructions(rt)
-    if proj_raw != "" && mcp_raw != "" {
-      "${proj_raw}\n\n${mcp_raw}"
-    } else if proj_raw != "" {
-      proj_raw
-    } else {
-      mcp_raw
-    }
-  }
-  let proj_instructions = if live_mem_dir != "" {
-    let live_idx = read_memory_index(os.fs, cfg.state_dir)
-    if live_idx != "" && !proj_instructions_base.contains(live_idx) {
-      let fresh_sec = format_memory_prompt_section(live_mem_dir, live_idx)
-      if proj_instructions_base == "" { fresh_sec } else { "${proj_instructions_base}\n\n${fresh_sec}" }
-    } else {
-      proj_instructions_base
-    }
-  } else {
-    proj_instructions_base
-  }
+  let (proj_instructions, live_git_body, live_agents_body, live_mem_body) = build_live_proj_instructions(os.fs, rt, cfg, s)
 
   var final_text = ""
   var run_err = ""
@@ -594,7 +741,19 @@ pub fn run_hxo_turn(
     let eff_ovr = ambient.get_str(bt_out, "effort")
     if eff_ovr != "" { call_cfg.effort = eff_ovr }
 
-    let sys_prompt = base_system_prompt(s.workspace, s.mode, tools, proj_instructions)
+    let mode_matches_cached = s.cached_system_prompt.contains("Active mode: `${s.mode}`")
+    let reuse_cached_prefix = s.freeze_prefix && s.cached_system_prompt != "" && mode_matches_cached
+    let (sys_prompt, send_tools) = if reuse_cached_prefix {
+      let rt_tools = if s.cached_tools_json != "" {
+        let parsed_t = parse_cached_tools(s.cached_tools_json)
+        if cached_tools_compatible(parsed_t, tools) { parsed_t } else { tools }
+      } else {
+        tools
+      }
+      (s.cached_system_prompt, rt_tools)
+    } else {
+      (base_system_prompt(s.workspace, s.mode, tools, proj_instructions), tools)
+    }
     let cur_turn = s.turns
     let use_delta = call_cfg.api_format == "responses" && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
@@ -608,7 +767,7 @@ pub fn run_hxo_turn(
     var call_res2: Result[LlmReply, Str] = Err("LLM call not started")
     while true {
       s.live_stream_chars.set(0)
-      let attempt_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, cur_send_msgs, tools, cfg.seed + s.turns, cur_prev_rid)
+      let attempt_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, cur_send_msgs, send_tools, cfg.seed + s.turns, cur_prev_rid)
       match attempt_res {
         Ok(r) => {
           call_res2 = Ok(r)
@@ -667,6 +826,17 @@ pub fn run_hxo_turn(
     }
     s.input_tokens = s.input_tokens + reply.input_tokens
     s.output_tokens = s.output_tokens + reply.output_tokens
+    let llm_done_ms = os.clock.now().unix_millis()
+    s.last_llm_ms = llm_done_ms
+    if reply.input_tokens > 0 { s.last_input_tokens = reply.input_tokens }
+    s.cached_system_prompt = sys_prompt
+    s.cached_tools_json = serialize_tools_canonical(send_tools)
+    s.cached_model = call_cfg.model
+    if !reuse_cached_prefix {
+      s.cached_git_context = live_git_body
+      s.cached_agents_md = live_agents_body
+      s.cached_memory = live_mem_body
+    }
     let _ = st.save_session_preserving_live(sid, s)
     s.live_stream_chars.set(0)
     rt.emit("turn_llm", ambient.jobj([

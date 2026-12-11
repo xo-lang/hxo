@@ -285,7 +285,8 @@ pub fn run_cmd_bridge(
           match st.get_session(sid) {
             Some(s) => {
               let nm = if s.name != "" { " name=${s.name}" } else { "" }
-              cmd_ok("session=${s.id}${nm} model=${cur_cfg.model} mode=${s.mode} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
+              let pfx = if s.freeze_prefix { " prefix=cached" } else { "" }
+              cmd_ok("session=${s.id}${nm} model=${cur_cfg.model} mode=${s.mode}${pfx} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
             }
             None => cmd_err("[status] session not found")
           }

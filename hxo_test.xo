@@ -3042,3 +3042,138 @@ test "instant slash commands, editable PromptQueue, and SessionStore.pop_pending
   expect(st.is_soft_interrupted(s.id)) == false
   expect(st.pending_steer_previews(s.id).is_empty()) == true
 }
+
+test "prefix drift detection, picker ordering, and cached prefix reuse on resume" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo_prefix_drift_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(ws).ignore_err("cleanup prefix drift test") }
+
+    let seen_sys: Mutex[List[Str]] = Mutex.new([])
+    let seen_tool_desc: Mutex[List[Str]] = Mutex.new([])
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let body_v = json.parse_value(req.body.to_str_lossy()) ?? _ => ambient.jobj([])
+      let sys_s = ambient.get_str(body_v, "system")
+      let _ = seen_sys.with(fn(var xs: List[Str]) -> Int { xs.push(sys_s); 0 })
+      var td0 = ""
+      match body_v.get("tools") {
+        Some(json.Value.List(ts)) => {
+          if !ts.is_empty() {
+            td0 = ambient.get_str(ts[0], "description")
+          }
+        }
+        _ => {}
+      }
+      let _ = seen_tool_desc.with(fn(var xs: List[Str]) -> Int { xs.push(td0); 0 })
+      let resp_json = ambient.jobj([
+        ("id", ambient.jstr("msg_pfx")),
+        ("type", ambient.jstr("message")),
+        ("role", ambient.jstr("assistant")),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("ok"))])])),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(12345)), ("output_tokens", ambient.jint(4))])),
+      ]).encode()
+      Ok(http.text(200, resp_json).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock prefix llm stop") })
+
+      let st = new_session_store("${ws}/.state")
+      let cfg = HxoConfig{
+        workspace: ws,
+        state_dir: "${ws}/.state",
+        llm_url: "http://${addr}/v1",
+        api_format: "anthropic",
+        model: "test-model",
+        api_key: "test-key",
+        stream: false,
+        max_turns: 2,
+      }
+      let s0 = st.create_session(o.clock, ws, "edit")
+      let sid = s0.id
+
+      // Run 1 with v1 instructions + v1 tool description.
+      let rt1 = ambient.new_ambient({"mode": "edit"})
+      let _ = rt1.mount(agents_md_prompt_plugin("RULES V1"))?
+      let _ = rt1.mount(git_context_prompt_plugin("## Git Context\n- Branch: `main` (clean)"))?
+      let _ = rt1.mount(ambient.PluginSpec{
+        name: "test.tool",
+        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+          register_tool(ctx, ToolDef{
+            name: "DemoTool",
+            description: "Tool desc V1",
+            input_schema: ambient.jobj([("type", ambient.jstr("object"))]),
+          }, fn(_: json.Value) -> json.Value ! Str uses sync { Ok(ambient.jstr("ok")) })
+          Ok(())
+        },
+      })?
+      let _ = run_hxo_turn(o, rt1, st, sid, "turn 1", cfg)
+      let _ = st.persist_session_file(o.fs, sid)?
+      rt1.shutdown()
+
+      // Reload from disk into a fresh store and verify prefix snapshot persisted cleanly.
+      let st2 = new_session_store("${ws}/.state")
+      let loaded1 = st2.load_session_file(o.fs, sid)?
+      expect(loaded1.last_input_tokens) == 12345
+      expect(loaded1.cached_system_prompt.contains("RULES V1")) == true
+      expect(loaded1.cached_tools_json.contains("Tool desc V1")) == true
+
+      // Build runtime v2 with changed git status, changed HXO.md, and changed tool description.
+      let rt2 = ambient.new_ambient({"mode": "edit"})
+      let _ = rt2.mount(agents_md_prompt_plugin("RULES V2"))?
+      let _ = rt2.mount(git_context_prompt_plugin("## Git Context\n- Branch: `main` (2 modified/untracked file(s))"))?
+      let _ = rt2.mount(ambient.PluginSpec{
+        name: "test.tool",
+        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+          register_tool(ctx, ToolDef{
+            name: "DemoTool",
+            description: "Tool desc V2",
+            input_schema: ambient.jobj([("type", ambient.jstr("object"))]),
+          }, fn(_: json.Value) -> json.Value ! Str uses sync { Ok(ambient.jstr("ok")) })
+          Ok(())
+        },
+      })?
+      let drift_warm = inspect_prefix_drift(o.fs, rt2, cfg, loaded1, loaded1.last_llm_ms + 120000)
+      expect(drift_warm.changed) == true
+      expect(drift_warm.can_reuse_tools) == true
+      expect(drift_warm.reasons.join(", ").contains("git status")) == true
+      expect(drift_warm.reasons.join(", ").contains("HXO.md / AGENTS.md")) == true
+      expect(drift_warm.reasons.join(", ").contains("tool definitions")) == true
+      expect(drift_warm.approx_tokens) == 12345
+
+      // Picker puts `reuse` first when warm (< 15m) and `fresh` first when cold (>= 15m).
+      let pm_warm = build_prefix_reuse_picker(drift_warm)
+      expect(pm_warm.items[0].value) == "reuse"
+      let drift_cold = inspect_prefix_drift(o.fs, rt2, cfg, loaded1, loaded1.last_llm_ms + 30 * 60 * 1000)
+      let pm_cold = build_prefix_reuse_picker(drift_cold)
+      expect(pm_cold.items[0].value) == "fresh"
+
+      // Turn 2 with `freeze_prefix = true` reuses exact V1 system prompt + V1 tool description!
+      st2.set_freeze_prefix(sid, true)
+      let _ = run_hxo_turn(o, rt2, st2, sid, "turn 2 reuse", cfg)
+
+      // Turn 3 with `freeze_prefix = false` applies fresh V2 system prompt + V2 tool description!
+      st2.set_freeze_prefix(sid, false)
+      let _ = run_hxo_turn(o, rt2, st2, sid, "turn 3 fresh", cfg)
+
+      let all_sys = seen_sys.with(fn(xs: List[Str]) -> List[Str] { xs })
+      let all_td = seen_tool_desc.with(fn(xs: List[Str]) -> List[Str] { xs })
+      expect(all_sys.len()) == 3
+      expect(all_sys[1]) == all_sys[0]
+      expect(all_sys[2].contains("RULES V2")) == true
+      expect(all_td[0]) == "Tool desc V1"
+      expect(all_td[1]) == "Tool desc V1"
+      expect(all_td[2]) == "Tool desc V2"
+
+      rt2.shutdown()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
