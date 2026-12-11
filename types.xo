@@ -113,6 +113,8 @@ pub struct LlmReply {
   pub output_tokens: Int
   pub stop_reason: Str
   pub response_id: Str = ""
+  // the part of input_tokens the provider served from its prompt cache
+  pub cached_input_tokens: Int = 0
 }
 
 pub struct ToolDef {

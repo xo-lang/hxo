@@ -409,3 +409,30 @@ test "OpenAI Chat SSE streaming handles reasoning, tool_calls, usage, and export
   expect(saved[0].id) == s.id
   expect(st.delete_session(os.fs, s.id)) == true
 }
+
+test "every parser reports the provider's cached input tokens (Anthropic, DeepSeek, OpenAI Chat, Responses, Responses SSE)" {
+  // the helper reads each provider's field, 0 when none is present
+  expect(usage_cached_tokens(json.parse_value("{\"input_tokens\":10}") ?? _ => fault("json"))) == 0
+  expect(usage_cached_tokens(json.parse_value("{\"cache_read_input_tokens\":7}") ?? _ => fault("json"))) == 7
+  expect(usage_cached_tokens(json.parse_value("{\"prompt_cache_hit_tokens\":8}") ?? _ => fault("json"))) == 8
+  expect(usage_cached_tokens(json.parse_value("{\"input_tokens_details\":{\"cached_tokens\":9}}") ?? _ => fault("json"))) == 9
+  expect(usage_cached_tokens(json.parse_value("{\"prompt_tokens_details\":{\"cached_tokens\":6}}") ?? _ => fault("json"))) == 6
+
+  let ar = parse_anthropic_response("{\"content\":[{\"type\":\"text\",\"text\":\"a\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":90,\"output_tokens\":2}}") ?? e => fault(e)
+  expect(ar.input_tokens) == 95
+  expect(ar.cached_input_tokens) == 90
+
+  let dr = parse_openai_response("{\"choices\":[{\"message\":{\"content\":\"d\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":88,\"prompt_cache_miss_tokens\":12}}") ?? e => fault(e)
+  expect(dr.input_tokens) == 100
+  expect(dr.cached_input_tokens) == 88
+
+  let rr = parse_responses_response("{\"id\":\"r1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"x\"}]}],\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":150},\"output_tokens\":4}}") ?? e => fault(e)
+  expect(rr.input_tokens) == 200
+  expect(rr.cached_input_tokens) == 150
+
+  var p = ResponsesSseState{}
+  let _ = p.feed("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"y\"}]}],\"usage\":{\"input_tokens\":300,\"input_tokens_details\":{\"cached_tokens\":280},\"output_tokens\":5}}}") ?? e => fault(e)
+  let sr = p.finish()
+  expect(sr.input_tokens) == 300
+  expect(sr.cached_input_tokens) == 280
+}

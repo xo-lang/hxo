@@ -849,6 +849,7 @@ pub fn run_hxo_turn(
       ("api_format", ambient.jstr(call_cfg.api_format)),
       ("latency_ms", ambient.jint(llm_lat_ms)),
       ("input_tokens", ambient.jint(reply.input_tokens)),
+      ("cached_input_tokens", ambient.jint(reply.cached_input_tokens)),
       ("output_tokens", ambient.jint(reply.output_tokens)),
       ("stop_reason", ambient.jstr(reply.stop_reason)),
       ("calls_count", ambient.jint(reply.calls.len())),

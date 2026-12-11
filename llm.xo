@@ -4,6 +4,24 @@ use github.com/xo-lang/ambient
 use std/http
 use std/json
 
+// The provider's count of input tokens served from its prompt cache, from a
+// usage object of any supported format: Anthropic cache_read_input_tokens,
+// DeepSeek prompt_cache_hit_tokens, OpenAI Responses
+// input_tokens_details.cached_tokens, OpenAI Chat
+// prompt_tokens_details.cached_tokens. 0 when none is present.
+pub fn usage_cached_tokens(u: json.Value) -> Int {
+  var n = ambient.get_int(u, "cache_read_input_tokens", 0)
+  let hit = ambient.get_int(u, "prompt_cache_hit_tokens", 0)
+  if hit > n { n = hit }
+  let rd = u.get("input_tokens_details") ?? ambient.jobj([])
+  let r = ambient.get_int(rd, "cached_tokens", 0)
+  if r > n { n = r }
+  let cd = u.get("prompt_tokens_details") ?? ambient.jobj([])
+  let c = ambient.get_int(cd, "cached_tokens", 0)
+  if c > n { n = c }
+  n
+}
+
 fn ephemeral_cache_control() -> json.Value {
   ambient.jobj([("type", ambient.jstr("ephemeral"))])
 }
@@ -512,6 +530,7 @@ pub fn parse_anthropic_response(raw: Str) -> LlmReply ! Str {
     input_tokens: in_tok,
     output_tokens: ambient.get_int(usage, "output_tokens", 0),
     stop_reason: ambient.get_str(v, "stop_reason"),
+    cached_input_tokens: usage_cached_tokens(usage),
   })
 }
 
@@ -560,6 +579,7 @@ pub fn parse_openai_response(raw: Str) -> LlmReply ! Str {
     input_tokens: ambient.get_int(usage, "prompt_tokens", 0),
     output_tokens: ambient.get_int(usage, "completion_tokens", 0),
     stop_reason: sr,
+    cached_input_tokens: usage_cached_tokens(usage),
   })
 }
 
@@ -659,6 +679,7 @@ pub fn parse_responses_response(raw: Str) -> LlmReply ! Str {
     output_tokens: ambient.get_int(usage, "output_tokens", 0),
     stop_reason: sr,
     response_id: rid,
+    cached_input_tokens: usage_cached_tokens(usage),
   })
 }
 
@@ -674,6 +695,7 @@ struct AnthSseState {
   blocks: Map[Int, SseBlock] = {}
   order: List[Int] = []
   in_tok: Int = 0
+  cached_tok: Int = 0
   out_tok: Int = 0
   stop_reason: Str = ""
 }
@@ -692,6 +714,8 @@ fn (var p: AnthSseState) feed(line: Str) -> (Str, Str) ! Str {
         let u = m.get("usage") ?? ambient.jobj([])
         let it = ambient.get_int(u, "input_tokens", 0) + ambient.get_int(u, "cache_read_input_tokens", 0) + ambient.get_int(u, "cache_creation_input_tokens", 0)
         if it > 0 { p.in_tok = it }
+        let ct = usage_cached_tokens(u)
+        if ct > 0 { p.cached_tok = ct }
       }
       None => {}
     }
@@ -744,6 +768,8 @@ fn (var p: AnthSseState) feed(line: Str) -> (Str, Str) ! Str {
     let u = v.get("usage") ?? ambient.jobj([])
     let it = ambient.get_int(u, "input_tokens", 0) + ambient.get_int(u, "cache_read_input_tokens", 0) + ambient.get_int(u, "cache_creation_input_tokens", 0)
     if it > 0 { p.in_tok = it }
+    let ct = usage_cached_tokens(u)
+    if ct > 0 { p.cached_tok = ct }
     let ot = ambient.get_int(u, "output_tokens", 0)
     if ot > 0 { p.out_tok = ot }
   }
@@ -769,7 +795,7 @@ fn (p: AnthSseState) finish() -> LlmReply {
       None => {}
     }
   }
-  LlmReply{thinking: thinks.join("\n"), text: texts.join("\n"), calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason}
+  LlmReply{thinking: thinks.join("\n"), text: texts.join("\n"), calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason, cached_input_tokens: p.cached_tok}
 }
 
 struct OaToolAcc {
@@ -784,6 +810,7 @@ struct OaSseState {
   tools: Map[Int, OaToolAcc] = {}
   order: List[Int] = []
   in_tok: Int = 0
+  cached_tok: Int = 0
   out_tok: Int = 0
   stop_reason: Str = ""
 }
@@ -804,6 +831,8 @@ fn (var p: OaSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
       let ct = ambient.get_int(u, "completion_tokens", 0)
       if pt > 0 { p.in_tok = pt }
       if ct > 0 { p.out_tok = ct }
+      let ch = usage_cached_tokens(u)
+      if ch > 0 { p.cached_tok = ch }
     }
     None => {}
   }
@@ -866,7 +895,7 @@ fn (p: OaSseState) finish() -> LlmReply {
       None => {}
     }
   }
-  LlmReply{thinking: p.thinking.trim(), text: p.text, calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason}
+  LlmReply{thinking: p.thinking.trim(), text: p.text, calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason, cached_input_tokens: p.cached_tok}
 }
 
 struct RespToolAcc {
@@ -883,6 +912,7 @@ struct ResponsesSseState {
   tools: Map[Int, RespToolAcc] = {}
   order: List[Int] = []
   in_tok: Int = 0
+  cached_tok: Int = 0
   out_tok: Int = 0
   stop_reason: Str = ""
 }
@@ -986,6 +1016,8 @@ fn (var p: ResponsesSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
             let ot = ambient.get_int(u, "output_tokens", 0)
             if it > 0 { p.in_tok = it }
             if ot > 0 { p.out_tok = ot }
+            let ch = usage_cached_tokens(u)
+            if ch > 0 { p.cached_tok = ch }
           }
           None => {}
         }
@@ -1036,6 +1068,7 @@ fn (p: ResponsesSseState) finish() -> LlmReply {
     output_tokens: p.out_tok,
     stop_reason: sr,
     response_id: p.response_id,
+    cached_input_tokens: p.cached_tok,
   }
 }
 

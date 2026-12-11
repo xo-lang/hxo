@@ -342,6 +342,7 @@ pub fn encode_llm_reply_json(r: LlmReply) -> json.Value {
     ("text", ambient.jstr(r.text)),
     ("calls", ambient.jlist(call_vals)),
     ("input_tokens", ambient.jint(r.input_tokens)),
+    ("cached_input_tokens", ambient.jint(r.cached_input_tokens)),
     ("output_tokens", ambient.jint(r.output_tokens)),
     ("stop_reason", ambient.jstr(r.stop_reason)),
     ("response_id", ambient.jstr(r.response_id)),
@@ -370,6 +371,7 @@ pub fn decode_llm_reply_json(v: json.Value) -> LlmReply {
     output_tokens: ambient.get_int(v, "output_tokens", 0),
     stop_reason: ambient.get_str(v, "stop_reason"),
     response_id: ambient.get_str(v, "response_id"),
+    cached_input_tokens: ambient.get_int(v, "cached_input_tokens", 0),
   }
 }
 
