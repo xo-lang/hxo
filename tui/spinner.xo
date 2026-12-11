@@ -4,8 +4,8 @@
 
 pub const THINK_ICONS: List[Str] = ["⋆", "✴", "✺", "✻"]
 
-/// Spinning Braille dot-matrix frames (`⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷`).
-pub const BRAILLE_SPINNER_FRAMES: List[Str] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]
+/// Spinning 6-dot Braille frames (`⠾ ⠷ ⠯ ⠟ ⠻ ⠽`) rotating clockwise around a 2x3 cell.
+pub const BRAILLE_SPINNER_FRAMES: List[Str] = ["⠾", "⠷", "⠯", "⠟", "⠻", "⠽"]
 
 pub fn braille_spinner_glyph(frame: Int) -> Str {
   let idx = (if frame < 0 { -frame } else { frame }) % BRAILLE_SPINNER_FRAMES.len()

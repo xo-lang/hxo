@@ -330,7 +330,7 @@ function updateTokenPill(s) {
 }
 
 const THINK_ICONS = ['⋆', '✴', '✺', '✻'];
-const TODO_BRAILLE = ['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
+const TODO_BRAILLE = ['⠾', '⠷', '⠯', '⠟', '⠻', '⠽'];
 let todoBrailleTimer = null;
 let todoBrailleFrame = 0;
 
