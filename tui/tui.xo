@@ -1100,6 +1100,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/status", description: "Show session ID, name, mode, turns, snapshots, and tool calls"},
     SlashCommand{name: "/tasks", description: "Inspect or stop running background shells (or press ↓ on an empty prompt)"},
     SlashCommand{name: "/watch", description: "Toggle autonomous responses to incoming peer messages (/watch [on|off])"},
+    SlashCommand{name: "/web", description: "Show the live Web UI URL for this session (/web open to launch in browser)"},
   ]
 }
 

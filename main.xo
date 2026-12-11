@@ -1531,6 +1531,40 @@ pub fn format_bg_runtime(secs: Int) -> Str {
   "${h}h ${rem_m}m"
 }
 
+pub fn resolve_session_web_url(web_url: Str, sid: Str) -> Str {
+  let tr = web_url.trim()
+  if tr == "" { return "" }
+  let base = match tr.find("/s/") {
+    Some(idx) => tr[0..idx]
+    None => if tr.ends_with("/") { tr[0..tr.len() - 1] } else { tr }
+  }
+  if sid.trim() != "" { "${base}/s/${sid.trim()}" } else { base }
+}
+
+fn open_url_in_browser(proc: Proc, url: Str) -> Bool uses proc {
+  if url.trim() == "" { return false }
+  match proc.cmd("sh", ["-c", "(open \"$1\" || xdg-open \"$1\") >/dev/null 2>&1 &", "_", url]).output() {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+}
+
+fn format_web_command_output(proc: Proc, web_url: Str, sid: Str, arg: Str, pal: tui.CliPalette) -> (Bool, Str) uses proc {
+  let eff_url = resolve_session_web_url(web_url, sid)
+  if eff_url == "" {
+    return (false, "Web UI is disabled for this session (started with --no-web or \"web\": false)")
+  }
+  let sub = arg.trim().to_lower()
+  if sub == "open" {
+    let opened = open_url_in_browser(proc, eff_url)
+    if opened {
+      return (true, "Opened ${pal.accent}${eff_url}${pal.reset}")
+    }
+    return (true, "Web UI: ${pal.accent}${eff_url}${pal.reset} ${pal.muted}(could not auto-open browser)${pal.reset}")
+  }
+  (true, "Web UI: ${pal.accent}${eff_url}${pal.reset} ${pal.muted}(run /web open to launch in browser)${pal.reset}")
+}
+
 fn build_bg_tasks_picker(os: Os, bridge: OsBridge, sid: Str, prev_val: Str = "") -> tui.PickerMenu uses clock {
   let tasks = bridge.list_bg_tasks(sid)
   let now_ms = os.clock.now().unix_millis()
@@ -2411,6 +2445,12 @@ fn run_chat_tui(
           watch_auto.set(next_w)
           let stxt = if next_w { "ON (autonomous responses to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
           emit_tui_cmd_output(os.stdio, scr, pal, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
+          continue
+        }
+        if raw_ln == "/web" || raw_ln.starts_with("/web ") {
+          let arg = if raw_ln == "/web" { "" } else { raw_ln["/web ".len()..raw_ln.len()].trim() }
+          let (ok, msg) = format_web_command_output(os.proc, web_url, cur_sid, arg, pal)
+          emit_tui_cmd_output(os.stdio, scr, pal, msg, ok)
           continue
         }
         // Interactive Claude-style arrow picker for `/login` (no args) or `/login <provider>` (key paste).
@@ -3790,7 +3830,11 @@ fn run_attached_tui(
                   if !tr_exp.starts_with("/") {
                     scr.println(os.stdio, pal, "")
                   }
-                  if tr_exp == "/clear" || tr_exp == "/new" {
+                  if tr_exp == "/web" || tr_exp.starts_with("/web ") {
+                    let arg = if tr_exp == "/web" { "" } else { tr_exp["/web ".len()..tr_exp.len()].trim() }
+                    let (ok, msg) = format_web_command_output(os.proc, base_url, kb_sid, arg, pal)
+                    emit_tui_cmd_output(os.stdio, scr, pal, msg, ok)
+                  } else if tr_exp == "/clear" || tr_exp == "/new" {
                     let cm = cur_mode.with(fn(m: Str) -> Str { m })
                     let nb = ambient.jobj([("mode", ambient.jstr(cm))]).encode()
                     match daemon_http_json(os.net, "POST", "${base_url}/sessions", nb) {
