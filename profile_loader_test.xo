@@ -11,6 +11,11 @@ test "parse_agentx_profile parses settings, mcps, stdio_plugins, and plugin rows
   expect(doc.model) == "subconscious/deepseek-v4.1-flash-marathon"
   expect(doc.mode) == "plan"
   expect(doc.max_turns) == 30
+  let doc_unlim = parse_agentx_profile("unlim", "{\"max_turns\":0,\"allowed_dirs\":[\"~/notes\"]}")?
+  expect(doc_unlim.has_max_turns) == true
+  expect(doc_unlim.max_turns) == 0
+  expect(doc_unlim.allowed_dirs.len()) == 1
+  expect(doc_unlim.allowed_dirs[0]) == "~/notes"
   expect(doc.max_tokens) == 4096
   expect(doc.has_compact_budget_chars) == true
   expect(doc.compact_budget_chars) == 8000000

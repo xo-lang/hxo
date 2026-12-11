@@ -149,7 +149,7 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     doc.mode = ambient.get_str(v, "mode").trim()
   }
   match v.get("max_turns") {
-    Some(json.Value.Int(n)) => if n > 0 { doc.has_max_turns = true; doc.max_turns = n }
+    Some(json.Value.Int(n)) => if n >= 0 { doc.has_max_turns = true; doc.max_turns = n }
     _ => {}
   }
   match v.get("max_tokens") {

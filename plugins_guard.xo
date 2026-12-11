@@ -668,7 +668,7 @@ pub fn auto_continue_plugin(max_bounces: Int = 2) -> ambient.PluginSpec {
             m.put(sid, n)
             n
           })
-          if nb <= limit && turn < max_t {
+          if nb <= limit && (max_t <= 0 || turn < max_t) {
             return Ok(ambient.jobj([
               ("session_id", ambient.jstr(sid)),
               ("turn", ambient.jint(turn)),

@@ -14,7 +14,7 @@ pub struct AgentxConfig {
   pub effort: Str = "high"
   pub workspace: Str = "."
   pub state_dir: Str = ".xo-agentx"
-  pub max_turns: Int = 48
+  pub max_turns: Int = 0
   pub max_tokens: Int = 8192
   pub temp: Float = 0.0
   pub seed: Int = 42

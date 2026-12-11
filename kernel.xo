@@ -354,7 +354,7 @@ pub fn run_agentx_turn(
   var turn_i = 0
   let run_t0_ms = os.clock.now().unix_millis()
 
-  while turn_i < cfg.max_turns {
+  while cfg.max_turns <= 0 || turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
       stopped_by = "canceled"
       st.push_event(os.clock, sid, "canceled", s.turns, "Canceled by caller")
@@ -376,7 +376,8 @@ pub fn run_agentx_turn(
     }
     turn_i = turn_i + 1
     s.turns = s.turns + 1
-    st.push_event(os.clock, sid, "turn_start", s.turns, "Turn ${s.turns}/${cfg.max_turns}")
+    let turn_label = if cfg.max_turns > 0 { "Turn ${s.turns}/${cfg.max_turns}" } else { "Turn ${s.turns}" }
+    st.push_event(os.clock, sid, "turn_start", s.turns, turn_label)
 
     // 1. Compaction service slot (swappable via Ambient `compactor` service!).
     let cur_chars = messages_char_len(s.messages)
@@ -547,7 +548,7 @@ pub fn run_agentx_turn(
     if reply.calls.is_empty() {
       st.clear_soft_interrupt(sid)
       let post_steers = st.drain_steers(sid)
-      if !post_steers.is_empty() && turn_i < cfg.max_turns {
+      if !post_steers.is_empty() && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
         append_steer_messages(os, rt, st, sid, s.turns, s.messages, post_steers)
         let _ = st.save_session_preserving_live(sid, s)
         continue
@@ -561,7 +562,7 @@ pub fn run_agentx_turn(
         ("nudge", ambient.jstr("")),
       ])
       let bf_out = rt.run_pipeline("before_finish", bf_in) ?? _ => bf_in
-      if !ambient.get_bool(bf_out, "allow_finish", true) && turn_i < cfg.max_turns {
+      if !ambient.get_bool(bf_out, "allow_finish", true) && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
         let nudge = ambient.get_str(bf_out, "nudge")
         st.push_event(os.clock, sid, "verify_nudge", s.turns, "Plugin nudged verification before finishing")
         s.messages.push(ChatMsg{role: "user", content: ambient.jstr(nudge)})
