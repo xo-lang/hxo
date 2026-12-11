@@ -40,7 +40,7 @@ fn execute_subagent_once(
   os: Os,
   parent_st: SessionStore,
   os_bridge: OsBridge,
-  base_cfg: AgentxConfig,
+  base_cfg: HxoConfig,
   psid: Str,
   ws: Str,
   args: json.Value,
@@ -89,7 +89,7 @@ fn execute_subagent_once(
   } else {
     "You are a focused worker subagent. Complete the task cleanly and report exact files changed and verification results.\n\nTask:\n${task}"
   }
-  let out = run_agentx_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
+  let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
   child_rt.shutdown()
 
   let header = "[Subagent (${role} · ${out.turns} turns · ${out.tool_calls} tools · stopped=${out.stopped_by})]"
@@ -113,7 +113,7 @@ pub fn run_subagent_bridge(
   os: Os,
   parent_st: SessionStore,
   os_bridge: OsBridge,
-  base_cfg: AgentxConfig,
+  base_cfg: HxoConfig,
   sb: SubagentBridge,
   bus: AgentBus? = None,
 ) uses (clock, fs, net.dial, proc, sync) {

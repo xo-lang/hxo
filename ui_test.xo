@@ -6,7 +6,7 @@ use std/testing
 
 test "Web UI composes Claude theme + file sidebar and hot-reverts when disabled via POST /profile" uses (clock, fs, sync) {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
-    let ws = "/tmp/agentx_ui_test_${o.clock.now().unix_millis()}"
+    let ws = "/tmp/hxo_ui_test_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(ws)?
     o.fs.write("${ws}/hello.xo", "fn main() {}\n".bytes())?
 
@@ -16,7 +16,7 @@ test "Web UI composes Claude theme + file sidebar and hot-reverts when disabled 
     let ctrl = new_profile_controller(builtin_plugin_factories(st, bridge), [default_profile_layer()])
     let _ = ctrl.reconcile_current(rt) ?? e => fault(e)
     let jobs: Chan[WorkJob] = Chan.new(4)
-    let cfg = AgentxConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", api_format: "responses"}
+    let cfg = HxoConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", api_format: "responses"}
     let r = build_daemon_router(o, rt, st, cfg, jobs, Some(ctrl))
 
     // 1. Default profile has ui.theme.claude + ui.sidebar.files + ui.cli.claude active!

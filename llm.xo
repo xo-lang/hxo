@@ -100,7 +100,7 @@ fn mark_msg_cacheable(msg_v: json.Value) -> json.Value {
 }
 
 pub fn build_anthropic_payload(
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
   msgs: List[ChatMsg],
@@ -159,7 +159,7 @@ pub fn build_anthropic_payload(
 }
 
 pub fn build_openai_payload(
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
   msgs: List[ChatMsg],
@@ -292,7 +292,7 @@ pub fn build_openai_payload(
 }
 
 pub fn build_responses_payload(
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
   msgs: List[ChatMsg],
@@ -1051,7 +1051,7 @@ fn header_ci(headers: Map[Str, Str], lower_key: Str) -> Str {
 /// `/v1/responses` (compatible with OpenAI, Subconscious.dev, and local Metal).
 pub fn call_llm[fx: Effects](
   net: Net,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
   msgs: List[ChatMsg],
@@ -1090,7 +1090,7 @@ pub fn call_llm[fx: Effects](
     headers.put("Authorization", "Bearer ${cfg.api_key}")
   }
   if cfg.session_key != "" {
-    headers.put("x-agentx-session-id", cfg.session_key)
+    headers.put("x-hxo-session-id", cfg.session_key)
   }
   let req = http.new_request("POST", url, headers, body.bytes())
   let cli = http.client(net, 600s)

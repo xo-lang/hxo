@@ -1,4 +1,4 @@
 bin/
-.xo-agentx/
+.hxo/config.local.json
 *.log
 .DS_Store

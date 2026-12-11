@@ -7,8 +7,8 @@ use std/testing
 
 fn txt(s: Str) -> json.Value { ambient.jstr(s) }
 
-fn test_cfg(fmt: Str, stream: Bool) -> AgentxConfig {
-  AgentxConfig{llm_url: "http://127.0.0.1:1/v1", api_format: fmt, model: "m1", effort: "high", stream: stream, prompt_caching: true, repeat_breaker: true}
+fn test_cfg(fmt: Str, stream: Bool) -> HxoConfig {
+  HxoConfig{llm_url: "http://127.0.0.1:1/v1", api_format: fmt, model: "m1", effort: "high", stream: stream, prompt_caching: true, repeat_breaker: true}
 }
 
 fn sample_msgs() -> List[ChatMsg] {
@@ -51,7 +51,7 @@ test "build_anthropic_payload and build_openai_payload encode prompts, tools, an
   expect(op.contains("\"reasoning_effort\":\"high\"")) == true
 
   // No reminder, no caching, no effort, no stream.
-  let plain = AgentxConfig{llm_url: "http://x/v1", api_format: "openai", model: "m", effort: "", stream: false, prompt_caching: false, repeat_breaker: false}
+  let plain = HxoConfig{llm_url: "http://x/v1", api_format: "openai", model: "m", effort: "", stream: false, prompt_caching: false, repeat_breaker: false}
   let op2 = build_openai_payload(plain, "S", "", msgs, [], 1, false)
   expect(op2.contains("reasoning_effort")) == false
   expect(op2.contains("stream_options")) == false
@@ -139,7 +139,7 @@ test "call_llm streams OpenAI and Anthropic SSE and reports buffered HTTP errors
 
       // OpenAI SSE streaming with deltas.
       let got = Mutex.new([])
-      let oa = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1", api_format: "openai", stream: true}, "sys", "", sample_msgs(), [], 3, fn(kind: Str, txt: Str) uses sync {
+      let oa = call_llm(o.net, HxoConfig{llm_url: "http://${addr}/v1", api_format: "openai", stream: true}, "sys", "", sample_msgs(), [], 3, fn(kind: Str, txt: Str) uses sync {
         let _ = got.with(fn(var xs: List[Str]) -> () { xs.push("${kind}:${txt}") })
       }) ?? e => fault(e)
       expect(oa.text) == "hello"
@@ -150,16 +150,16 @@ test "call_llm streams OpenAI and Anthropic SSE and reports buffered HTTP errors
       expect(got.with(fn(xs: List[Str]) -> Int { xs.len() })) == 3
 
       // Anthropic SSE streaming.
-      let an = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1", api_format: "anthropic", stream: true}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {}) ?? e => fault(e)
+      let an = call_llm(o.net, HxoConfig{llm_url: "http://${addr}/v1", api_format: "anthropic", stream: true}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {}) ?? e => fault(e)
       expect(an.text) == "anth"
       expect(an.stop_reason) == "end_turn"
       expect(an.input_tokens) == 6
       expect(an.output_tokens) == 2
 
       // Buffered OpenAI 200 and buffered HTTP 500 error.
-      let bo = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1", api_format: "openai", stream: false}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {})
+      let bo = call_llm(o.net, HxoConfig{llm_url: "http://${addr}/v1", api_format: "openai", stream: false}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {})
       expect(bo.is_err()) == true
-      let bad = call_llm(o.net, AgentxConfig{llm_url: "http://${addr}/v1/fail", api_format: "openai", stream: false}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {})
+      let bad = call_llm(o.net, HxoConfig{llm_url: "http://${addr}/v1/fail", api_format: "openai", stream: false}, "sys", "", sample_msgs(), [], 3, fn(_kind: Str, _txt: Str) uses sync {})
       match bad {
         Err(e) => expect(e.contains("LLM HTTP 500")) == true
         Ok(_) => fault("expected error")
@@ -173,7 +173,7 @@ test "call_llm streams OpenAI and Anthropic SSE and reports buffered HTTP errors
 
 test "OpenAI Responses API (/v1/responses): payload, parser, SSE streaming, auth + session headers, and stateful previous_response_id" uses (clock, fs, net.listen, net.dial, sync) {
   // 1. Payload builder (stateless Subconscious-compatible + stateful previous_response_id)
-  let rcfg = AgentxConfig{
+  let rcfg = HxoConfig{
     llm_url: "https://api.subconscious.dev/v1",
     api_format: "responses",
     api_key: "sk-test-123",
@@ -238,7 +238,7 @@ test "OpenAI Responses API (/v1/responses): payload, parser, SSE streaming, auth
       let body = req.body.to_str_lossy()
       let _ = seen_bodies.with(fn(var xs: List[Str]) -> Int { xs.push(body); 0 })
       let _ = seen_auth.with(fn(var s: Str) -> Int { s = header_ci(req.headers, "authorization"); 0 })
-      let _ = seen_sid.with(fn(var s: Str) -> Int { s = header_ci(req.headers, "x-agentx-session-id"); 0 })
+      let _ = seen_sid.with(fn(var s: Str) -> Int { s = header_ci(req.headers, "x-hxo-session-id"); 0 })
       let n = turn_n.add(1)
       if n == 1 {
         return Ok(http.stream(200, fn(w) -> () ! IoErr {
@@ -263,13 +263,13 @@ test "OpenAI Responses API (/v1/responses): payload, parser, SSE streaming, auth
     let ln = o.net.listen("127.0.0.1:0")?
     let addr = ln.addr()
     let stopper = http.stopper()
-    let ws = "/tmp/agentx_responses_e2e_${o.clock.now().unix_millis()}"
+    let ws = "/tmp/hxo_responses_e2e_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(ws)?
     o.fs.write("${ws}/note.txt", "hello responses".bytes())?
     let rt = ambient.new_ambient({"mode": "edit"})
     let st = new_session_store("")
     let bridge = new_os_bridge()
-    let cfg = AgentxConfig{
+    let cfg = HxoConfig{
       llm_url: "http://${addr}/v1",
       api_format: "responses",
       api_key: "sk-live-key",
@@ -284,7 +284,7 @@ test "OpenAI Responses API (/v1/responses): payload, parser, SSE streaming, auth
       sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
       let _ = mount_default_plugins(rt, st, bridge).ignore_err("mount")
       let sess = st.create_session(o.clock, ws, "edit")
-      let out = run_agentx_turn(o, rt, st, sess.id, "Read note.txt", cfg)
+      let out = run_hxo_turn(o, rt, st, sess.id, "Read note.txt", cfg)
       expect(out.error) == ""
       expect(out.final_text) == "All done."
       expect(out.turns) == 2
@@ -316,7 +316,7 @@ test "build_user_content encodes multimodal images and messages_char_len weights
   let _ = os.fs.write(img_path, b"\x89PNG\r\n\x1a\n").ignore_err("write png")
   let uc = build_user_content(os.fs, "[Image #1] what is this?", [img_path])
   let msgs = [ChatMsg{role: "user", content: uc}]
-  let cfg = AgentxConfig{model: "m"}
+  let cfg = HxoConfig{model: "m"}
   let resp_body = build_responses_payload(cfg, "sys", "", msgs, [], false, "")
   expect(resp_body.contains("\"type\":\"input_image\"")) == true
   expect(resp_body.contains("data:image/png;base64,")) == true
@@ -361,7 +361,7 @@ test "OpenAI Chat SSE streaming handles reasoning, tool_calls, usage, and export
     let stopper = http.stopper()
     scope sc {
       sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock oa sse") })
-      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", api_format: "openai", model: "qwen4", stream: true}
+      let cfg = HxoConfig{llm_url: "http://${addr}/v1", api_format: "openai", model: "qwen4", stream: true}
       let saw_think = Atomic.new(false)
       let saw_tool_json = Atomic.new(false)
       let reply = call_llm(o.net, cfg, "SYS", "", [ChatMsg{role: "user", content: ambient.jstr("hi")}], sample_tools(), 42, fn(dk: Str, dv: Str) {

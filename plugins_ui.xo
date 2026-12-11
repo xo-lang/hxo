@@ -133,7 +133,7 @@ pub fn cli_claude_theme_plugin() -> ambient.PluginSpec {
 
 /// Compose the live UI manifest JSON by introspecting Ambient `ui:theme` and
 /// `ui:panel:*` slots (including any external stdio plugin UI contributions!).
-pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: AgentxConfig) -> json.Value uses sync {
+pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: HxoConfig) -> json.Value uses sync {
   let theme = rt.get_service("ui:theme") ?? ambient.jobj([
     ("name", ambient.jstr("default")),
     ("palette", ambient.jstr("dark")),
@@ -166,7 +166,7 @@ pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: AgentxConfig) -> json.Value
 
 /// Render `web/index.html` using Xo's `std/template.parse_html` contextual
 /// autoescaping engine, injecting Ambient's live `ui:theme` and `ui:panel:*`.
-pub fn render_web_ui_html(rt: ambient.Ambient, cfg: AgentxConfig, initial_sid: Str = "") -> Str uses sync {
+pub fn render_web_ui_html(rt: ambient.Ambient, cfg: HxoConfig, initial_sid: Str = "") -> Str uses sync {
   let manifest = compose_ui_manifest(rt, cfg)
   let theme = manifest.get("theme") ?? ambient.jobj([])
   var full_css = ambient.get_str(theme, "css")

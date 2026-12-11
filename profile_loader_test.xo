@@ -3,15 +3,15 @@ use github.com/xo-lang/ambient
 use std/http
 use std/testing
 
-test "parse_agentx_profile parses settings, mcps, stdio_plugins, and plugin rows" {
+test "parse_hxo_profile parses settings, mcps, stdio_plugins, and plugin rows" {
   let raw = "{\"llm_url\":\"https://api.subconscious.dev/v1\",\"api\":\"responses\",\"model\":\"subconscious/deepseek-v4.1-flash-marathon\",\"effort\":\"high\",\"mode\":\"plan\",\"max_turns\":30,\"max_tokens\":4096,\"compact_budget_tokens\":2000000,\"stream\":true,\"responses_stateful\":false,\"mcps\":[{\"name\":\"xo\",\"command\":\"xo mcp\"}],\"stdio_plugins\":[{\"name\":\"demo\",\"command\":\"./demo --flag\"}],\"plugins\":[{\"name\":\"policy\",\"enabled\":true,\"config\":{\"ask_bash\":[\"git push\"]}},{\"name\":\"verify_nudge\",\"enabled\":false}]}"
-  let doc = parse_agentx_profile("test.json", raw, "/tmp/ws") ?? e => fault(e)
+  let doc = parse_hxo_profile("test.json", raw, "/tmp/ws") ?? e => fault(e)
   expect(doc.llm_url) == "https://api.subconscious.dev/v1"
   expect(doc.api_format) == "responses"
   expect(doc.model) == "subconscious/deepseek-v4.1-flash-marathon"
   expect(doc.mode) == "plan"
   expect(doc.max_turns) == 30
-  let doc_unlim = parse_agentx_profile("unlim", "{\"max_turns\":0,\"allowed_dirs\":[\"~/notes\"]}")?
+  let doc_unlim = parse_hxo_profile("unlim", "{\"max_turns\":0,\"allowed_dirs\":[\"~/notes\"]}")?
   expect(doc_unlim.has_max_turns) == true
   expect(doc_unlim.max_turns) == 0
   expect(doc_unlim.allowed_dirs.len()) == 1
@@ -30,7 +30,7 @@ test "parse_agentx_profile parses settings, mcps, stdio_plugins, and plugin rows
   expect(doc.layer.rows[1].enabled) == false
 
   // Bare array syntax also works.
-  let bare = parse_agentx_profile("bare.json", "[{\"name\":\"turn_meter\",\"enabled\":false}]", "") ?? e => fault(e)
+  let bare = parse_hxo_profile("bare.json", "[{\"name\":\"turn_meter\",\"enabled\":false}]", "") ?? e => fault(e)
   expect(bare.layer.rows.len()) == 1
   expect(bare.layer.rows[0].enabled) == false
 }
@@ -48,7 +48,7 @@ test "ProfileController hot-reconciles plugins via Ambient and daemon /profile e
 
     // Disable verify_nudge and hot-reconfigure policy via daemon POST /profile!
     let jobs: Chan[WorkJob] = Chan.new(4)
-    let cfg = AgentxConfig{workspace: "/tmp/ws-prof"}
+    let cfg = HxoConfig{workspace: "/tmp/ws-prof"}
     let r = build_daemon_router(o, rt, st, cfg, jobs, Some(ctrl))
 
     let g0 = r.call(http.new_request("GET", "http://x/profile", {}, b""))

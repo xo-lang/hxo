@@ -2,7 +2,7 @@
 // bottom-following multiline composer, bracketed paste chips, interactive `/`
 // slash popup, and strict 2-column left icon gutter.
 //
-// Zero dependency on `agentx` or `ambient` — ready to extract into a shared
+// Zero dependency on `hxo` or `ambient` — ready to extract into a shared
 // Xo library repo whenever needed.
 use std/json
 

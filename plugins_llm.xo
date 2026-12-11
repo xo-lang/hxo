@@ -282,7 +282,7 @@ pub fn find_llm_preset_by_url(rt: ambient.Ambient, llm_url: Str) -> LlmPreset? u
 }
 
 /// Apply an `LlmPreset`'s defaults onto `cfg`.
-pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: AgentxConfig) {
+pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
   cfg.provider = p.name
   if p.llm_url != "" { cfg.llm_url = p.llm_url }
   if p.api_format != "" { cfg.api_format = p.api_format }
@@ -301,7 +301,7 @@ pub struct LlmRequestPayload {
   pub api_format: Str
   pub sid: Str
   pub turn: Int
-  pub cfg: AgentxConfig
+  pub cfg: HxoConfig
   pub sys_prompt: Str
   pub reminder: Str
   pub messages: List[ChatMsg]
@@ -434,7 +434,7 @@ fn decode_llm_req_json(api_fmt: Str, v: json.Value) -> LlmRequestPayload {
     }
     _ => {}
   }
-  let cfg = AgentxConfig{
+  let cfg = HxoConfig{
     llm_url: ambient.get_str(v, "llm_url"),
     api_format: api_fmt,
     api_key: ambient.get_str(v, "api_key"),
@@ -535,7 +535,7 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
 }
 
 /// Discover live models through the mounted `llm:models:<api_format>` Ambient service.
-pub fn discover_models_via_ambient(rt: ambient.Ambient, cfg: AgentxConfig) -> List[Str] ! Str uses sync {
+pub fn discover_models_via_ambient(rt: ambient.Ambient, cfg: HxoConfig) -> List[Str] ! Str uses sync {
   var ep = "/models"
   if cfg.provider.trim() != "" {
     match find_llm_preset(rt, cfg.provider) {
@@ -583,7 +583,7 @@ fn push_unique_str(var out: List[Str], s: Str) {
 }
 
 /// Ordered deduplicated list of selectable models: active model, configured/preset models, then live fetched models.
-pub fn merged_available_models(cfg: AgentxConfig, rt: ambient.Ambient) -> List[Str] uses sync {
+pub fn merged_available_models(cfg: HxoConfig, rt: ambient.Ambient) -> List[Str] uses sync {
   var out: List[Str] = []
   push_unique_str(out, cfg.model)
   for m in cfg.models { push_unique_str(out, m) }
@@ -625,7 +625,7 @@ pub fn call_llm_via_ambient(
   turn: Int,
   cancel_flag: Atomic[Bool],
   live_stream_chars: Atomic[Int],
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   sys_prompt: Str,
   reminder: Str,
   messages: List[ChatMsg],

@@ -445,7 +445,7 @@ function readSidFromUrl() {
 }
 
 function draftKey(sid) {
-  return `agentx_draft_${sid || 'new'}`;
+  return `hxo_draft_${sid || 'new'}`;
 }
 
 function saveDraft() {

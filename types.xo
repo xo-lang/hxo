@@ -1,8 +1,8 @@
-// Core configuration and types for agentx: an Ambient-native coding agent harness.
+// Core configuration and types for hxo: an Ambient-native coding agent harness.
 use github.com/xo-lang/ambient
 use std/json
 
-pub struct AgentxConfig {
+pub struct HxoConfig {
   pub provider: Str = ""
   pub llm_url: Str = "http://127.0.0.1:18789/v1"
   pub api_format: Str = "anthropic"
@@ -41,7 +41,7 @@ pub struct AgentxConfig {
   pub env: Map[Str, Str] = {}
 }
 
-pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
+pub fn (c: HxoConfig) clone_config() -> HxoConfig {
   var env_copy: Map[Str, Str] = {}
   for (k, v) in c.env {
     env_copy.put(k, v)
@@ -54,7 +54,7 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
   for d in c.allowed_dirs { allowed_copy.push(d) }
   var disallowed_copy: List[Str] = []
   for d in c.disallowed_dirs { disallowed_copy.push(d) }
-  AgentxConfig{
+  HxoConfig{
     provider: c.provider,
     llm_url: c.llm_url,
     api_format: c.api_format,

@@ -128,7 +128,7 @@ pub fn run_cmd_bridge(
   rt: ambient.Ambient,
   st: SessionStore,
   ctrl: ProfileController,
-  cfg_box: Mutex[AgentxConfig],
+  cfg_box: Mutex[HxoConfig],
   wake_jobs: Chan[WorkJob]?,
   cb: CmdBridge,
 ) uses (clock, env, fs, proc, sync) {

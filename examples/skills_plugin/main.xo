@@ -1,13 +1,13 @@
-// Standalone out-of-process Ambient stdio plugin demo (`agentx-plugin-skills`).
+// Standalone out-of-process Ambient stdio plugin demo (`hxo-plugin-skills`).
 //
 // Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout and contributes:
-//   1. `ui:panel:skills`        -> adds a "Skills" sidebar panel to agentx's Web UI
+//   1. `ui:panel:skills`        -> adds a "Skills" sidebar panel to hxo's Web UI
 //   2. `tool_schema:ListSkills` -> registers the `ListSkills` tool for the LLM
-//   3. `tool:ListSkills`        -> lists markdown skills from `.agentx/skills` or built-in tips
+//   3. `tool:ListSkills`        -> lists markdown skills from `.hxo/skills` or built-in tips
 //   4. `before_turn` hook       -> injects a concise skill hint on turn 1
 //
-// Build: xo build -o ../../../bin/agentx-plugin-skills .
-// Run:   ./bin/hxo daemon --plugin "skills=./bin/agentx-plugin-skills"
+// Build: xo build -o ../../../bin/hxo-plugin-skills .
+// Run:   ./bin/hxo daemon --plugin "skills=./bin/hxo-plugin-skills"
 use std/json
 use std/path
 
@@ -36,7 +36,7 @@ fn collect_skills(fs: Fs, cwd: Str) -> List[(Str, Str)] uses fs.read {
     ("surgical-edits", "Read target files first, make minimal surgical edits, and run the project's test suite before finishing."),
     ("xo-hygiene", "Verify with XO_WARNINGS=all xo check and xo test --real; avoid unchecked casts and handle every Result explicitly."),
   ]
-  let sdir = path.join(path.join(cwd, ".agentx"), "skills")
+  let sdir = path.join(path.join(cwd, ".hxo"), "skills")
   match fs.read_dir(sdir) {
     Ok(entries) => {
       for ent in entries {

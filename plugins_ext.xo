@@ -70,14 +70,13 @@ fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str) -> SkillDef
   SkillDef{name: name, description: desc, body: body, file_path: file_path}
 }
 
-/// Discover markdown skills from `<workspace>/.hxo/skills/`, `<workspace>/.agentx/skills/`,
+/// Discover markdown skills from `<workspace>/.hxo/skills/`
 /// and optionally user-global `<home_dir>/.hxo/skills/`.
 /// Supports both `<name>.md` and `<name>/SKILL.md`. Workspace skills take priority over global skills.
 pub fn discover_workspace_skills(fs: Fs, workspace: Str, home_dir: Str = "") -> List[SkillDef] uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
   var dirs: List[Str] = [
     path.join(ws, ".hxo/skills"),
-    path.join(ws, ".agentx/skills"),
   ]
   if home_dir.trim() != "" {
     dirs.push(path.join(home_dir.trim(), ".hxo/skills"))

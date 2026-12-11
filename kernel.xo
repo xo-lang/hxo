@@ -274,7 +274,7 @@ fn call_llm_cancellable(
   cur_turn: Int,
   cancel_flag: Atomic[Bool],
   live_stream_chars: Atomic[Int],
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   sys_prompt: Str,
   reminder: Str,
   msgs: List[ChatMsg],
@@ -418,13 +418,13 @@ fn sleep_cancelable_ms(os: Os, cancel_flag: Atomic[Bool], total_ms: Int) uses (c
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
 /// tool execution, compaction, policy, loop guards, auto-continue, and finish
 /// nudges to the live `ambient.Ambient` runtime!
-pub fn run_agentx_turn(
+pub fn run_hxo_turn(
   os: Os,
   rt: ambient.Ambient,
   st: SessionStore,
   sid: Str,
   user_prompt: Str,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   image_paths: List[Str] = [],
 ) -> RunOutcome uses (clock, fs, net.dial, sync) {
   let s0 = match st.get_session(sid) {
@@ -1031,7 +1031,7 @@ pub fn run_agentx_turn(
   s.updated_ms = os.clock.now().unix_millis()
   st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else if pending_apr.is_some() { "waiting_approval" } else { "ok" })
   let final_s = st.save_session_preserving_live(sid, s)
-  let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist agentx session")
+  let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist hxo session")
   rt.emit("turn_finished", ambient.jobj([
     ("ts_ms", ambient.jint(s.updated_ms)),
     ("session_id", ambient.jstr(sid)),

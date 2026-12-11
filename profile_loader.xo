@@ -1,5 +1,5 @@
-// Declarative layered Ambient profiles for agentx (`--profile <file.json>`,
-// auto-discovered `<workspace>/.agentx.json`, and live hot-reconcile via
+// Declarative layered Ambient profiles for hxo (`--profile <file.json>`,
+// auto-discovered `<workspace>/.hxo/config.json`, and live hot-reconcile via
 // `ProfileController` + daemon `GET/POST /profile`).
 use github.com/xo-lang/ambient
 use std/json
@@ -13,7 +13,7 @@ pub struct PermissionRules {
 }
 
 /// Parsed profile-level settings + plugin layer + external MCP/stdio specs.
-pub struct AgentxProfileDoc {
+pub struct HxoProfileDoc {
   pub label: Str
   pub has_provider: Bool = false
   pub provider: Str = ""
@@ -70,15 +70,15 @@ fn split_cmd_tokens(raw: Str) -> List[Str] {
   toks
 }
 
-/// Parse an `.agentx.json` profile document (supports either a full object with
+/// Parse an `.hxo/config.json` profile document (supports either a full object with
 /// `plugins`, `mcps`, `stdio_plugins`, and default LLM/mode settings, or a bare
 /// JSON array of plugin rows compatible with `ambient.parse_profile_layer`).
-pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> AgentxProfileDoc ! Str {
+pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoProfileDoc ! Str {
   let v = json.parse_value(raw_json) ?? e => return Err("invalid profile JSON (${label}): ${e}")
   match v {
     json.Value.List(_) => {
       let layer = ambient.parse_profile_layer(label, raw_json)?
-      return Ok(AgentxProfileDoc{label: label, layer: layer})
+      return Ok(HxoProfileDoc{label: label, layer: layer})
     }
     json.Value.Object(_) => {}
     _ => return Err("profile (${label}) must be a JSON object or array")
@@ -87,7 +87,7 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     Some(_) => ambient.parse_profile_layer(label, raw_json)?
     None => ambient.ProfileLayer{label: label, rows: []}
   }
-  var doc = AgentxProfileDoc{label: label, layer: layer}
+  var doc = HxoProfileDoc{label: label, layer: layer}
   if ambient.get_str(v, "provider").trim() != "" {
     doc.has_provider = true
     doc.provider = ambient.get_str(v, "provider").trim().to_lower()
@@ -304,8 +304,8 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
 
 /// Apply parsed profile defaults onto `cfg` / `mode` / `mcps` / `stdio_plugins`.
 pub fn apply_profile_doc_defaults(
-  doc: AgentxProfileDoc,
-  var cfg: AgentxConfig,
+  doc: HxoProfileDoc,
+  var cfg: HxoConfig,
   var mode: Str,
   var mcps: List[McpSpec],
   var stdio_plugins: List[ambient.StdioPluginConfig],
@@ -365,41 +365,40 @@ pub fn apply_profile_doc_defaults(
 
 /// Discover and load layered profile files in order (lowest → highest priority):
 /// 1. `<home>/.hxo/config.json` (user-global defaults, if `home_dir != ""`)
-/// 2. `<workspace>/.agentx.json` (legacy fallback)
-/// 3. `<workspace>/.hxo.json` (fallback)
-/// 4. `<workspace>/.hxo/config.json` (shared project config)
-/// 5. `<workspace>/.hxo/config.local.json` (machine-local project overrides)
-/// 6. Each explicit `--profile <path>` file in CLI order
+/// 2. `<workspace>/.hxo.json` (fallback)
+/// 3. `<workspace>/.hxo/config.json` (shared project config)
+/// 4. `<workspace>/.hxo/config.local.json` (machine-local project overrides)
+/// 5. Each explicit `--profile <path>` file in CLI order
 pub fn load_profile_docs(
   fs: Fs,
   workspace: Str,
   explicit_paths: List[Str],
   home_dir: Str = "",
-) -> List[AgentxProfileDoc] ! Str uses fs.read {
-  var docs: List[AgentxProfileDoc] = []
+) -> List[HxoProfileDoc] ! Str uses fs.read {
+  var docs: List[HxoProfileDoc] = []
   if home_dir.trim() != "" {
     let global_path = path.join(path.join(home_dir.trim(), ".hxo"), "config.json")
     match fs.read_text(global_path) {
-      Ok(raw) => docs.push(parse_agentx_profile(global_path, raw, workspace)?)
+      Ok(raw) => docs.push(parse_hxo_profile(global_path, raw, workspace)?)
       Err(_) => {}
     }
   }
-  for fname in [".agentx.json", ".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
+  for fname in [".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
     let proj_path = path.join(workspace, fname)
     match fs.read_text(proj_path) {
-      Ok(raw) => docs.push(parse_agentx_profile(proj_path, raw, workspace)?)
+      Ok(raw) => docs.push(parse_hxo_profile(proj_path, raw, workspace)?)
       Err(_) => {}
     }
   }
   for p in explicit_paths {
     let raw = fs.read_text(p) ?? e => return Err("read profile ${p}: ${e}")
-    docs.push(parse_agentx_profile(p, raw, workspace)?)
+    docs.push(parse_hxo_profile(p, raw, workspace)?)
   }
   Ok(docs)
 }
 
 /// Merge declarative `permissions` blocks across all profile docs into one `policy` plugin layer.
-pub fn merge_profile_permissions_layer(docs: List[AgentxProfileDoc]) -> ambient.ProfileLayer? {
+pub fn merge_profile_permissions_layer(docs: List[HxoProfileDoc]) -> ambient.ProfileLayer? {
   var allow_v: List[json.Value] = []
   var deny_v: List[json.Value] = []
   var ask_v: List[json.Value] = []
@@ -1008,7 +1007,7 @@ pub fn save_global_models_config(
   fs: Fs,
   proc: Proc,
   home_dir: Str,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   models_list: List[Str],
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
@@ -1102,7 +1101,7 @@ fn read_dir_rules_from_file(
 
 /// Hot-reload effective `(allowed_dirs, disallowed_dirs)` from static config/CLI flags,
 /// `~/.hxo/config.json`, `<workspace>/.hxo/config.json`, `<workspace>/.hxo/config.local.json`,
-/// and legacy `<workspace>/.hxo.json` / `.agentx.json`, expanding `~/`.
+/// and legacy `<workspace>/.hxo.json`, expanding `~/`.
 pub fn read_live_dir_rules(
   fs: Fs,
   env: Env,
@@ -1123,7 +1122,7 @@ pub fn read_live_dir_rules(
   if home != "" {
     read_dir_rules_from_file(fs, path.join(path.join(home, ".hxo"), "config.json"), home, home, allowed, disallowed)
   }
-  for fname in [".agentx.json", ".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
+  for fname in [".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
     read_dir_rules_from_file(fs, path.join(ws_abs, fname), home, ws_abs, allowed, disallowed)
   }
   (allowed, disallowed)

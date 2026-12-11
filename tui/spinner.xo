@@ -70,7 +70,7 @@ pub const CLI_TIPS: List[Str] = [
   "Use /rewind <turn> to undo edits and rewind conversation state",
   "Use /profile disable <plugin> to toggle Ambient plugins live",
   "Press Esc or Ctrl-C while thinking to interrupt the current turn",
-  "Use --profile agentx/profiles/claude-subconscious.json to load presets",
+  "Use --profile profiles/claude-subconscious.json to load presets",
   "Use /plugins to inspect mounted Ambient plugins, tools, and effects",
 ]
 

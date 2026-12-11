@@ -1,4 +1,4 @@
-// Built-in Ambient tool plugins for agentx (`tools.readonly` and `tools.edit`),
+// Built-in Ambient tool plugins for hxo (`tools.readonly` and `tools.edit`),
 // backed by a `Chan`-serialized OS bridge actor so Ambient's core stays purely `uses sync`.
 use github.com/xo-lang/ambient
 use std/json
@@ -328,7 +328,7 @@ fn exec_read_file(
 }
 
 fn is_skipped_dir_name(name: Str, rel: Str) -> Bool {
-  if name == ".git" || name == "node_modules" || name == ".xo-agent" || name == ".xo-agentx" || name == "bin" || name == "target" || name == "__pycache__" || name == ".venv" {
+  if name == ".git" || name == "node_modules" || name == "bin" || name == "target" || name == "__pycache__" || name == ".venv" {
     return true
   }
   rel == "training/work" || rel.starts_with("training/work/")
@@ -402,7 +402,7 @@ fn wildcard_match_bytes(s: Bytes, p: Bytes) -> Bool {
   pi == pn
 }
 
-/// Match a workspace-relative path against a glob pattern (`*.md`, `*_test.xo`, `agentx/tui/*.xo`, `**/*.xo`).
+/// Match a workspace-relative path against a glob pattern (`*.md`, `*_test.xo`, `tui/*.xo`, `**/*.xo`).
 pub fn matches_file_glob(rel: Str, pat_raw: Str) -> Bool {
   var p = pat_raw.trim()
   if p == "" || p == "*" || p == "**/*" {
@@ -928,7 +928,7 @@ fn kill_bg_pid_file(os: Os, pid_path: Str) uses (fs.read, proc) {
 }
 
 /// Actor loop owning OS FS/proc tool execution, background Bash tasks, and `/rewind` file restoration.
-pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, env, fs, proc, sync) {
+pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses (clock, env, fs, proc, sync) {
   let bg_tasks = b.bg_tasks
   let bg_seq = Atomic.new(0)
   let fg_seq = Atomic.new(0)

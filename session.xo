@@ -1,5 +1,5 @@
 // Session state, live event stream, file-checkpoint snapshots (for /rewind),
-// approvals, and atomic JSON session persistence for agentx.
+// approvals, and atomic JSON session persistence for hxo.
 use github.com/xo-lang/ambient
 use std/json
 use std/path
@@ -1323,7 +1323,7 @@ pub fn compute_context_breakdown(
   fs: Fs,
   rt: ambient.Ambient,
   sess: Session,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   home_dir: Str = "",
 ) -> ContextBreakdown uses (fs.read, sync) {
   let tools = active_tool_defs(rt)

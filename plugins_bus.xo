@@ -2,7 +2,7 @@
 //
 // Enables any agent session (including independent non-subagent sessions in
 // `hxo daemon` or separate `hxo` CLI terminals sharing the same workspace
-// `.xo-agentx` state directory, as well as parent/child subagents) to:
+// `~/.hxo` state directory, as well as parent/child subagents) to:
 //   - Discover named/active peer sessions (`ListAgents`)
 //   - Send direct or broadcast messages by session name or ID (`SendMessage`)
 //   - Read incoming messages (`ReadMessages`, plus automatic pre-turn delivery)

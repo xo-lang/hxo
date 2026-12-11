@@ -15,7 +15,7 @@ test "daemon router serves health, plugins, mode, sessions, messages, cancel, ap
     let st = new_session_store("")
     let bridge = new_os_bridge()
     let jobs: Chan[WorkJob] = Chan.new(8)
-    let cfg = AgentxConfig{workspace: "/tmp/agentx-daemon-test", model: "qwen4", models: ["qwen4", "qwen4-mini"]}
+    let cfg = HxoConfig{workspace: "/tmp/hxo-daemon-test", model: "qwen4", models: ["qwen4", "qwen4-mini"]}
     let cfg_box = Mutex.new(cfg)
     let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(cfg_box))
 

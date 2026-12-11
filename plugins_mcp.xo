@@ -1,4 +1,4 @@
-// Ambient MCP bridge plugin for agentx.
+// Ambient MCP bridge plugin for hxo.
 //
 // Connects external Model Context Protocol (MCP) servers over stdio (such as
 // `xo mcp`) or HTTP and mounts every discovered tool as a first-class Ambient

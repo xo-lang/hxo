@@ -1,4 +1,4 @@
-// HTTP daemon router for agentx exposing Ambient plugin introspection,
+// HTTP daemon router for hxo exposing Ambient plugin introspection,
 // live reactive mode switching (`/plan` vs `/edit`), sessions, approvals,
 // and `/rewind` rollback.
 use github.com/xo-lang/ambient
@@ -164,10 +164,10 @@ pub fn build_daemon_router(
   os: Os,
   rt: ambient.Ambient,
   st: SessionStore,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   jobs: Chan[WorkJob],
   prof_ctrl: ProfileController? = None,
-  cfg_box: Mutex[AgentxConfig]? = None,
+  cfg_box: Mutex[HxoConfig]? = None,
   active_sid_box: Mutex[Str]? = None,
   server_alive: Atomic[Bool]? = None,
 ) -> http.Router uses (clock, env, fs, sync) {

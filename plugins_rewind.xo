@@ -60,7 +60,7 @@ pub fn rewind_plugin(st: SessionStore, b: OsBridge) -> ambient.PluginSpec {
   }
 }
 
-/// Mount the standard default set of built-in Ambient plugins for agentx.
+/// Mount the standard default set of built-in Ambient plugins for hxo.
 pub fn mount_default_plugins(
   rt: ambient.Ambient,
   st: SessionStore,

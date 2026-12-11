@@ -58,7 +58,7 @@ pub fn parse_approval_answer(raw: Str) -> (Bool, Bool) {
 }
 
 struct CliParsed {
-  cfg: AgentxConfig
+  cfg: HxoConfig
   addr: Str = "127.0.0.1:7781"
   session_id: Str = ""
   session_name: Str = ""
@@ -90,7 +90,7 @@ struct CliParsed {
 }
 
 fn parse_cli_flags(args: List[Str]) -> CliParsed {
-  var p = CliParsed{cfg: AgentxConfig{}}
+  var p = CliParsed{cfg: HxoConfig{}}
   var i = 0
   while i < args.len() {
     let a = args[i]
@@ -241,10 +241,10 @@ fn resolve_profile_hooks(fs: Fs, workspace: Str, explicit_paths: List[Str], home
   hooks
 }
 
-/// Merge `~/.hxo/config.json` + `<workspace>/.agentx.json` + `<workspace>/.hxo.json` + explicit `--profile` files
+/// Merge `~/.hxo/config.json` + `<workspace>/.hxo.json` + explicit `--profile` files
 /// beneath CLI flags (explicit CLI flags always win over profile defaults).
 /// Vendor presets are discovered from mounted `llm:preset:*` Ambient plugins.
-fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[ambient.ProfileLayer], List[ambient.StdioPluginConfig], List[McpSpec]) ! Str uses (env, fs.read, sync) {
+fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[ambient.ProfileLayer], List[ambient.StdioPluginConfig], List[McpSpec]) ! Str uses (env, fs.read, sync) {
   let home_dir = os.env.get("HOME") ?? ""
   let docs = load_profile_docs(os.fs, cli.cfg.workspace, cli.profile_paths, home_dir)?
   let preset_rt = ambient.new_ambient({})
@@ -262,7 +262,7 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   } else {
     default_global_bus_dir(os.env, eff_state_dir)
   }
-  var cfg = AgentxConfig{
+  var cfg = HxoConfig{
     workspace: cli.cfg.workspace,
     state_dir: eff_state_dir,
     bus_dir: eff_bus_dir,
@@ -475,7 +475,7 @@ fn run_turn_live(
   st: SessionStore,
   sid: Str,
   prompt: Str,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   interactive_approvals: Bool,
 ) -> (RunOutcome, Bool) uses (clock, fs, net.dial, stdio, sync) {
   var init_seq = 0
@@ -510,7 +510,7 @@ fn run_turn_live(
       flush_cli_md(os, active_cli_palette(rt), md_buf, in_code)
       if sturn > 0 { streamed.set(true) }
     })
-    out = run_agentx_turn(os, rt, st, sid, prompt, cfg)
+    out = run_hxo_turn(os, rt, st, sid, prompt, cfg)
     done.set(true)
   }
   (out, streamed.get())
@@ -518,19 +518,19 @@ fn run_turn_live(
 
 fn run_with_runtime(
   os: Os,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   init_mode: Str,
   profile_layers: List[ambient.ProfileLayer],
   ext_plugins: List[ambient.StdioPluginConfig],
   ext_mcps: List[McpSpec],
-  body: fn(ambient.Ambient, SessionStore, ProfileController, Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync),
+  body: fn(ambient.Ambient, SessionStore, ProfileController, Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync),
   ext_hooks: List[HookRule] = [],
   wake_jobs: Chan[WorkJob]? = None,
   ext_os_bridge: OsBridge? = None,
 ) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
-  let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
+  let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg.clone_config())
   let bridge = ext_os_bridge ?? new_os_bridge()
   let sub_bridge = new_subagent_bridge()
   let ext_bridge = new_ext_bridge()
@@ -645,7 +645,7 @@ fn run_with_runtime(
           match find_llm_preset(rt, cfg.provider) {
             Some(pr) => {
               var cur = read_cfg_box(cfg_box)
-              if cur.llm_url == (AgentxConfig{}).llm_url && pr.llm_url != "" {
+              if cur.llm_url == (HxoConfig{}).llm_url && pr.llm_url != "" {
                 apply_llm_preset_defaults(pr, cur)
               } else if cur.api_key_env == "" && pr.api_key_env != "" {
                 cur.api_key_env = pr.api_key_env
@@ -682,7 +682,7 @@ fn lookup_cfg_or_env(env: Env, cfg_env: Map[Str, Str], key: Str) -> Str uses env
   (cfg_env.get(key) ?? "").trim()
 }
 
-pub fn resolve_api_key(env: Env, cfg: AgentxConfig, rt_opt: ambient.Ambient? = None) -> AgentxConfig uses (env, sync) {
+pub fn resolve_api_key(env: Env, cfg: HxoConfig, rt_opt: ambient.Ambient? = None) -> HxoConfig uses (env, sync) {
   if cfg.api_key.trim() != "" {
     return cfg
   }
@@ -734,7 +734,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
   let json_mode = cli.json_out
   let home_dir = os.env.get("HOME") ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let sid = if req_sid != "" {
       let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
       match st.load_session_file(os.fs, resolved) {
@@ -754,7 +754,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
     }
     let t0 = os.clock.now().unix_millis()
     if json_mode {
-      let out = run_agentx_turn(os, rt, st, sid, eff_prompt, cfg)
+      let out = run_hxo_turn(os, rt, st, sid, eff_prompt, cfg)
       let elapsed_ms = os.clock.now().unix_millis() - t0
       let payload = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
@@ -1063,12 +1063,12 @@ fn cycle_mode(cur: Str) -> Str {
   }
 }
 
-fn read_cfg_box(m: Mutex[AgentxConfig]) -> AgentxConfig {
-  m.with(fn(c: AgentxConfig) -> AgentxConfig { c.clone_config() })
+fn read_cfg_box(m: Mutex[HxoConfig]) -> HxoConfig {
+  m.with(fn(c: HxoConfig) -> HxoConfig { c.clone_config() })
 }
 
-fn write_cfg_box(m: Mutex[AgentxConfig], next: AgentxConfig) {
-  let _ = m.with(fn(var c: AgentxConfig) -> Int { c = next; 0 })
+fn write_cfg_box(m: Mutex[HxoConfig], next: HxoConfig) {
+  let _ = m.with(fn(var c: HxoConfig) -> Int { c = next; 0 })
 }
 
 fn fmt_ctx_tokens(n: Int) -> Str {
@@ -1332,7 +1332,7 @@ fn str_list_contains(xs: List[Str], target: Str) -> Bool {
   false
 }
 
-fn format_provider_auth_summary(env: Env, cur: AgentxConfig, rt: ambient.Ambient) -> Str uses (env, sync) {
+fn format_provider_auth_summary(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> Str uses (env, sync) {
   let presets = list_llm_presets(rt)
   var lines: List[Str] = ["Mounted LLM providers:"]
   for (idx, p) in presets.indexed() {
@@ -1356,7 +1356,7 @@ fn format_provider_auth_summary(env: Env, cur: AgentxConfig, rt: ambient.Ambient
   lines.join("\n")
 }
 
-fn format_models_overview(cur: AgentxConfig, rt: ambient.Ambient, refresh_note: Str = "") -> Str uses sync {
+fn format_models_overview(cur: HxoConfig, rt: ambient.Ambient, refresh_note: Str = "") -> Str uses sync {
   let all_models = merged_available_models(cur, rt)
   let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
   let key_st = if cur.api_key.trim() != "" { mask_secret_key(cur.api_key) } else { "none" }
@@ -1397,7 +1397,7 @@ pub fn apply_live_model_switch(
   fs: Fs,
   proc: Proc,
   rt: ambient.Ambient,
-  cfg_box: Mutex[AgentxConfig],
+  cfg_box: Mutex[HxoConfig],
   st: SessionStore,
   sid: Str,
   arg: Str,
@@ -1445,7 +1445,7 @@ pub fn apply_live_model_switch(
   }
   if tr.ends_with(".json") {
     let raw = fs.read_text(tr) ?? e => return (false, "read profile ${tr}: ${e}")
-    let doc = parse_agentx_profile(tr, raw, cur.workspace) ?? e => return (false, e)
+    let doc = parse_hxo_profile(tr, raw, cur.workspace) ?? e => return (false, e)
     var dummy_mode = "edit"
     var dummy_mcps: List[McpSpec] = []
     var dummy_pl: List[ambient.StdioPluginConfig] = []
@@ -1539,7 +1539,7 @@ pub fn apply_login_command(
   fs: Fs,
   proc: Proc,
   rt: ambient.Ambient,
-  cfg_box: Mutex[AgentxConfig],
+  cfg_box: Mutex[HxoConfig],
   st: SessionStore,
   sid: Str,
   arg: Str,
@@ -1615,7 +1615,7 @@ pub fn apply_logout_command(
   fs: Fs,
   proc: Proc,
   rt: ambient.Ambient,
-  cfg_box: Mutex[AgentxConfig],
+  cfg_box: Mutex[HxoConfig],
   st: SessionStore,
   sid: Str,
   arg: Str,
@@ -1863,7 +1863,7 @@ fn format_paste_key_prompt(env_name: Str, buf: Str) -> Str {
   "Paste API key for ${env_name} (Enter saves, blank keeps existing, Esc cancels): ${mask_dots(buf.len())}"
 }
 
-pub fn build_provider_picker(env: Env, cur: AgentxConfig, rt: ambient.Ambient) -> tui.PickerMenu uses (env, sync) {
+pub fn build_provider_picker(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> tui.PickerMenu uses (env, sync) {
   let presets = list_llm_presets(rt)
   var items: List[tui.PickerItem] = []
   var sel = 0
@@ -1905,7 +1905,7 @@ pub fn build_provider_picker(env: Env, cur: AgentxConfig, rt: ambient.Ambient) -
   }
 }
 
-pub fn build_model_picker(cur: AgentxConfig, rt: ambient.Ambient, note: Str = "") -> tui.PickerMenu uses sync {
+pub fn build_model_picker(cur: HxoConfig, rt: ambient.Ambient, note: Str = "") -> tui.PickerMenu uses sync {
   let all_m = merged_available_models(cur, rt)
   var items: List[tui.PickerItem] = []
   var sel = 0
@@ -2190,7 +2190,7 @@ fn run_chat_tui(
   st: SessionStore,
   _ctrl: ProfileController,
   sid: Str,
-  cfg_box: Mutex[AgentxConfig],
+  cfg_box: Mutex[HxoConfig],
   init_prompt: Str,
   interactive_ap: Bool,
   init_watch: Bool = false,
@@ -3105,7 +3105,7 @@ fn run_chat_tui(
             }
             if saw_stream { turn_streamed.set(true) }
           })
-          out = run_agentx_turn(os, rt, st, eff_sid, turn_prompt, cur_cfg, sub_p.image_paths)
+          out = run_hxo_turn(os, rt, st, eff_sid, turn_prompt, cur_cfg, sub_p.image_paths)
           turn_done.set(true)
         }
         let p_end = active_cli_palette(rt)
@@ -3689,7 +3689,7 @@ fn run_attached_tui(
   os: Os,
   base_url_raw: Str,
   health: json.Value,
-  cfg: AgentxConfig,
+  cfg: HxoConfig,
   req_sid: Str,
   session_name: Str,
   init_prompt: Str,
@@ -4302,7 +4302,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
 
   let jobs: Chan[WorkJob] = Chan.new(64)
   let chat_os_bridge = new_os_bridge()
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let will_tui = tty_ok && tui_plugin_enabled(rt)
     let sid = if req_sid != "" {
       let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
@@ -4366,7 +4366,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
                       Some((_, exp)) => exp
                       None => job.prompt
                     }
-                    let _ = run_agentx_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
+                    let _ = run_hxo_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
                   }
                   None => break
                 }
@@ -4415,7 +4415,7 @@ fn run_chat_plain(
   rt: ambient.Ambient,
   st: SessionStore,
   sid: Str,
-  cfg_box: Mutex[AgentxConfig],
+  cfg_box: Mutex[HxoConfig],
   init_prompt: Str,
   interactive_ap: Bool,
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
@@ -4543,7 +4543,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   let home_dir = os.env.get("HOME") ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
   let jobs: Chan[WorkJob] = Chan.new(64)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let waker_alive = Atomic.new(true)
     let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive))
     let ln = os.net.listen(addr) ?? e => {
@@ -4564,7 +4564,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
                   Some((_, exp)) => exp
                   None => job.prompt
                 }
-                let _ = run_agentx_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
+                let _ = run_hxo_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
               }
               None => break
             }
@@ -4574,7 +4574,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       wsc.spawn(fn() {
         run_daemon_inbox_waker(os, st, jobs, waker_alive, None)
       })
-      let _ = http.server(ln, r).serve().ignore_err("agentx daemon stop")
+      let _ = http.server(ln, r).serve().ignore_err("hxo daemon stop")
       waker_alive.set(false)
       jobs.close()
     }
@@ -4590,7 +4590,7 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
   }
   let home_dir = os.env.get("HOME") ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     print_plugins_table(os, rt)
     0
   }, ext_hooks)

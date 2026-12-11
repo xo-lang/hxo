@@ -1,4 +1,4 @@
-// Comprehensive unit and end-to-end tests for agentx (Ambient-powered agent harness).
+// Comprehensive unit and end-to-end tests for hxo (Ambient-powered agent harness).
 use github.com/xo-lang/ambient
 use std/http
 use std/json
@@ -14,7 +14,7 @@ fn mk_tool_use(id: Str, name: Str, input: json.Value) -> json.Value {
 }
 
 test "reactive Ambient mode label toggles edit tools automatically on plan vs edit" uses (clock, fs, proc) {
-  let ws = "/tmp/xo_agentx_mode_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_mode_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup mode test ws") }
 
@@ -23,7 +23,7 @@ test "reactive Ambient mode label toggles edit tools automatically on plan vs ed
     let st = new_session_store("")
     let bridge = new_os_bridge()
     scope sc {
-      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws}, bridge) })
       let mount_res = mount_default_plugins(rt, st, bridge)
       expect(mount_res.is_ok()) == true
       // Edit mode: all 8 tools active (Bash, Edit, Glob, Grep, Read, TaskOutput, TaskStop, Write).
@@ -54,10 +54,10 @@ test "reactive Ambient mode label toggles edit tools automatically on plan vs ed
 }
 
 test "end-to-end turn executes parallel reads, Write/Edit snapshots, verify_nudge, and /rewind rollback" uses (clock, fs, net.dial, net.listen, proc) {
-  let ws = "/tmp/xo_agentx_e2e_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_e2e_${os.clock.now().unix_millis()}"
   let state_dir = "${ws}/.state"
   os.fs.create_dir_all(ws)?
-  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup agentx e2e ws") }
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup hxo e2e ws") }
   os.fs.write("${ws}/app.xo", "fn val() -> Int { 1 }\n".bytes())?
 
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
@@ -126,14 +126,14 @@ test "end-to-end turn executes parallel reads, Write/Edit snapshots, verify_nudg
     let addr = ln.addr()
     let stopper = http.stopper()
     scope sc {
-      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws}, bridge) })
       sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock llm stop") })
       let mres = mount_default_plugins(rt, st, bridge)
       expect(mres.is_ok()) == true
 
-      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: true, max_turns: 8}
+      let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: true, max_turns: 8}
       let s = st.create_session(o.clock, ws, "edit")
-      let out = run_agentx_turn(o, rt, st, s.id, "update app.xo", cfg)
+      let out = run_hxo_turn(o, rt, st, s.id, "update app.xo", cfg)
       expect(out.error) == ""
       expect(out.stopped_by) == "model"
       expect(out.final_text) == "Verified and done."
@@ -179,7 +179,7 @@ test "end-to-end turn executes parallel reads, Write/Edit snapshots, verify_nudg
 }
 
 test "policy pause-approval, auto_continue, tool shadowing, compactor, and daemon routes work together" uses (clock, fs, net.dial, net.listen, proc) {
-  let ws = "/tmp/xo_agentx_pol_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_pol_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup pol ws") }
 
@@ -213,7 +213,7 @@ test "policy pause-approval, auto_continue, tool shadowing, compactor, and daemo
     let addr = ln.addr()
     let stopper = http.stopper()
     scope sc {
-      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws}, bridge) })
       sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock pol stop") })
       let pol_cfg = ambient.jobj([("ask_tools", ambient.jlist([ambient.jstr("Bash")]))])
       expect(mount_default_plugins(rt, st, bridge, pol_cfg).is_ok()) == true
@@ -240,9 +240,9 @@ test "policy pause-approval, auto_continue, tool shadowing, compactor, and daemo
       }
 
       // Run turn: auto_continue recovers turn 1, then turn 2 pauses on Bash approval!
-      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, approval_mode: "pause", max_turns: 5}
+      let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, approval_mode: "pause", max_turns: 5}
       let s = st.create_session(o.clock, ws, "edit")
-      let out = run_agentx_turn(o, rt, st, s.id, "run bash", cfg)
+      let out = run_hxo_turn(o, rt, st, s.id, "run bash", cfg)
       expect(out.error) == ""
       expect(out.stopped_by) == "approval"
       expect(out.pending_approval.is_some()) == true
@@ -297,7 +297,7 @@ test "compactor service clips oversized older tool results and CLI helpers parse
 }
 
 test "Ambient MCP stdio bridge mounts external MCP tools and cleans up on dispose" uses (clock, fs, proc) {
-  let tmp = "/tmp/xo_agentx_mcp_${os.clock.now().unix_millis()}"
+  let tmp = "/tmp/xo_hxo_mcp_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(tmp)?
   defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup mcp test") }
   let script = "${tmp}/fake_mcp.sh"
@@ -330,7 +330,7 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
   // 1. Recursive Bash search classifier + Ambient policy plugin
   expect(is_unbounded_recursive_bash_search("grep -ril \"mermaid\" --include=\"*\" . | grep -v \".git/\" | head -50")) == true
   expect(is_unbounded_recursive_bash_search("grep -rl \"mermaid\" --include=*.md .")) == true
-  expect(is_unbounded_recursive_bash_search("echo ok && grep -n \"markdown-showcase\" -r agentx docs scripts")) == true
+  expect(is_unbounded_recursive_bash_search("echo ok && grep -n \"markdown-showcase\" -r hxo docs scripts")) == true
   expect(is_unbounded_recursive_bash_search("grep -rn \"0\\.5[0-9]\" README.md docs/")) == true
   expect(is_unbounded_recursive_bash_search("grep -rn \"needle\"")) == true
   expect(is_unbounded_recursive_bash_search("grep -rn \"needle\" **/*.xo")) == true
@@ -338,7 +338,7 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
   expect(is_unbounded_recursive_bash_search("grep -rn \"needle\" model-v1.0")) == true
   expect(is_unbounded_recursive_bash_search("find . -name \"*.xo\"")) == true
   // Bounded explicit-file / explicit-file-glob grep -rn, git grep, piped grep, and shallow find are allowed
-  expect(is_unbounded_recursive_bash_search("grep -rn \"showcase\" agentx/tui/*.xo agentx/*.xo")) == false
+  expect(is_unbounded_recursive_bash_search("grep -rn \"showcase\" tui/*.xo *.xo")) == false
   expect(is_unbounded_recursive_bash_search("grep -R \"needle\" explicit_file.xo")) == false
   expect(is_unbounded_recursive_bash_search("grep -rn -A 5 -e \"foo bar\" README.md Makefile")) == false
   expect(is_unbounded_recursive_bash_search("git grep \"mermaid\"")) == false
@@ -420,7 +420,7 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
 }
 
 test "mid-run steering skips remaining tool batch and policy distinguishes Tool hint vs Policy denied" uses (clock, fs, net.dial, net.listen, proc) {
-  let ws = "/tmp/xo_agentx_steer_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_steer_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup steer test ws") }
 
@@ -471,7 +471,7 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
     let addr = ln.addr()
     let stopper = http.stopper()
     scope sc {
-      sc.spawn(fn() { run_os_bridge(o, st, AgentxConfig{workspace: ws}, bridge) })
+      sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws}, bridge) })
       sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock steer llm stop") })
       let mres = mount_default_plugins(rt, st, bridge)
       expect(mres.is_ok()) == true
@@ -492,8 +492,8 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
       })
       expect(smres.is_ok()) == true
 
-      let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4}
-      let out = run_agentx_turn(o, rt, st, sid, "start work", cfg)
+      let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4}
+      let out = run_hxo_turn(o, rt, st, sid, "start work", cfg)
       expect(out.error) == ""
       expect(out.stopped_by) == "model"
       expect(out.final_text) == "Stopped and pivoted per your steering."
@@ -534,7 +534,7 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
 }
 
 test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agent tool" uses (clock, fs, net.dial, net.listen, proc) {
-  let ws = "/tmp/xo_agentx_sub_re_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_sub_re_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all("${ws}/src")?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup sub_re test ws") }
   os.fs.write("${ws}/AGENTS.md", "Rule 1: always verify with xo test.\n".bytes())?
@@ -614,7 +614,7 @@ test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agen
     let ln = o.net.listen("127.0.0.1:0")?
     let addr = ln.addr()
     let stopper = http.stopper()
-    let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4}
+    let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4}
     scope sc {
       sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
       sc.spawn(fn() { run_subagent_bridge(o, st, bridge, cfg, sub_bridge) })
@@ -625,7 +625,7 @@ test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agen
       expect(sres.is_ok()) == true
 
       let s = st.create_session(o.clock, ws, "edit")
-      let out = run_agentx_turn(o, rt, st, s.id, "what version?", cfg)
+      let out = run_hxo_turn(o, rt, st, s.id, "what version?", cfg)
       expect(out.error) == ""
       expect(out.final_text) == "Version is 0.60.0."
 
@@ -666,7 +666,7 @@ test "live xo mcp integration surfaces server instructions and executes explain 
 }
 
 test "workspace .hxo/skills, declarative hooks (before/after/finish), and WebFetch tool plugin" uses (clock, fs, net.dial, net.listen, proc) {
-  let ws = "/tmp/xo_agentx_ext_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_ext_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all("${ws}/.hxo/skills/audit")?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup ext test ws") }
   os.fs.write("${ws}/.hxo/skills/review.md", "---\nname: review\ndescription: Review git diff for bugs\n---\nInspect all staged changes carefully.\n".bytes())?
@@ -758,7 +758,7 @@ test "workspace .hxo/skills, declarative hooks (before/after/finish), and WebFet
 }
 
 test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored Edit unified diff" uses (clock, fs, proc) {
-  let root = "/tmp/xo_agentx_t1_${os.clock.now().unix_millis()}"
+  let root = "/tmp/xo_hxo_t1_${os.clock.now().unix_millis()}"
   let fake_home = "${root}/home"
   let ws = "${root}/ws"
   os.fs.create_dir_all("${fake_home}/.hxo/skills")?
@@ -774,7 +774,7 @@ test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored 
   // Layering: global config loaded first, project .hxo.json overrides model while preserving global mode & permissions.
   let docs = load_profile_docs(os.fs, ws, [], fake_home)?
   expect(docs.len()) == 2
-  var cfg = AgentxConfig{workspace: ws}
+  var cfg = HxoConfig{workspace: ws}
   var mode = "edit"
   var mcps: List[McpSpec] = []
   var sps: List[ambient.StdioPluginConfig] = []
@@ -901,7 +901,7 @@ test "ask mode, declarative permission rules, and soft-interrupt latch" uses (cl
 }
 
 test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher subagent fan-out" uses (clock, env, fs, net.dial, net.listen, proc) {
-  let ws = "/tmp/xo_agentx_t3_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_t3_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup t3 ws") }
 
@@ -911,7 +911,7 @@ test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher 
     let bridge = new_os_bridge()
     let sub_bridge = new_subagent_bridge()
     let eb = new_ext_bridge()
-    let cfg = AgentxConfig{workspace: ws, stream: false, max_turns: 4}
+    let cfg = HxoConfig{workspace: ws, stream: false, max_turns: 4}
 
     // Mock LLM for parallel 2x researcher Agent fan-out + mock search endpoint.
     let sub_in_flight = Atomic.new(0)
@@ -1005,7 +1005,7 @@ test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher 
 
       // 2. Parallel 2x researcher Agent fan-out runs both subagents concurrently!
       let s = st.create_session(o.clock, ws, "edit")
-      let out = run_agentx_turn(o, rt, st, s.id, "fan out research", cfg_live)
+      let out = run_hxo_turn(o, rt, st, s.id, "fan out research", cfg_live)
       expect(out.error) == ""
       expect(out.final_text) == "Combined alpha and beta."
       expect(max_parallel.get() >= 2) == true
@@ -1022,7 +1022,7 @@ test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher 
 }
 
 test "session rename and cross-agent peer messaging (in-process wake + durable file mailbox)" uses (clock, fs, sync) {
-  let ws = "/tmp/xo_agentx_bus_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_bus_${os.clock.now().unix_millis()}"
   let state_dir = "${ws}/.state"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup bus ws") }
@@ -1032,7 +1032,7 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
     let st = new_session_store(state_dir)
     let jobs: Chan[WorkJob] = Chan.new(8)
     let bus = new_agent_bus(Some(jobs))
-    let cfg = AgentxConfig{workspace: ws, state_dir: state_dir}
+    let cfg = HxoConfig{workspace: ws, state_dir: state_dir}
     let router = build_daemon_router(o, rt, st, cfg, jobs)
 
     scope sc {
@@ -1163,7 +1163,7 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
   for prov in ["subconscious", "anthropic", "openai", "local"] {
     let (raw, hint) = build_init_config_json(prov)?
     expect(hint != "") == true
-    let doc = parse_agentx_profile("init-${prov}", raw)?
+    let doc = parse_hxo_profile("init-${prov}", raw)?
     expect(doc.provider) == prov
     expect(doc.has_llm_url) == true
     expect(doc.has_model) == true
@@ -1176,7 +1176,7 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
   expect(build_init_config_json("unknown-provider").is_err()) == true
 
   // 2. Live turn records structured JSONL trace + daemon /trace + eval trajectory export!
-  let ws = "/tmp/xo_agentx_trace_${os.clock.now().unix_millis()}"
+  let ws = "/tmp/xo_hxo_trace_${os.clock.now().unix_millis()}"
   let state_dir = "${ws}/.state"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup trace ws") }
@@ -1214,7 +1214,7 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
     let ln = o.net.listen("127.0.0.1:0")?
     let addr = ln.addr()
     let stopper = http.stopper()
-    let cfg = AgentxConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: false, max_turns: 4}
+    let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, state_dir: state_dir, stream: false, max_turns: 4}
     let jobs: Chan[WorkJob] = Chan.new(4)
     let dr = build_daemon_router(o, rt, st, cfg, jobs)
     let tb = new_trace_bridge()
@@ -1228,7 +1228,7 @@ test "hxo init presets and structured JSONL trace telemetry + eval trajectory ex
 
       let s = st.create_session(o.clock, ws, "edit")
       let _ = st.rename_session(s.id, "tracer")
-      let out = run_agentx_turn(o, rt, st, s.id, "read hi.txt", cfg)
+      let out = run_hxo_turn(o, rt, st, s.id, "read hi.txt", cfg)
       expect(out.error) == ""
 
       let recs = read_trace_records(o.fs, state_dir, s.id)
@@ -1273,8 +1273,8 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
     let rt = ambient.new_ambient({"mode": "edit"})
     let st = new_session_store("")
     let bridge = new_os_bridge()
-    let cfg = AgentxConfig{workspace: ".", api_format: "anthropic", stream: false, max_turns: 2}
-    let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
+    let cfg = HxoConfig{workspace: ".", api_format: "anthropic", stream: false, max_turns: 2}
+    let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg.clone_config())
     let cb = new_cmd_bridge()
     let facs = builtin_plugin_factories(st, bridge, RuntimeBridges{
       cmd: Some(cb),
@@ -1354,7 +1354,7 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
         },
       })?
 
-      let out = run_agentx_turn(o, rt, st, s.id, "hello plugin llm", cfg)
+      let out = run_hxo_turn(o, rt, st, s.id, "hello plugin llm", cfg)
       expect(out.error) == ""
       expect(out.final_text) == "Answered by custom Ambient LLM provider plugin!"
       expect(saved_count.get() >= 1) == true
@@ -1372,8 +1372,8 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
 test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, sync) {
   // 1. `env` map + explicit `api_key_env` resolves custom env var without hardcoded fallback.
   let raw_custom = "{\"llm_url\":\"https://gateway.example.com/v1\",\"api\":\"openai\",\"api_key_env\":\"MY_GATEWAY_KEY\",\"env\":{\"MY_GATEWAY_KEY\":\"gw-secret-42\",\"BRAVE_API_KEY\":\"brv-123\"}}"
-  let doc1 = parse_agentx_profile("custom.json", raw_custom, ".") ?? _ => { expect(false) == true; return }
-  var cfg1 = AgentxConfig{}
+  let doc1 = parse_hxo_profile("custom.json", raw_custom, ".") ?? _ => { expect(false) == true; return }
+  var cfg1 = HxoConfig{}
   var mode1 = "edit"
   var mcps1: List[McpSpec] = []
   var pls1: List[ambient.StdioPluginConfig] = []
@@ -1385,8 +1385,8 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, s
 
   // 2. Direct `api_key` in config wins over `env`.
   let raw_direct = "{\"llm_url\":\"https://api.subconscious.dev/v1\",\"api\":\"responses\",\"api_key\":\"direct-key\",\"env\":{\"SUBCONSCIOUS_API_KEY\":\"env-key\"}}"
-  let doc2 = parse_agentx_profile("direct.json", raw_direct, ".") ?? _ => { expect(false) == true; return }
-  var cfg2 = AgentxConfig{}
+  let doc2 = parse_hxo_profile("direct.json", raw_direct, ".") ?? _ => { expect(false) == true; return }
+  var cfg2 = HxoConfig{}
   apply_profile_doc_defaults(doc2, cfg2, mode1, mcps1, pls1)
   let res2 = resolve_api_key(os.env, cfg2)
   expect(res2.api_key) == "direct-key"
@@ -1394,11 +1394,11 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, s
   // 3. `build_init_config_json` with api_key emits `api_key_env` + `env` and round-trips cleanly.
   let (init_raw, init_hint) = build_init_config_json("subconscious", "", "", "", "sk-init-xyz") ?? _ => { expect(false) == true; return }
   expect(init_hint.contains("chmod 600")) == true
-  let doc3 = parse_agentx_profile("init.json", init_raw, ".") ?? _ => { expect(false) == true; return }
+  let doc3 = parse_hxo_profile("init.json", init_raw, ".") ?? _ => { expect(false) == true; return }
   expect(doc3.api_key_env) == "SUBCONSCIOUS_API_KEY"
   expect(doc3.responses_stateful) == false
   expect(doc3.env.get("SUBCONSCIOUS_API_KEY")) == Some("sk-init-xyz")
-  var cfg3 = AgentxConfig{}
+  var cfg3 = HxoConfig{}
   apply_profile_doc_defaults(doc3, cfg3, mode1, mcps1, pls1)
   let res3 = resolve_api_key(os.env, cfg3)
   let shell_k = (os.env.get("SUBCONSCIOUS_API_KEY") ?? "").trim()
@@ -1409,7 +1409,7 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, s
   }
 
   // 4. No cross-provider fallback between OPENAI_API_KEY and SUBCONSCIOUS_API_KEY.
-  let cfg_sub_only_oai = AgentxConfig{
+  let cfg_sub_only_oai = HxoConfig{
     llm_url: "https://api.subconscious.dev/v1",
     api_format: "responses",
     env: {"OPENAI_API_KEY": "oai-should-not-leak"},
@@ -1418,7 +1418,7 @@ test "config env map, api_key, api_key_env, and hxo init --api-key" uses (env, s
   if (os.env.get("SUBCONSCIOUS_API_KEY") ?? "").trim() == "" {
     expect(res_sub.api_key) == ""
   }
-  let cfg_oai_only_sub = AgentxConfig{
+  let cfg_oai_only_sub = HxoConfig{
     llm_url: "https://api.openai.com/v1",
     api_format: "responses",
     env: {"SUBCONSCIOUS_API_KEY": "sub-should-not-leak"},
@@ -1456,7 +1456,7 @@ test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and liv
 
   // Alias lookup + init JSON generation work purely from mounted Ambient plugins.
   let (raw, _) = build_init_config_json("or", "", "", "", "sk-or-test-99", Some(rt))?
-  let doc = parse_agentx_profile("or.json", raw)?
+  let doc = parse_hxo_profile("or.json", raw)?
   expect(doc.provider) == "openrouter"
   expect(doc.llm_url) == "https://openrouter.ai/api/v1"
   expect(doc.api_format) == "openai"
@@ -1466,7 +1466,7 @@ test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and liv
   // Live `/model openrouter` switches provider, URL, API format, model, and resolves OPENROUTER_API_KEY!
   let st = new_session_store("")
   let s = st.create_session(os.clock, ".", "edit")
-  let cfg_box: Mutex[AgentxConfig] = Mutex.new(AgentxConfig{
+  let cfg_box: Mutex[HxoConfig] = Mutex.new(HxoConfig{
     provider: "local",
     llm_url: "http://127.0.0.1:18789/v1",
     api_format: "anthropic",
@@ -1516,7 +1516,7 @@ test "login/logout config persistence, config models list, and live GET /models 
   }
   let saved_path = save_global_login_config(os.fs, os.proc, fake_home, anth_pr, "sk-ant-secret-9999")?
   let after_login_raw = os.fs.read_text(saved_path)?
-  let doc_in = parse_agentx_profile("cfg", after_login_raw)?
+  let doc_in = parse_hxo_profile("cfg", after_login_raw)?
   expect(doc_in.provider) == "anthropic"
   expect(doc_in.api_key_env) == "ANTHROPIC_API_KEY"
   expect(doc_in.models.len() >= 3) == true
@@ -1527,7 +1527,7 @@ test "login/logout config persistence, config models list, and live GET /models 
   let (_, removed) = save_global_logout_config(os.fs, os.proc, fake_home, "ANTHROPIC_API_KEY", true)?
   expect(removed) == true
   let after_logout_raw = os.fs.read_text(saved_path)?
-  let doc_out = parse_agentx_profile("cfg", after_logout_raw)?
+  let doc_out = parse_hxo_profile("cfg", after_logout_raw)?
   expect(doc_out.env.get("ANTHROPIC_API_KEY")) == None
   expect(doc_out.env.get("SUBCONSCIOUS_API_KEY")) == Some("sk-sub-keep-1111")
   expect(doc_out.permissions.allow) == ["Bash(git status*)"]
@@ -1554,7 +1554,7 @@ test "login/logout config persistence, config models list, and live GET /models 
       mount_builtin_llm_presets(rt)
 
       let s = st.create_session(o.clock, ".", "edit")
-      let cfg_box: Mutex[AgentxConfig] = Mutex.new(AgentxConfig{
+      let cfg_box: Mutex[HxoConfig] = Mutex.new(HxoConfig{
         provider: "openai",
         llm_url: "http://${addr}/v1",
         api_format: "responses",
@@ -1609,12 +1609,12 @@ test "login/logout config persistence, config models list, and live GET /models 
 test "embedded web config flags, daemon.json discovery, active_sid health, and mode_changed sync" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
   // 1. Config `"web": false` and `"web_addr"` parse and apply cleanly; `--no-web` / `--web` / `--standalone` flags parse.
   let raw = "{\"web\":false,\"web_addr\":\"127.0.0.1:8899\"}"
-  let doc = parse_agentx_profile("web.json", raw, ".")?
+  let doc = parse_hxo_profile("web.json", raw, ".")?
   expect(doc.has_web) == true
   expect(doc.web_enabled) == false
   expect(doc.has_web_addr) == true
   expect(doc.web_addr) == "127.0.0.1:8899"
-  var cfg0 = AgentxConfig{}
+  var cfg0 = HxoConfig{}
   var mode0 = "edit"
   var mcps0: List[McpSpec] = []
   var pls0: List[ambient.StdioPluginConfig] = []
@@ -1640,7 +1640,7 @@ test "embedded web config flags, daemon.json discovery, active_sid health, and m
     let jobs: Chan[WorkJob] = Chan.new(8)
     let s = st.create_session(o.clock, ".", "edit")
     let active_sid_box: Mutex[Str] = Mutex.new(s.id)
-    let cfg = AgentxConfig{workspace: ".", state_dir: state_dir, model: "test-m"}
+    let cfg = HxoConfig{workspace: ".", state_dir: state_dir, model: "test-m"}
     let r = build_daemon_router(o, rt, st, cfg, jobs, None, None, Some(active_sid_box))
     let ln = o.net.listen("127.0.0.1:0")?
     let base_url = "http://${ln.addr()}"
@@ -1686,7 +1686,7 @@ test "Bash forwards cfg.env + live HXO_SESSION_NAME interpolation and agent_bus 
     let st = new_session_store("${ws}/.state")
     let bridge = new_os_bridge()
     let bus = new_agent_bus()
-    let cfg = AgentxConfig{
+    let cfg = HxoConfig{
       workspace: ws,
       state_dir: "${ws}/.state",
       env: {
@@ -1873,7 +1873,7 @@ test "allowed_dirs hot-reloads from workspace .hxo.json without restarting tools
     let rt = ambient.new_ambient({"mode": "edit"})
     let st = new_session_store("${ws}/.state")
     let bridge = new_os_bridge()
-    let cfg = AgentxConfig{workspace: ws, state_dir: "${ws}/.state"}
+    let cfg = HxoConfig{workspace: ws, state_dir: "${ws}/.state"}
     let _ = rt.mount(fs_read_tools_plugin(bridge)).ignore_err("mount read")
     let _ = rt.mount(fs_edit_tools_plugin(bridge)).ignore_err("mount edit")
 
@@ -2043,7 +2043,7 @@ test "background bash: no default timeout, hides exit while running, auto-notifi
     o.fs.create_dir_all(ws)?
     let st = new_session_store(ws)
     let s = st.create_session(o.clock, ws, "edit")
-    let cfg = AgentxConfig{workspace: ws, state_dir: ws}
+    let cfg = HxoConfig{workspace: ws, state_dir: ws}
     let bridge = new_os_bridge()
     scope sc {
       sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
@@ -2175,7 +2175,7 @@ test "allowed_dirs globs and disallowed_dirs deny-first enforcement across Read/
 
     let st = new_session_store(ws)
     let s = st.create_session(o.clock, ws, "edit")
-    let cfg = AgentxConfig{workspace: ws, state_dir: ws}
+    let cfg = HxoConfig{workspace: ws, state_dir: ws}
     let bridge = new_os_bridge()
     scope sc {
       sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
@@ -2418,7 +2418,7 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
     let s0 = st.create_session(o.clock, ws, "edit")
     var s = st.get_session(s0.id) ?? fault("missing session")
     s.messages = [ChatMsg{role: "user", content: ambient.jstr("hello world")}]
-    let cfg = AgentxConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", compact_budget_chars: 1600000}
+    let cfg = HxoConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", compact_budget_chars: 1600000}
 
     let bd = compute_context_breakdown(o.fs, rt, s, cfg, fake_home)
     expect(bd.system_tool_items.len()) == 3
@@ -2461,7 +2461,7 @@ test "memory Ambient plugin auto-allows memory dir, injects prompt, shows in /co
     let mdir = project_memory_dir(sdir)
     let st = new_session_store(sdir)
     let s = st.create_session(o.clock, ws, "edit")
-    let cfg = AgentxConfig{workspace: ws, state_dir: sdir}
+    let cfg = HxoConfig{workspace: ws, state_dir: sdir}
     let cfg_box = Mutex.new(cfg)
     let bridge = new_os_bridge()
     let cb = new_cmd_bridge()
@@ -2714,7 +2714,7 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
     let s = st.create_session(o.clock, ws, "edit")
     let rt = ambient.new_ambient({"mode": "edit"})
     let br = new_os_bridge()
-    let cfg = AgentxConfig{workspace: ws, state_dir: "${ws}/.state", bash_timeout_s: 30}
+    let cfg = HxoConfig{workspace: ws, state_dir: "${ws}/.state", bash_timeout_s: 30}
     let _ = rt.mount(fs_read_tools_plugin(br))?
     let _ = rt.mount(bash_tools_plugin(br))?
     scope sc {

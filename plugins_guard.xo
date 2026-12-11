@@ -1,4 +1,4 @@
-// Built-in Ambient behavioral plugins for agentx:
+// Built-in Ambient behavioral plugins for hxo:
 // - `policy`         (before_tool: destructive command guardrails + deny/ask rules)
 // - `loop_guard`     (after_tool: duplicate-call warning & hard abort)
 // - `compactor`      (swappable service slot: clips oversized older tool outputs)
@@ -129,7 +129,7 @@ fn is_ascii_alnum(b: Int) -> Bool {
 }
 
 /// True when `op` is clearly an explicit file or single-level file-extension glob
-/// (e.g. `README.md`, `agentx/tui/*.xo`, `Makefile`), and NOT a directory, `.`,
+/// (e.g. `README.md`, `tui/*.xo`, `Makefile`), and NOT a directory, `.`,
 /// `..`, or recursive `**` glob.
 fn is_explicit_file_operand(op: Str) -> Bool {
   if op == "" || op == "." || op == ".." || op == "/" || op == "~" {
@@ -190,7 +190,7 @@ fn grep_long_flag_takes_arg(tk: Str) -> Bool {
 /// reject them and redirect the model to built-in `Grep` / `Glob` (which skip
 /// `.git`, `bin/`, binaries, and multi-GB checkpoints). Allows `git grep`,
 /// non-recursive piped `grep`, `grep -rn` whose operands are all explicit files
-/// or file-extension globs (`agentx/tui/*.xo`), and shallow `find -maxdepth 1|2`.
+/// or file-extension globs (`tui/*.xo`), and shallow `find -maxdepth 1|2`.
 pub fn is_unbounded_recursive_bash_search(cmd: Str) -> Bool {
   for seg in split_shell_segments(cmd) {
     let toks = split_shell_words(seg)
@@ -324,7 +324,7 @@ fn primary_tool_arg(tool: Str, inp: json.Value) -> Str {
   inp.encode()
 }
 
-/// Match a declarative permission rule like `"Bash(xo test*)"`, `"Edit(agentx/*)"`,
+/// Match a declarative permission rule like `"Bash(xo test*)"`, `"Edit(hxo/*)"`,
 /// `"WebFetch(https://docs.*)"`, or bare tool name `"Write"` / `"*"`.
 pub fn matches_permission_rule(rule: Str, tool: Str, inp: json.Value) -> Bool {
   let r = rule.trim()
