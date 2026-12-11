@@ -2149,3 +2149,141 @@ test "resume history replay start index avoids splitting tool_use/tool_result pa
   // max_msgs=1 lands on index 3 (assistant text) -> stays at 3
   expect(replay_history_start_index(msgs, 1)) == 3
 }
+
+test "allowed_dirs globs and disallowed_dirs deny-first enforcement across Read/Glob/Grep" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = "/tmp/hxo_dir_rules_test_${o.clock.now().unix_millis()}"
+    let ws = "${base}/ws"
+    let wt_a = "${base}/wt-alpha"
+    let wt_b = "${base}/wt-beta"
+    let other = "${base}/other-dir"
+    o.fs.create_dir_all("${ws}/secrets")?
+    o.fs.create_dir_all("${ws}/.hxo")?
+    o.fs.create_dir_all(wt_a)?
+    o.fs.create_dir_all(wt_b)?
+    o.fs.create_dir_all(other)?
+    o.fs.write("${ws}/public.txt", "hello-public\n".bytes())?
+    o.fs.write("${ws}/secrets/key.txt", "top-secret-token\n".bytes())?
+    o.fs.write("${ws}/.env.local", "API_SECRET=123\n".bytes())?
+    o.fs.write("${wt_a}/note.txt", "alpha-ok\n".bytes())?
+    o.fs.write("${wt_a}/.env", "ALPHA_SECRET=456\n".bytes())?
+    o.fs.write("${other}/nope.txt", "outside\n".bytes())?
+
+    // Hot-loaded config: wildcard allowed_dirs (`${base}/wt-*`) + disallowed_dirs (`secrets`, `**/.env*`).
+    let cfg_json = "{\"allowed_dirs\":[\"${base}/wt-*\"],\"disallowed_dirs\":[\"secrets\",\"**/.env*\"]}\n"
+    o.fs.write("${ws}/.hxo/config.json", cfg_json.bytes())?
+
+    let st = new_session_store(ws)
+    let s = st.create_session(o.clock, ws, "edit")
+    let cfg = AgentxConfig{workspace: ws, state_dir: ws}
+    let bridge = new_os_bridge()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+
+      // 1. Wildcard allowed_dirs matches wt-alpha/note.txt, rejects other-dir/nope.txt
+      let r_ok = bridge.exec_tool("Read", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("${wt_a}/note.txt"))])),
+      ])) ?? e => fault(e)
+      let r_ok_s = match r_ok {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(r_ok_s.contains("alpha-ok")) == true
+
+      let r_esc = bridge.exec_tool("Read", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("${other}/nope.txt"))])),
+      ])) ?? e => fault(e)
+      let r_esc_s = match r_esc {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(r_esc_s.contains("escapes workspace")) == true
+
+      // 2. disallowed_dirs blocks workspace subdir (`secrets/key.txt`) AND `**/.env*` inside both ws and allowed_dirs!
+      let r_sec = bridge.exec_tool("Read", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("secrets/key.txt"))])),
+      ])) ?? e => fault(e)
+      let r_sec_s = match r_sec {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(r_sec_s.contains("disallowed")) == true
+
+      let r_env = bridge.exec_tool("Read", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("${wt_a}/.env"))])),
+      ])) ?? e => fault(e)
+      let r_env_s = match r_env {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(r_env_s.contains("disallowed")) == true
+
+      // 3. Glob and Grep filter out disallowed files inside workspace
+      let g_out = bridge.exec_tool("Glob", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("pattern", ambient.jstr("*"))])),
+      ])) ?? e => fault(e)
+      let g_s = match g_out {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(g_s.contains("public.txt")) == true
+      expect(g_s.contains("secrets/key.txt")) == false
+      expect(g_s.contains(".env.local")) == false
+
+      let gr_out = bridge.exec_tool("Grep", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("pattern", ambient.jstr("SECRET"))])),
+      ])) ?? e => fault(e)
+      let gr_s = match gr_out {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(gr_s.contains("API_SECRET")) == false
+
+      bridge.stop()
+    }
+    let _ = o.fs.remove_all(base).ignore_err("cleanup dir rules test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "dangerous rm guard blocks variable expansion and root/home/parent wipes while allowing literal paths" {
+  // Variable and command expansion in rm operands must be blocked
+  expect(dangerous_rm_reason("rm -rf \"$DIR/\"") != "") == true
+  expect(dangerous_rm_reason("rm -rf \${TMPDIR}/*") != "") == true
+  expect(dangerous_rm_reason("rm -rf $HOME") != "") == true
+  expect(dangerous_rm_reason("rm \"$f\"") != "") == true
+  expect(dangerous_rm_reason("rm -rf $(pwd)/build") != "") == true
+  expect(dangerous_rm_reason("rm -rf `echo /tmp/x`") != "") == true
+  expect(dangerous_rm_reason("sudo rm -rf $TARGET") != "") == true
+  expect(dangerous_rm_reason("for f in a b; do rm -rf \"$f\"; done") != "") == true
+
+  // Root / home / parent / wildcard wipes must be blocked regardless of flag order
+  expect(dangerous_rm_reason("rm -rf /") != "") == true
+  expect(dangerous_rm_reason("rm -fr /") != "") == true
+  expect(dangerous_rm_reason("rm -r -f /*") != "") == true
+  expect(dangerous_rm_reason("rm --recursive --force /") != "") == true
+  expect(dangerous_rm_reason("rm -rf ~") != "") == true
+  expect(dangerous_rm_reason("rm -rf ~/*") != "") == true
+  expect(dangerous_rm_reason("rm -rf ..") != "") == true
+  expect(dangerous_rm_reason("rm -rf .") != "") == true
+  expect(dangerous_rm_reason("rm -rf *") != "") == true
+
+  // Safe explicit literal paths and single-quoted literal `$` remain allowed
+  expect(dangerous_rm_reason("rm -rf /tmp/safe-build-dir")) == ""
+  expect(dangerous_rm_reason("rm -f foo.txt bar.log")) == ""
+  expect(dangerous_rm_reason("rm 'literal$name.txt'")) == ""
+  expect(dangerous_rm_reason("echo $HOME && ls -la")) == ""
+}

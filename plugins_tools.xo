@@ -75,15 +75,99 @@ pub fn resolve_safe_path(fs: Fs, workspace: Str, rel: Str) -> Str ! Str uses fs.
   Ok(resolved)
 }
 
+fn split_path_segments(p: Str) -> List[Str] {
+  var out: List[Str] = []
+  for seg in p.split("/") {
+    if seg != "" { out.push(seg) }
+  }
+  out
+}
+
+fn match_dir_segments(p_segs: List[Str], q_segs: List[Str], pi: Int, qi: Int) -> Bool {
+  if qi >= q_segs.len() { return true }
+  let q = q_segs[qi]
+  if q == "**" {
+    if match_dir_segments(p_segs, q_segs, pi, qi + 1) { return true }
+    if pi < p_segs.len() {
+      return match_dir_segments(p_segs, q_segs, pi + 1, qi)
+    }
+    return false
+  }
+  if pi >= p_segs.len() { return false }
+  if wildcard_match_bytes(p_segs[pi].bytes(), q.bytes()) {
+    return match_dir_segments(p_segs, q_segs, pi + 1, qi + 1)
+  }
+  false
+}
+
+/// Match a canonicalized absolute path against an `allowed_dirs` / `disallowed_dirs` rule.
+/// Supports literal directory prefixes (`~/notes`, `/tmp/work`) as well as glob wildcards
+/// (`*`, `?`, `**`, e.g. `~/xo-wt/ds-*`, `/tmp/xo-*`, `**/.env*`, `**/.ssh`).
+/// A matched directory rule covers both that path itself and all descendants inside it.
+pub fn matches_dir_rule(fs: Fs, resolved: Str, rule_raw: Str) -> Bool uses fs.read {
+  let rule = rule_raw.trim()
+  if rule == "" { return false }
+  if rule == "*" || rule == "**" || rule == "/**" || rule == "/" {
+    return true
+  }
+  if !rule.contains("*") && !rule.contains("?") {
+    let ed_root = canonicalize_path(fs, rule)
+    let ed_slash = if ed_root.ends_with("/") { ed_root } else { "${ed_root}/" }
+    return resolved == ed_root || resolved.starts_with(ed_slash)
+  }
+  let raw_segs = split_path_segments(rule)
+  if raw_segs.is_empty() { return false }
+  var pat_segs: List[Str] = []
+  if rule.starts_with("/") {
+    var first_wild = 0
+    while first_wild < raw_segs.len() && !raw_segs[first_wild].contains("*") && !raw_segs[first_wild].contains("?") {
+      first_wild = first_wild + 1
+    }
+    if first_wild > 0 {
+      var static_parts: List[Str] = []
+      var k = 0
+      while k < first_wild {
+        static_parts.push(raw_segs[k])
+        k = k + 1
+      }
+      let canon_prefix = canonicalize_path(fs, "/" + static_parts.join("/"))
+      for cs in split_path_segments(canon_prefix) {
+        pat_segs.push(cs)
+      }
+      var j = first_wild
+      while j < raw_segs.len() {
+        pat_segs.push(raw_segs[j])
+        j = j + 1
+      }
+    } else {
+      pat_segs = raw_segs
+    }
+  } else {
+    pat_segs = raw_segs
+  }
+  let p_segs = split_path_segments(resolved)
+  match_dir_segments(p_segs, pat_segs, 0, 0)
+}
+
+fn is_path_disallowed(fs: Fs, resolved: Str, disallowed: List[Str]) -> Bool uses fs.read {
+  for dd in disallowed {
+    if matches_dir_rule(fs, resolved, dd) {
+      return true
+    }
+  }
+  false
+}
+
 /// Resolve `rel` within `workspace` or any configured/hot-reloaded extra `allowed_dirs`
-/// (from `--add-dir`, `~/.hxo/config.json`, or `<workspace>/.hxo.json`).
-/// Fast path performs zero extra disk reads when `rel` is already inside `workspace`.
+/// (supporting `~/` and glob wildcards `*`, `?`, `**`), enforcing `disallowed_dirs` first
+/// so deny rules always override both `workspace` and `allowed_dirs`.
 pub fn resolve_tool_path(
   fs: Fs,
   env: Env,
   workspace: Str,
   rel: Str,
   static_dirs: List[Str],
+  static_disallowed: List[Str] = [],
 ) -> Str ! Str uses (env, fs.read) {
   let tr0 = rel.trim()
   if tr0 == "" {
@@ -97,27 +181,37 @@ pub fn resolve_tool_path(
   } else {
     tr0
   }
-  match resolve_safe_path(fs, workspace, tr) {
-    Ok(p) => return Ok(p)
-    Err(_) => {}
-  }
   let ws_root = canonicalize_path(fs, workspace)
   let candidate = if path.is_abs(tr) { path.clean(tr) } else { path.clean(path.join(ws_root, tr)) }
   let resolved = canonicalize_path(fs, candidate)
-  let extra_dirs = read_live_allowed_dirs(fs, env, ws_root, static_dirs)
+  let (extra_dirs, deny_dirs) = read_live_dir_rules(fs, env, ws_root, static_dirs, static_disallowed)
+  if is_path_disallowed(fs, resolved, deny_dirs) {
+    return Err("path disallowed by disallowed_dirs: ${rel}")
+  }
+  let ws_slash = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
+  if resolved == ws_root || resolved.starts_with(ws_slash) {
+    return Ok(resolved)
+  }
   for ed in extra_dirs {
-    let ed_root = canonicalize_path(fs, ed)
-    let ed_slash = if ed_root.ends_with("/") { ed_root } else { "${ed_root}/" }
-    if resolved == ed_root || resolved.starts_with(ed_slash) {
+    if matches_dir_rule(fs, resolved, ed) {
       return Ok(resolved)
     }
   }
   Err("path escapes workspace: ${rel}")
 }
 
-fn exec_read_file(fs: Fs, env: Env, ws: Str, args: json.Value, max_lines: Int, max_bytes: Int, allowed_dirs: List[Str]) -> Str uses (env, fs.read) {
+fn exec_read_file(
+  fs: Fs,
+  env: Env,
+  ws: Str,
+  args: json.Value,
+  max_lines: Int,
+  max_bytes: Int,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str] = [],
+) -> Str uses (env, fs.read) {
   let fp = ambient.get_str(args, "file_path")
-  let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs) ?? e => return "error: ${e}"
+  let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
   let lines = txt.split("\n")
   let start0 = ambient.get_int(args, "start_line", 1)
@@ -234,21 +328,33 @@ pub fn matches_file_glob(rel: Str, pat_raw: Str) -> Bool {
   rel.contains(p)
 }
 
-fn exec_glob_files(fs: Fs, env: Env, ws: Str, args: json.Value, allowed_dirs: List[Str]) -> Str uses (env, fs.read) {
+fn exec_glob_files(
+  fs: Fs,
+  env: Env,
+  ws: Str,
+  args: json.Value,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str] = [],
+) -> Str uses (env, fs.read) {
   let pat = ambient.get_str(args, "pattern").trim()
   let sub = ambient.get_str(args, "path").trim()
+  let ws_root = canonicalize_path(fs, ws)
   let base_root = if sub != "" {
-    resolve_tool_path(fs, env, ws, sub, allowed_dirs) ?? e => return "error: ${e}"
+    resolve_tool_path(fs, env, ws, sub, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   } else {
-    canonicalize_path(fs, ws)
+    ws_root
   }
+  let (_, deny_dirs) = read_live_dir_rules(fs, env, ws_root, allowed_dirs, disallowed_dirs)
   var files: List[Str] = []
   walk_files(fs, base_root, base_root, files, 1000)
   var matched: List[Str] = []
   for f in files.sort() {
-    if matches_file_glob(f, pat) {
-      matched.push(f)
+    if !matches_file_glob(f, pat) { continue }
+    if !deny_dirs.is_empty() {
+      let abs_f = canonicalize_path(fs, if path.is_abs(f) { f } else { path.join(base_root, f) })
+      if is_path_disallowed(fs, abs_f, deny_dirs) { continue }
     }
+    matched.push(f)
   }
   if matched.is_empty() {
     return "(no matching files)"
@@ -263,6 +369,7 @@ fn exec_grep_files(
   max_bytes: Int,
   env_opt: Env? = None,
   allowed_dirs: List[Str] = [],
+  disallowed_dirs: List[Str] = [],
 ) -> Str uses (env, fs.read) {
   let pat = ambient.get_str(args, "pattern")
   if pat == "" {
@@ -286,11 +393,18 @@ fn exec_grep_files(
   let ws_root = canonicalize_path(fs, ws)
   let base_dir = if sub != "" {
     match env_opt {
-      Some(ev) => resolve_tool_path(fs, ev, ws, sub, allowed_dirs) ?? e => return "error: ${e}"
+      Some(ev) => resolve_tool_path(fs, ev, ws, sub, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
       None => resolve_safe_path(fs, ws, sub) ?? e => return "error: ${e}"
     }
   } else {
     ws_root
+  }
+  let deny_dirs: List[Str] = match env_opt {
+    Some(ev) => {
+      let (_, dd) = read_live_dir_rules(fs, ev, ws_root, allowed_dirs, disallowed_dirs)
+      dd
+    }
+    None => disallowed_dirs
   }
   let ws_slash = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
   let walk_root = if base_dir == ws_root || base_dir.starts_with(ws_slash) { ws_root } else { base_dir }
@@ -314,6 +428,10 @@ fn exec_grep_files(
     if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
     if is_likely_binary_ext(rel) { continue }
     let full = if path.is_abs(rel) { rel } else { path.join(walk_root, rel) }
+    if !deny_dirs.is_empty() {
+      let abs_f = canonicalize_path(fs, full)
+      if is_path_disallowed(fs, abs_f, deny_dirs) { continue }
+    }
     match fs.stat(full) {
       Ok(Some(st_f)) => if st_f.size > 2097152 { continue }
       _ => continue
@@ -406,10 +524,20 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
   out.join("\n")
 }
 
-fn exec_write_file(fs: Fs, env: Env, st: SessionStore, sid: Str, turn: Int, ws: Str, args: json.Value, allowed_dirs: List[Str]) -> Str uses (env, fs) {
+fn exec_write_file(
+  fs: Fs,
+  env: Env,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  ws: Str,
+  args: json.Value,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str] = [],
+) -> Str uses (env, fs) {
   let fp = ambient.get_str(args, "file_path")
   let content = ambient.get_str(args, "content")
-  let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs) ?? e => return "error: ${e}"
+  let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   let prev_opt: Str? = match fs.read_text(abs_p) {
     Ok(t) => Some(t)
     Err(_) => None
@@ -436,14 +564,24 @@ fn exec_write_file(fs: Fs, env: Env, st: SessionStore, sid: Str, turn: Int, ws: 
   }
 }
 
-fn exec_edit_file(fs: Fs, env: Env, st: SessionStore, sid: Str, turn: Int, ws: Str, args: json.Value, allowed_dirs: List[Str]) -> Str uses (env, fs) {
+fn exec_edit_file(
+  fs: Fs,
+  env: Env,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  ws: Str,
+  args: json.Value,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str] = [],
+) -> Str uses (env, fs) {
   let fp = ambient.get_str(args, "file_path")
   let old_s = ambient.get_str(args, "old_string")
   let new_s = ambient.get_str(args, "new_string")
   if old_s == "" {
     return "error: Edit requires non-empty old_string"
   }
-  let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs) ?? e => return "error: ${e}"
+  let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
   let parts = txt.split(old_s)
   if parts.len() == 1 {
@@ -511,6 +649,7 @@ fn exec_bash_cmd(
   max_bytes: Int,
   env_pairs: List[(Str, Str)] = [],
   allowed_dirs: List[Str] = [],
+  disallowed_dirs: List[Str] = [],
 ) -> Str uses (clock, env, fs.read, proc) {
   let cmd_s = ambient.get_str(args, "command").trim()
   if cmd_s == "" {
@@ -518,7 +657,7 @@ fn exec_bash_cmd(
   }
   let sub = ambient.get_str(args, "workdir").trim()
   let run_dir = if sub != "" {
-    resolve_tool_path(os.fs, os.env, ws, sub, allowed_dirs) ?? e => return "error: ${e}"
+    resolve_tool_path(os.fs, os.env, ws, sub, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   } else {
     canonicalize_path(os.fs, ws)
   }
@@ -631,15 +770,15 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
       match b.ch.recv() {
         Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
           let out_txt = if kind == "Read" {
-            exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, cfg.allowed_dirs)
+            exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, cfg.allowed_dirs, cfg.disallowed_dirs)
           } else if kind == "Grep" {
-            exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), cfg.allowed_dirs)
+            exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), cfg.allowed_dirs, cfg.disallowed_dirs)
           } else if kind == "Glob" {
-            exec_glob_files(os.fs, os.env, ws, args, cfg.allowed_dirs)
+            exec_glob_files(os.fs, os.env, ws, args, cfg.allowed_dirs, cfg.disallowed_dirs)
           } else if kind == "Write" {
-            exec_write_file(os.fs, os.env, st, sid, turn, ws, args, cfg.allowed_dirs)
+            exec_write_file(os.fs, os.env, st, sid, turn, ws, args, cfg.allowed_dirs, cfg.disallowed_dirs)
           } else if kind == "Edit" {
-            exec_edit_file(os.fs, os.env, st, sid, turn, ws, args, cfg.allowed_dirs)
+            exec_edit_file(os.fs, os.env, st, sid, turn, ws, args, cfg.allowed_dirs, cfg.disallowed_dirs)
           } else if kind == "TaskOutput" {
             let tid = ambient.get_str(args, "task_id").trim()
             if tid == "" {
@@ -734,7 +873,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
               } else {
                 let sub = ambient.get_str(args, "workdir").trim()
                 let run_dir_res = if sub != "" {
-                  resolve_tool_path(os.fs, os.env, ws, sub, cfg.allowed_dirs)
+                  resolve_tool_path(os.fs, os.env, ws, sub, cfg.allowed_dirs, cfg.disallowed_dirs)
                 } else {
                   Ok(canonicalize_path(os.fs, ws))
                 }
@@ -851,7 +990,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                     }
                   })
                   bsc.spawn(fn() uses (clock, env, fs, proc, sync) {
-                    let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes, bash_env, cfg.allowed_dirs)
+                    let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes, bash_env, cfg.allowed_dirs, cfg.disallowed_dirs)
                     let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
                     done.set(true)
                   })
@@ -876,7 +1015,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
           var i = snaps.len() - 1
           while i >= 0 {
             let sn = snaps[i]
-            match resolve_tool_path(os.fs, os.env, ws, sn.rel_path, cfg.allowed_dirs) {
+            match resolve_tool_path(os.fs, os.env, ws, sn.rel_path, cfg.allowed_dirs, cfg.disallowed_dirs) {
               Ok(abs_p) => {
                 if sn.existed {
                   let _ = os.fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir rewind parent")

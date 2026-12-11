@@ -359,6 +359,206 @@ fn is_mutating_tool_call(tool: Str, inp: json.Value) -> Bool {
   false
 }
 
+fn split_shell_raw_words(seg: Str) -> List[Str] {
+  var words: List[Str] = []
+  let bs = seg.bytes()
+  let n = bs.len()
+  var i = 0
+  while i < n {
+    while i < n && (Int(bs[i]) == 32 || Int(bs[i]) == 9) {
+      i = i + 1
+    }
+    if i >= n { break }
+    let start = i
+    var quote = 0
+    while i < n {
+      let b = Int(bs[i])
+      if quote != 0 {
+        if b == quote {
+          quote = 0
+          i = i + 1
+          continue
+        }
+        if quote == 34 && b == 92 && i + 1 < n {
+          i = i + 2
+          continue
+        }
+        i = i + 1
+        continue
+      }
+      if b == 32 || b == 9 { break }
+      if b == 39 || b == 34 {
+        quote = b
+        i = i + 1
+        continue
+      }
+      if b == 92 && i + 1 < n {
+        i = i + 2
+        continue
+      }
+      i = i + 1
+    }
+    let w = seg[start..i]
+    if w != "" { words.push(w) }
+  }
+  words
+}
+
+/// True if a raw shell token contains un-single-quoted variable or command expansion
+/// (`$VAR`, `${VAR}`, `$(cmd)`, or `` `cmd` ``), ignoring escaped `\$` / `` \` ``.
+fn token_has_shell_expansion(raw: Str) -> Bool {
+  let bs = raw.bytes()
+  let n = bs.len()
+  var quote = 0
+  var i = 0
+  while i < n {
+    let b = Int(bs[i])
+    if quote == 39 {
+      if b == 39 { quote = 0 }
+      i = i + 1
+      continue
+    }
+    if quote == 34 {
+      if b == 34 {
+        quote = 0
+        i = i + 1
+        continue
+      }
+      if b == 92 && i + 1 < n {
+        i = i + 2
+        continue
+      }
+      if b == 36 || b == 96 {
+        return true
+      }
+      i = i + 1
+      continue
+    }
+    if b == 39 || b == 34 {
+      quote = b
+      i = i + 1
+      continue
+    }
+    if b == 92 && i + 1 < n {
+      i = i + 2
+      continue
+    }
+    if b == 36 || b == 96 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn unquote_shell_word(raw: Str) -> Str {
+  let ws = split_shell_words(raw)
+  if ws.is_empty() { "" } else { ws[0] }
+}
+
+fn is_env_assign_word(w: Str) -> Bool {
+  match w.find("=") {
+    Some(eq) => {
+      if eq <= 0 { return false }
+      let k = w[0..eq]
+      let bs = k.bytes()
+      if !(is_ascii_alpha(Int(bs[0])) || Int(bs[0]) == 95) { return false }
+      var i = 1
+      while i < bs.len() {
+        let c = Int(bs[i])
+        if !(is_ascii_alnum(c) || c == 95) { return false }
+        i = i + 1
+      }
+      true
+    }
+    None => false
+  }
+}
+
+fn collapse_slashes(s: Str) -> Str {
+  var cur = s
+  while cur.contains("//") {
+    cur = cur.replace("//", "/")
+  }
+  cur
+}
+
+/// Detect dangerous `rm` invocations in a shell command:
+/// 1. Any `rm` operand using shell variable/command expansion (`$VAR`, `${VAR}`, `$(...)`, `` `...` ``),
+///    preventing catastrophic deletion of `/` or `/*` when a variable is empty/unset.
+/// 2. Any recursive `rm` (`-r`, `-R`, `--recursive`) targeting `/`, `/*`, `~`, `~/*`, `.`, `..`, or `*`.
+/// 3. Any non-recursive `rm` targeting `/`, `/*`, or `~/*`.
+/// Returns an empty string when safe, or a human-readable denial reason when dangerous.
+pub fn dangerous_rm_reason(cmd: Str) -> Str {
+  for seg in split_shell_segments(cmd) {
+    let raw_toks = split_shell_raw_words(seg)
+    if raw_toks.is_empty() { continue }
+    var ti = 0
+    // Skip leading shell keywords (`do`, `then`, `else`, `elif`, `!`), env assignments,
+    // and command wrappers (`sudo`, `command`, `env`, `nohup`, `nice`, `time`).
+    while ti < raw_toks.len() {
+      let w = unquote_shell_word(raw_toks[ti])
+      if w == "do" || w == "then" || w == "else" || w == "elif" || w == "!" || w == "command" || w == "nohup" || w == "nice" || w == "time" || w == "env" || is_env_assign_word(w) {
+        ti = ti + 1
+        continue
+      }
+      if w == "sudo" {
+        ti = ti + 1
+        while ti < raw_toks.len() && unquote_shell_word(raw_toks[ti]).starts_with("-") {
+          let sf = unquote_shell_word(raw_toks[ti])
+          if sf == "-u" || sf == "-g" || sf == "-C" || sf == "-p" {
+            ti = ti + 2
+          } else {
+            ti = ti + 1
+          }
+        }
+        continue
+      }
+      break
+    }
+    if ti >= raw_toks.len() { continue }
+    let cmd_word = unquote_shell_word(raw_toks[ti])
+    let base_cmd = match cmd_word.rfind("/") {
+      Some(p) => cmd_word[p + 1..cmd_word.len()]
+      None => cmd_word
+    }
+    if base_cmd != "rm" { continue }
+    ti = ti + 1
+    var is_rec = false
+    var after_dd = false
+    while ti < raw_toks.len() {
+      let raw_op = raw_toks[ti]
+      let op = unquote_shell_word(raw_op)
+      if !after_dd && op == "--" {
+        after_dd = true
+        ti = ti + 1
+        continue
+      }
+      if !after_dd && op.starts_with("-") && op.len() >= 2 {
+        if op == "--recursive" || (!op.starts_with("--") && (op.contains("r") || op.contains("R"))) {
+          is_rec = true
+        }
+        ti = ti + 1
+        continue
+      }
+      if token_has_shell_expansion(raw_op) {
+        return "rm with variable or command expansion ('${raw_op}') is forbidden — pass explicit literal paths so an empty variable cannot delete /"
+      }
+      let norm = collapse_slashes(op.trim())
+      if norm == "/" || norm == "/*" || norm == "~/*" {
+        return "rm on dangerous target '${op}' is forbidden"
+      }
+      if is_rec {
+        if norm == "~" || norm == "~/" || norm == "." || norm == "./" || norm == "./*" || norm == ".." || norm == "../" || norm == "../*" || norm == "*" {
+          return "recursive rm on dangerous target '${op}' is forbidden"
+        }
+      }
+      ti = ti + 1
+    }
+  }
+  ""
+}
+
 /// Permission policy plugin (`before_tool` interceptor, hot-reconfigurable via `rt.reconfigure`).
 pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
   ambient.PluginSpec{
@@ -372,8 +572,6 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
       let ask_rules = list_str_field(ctx.config, "ask_rules")
       let block_rec_search = ambient.get_bool(ctx.config, "block_recursive_bash_search", true)
       var deny_bash = [
-        "rm -rf /",
-        "rm -rf ~",
         "mkfs.",
         "dd if=",
         ":(){",
@@ -433,6 +631,17 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         }
         if tool == "Bash" {
           let cmd = ambient.get_str(inp, "command")
+          let rm_err = dangerous_rm_reason(cmd)
+          if rm_err != "" {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("deny")),
+              ("policy_class", ambient.jstr("forbidden")),
+              ("reason", ambient.jstr(rm_err)),
+            ]))
+          }
           for pat in deny_bash {
             if cmd.contains(pat) {
               return Ok(ambient.jobj([
