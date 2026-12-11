@@ -406,7 +406,8 @@ html, body {
   width: 1em;
   text-align: center;
   font-family: var(--font-mono);
-  color: #82b2ff;
+  font-weight: 700;
+  color: var(--accent);
 }
 
 .todo-sweep-text {
@@ -427,10 +428,6 @@ html, body {
   background-clip: text;
   color: transparent;
   animation: todoSweep 2.4s linear infinite;
-}
-
-[data-palette='light'] .todo-braille {
-  color: #2f65d0;
 }
 
 [data-palette='light'] .todo-sweep-text {

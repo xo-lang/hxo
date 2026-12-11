@@ -1394,7 +1394,7 @@ fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: Cli
     if td.status == "done" { done_n = done_n + 1 }
   }
   let max_t = if cols > 10 { cols - 8 } else { 12 }
-  let spin_blue = if pal.ansi { "\x1b[38;2;130;178;255m" } else { "" }
+  let spin_col = if pal.ansi { if pal.accent != "" { pal.accent } else { "\x1b[38;2;217;119;87m" } } else { "" }
   var lines: List[Str] = ["${pal.muted}⋮ ${done_n}/${todos.len()} steps${pal.reset}"]
   for (idx, td) in todos.indexed() {
     let pfx = if idx == 0 { "${pal.muted}  └ ${pal.reset}" } else { "    " }
@@ -1402,7 +1402,7 @@ fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: Cli
     let row = if td.status == "in_progress" {
       let sp = braille_spinner_glyph(anim_frame + idx)
       let lit = render_sweep_shimmer(anim_frame, clip, pal.ansi)
-      "${pfx}${spin_blue}${sp}${pal.reset} ${lit}"
+      "${pfx}${spin_col}${pal.bold}${sp}${pal.reset} ${lit}"
     } else if td.status == "done" {
       "${pfx}${pal.ok}✓${pal.reset} ${pal.muted}${clip}${pal.reset}"
     } else if td.status == "failed" {

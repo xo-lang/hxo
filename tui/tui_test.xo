@@ -577,13 +577,14 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(td_plain.contains("✓ Step one")) == true
   expect(td_plain.contains("⣽ Step two")) == true
   expect(td_plain.contains("○ Step three")) == true
-  // ANSI sweep highlight lights up `in_progress` step and advances with `todo_anim_frame`
-  let ansi_pal = CliPalette{ansi: true}
+  // ANSI sweep highlight + accent orange Braille spinner on `in_progress` step
+  let ansi_pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", reset: "\x1b[0m"}
   let td_f0 = build_footer_ansi(st, ansi_pal)
-  expect(td_f0.contains("\x1b[38;2;130;178;255m")) == true
+  expect(td_f0.contains("\x1b[38;2;217;119;87m")) == true
   st.todo_anim_frame = 3
   let td_f3 = build_footer_ansi(st, ansi_pal)
   expect(td_f3 != td_f0) == true
+  expect(td_f3.contains("\x1b[38;2;130;178;255m")) == true
   expect(td_f3.contains("⡿")) == true
   // Calm `⋮` header when no step is in_progress
   let td_idle = render_todo_lines([TodoItem{title: "All done", status: "done"}], 80, 3, CliPalette{ansi: false})
