@@ -2017,9 +2017,23 @@ pub fn build_resize_repaint_ansi(st: TuiState, pal: CliPalette) -> Str {
   sb.freeze()
 }
 
+/// Write a terminal frame atomically while holding `tui.mu` so concurrent
+/// goroutines (`tick_todo_anim`, `set_activity`, `println`, keyboard input)
+/// never interleave or reorder frames on stdout, wrapped in DEC Mode 2026
+/// synchronized output (`\x1b[?2026h` ... `\x1b[?2026l`) for tear-free repaints.
+fn write_tui_frame_locked(io: Stdio, seq: Str, sync_wrap: Bool, tag: Str) uses stdio {
+  if seq == "" { return }
+  let payload = if sync_wrap && !seq.starts_with("\x1b[?2026h") {
+    "\x1b[?2026h" + seq + "\x1b[?2026l"
+  } else {
+    seq
+  }
+  let _ = io.write(payload.bytes()).ignore_err(tag)
+}
+
 pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     match w_now {
       Some(w) => if w >= 20 { st.cols = w }
       None => {}
@@ -2040,40 +2054,36 @@ pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses
     sb.write(build_footer_ansi(st, pal))
     sb.write("\x1b[?25h")
     record_drawn_locked(st)
-    sb.freeze()
+    write_tui_frame_locked(io, sb.freeze(), true, "tui start")
+    0
   })
-  let _ = io.write(seq.bytes()).ignore_err("tui start")
 }
 
 pub fn (tui: TuiScreen) stop(io: Stdio) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    if !st.active { return "" }
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if !st.active { return 0 }
     let clear = sync_and_erase_locked(st, w_now)
     st.active = false
     st.footer_drawn = false
-    "${clear}\r\x1b[?7h\x1b[?2004l\x1b[?25h"
+    write_tui_frame_locked(io, "${clear}\r\x1b[?7h\x1b[?2004l\x1b[?25h", false, "tui stop")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui stop")
-  }
 }
 
 /// Update terminal `(rows, cols)` and cleanly repaint the viewport in-place if resized.
 pub fn (tui: TuiScreen) sync_size(io: Stdio, pal: CliPalette, new_rows: Int, new_cols: Int) uses (stdio, sync) {
   let r = if new_rows >= 10 { new_rows } else { 24 }
   let c = if new_cols >= 20 { new_cols } else { return }
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    if !st.active || (c == st.cols && r == st.rows) { return "" }
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if !st.active || (c == st.cols && r == st.rows) { return 0 }
     st.rows = r
     st.cols = c
     let out = build_resize_repaint_ansi(st, pal)
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui resize")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui resize")
-  }
 }
 
 /// Re-query terminal width via `io.width()` and cleanly repaint if resized.
@@ -2083,25 +2093,24 @@ pub fn (tui: TuiScreen) sync_width(io: Stdio, pal: CliPalette) uses (stdio, sync
     Some(w) => if w >= 20 { w } else { return }
     None => return
   }
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    if !st.active || new_w == st.cols { return "" }
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if !st.active || new_w == st.cols { return 0 }
     st.cols = new_w
     let out = build_resize_repaint_ansi(st, pal)
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui resize")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui resize")
-  }
 }
 
 /// Print one or more lines directly above the inline composer block, pushing
 /// the composer smoothly downward until it reaches the bottom of the terminal.
 pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     if !st.active {
-      return text + "\n"
+      write_tui_frame_locked(io, text + "\n", false, "tui println")
+      return 0
     }
     var sb = StrBuilder.new()
     sb.write("\x1b[?25l")
@@ -2120,149 +2129,139 @@ pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (std
     sb.write(build_footer_ansi(st, pal))
     if !has_overlay_open(st) { sb.write("\x1b[?25h") }
     record_drawn_locked(st)
-    sb.freeze()
+    write_tui_frame_locked(io, sb.freeze(), true, "tui println")
+    0
   })
-  let _ = io.write(seq.bytes()).ignore_err("tui println")
 }
 
 pub fn (tui: TuiScreen) set_mode(io: Stdio, pal: CliPalette, mode: Str) uses (stdio, sync) {
+  let next_mode = if mode == "plan" { "plan" } else if mode == "ask" { "ask" } else { "edit" }
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.mode == next_mode { return 0 }
     let erase = sync_and_erase_locked(st, w_now)
-    st.mode = if mode == "plan" { "plan" } else if mode == "ask" { "ask" } else { "edit" }
-    if !st.active { return "" }
+    st.mode = next_mode
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui mode")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui mode")
-  }
 }
 
 pub fn (tui: TuiScreen) set_status_line2(io: Stdio, pal: CliPalette, line2: Str) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.status_line2 == line2 { return 0 }
     let erase = sync_and_erase_locked(st, w_now)
     st.status_line2 = line2
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui line2")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui line2")
-  }
 }
 
 /// Update the live animated spinner & tip rows directly above the composer.
 /// Pass empty strings to hide the activity block cleanly when idle.
 pub fn (tui: TuiScreen) set_activity(io: Stdio, pal: CliPalette, activity: Str, tip: Str) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    let tip_cap = if st.cols > 16 { st.cols - 12 } else { 8 }
+    let next_tip = if tip != "" { format_tip_subline(utf8_clip_cols(tip, tip_cap), pal) } else { "" }
+    if st.activity_line == activity && st.tip_line == next_tip { return 0 }
     let erase = sync_and_erase_locked(st, w_now)
     st.activity_line = activity
-    let tip_cap = if st.cols > 16 { st.cols - 12 } else { 8 }
-    st.tip_line = if tip != "" { format_tip_subline(utf8_clip_cols(tip, tip_cap), pal) } else { "" }
-    if !st.active { return "" }
+    st.tip_line = next_tip
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui activity")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui activity")
-  }
 }
 
 pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: Str) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.approval_prompt == prompt { return 0 }
     let erase = sync_and_erase_locked(st, w_now)
     st.approval_prompt = prompt
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui approval")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui approval")
-  }
 }
 
 /// Show (or clear with `None`) a Claude-style arrow-navigable interactive picker overlay.
 pub fn (tui: TuiScreen) set_picker(io: Stdio, pal: CliPalette, picker: PickerMenu?) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     st.picker = picker
     if picker.is_some() { st.detail = None }
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui picker")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui picker")
-  }
 }
 
 /// Show (or clear with `None`) a Claude-style detail overlay (e.g. background task inspector).
 pub fn (tui: TuiScreen) set_detail(io: Stdio, pal: CliPalette, detail: DetailPanel?) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     st.detail = detail
     if detail.is_some() { st.picker = None }
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui detail")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui detail")
-  }
 }
 
 /// Update the running background-shell count badge in the bottom footer (`· 1 shell · ↓ to manage`).
 pub fn (tui: TuiScreen) set_bg_shell_count(io: Stdio, pal: CliPalette, count: Int) uses (stdio, sync) {
   let c = if count < 0 { 0 } else { count }
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
-    if st.bg_shell_count == c { return "" }
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.bg_shell_count == c { return 0 }
     let erase = sync_and_erase_locked(st, w_now)
     st.bg_shell_count = c
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui bg count")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui bg count")
-  }
 }
 
 /// Update the live pinned checklist block above the composer (pass `[]` to clear).
 pub fn (tui: TuiScreen) set_todos(io: Stdio, pal: CliPalette, items: List[TodoItem]) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     st.todos = items
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui todos")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui todos")
-  }
 }
 
 /// Advance the Braille spinner & light-wave sweep animation on any `in_progress`
@@ -2270,19 +2269,17 @@ pub fn (tui: TuiScreen) set_todos(io: Stdio, pal: CliPalette, items: List[TodoIt
 /// todo item is `in_progress` or an overlay is open.
 pub fn (tui: TuiScreen) tick_todo_anim(io: Stdio, pal: CliPalette) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     if !st.active || has_overlay_open(st) || !has_in_progress_todo(st.todos) {
-      return ""
+      return 0
     }
     let erase = sync_and_erase_locked(st, w_now)
     st.todo_anim_frame = st.todo_anim_frame + 1
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui todo anim")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui todo anim")
-  }
 }
 
 pub fn (tui: TuiScreen) is_editor_empty() -> Bool uses sync {
@@ -2292,54 +2289,48 @@ pub fn (tui: TuiScreen) is_editor_empty() -> Bool uses sync {
 /// Move the active picker's highlight by `delta` (+1 down / -1 up, wrapping cleanly) and redraw in-place.
 pub fn (tui: TuiScreen) move_picker(io: Stdio, pal: CliPalette, delta: Int) -> Int uses (stdio, sync) {
   let w_now = io.width()
-  let (seq, next_idx) = tui.mu.with(fn(var st: TuiState) -> (Str, Int) {
+  tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     match st.picker {
       Some(pm0) => {
         let n = pm0.items.len()
-        if n == 0 { return ("", 0) }
+        if n == 0 { return 0 }
         var pm = pm0
         var nxt = (pm.selected + delta) % n
         if nxt < 0 { nxt = nxt + n }
         pm.selected = nxt
         let erase = sync_and_erase_locked(st, w_now)
         st.picker = Some(pm)
-        if !st.active { return ("", nxt) }
+        if !st.active { return nxt }
         let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
         record_drawn_locked(st)
-        (out, nxt)
+        write_tui_frame_locked(io, out, true, "tui picker move")
+        nxt
       }
-      None => ("", -1)
+      None => -1
     }
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui picker move")
-  }
-  next_idx
 }
 
 /// Jump directly to 0-based `idx` in the active picker and redraw in-place.
 pub fn (tui: TuiScreen) set_picker_index(io: Stdio, pal: CliPalette, idx: Int) -> Bool uses (stdio, sync) {
   let w_now = io.width()
-  let (seq, ok) = tui.mu.with(fn(var st: TuiState) -> (Str, Bool) {
+  tui.mu.with(fn(var st: TuiState) -> Bool uses stdio {
     match st.picker {
       Some(pm0) => {
-        if idx < 0 || idx >= pm0.items.len() { return ("", false) }
+        if idx < 0 || idx >= pm0.items.len() { return false }
         var pm = pm0
         pm.selected = idx
         let erase = sync_and_erase_locked(st, w_now)
         st.picker = Some(pm)
-        if !st.active { return ("", true) }
+        if !st.active { return true }
         let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
         record_drawn_locked(st)
-        (out, true)
+        write_tui_frame_locked(io, out, true, "tui picker jump")
+        true
       }
-      None => ("", false)
+      None => false
     }
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui picker jump")
-  }
-  ok
 }
 
 pub fn (tui: TuiScreen) picker_open() -> Bool uses sync {
@@ -2456,7 +2447,7 @@ pub fn detect_dragged_image_paths(fs: Fs, raw: Str) -> List[Str] uses fs.read {
 pub fn (tui: TuiScreen) apply_paste(io: Stdio, pal: CliPalette, fs: Fs, raw: Str) uses (fs.read, stdio, sync) {
   let imgs = detect_dragged_image_paths(fs, raw)
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     if !imgs.is_empty() {
       for (idx, ip) in imgs.indexed() {
@@ -2470,37 +2461,33 @@ pub fn (tui: TuiScreen) apply_paste(io: Stdio, pal: CliPalette, fs: Fs, raw: Str
     }
     st.slash_dismissed = false
     st.slash_sel = 0
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui paste")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui paste")
-  }
 }
 
 pub fn (tui: TuiScreen) attach_image(io: Stdio, pal: CliPalette, img_path: Str) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     let _ = st.editor.insert_image(img_path)
     st.status_line2 = ""
     st.slash_dismissed = false
     st.slash_sel = 0
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui image")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui image")
-  }
 }
 
 pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> SubmittedPrompt? uses (stdio, sync) {
   let w_now = io.width()
-  let (submitted, seq) = tui.mu.with(fn(var st: TuiState) -> (SubmittedPrompt?, Str) {
+  tui.mu.with(fn(var st: TuiState) -> SubmittedPrompt? uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     let cur_matches = active_slash_matches(st)
     let menu_open = !cur_matches.is_empty()
@@ -2581,19 +2568,13 @@ pub fn (tui: TuiScreen) apply_key(io: Stdio, pal: CliPalette, k: KeyEvent) -> Su
         st.slash_sel = 0
       }
     }
-    let out = if st.active {
-      let s = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
+    if st.active {
+      let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
       record_drawn_locked(st)
-      s
-    } else {
-      ""
+      write_tui_frame_locked(io, out, true, "tui key")
     }
-    (sub, out)
+    sub
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui key")
-  }
-  submitted
 }
 
 pub fn (tui: TuiScreen) cols() -> Int uses sync {
@@ -2649,17 +2630,15 @@ pub fn (tui: TuiScreen) history_entries() -> List[Str] uses sync {
 
 pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sync) {
   let w_now = io.width()
-  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     st.editor.clear()
     st.slash_sel = 0
     st.slash_dismissed = false
-    if !st.active { return "" }
+    if !st.active { return 0 }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     record_drawn_locked(st)
-    out
+    write_tui_frame_locked(io, out, true, "tui clear")
+    0
   })
-  if seq != "" {
-    let _ = io.write(seq.bytes()).ignore_err("tui clear")
-  }
 }
