@@ -1434,6 +1434,9 @@ fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
       widths.push(ansi_vis_cols(st.tip_line))
     }
   }
+  if has_act && has_todos {
+    widths.push(0)
+  }
   if has_todos {
     let plain_pal = CliPalette{ansi: false}
     for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, plain_pal) {
@@ -1455,6 +1458,9 @@ fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalet
     if st.tip_line != "" {
       sb.write("\r\x1b[2K${st.tip_line}\r\n")
     }
+  }
+  if has_act && has_todos {
+    sb.write("\r\x1b[2K\r\n")
   }
   if has_todos {
     for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, pal) {

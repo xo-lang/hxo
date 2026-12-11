@@ -593,6 +593,10 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(render_sweep_shimmer(4, "Flambéing", true).contains("é")) == true
   // 1 leading blank + 1 header + 3 step rows + 1 trailing blank + 1 top divider = 7
   expect(footer_cursor_offset(st)) == 7
+  // Active spinner + todos includes 1 breathing blank line between them (+2 total: spinner + blank)
+  st.activity_line = "⋆ Working..."
+  expect(footer_cursor_offset(st)) == 9
+  st.activity_line = ""
 
   let tw = format_tool_start_block("TodoWrite {\"steps\":[{\"title\":\"a\",\"status\":\"done\"},{\"title\":\"b\",\"status\":\"pending\"}]}", pal, 80)
   expect(tw.contains("TodoWrite(2 steps)")) == true
