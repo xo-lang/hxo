@@ -1390,16 +1390,12 @@ fn has_in_progress_todo(todos: List[TodoItem]) -> Bool {
 fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: CliPalette) -> List[Str] {
   if todos.is_empty() { return [] }
   var done_n = 0
-  var active_any = false
   for td in todos {
     if td.status == "done" { done_n = done_n + 1 }
-    if td.status == "in_progress" { active_any = true }
   }
   let max_t = if cols > 10 { cols - 8 } else { 12 }
-  let hdr_icon = if active_any { braille_spinner_glyph(anim_frame) } else { "⋮" }
-  let hdr_col = if pal.ansi && active_any { "\x1b[38;2;156;166;188m" } else { pal.muted }
   let spin_blue = if pal.ansi { "\x1b[38;2;130;178;255m" } else { "" }
-  var lines: List[Str] = ["${hdr_col}${hdr_icon}${pal.reset} ${pal.muted}${done_n}/${todos.len()} steps${pal.reset}"]
+  var lines: List[Str] = ["${pal.muted}⋮ ${done_n}/${todos.len()} steps${pal.reset}"]
   for (idx, td) in todos.indexed() {
     let pfx = if idx == 0 { "${pal.muted}  └ ${pal.reset}" } else { "    " }
     let clip = utf8_clip_cols(sanitize_terminal_line(td.title), max_t)

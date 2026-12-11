@@ -409,14 +409,6 @@ html, body {
   color: #82b2ff;
 }
 
-.todo-hdr-braille {
-  display: inline-block;
-  width: 1em;
-  text-align: center;
-  font-family: var(--font-mono);
-  color: var(--muted);
-}
-
 .todo-sweep-text {
   font-weight: 500;
   background: linear-gradient(

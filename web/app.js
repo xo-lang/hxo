@@ -337,7 +337,7 @@ let todoBrailleFrame = 0;
 function ensureTodoBrailleTimer() {
   if (todoBrailleTimer) return;
   todoBrailleTimer = setInterval(() => {
-    const els = document.querySelectorAll('.todo-braille, .todo-hdr-braille');
+    const els = document.querySelectorAll('.todo-braille');
     if (!els.length) {
       clearInterval(todoBrailleTimer);
       todoBrailleTimer = null;
@@ -1219,10 +1219,7 @@ function renderEvent(ev) {
         }
         return `<div style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}${label}</div>`;
       }).join('');
-      const hdrGlyph = anyActive
-        ? '<span class="todo-hdr-braille" data-offset="0">⣾</span>'
-        : '⋮';
-      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">${hdrGlyph} ${doneN}/${steps.length} steps</div>${rows}`;
+      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">⋮ ${doneN}/${steps.length} steps</div>${rows}`;
       if (anyActive) ensureTodoBrailleTimer();
     }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
