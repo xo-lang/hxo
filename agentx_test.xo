@@ -2317,3 +2317,45 @@ test "system prompt documents background tasks and layers ~/.hxo/HXO.md, AGENTS.
   }, os)
   expect(rc) == 0
 }
+
+test "resumed session synthesizes replay events from persisted messages for Web UI" uses (clock, fs) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo_web_replay_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    let st1 = new_session_store(ws)
+    let s0 = st1.create_session(o.clock, ws, "edit")
+    var s = st1.get_session(s0.id) ?? fault("missing session")
+    s.turns = 1
+    s.messages = [
+      ChatMsg{role: "user", content: ambient.jstr("check repo")},
+      ChatMsg{role: "assistant", content: ambient.jlist([
+        ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr("tu1")), ("name", ambient.jstr("Bash")), ("input", ambient.jobj([("command", ambient.jstr("ls"))]))]),
+      ])},
+      ChatMsg{role: "user", content: ambient.jlist([
+        ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("tu1")), ("content", ambient.jstr("README.md"))]),
+      ])},
+      ChatMsg{role: "assistant", content: ambient.jlist([
+        ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Found README.md"))]),
+      ])},
+    ]
+    let _ = st1.save_session_preserving_live(s.id, s)
+    st1.persist_session_file(o.fs, s.id)?
+
+    // Reload into a fresh SessionStore (simulating `hxo --resume` or clicking a saved session in Web UI).
+    let st2 = new_session_store(ws)
+    let loaded = st2.load_session_file(o.fs, s.id)?
+    expect(loaded.events.len()) == 4
+    expect(loaded.events[0].kind) == "user"
+    expect(loaded.events[0].message) == "check repo"
+    expect(loaded.events[1].kind) == "tool_start"
+    expect(loaded.events[1].message.starts_with("Bash ")) == true
+    expect(loaded.events[2].kind) == "tool_done"
+    expect(loaded.events[2].message) == "Bash -> README.md"
+    expect(loaded.events[3].kind) == "text"
+    expect(loaded.events[3].message) == "Found README.md"
+
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup web replay test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

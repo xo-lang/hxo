@@ -964,6 +964,7 @@ async function selectSession(sid, pushUrl, keepDraft) {
       if (item.seq > state.after) state.after = item.seq;
       renderEvent(item);
     }
+    if (snap.data.status !== 'running') hideThinking();
     renderMermaidBlocks(el('chat'));
   }
   connectStream(sid);

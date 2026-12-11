@@ -795,6 +795,113 @@ pub fn encode_session_value(s: Session) -> json.Value {
 }
 
 /// Decode a `Session` from its canonical JSON representation.
+fn synth_tool_result_text(blk: json.Value) -> Str {
+  match blk.get("content") {
+    Some(json.Value.Str(s)) => s
+    Some(json.Value.List(items)) => {
+      var parts: List[Str] = []
+      for it in items {
+        let t = ambient.get_str(it, "text")
+        if t != "" { parts.push(t) }
+      }
+      parts.join("\n")
+    }
+    Some(other) => other.encode()
+    None => ""
+  }
+}
+
+/// Synthesize replayable `TurnEvent`s from persisted `ChatMsg` history so opening
+/// a resumed or saved session in the Web UI (or `/sessions/{id}/events`) displays
+/// the full conversation, tool calls, and outputs instead of an empty screen.
+pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[TurnEvent] {
+  var evs: List[TurnEvent] = []
+  var tool_names: Map[Str, Str] = {}
+  var turn_num = 0
+  for m in msgs {
+    if m.role == "user" {
+      match m.content {
+        json.Value.Str(txt) => {
+          let tr = txt.trim()
+          if tr != "" {
+            let kind = if tr.starts_with("[Incoming message from agent ") {
+              "agent_msg"
+            } else if tr.starts_with("[Background task completed") {
+              "bg_done"
+            } else {
+              turn_num = turn_num + 1
+              "user"
+            }
+            evs.push(TurnEvent{seq: evs.len() + 1, kind: kind, turn: if turn_num > 0 { turn_num } else { 1 }, message: truncate_head_tail(tr, 2000), ts_ms: ts_ms})
+          }
+        }
+        json.Value.List(blocks) => {
+          for blk in blocks {
+            let bt = ambient.get_str(blk, "type")
+            if bt == "tool_result" {
+              let tuid = ambient.get_str(blk, "tool_use_id")
+              let tname = tool_names.get(tuid) ?? "Tool"
+              let rtxt = synth_tool_result_text(blk)
+              let shown = if rtxt.trim() == "" { "(No output)" } else { truncate_head_tail(rtxt, 800) }
+              evs.push(TurnEvent{seq: evs.len() + 1, kind: "tool_done", turn: if turn_num > 0 { turn_num } else { 1 }, message: "${tname} -> ${shown}", ts_ms: ts_ms})
+            } else if bt == "text" {
+              let tr = ambient.get_str(blk, "text").trim()
+              if tr != "" {
+                let kind = if tr.starts_with("[Incoming message from agent ") {
+                  "agent_msg"
+                } else if tr.starts_with("[Background task completed") {
+                  "bg_done"
+                } else {
+                  turn_num = turn_num + 1
+                  "user"
+                }
+                evs.push(TurnEvent{seq: evs.len() + 1, kind: kind, turn: if turn_num > 0 { turn_num } else { 1 }, message: truncate_head_tail(tr, 2000), ts_ms: ts_ms})
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+    } else if m.role == "assistant" {
+      if turn_num == 0 { turn_num = 1 }
+      match m.content {
+        json.Value.Str(txt) => {
+          if txt.trim() != "" {
+            evs.push(TurnEvent{seq: evs.len() + 1, kind: "text", turn: turn_num, message: txt, ts_ms: ts_ms})
+          }
+        }
+        json.Value.List(blocks) => {
+          for blk in blocks {
+            let bt = ambient.get_str(blk, "type")
+            if bt == "thinking" {
+              let th = ambient.get_str(blk, "thinking")
+              if th.trim() != "" {
+                evs.push(TurnEvent{seq: evs.len() + 1, kind: "thinking", turn: turn_num, message: truncate_head_tail(th, 600), ts_ms: ts_ms})
+              }
+            } else if bt == "text" {
+              let tx = ambient.get_str(blk, "text")
+              if tx.trim() != "" {
+                evs.push(TurnEvent{seq: evs.len() + 1, kind: "text", turn: turn_num, message: tx, ts_ms: ts_ms})
+              }
+            } else if bt == "tool_use" {
+              let tuid = ambient.get_str(blk, "id")
+              let tname = ambient.get_str(blk, "name")
+              if tuid != "" && tname != "" { tool_names.put(tuid, tname) }
+              let tinp = match blk.get("input") {
+                Some(iv) => iv.encode()
+                None => "{}"
+              }
+              evs.push(TurnEvent{seq: evs.len() + 1, kind: "tool_start", turn: turn_num, message: "${tname} ${truncate_head_tail(tinp, 4096)}", ts_ms: ts_ms})
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  evs
+}
+
 pub fn decode_session_value(v: json.Value) -> Session {
   var msgs: List[ChatMsg] = []
   match v.get("messages") {
@@ -832,6 +939,8 @@ pub fn decode_session_value(v: json.Value) -> Session {
     }
     _ => {}
   }
+  let upd_ms = ambient.get_int(v, "updated_ms", 0)
+  let replay_evs = synthesize_events_from_messages(msgs, upd_ms)
   Session{
     id: ambient.get_str(v, "id"),
     name: ambient.get_str(v, "name"),
@@ -843,10 +952,11 @@ pub fn decode_session_value(v: json.Value) -> Session {
     input_tokens: ambient.get_int(v, "input_tokens", 0),
     output_tokens: ambient.get_int(v, "output_tokens", 0),
     created_ms: ambient.get_int(v, "created_ms", 0),
-    updated_ms: ambient.get_int(v, "updated_ms", 0),
+    updated_ms: upd_ms,
     messages: msgs,
     turn_msg_offsets: offs,
     snapshots: snaps,
+    events: replay_evs,
     last_response_id: ambient.get_str(v, "last_response_id"),
     synced_msg_count: ambient.get_int(v, "synced_msg_count", 0),
     cancel_flag: Atomic.new(false),
