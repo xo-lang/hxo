@@ -4,6 +4,14 @@
 
 pub const THINK_ICONS: List[Str] = ["⋆", "✴", "✺", "✻"]
 
+/// Spinning Braille dot-matrix frames (`⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷`).
+pub const BRAILLE_SPINNER_FRAMES: List[Str] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]
+
+pub fn braille_spinner_glyph(frame: Int) -> Str {
+  let idx = (if frame < 0 { -frame } else { frame }) % BRAILLE_SPINNER_FRAMES.len()
+  BRAILLE_SPINNER_FRAMES[idx]
+}
+
 pub const THINK_WORDS: List[Str] = [
   "Accomplishing", "Actioning", "Actualizing", "Architecting", "Baking",
   "Beaming", "Beboppin'", "Befuddling", "Billowing", "Blanching",
@@ -121,6 +129,58 @@ pub fn render_shimmer_text(frame: Int, text: Str, ansi: Bool) -> Str {
     sb.write(text[i..end_i])
     i = end_i
     ci = ci + 1
+  }
+  sb.write("\x1b[0m")
+  sb.freeze()
+}
+
+/// Render `text` with a Gemini-style sweeping light-wave spotlight that glides
+/// left-to-right across the sentence in cornflower blue over a muted base
+/// (UTF-8 safe; returns plain `text` when `ansi` is false).
+pub fn render_sweep_shimmer(frame: Int, text: Str, ansi: Bool) -> Str {
+  if !ansi || text == "" {
+    return text
+  }
+  let bs = text.bytes()
+  let n = bs.len()
+  var cps: List[Str] = []
+  var i = 0
+  while i < n {
+    let b = Int(bs[i])
+    let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let end_i = if i + step <= n { i + step } else { n }
+    cps.push(text[i..end_i])
+    i = end_i
+  }
+  let cp_len = cps.len()
+  if cp_len == 0 {
+    return text
+  }
+  let span = cp_len + 10
+  let f = if frame < 0 { -frame } else { frame }
+  let pos = (f % span) - 3
+  let c_core = "\x1b[38;2;130;178;255m"
+  let c_mid = "\x1b[38;2;110;154;236m"
+  let c_edge = "\x1b[38;2;114;130;166m"
+  let c_base = "\x1b[38;2;140;146;162m"
+  var sb = StrBuilder.new()
+  var prev_c = ""
+  for (ci, ch) in cps.indexed() {
+    let diff = if ci >= pos { ci - pos } else { pos - ci }
+    let col = if diff <= 1 {
+      c_core
+    } else if diff == 2 {
+      c_mid
+    } else if diff == 3 {
+      c_edge
+    } else {
+      c_base
+    }
+    if col != prev_c {
+      sb.write(col)
+      prev_c = col
+    }
+    sb.write(ch)
   }
   sb.write("\x1b[0m")
   sb.freeze()

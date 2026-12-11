@@ -2248,6 +2248,9 @@ fn run_chat_tui(
           None => {}
         }
         inbox_tick = inbox_tick + 1
+        if inbox_tick % 2 == 0 && stable_w >= 2 {
+          scr.tick_todo_anim(os.stdio, active_cli_palette(rt))
+        }
         if inbox_tick % 125 == 0 {
           let hb_sid = read_active_sid(active_sid)
           match st.get_session(hb_sid) {
@@ -3692,10 +3695,11 @@ fn run_attached_tui(
   }
 
   scope asc {
-    // Debounced resize poller.
+    // Debounced resize & todo-animation poller.
     asc.spawn(fn() {
       var seen_w = scr.cols()
       var stable_w = 0
+      var anim_tick = 0
       while tui_alive.get() {
         os.clock.sleep(40ms)
         if !tui_alive.get() { continue }
@@ -3717,6 +3721,10 @@ fn run_attached_tui(
             }
           }
           None => {}
+        }
+        anim_tick = anim_tick + 1
+        if anim_tick % 2 == 0 && stable_w >= 2 {
+          scr.tick_todo_anim(os.stdio, pal)
         }
       }
     })
@@ -3858,6 +3866,9 @@ fn run_attached_tui(
                     }
                     assistant_open = false
                     scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
+                  } else if kind == "todo_update" {
+                    let steps = parse_todo_steps_json(msg)
+                    scr.set_todos(os.stdio, pal, to_tui_todos(steps))
                   } else if kind == "policy_hint" {
                     if md_buf != "" {
                       emit_assistant_md_line(os.stdio, scr, md_buf, pal, md_st, assistant_open)

@@ -330,6 +330,26 @@ function updateTokenPill(s) {
 }
 
 const THINK_ICONS = ['⋆', '✴', '✺', '✻'];
+const TODO_BRAILLE = ['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
+let todoBrailleTimer = null;
+let todoBrailleFrame = 0;
+
+function ensureTodoBrailleTimer() {
+  if (todoBrailleTimer) return;
+  todoBrailleTimer = setInterval(() => {
+    const els = document.querySelectorAll('.todo-braille, .todo-hdr-braille');
+    if (!els.length) {
+      clearInterval(todoBrailleTimer);
+      todoBrailleTimer = null;
+      return;
+    }
+    todoBrailleFrame = (todoBrailleFrame + 1) % TODO_BRAILLE.length;
+    els.forEach((el) => {
+      const off = parseInt(el.dataset.offset || '0', 10) || 0;
+      el.textContent = TODO_BRAILLE[(todoBrailleFrame + off) % TODO_BRAILLE.length];
+    });
+  }, 85);
+}
 const THINK_WORDS = [
   'Accomplishing', 'Architecting', 'Brewing', 'Calculating', 'Cerebrating',
   'Cogitating', 'Combobulating', 'Composing', 'Concocting', 'Contemplating',
@@ -1180,25 +1200,30 @@ function renderEvent(ev) {
         chat.appendChild(card);
       }
       const doneN = steps.filter((s) => s.status === 'done').length;
-      const rows = steps.map((s) => {
+      const anyActive = steps.some((s) => s.status === 'in_progress');
+      const rows = steps.map((s, idx) => {
         const st = String(s.status || 'pending');
         let icon = '<span style="color:var(--muted)">○</span>';
-        let txtStyle = 'color:var(--muted)';
+        let label = `<span style="color:var(--muted)">${esc(s.title || '')}</span>`;
         if (st === 'in_progress') {
-          icon = '<span style="color:#f2cc60">●</span>';
-          txtStyle = 'font-weight:600';
+          icon = `<span class="todo-braille" data-offset="${idx}">⣾</span>`;
+          label = `<span class="todo-sweep-text">${esc(s.title || '')}</span>`;
         } else if (st === 'done') {
           icon = '<span style="color:var(--ok,#6bbf8a)">✓</span>';
-          txtStyle = 'color:var(--muted);text-decoration:line-through;opacity:0.8';
+          label = `<span style="color:var(--muted);text-decoration:line-through;opacity:0.8">${esc(s.title || '')}</span>`;
         } else if (st === 'failed') {
           icon = '<span style="color:var(--err,#e06c65)">✕</span>';
-          txtStyle = 'color:var(--err,#e06c65)';
+          label = `<span style="color:var(--err,#e06c65)">${esc(s.title || '')}</span>`;
         } else if (st === 'skipped') {
           icon = '<span style="color:var(--muted)">–</span>';
         }
-        return `<div style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}<span style="${txtStyle}">${esc(s.title || '')}</span></div>`;
+        return `<div style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}${label}</div>`;
       }).join('');
-      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">⋮ ${doneN}/${steps.length} steps</div>${rows}`;
+      const hdrGlyph = anyActive
+        ? '<span class="todo-hdr-braille" data-offset="0">⣾</span>'
+        : '⋮';
+      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">${hdrGlyph} ${doneN}/${steps.length} steps</div>${rows}`;
+      if (anyActive) ensureTodoBrailleTimer();
     }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
     hideThinking();

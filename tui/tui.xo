@@ -1250,6 +1250,7 @@ struct TuiState {
   detail: DetailPanel? = None
   bg_shell_count: Int = 0
   todos: List[TodoItem] = []
+  todo_anim_frame: Int = 0
   editor: LineEditor
   slash_cmds: List[SlashCommand]
   slash_sel: Int
@@ -1379,20 +1380,33 @@ fn wrapped_row_count(line_w: Int, term_cols: Int) -> Int {
   (line_w + term_cols - 1) / term_cols
 }
 
-fn render_todo_lines(todos: List[TodoItem], cols: Int, pal: CliPalette) -> List[Str] {
+fn has_in_progress_todo(todos: List[TodoItem]) -> Bool {
+  for td in todos {
+    if td.status == "in_progress" { return true }
+  }
+  false
+}
+
+fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: CliPalette) -> List[Str] {
   if todos.is_empty() { return [] }
   var done_n = 0
+  var active_any = false
   for td in todos {
     if td.status == "done" { done_n = done_n + 1 }
+    if td.status == "in_progress" { active_any = true }
   }
   let max_t = if cols > 10 { cols - 8 } else { 12 }
-  let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
-  var lines: List[Str] = ["${pal.muted}⋮ ${done_n}/${todos.len()} steps${pal.reset}"]
+  let hdr_icon = if active_any { braille_spinner_glyph(anim_frame) } else { "⋮" }
+  let hdr_col = if pal.ansi && active_any { "\x1b[38;2;156;166;188m" } else { pal.muted }
+  let spin_blue = if pal.ansi { "\x1b[38;2;130;178;255m" } else { "" }
+  var lines: List[Str] = ["${hdr_col}${hdr_icon}${pal.reset} ${pal.muted}${done_n}/${todos.len()} steps${pal.reset}"]
   for (idx, td) in todos.indexed() {
     let pfx = if idx == 0 { "${pal.muted}  └ ${pal.reset}" } else { "    " }
     let clip = utf8_clip_cols(sanitize_terminal_line(td.title), max_t)
     let row = if td.status == "in_progress" {
-      "${pfx}${yel}● ${pal.bold}${clip}${pal.reset}"
+      let sp = braille_spinner_glyph(anim_frame + idx)
+      let lit = render_sweep_shimmer(anim_frame, clip, pal.ansi)
+      "${pfx}${spin_blue}${sp}${pal.reset} ${lit}"
     } else if td.status == "done" {
       "${pfx}${pal.ok}✓${pal.reset} ${pal.muted}${clip}${pal.reset}"
     } else if td.status == "failed" {
@@ -1422,7 +1436,7 @@ fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
   }
   if has_todos {
     let plain_pal = CliPalette{ansi: false}
-    for ln in render_todo_lines(st.todos, st.cols, plain_pal) {
+    for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, plain_pal) {
       widths.push(utf8_col_len(ln))
     }
   }
@@ -1443,7 +1457,7 @@ fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalet
     }
   }
   if has_todos {
-    for ln in render_todo_lines(st.todos, st.cols, pal) {
+    for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, pal) {
       sb.write("\r\x1b[2K${ln}\r\n")
     }
   }
@@ -2231,6 +2245,26 @@ pub fn (tui: TuiScreen) set_todos(io: Stdio, pal: CliPalette, items: List[TodoIt
   })
   if seq != "" {
     let _ = io.write(seq.bytes()).ignore_err("tui todos")
+  }
+}
+
+/// Advance the Braille spinner & light-wave sweep animation on any `in_progress`
+/// todo items and repaint the footer in place. No-op with zero I/O when no
+/// todo item is `in_progress` or an overlay is open.
+pub fn (tui: TuiScreen) tick_todo_anim(io: Stdio, pal: CliPalette) uses (stdio, sync) {
+  let w_now = io.width()
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    if !st.active || has_overlay_open(st) || !has_in_progress_todo(st.todos) {
+      return ""
+    }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.todo_anim_frame = st.todo_anim_frame + 1
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
+    record_drawn_locked(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui todo anim")
   }
 }
 

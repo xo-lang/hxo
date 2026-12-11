@@ -564,18 +564,33 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(dp_out.contains("x to stop")) == true
   expect(footer_cursor_offset(st)) == 0
 
-  // Pinned todo checklist renders above the composer and updates cursor offset accurately
+  // Pinned todo checklist renders above the composer with Braille spinner + sweep shimmer
   st.detail = None
+  st.todo_anim_frame = 0
   st.todos = [
     TodoItem{title: "Step one", status: "done"},
     TodoItem{title: "Step two", status: "in_progress"},
     TodoItem{title: "Step three", status: "pending"},
   ]
-  let td_out = build_footer_ansi(st, pal)
-  expect(td_out.contains("1/3 steps")) == true
-  expect(td_out.contains("✓ Step one")) == true
-  expect(td_out.contains("● Step two")) == true
-  expect(td_out.contains("○ Step three")) == true
+  let td_plain = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(td_plain.contains("⣾ 1/3 steps")) == true
+  expect(td_plain.contains("✓ Step one")) == true
+  expect(td_plain.contains("⣽ Step two")) == true
+  expect(td_plain.contains("○ Step three")) == true
+  // ANSI sweep highlight lights up `in_progress` step and advances with `todo_anim_frame`
+  let ansi_pal = CliPalette{ansi: true}
+  let td_f0 = build_footer_ansi(st, ansi_pal)
+  expect(td_f0.contains("\x1b[38;2;130;178;255m")) == true
+  st.todo_anim_frame = 3
+  let td_f3 = build_footer_ansi(st, ansi_pal)
+  expect(td_f3 != td_f0) == true
+  expect(td_f3.contains("⢿")) == true
+  // Calm `⋮` header when no step is in_progress
+  let td_idle = render_todo_lines([TodoItem{title: "All done", status: "done"}], 80, 3, CliPalette{ansi: false})
+  expect(td_idle[0].contains("⋮ 1/1 steps")) == true
+  // UTF-8 safe sweep shimmer + plain fallback
+  expect(render_sweep_shimmer(4, "Flambéing", false)) == "Flambéing"
+  expect(render_sweep_shimmer(4, "Flambéing", true).contains("é")) == true
   // 1 leading blank + 1 header + 3 step rows + 1 trailing blank + 1 top divider = 7
   expect(footer_cursor_offset(st)) == 7
 
