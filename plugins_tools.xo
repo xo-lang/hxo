@@ -52,14 +52,56 @@ fn bg_task_elapsed_s(tk: BgTask, now_ms: Int) -> Int {
   if d < 0 { 0 } else { d }
 }
 
+struct FgBashRef {
+  sid: Str
+  bg_req: Atomic[Bool]
+}
+
+struct FgBashState {
+  done: Bool = false
+  exit_code: Int = 0
+  output: Str = ""
+  captured_cwd: Str = ""
+  promoted_tid: Str = ""
+  canceled: Bool = false
+}
+
 /// Thread-safe handle for dispatching workspace FS/proc operations from Ambient tool plugins.
 pub struct OsBridge {
   ch: Chan[OsToolOp]
   bg_tasks: Mutex[Map[Str, BgTask]]
+  fg_refs: Mutex[Map[Str, FgBashRef]]
 }
 
 pub fn new_os_bridge() -> OsBridge {
-  OsBridge{ch: Chan.new(64), bg_tasks: Mutex.new({})}
+  OsBridge{ch: Chan.new(64), bg_tasks: Mutex.new({}), fg_refs: Mutex.new({})}
+}
+
+/// Signal any active foreground Bash command(s) for `sid` (or all sessions if `sid == ""`)
+/// to be promoted to background tasks immediately (e.g. when the user presses `Ctrl+B`).
+/// Returns the number of running foreground Bash commands signaled.
+pub fn (b: OsBridge) background_foreground(sid: Str = "") -> Int {
+  b.fg_refs.with(fn(tbl: Map[Str, FgBashRef]) -> Int {
+    var count = 0
+    for (_, rf) in tbl {
+      if sid == "" || rf.sid == "" || rf.sid == sid {
+        rf.bg_req.set(true)
+        count = count + 1
+      }
+    }
+    count
+  })
+}
+
+pub fn (b: OsBridge) has_foreground_bash(sid: Str = "") -> Bool {
+  b.fg_refs.with(fn(tbl: Map[Str, FgBashRef]) -> Bool {
+    for (_, rf) in tbl {
+      if sid == "" || rf.sid == "" || rf.sid == sid {
+        return true
+      }
+    }
+    false
+  })
 }
 
 pub fn (b: OsBridge) get_bg_task(tid: Str) -> BgTask? {
@@ -1141,97 +1183,209 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                 "canceled"
               } else {
                 let sub = ambient.get_str(args, "workdir").trim()
-                let cwd_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, sid, eff_allowed, cfg.disallowed_dirs)
-                match cwd_res {
-                  Err(e) => "error: ${e}"
-                  Ok(eff_cwd) => {
-                    let fgn = fg_seq.add(1)
-                    let fg_key = "fg-${fgn}"
-                    let fg_pid_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.pid"
-                    let fg_log_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.log"
-                    let fg_cwd_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.cwd"
-                    let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { m.put(fg_key, fg_pid_p); 0 })
-                    let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
-                    let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
-                    let hard_deadline_ms = os.clock.now().unix_millis() + (timeout_s + 5) * 1000
-                    let res_box: Mutex[Str] = Mutex.new("canceled")
-                    let cwd_box: Mutex[Str] = Mutex.new("")
-                    let done = Atomic.new(false)
-                    let timed_out = Atomic.new(false)
-                    scope bsc {
-                      bsc.spawn(fn() uses (clock, fs.read, proc, sync) {
-                        var ptick = 0
-                        var last_prog = ""
-                        while !done.get() {
-                          if cflag.get() {
-                            kill_bg_pid_file(os, fg_pid_p)
-                            bsc.cancel()
-                            break
-                          }
-                          if os.clock.now().unix_millis() >= hard_deadline_ms {
-                            timed_out.set(true)
-                            kill_bg_pid_file(os, fg_pid_p)
-                            bsc.cancel()
-                            break
-                          }
-                          ptick = ptick + 1
-                          if sid != "" && ptick % 25 == 0 {
-                            let live_raw = os.fs.read_text(fg_log_p) ?? _ => ""
-                            let ll = last_non_empty_line(live_raw)
-                            if ll != "" {
-                              let pv = "Bash: ${single_line_cmd_preview(ll, 56)}"
-                              if pv != last_prog {
-                                last_prog = pv
-                                st.push_event(os.clock, sid, "tool_progress", turn, pv)
+                let cmd_s = ambient.get_str(args, "command").trim()
+                if cmd_s == "" {
+                  "error: Bash requires non-empty command"
+                } else {
+                  let cwd_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, sid, eff_allowed, cfg.disallowed_dirs)
+                  match cwd_res {
+                    Err(e) => "error: ${e}"
+                    Ok(eff_cwd) => {
+                      let fgn = fg_seq.add(1)
+                      let fg_key = "fg-${fgn}"
+                      let fg_pid_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.pid"
+                      let fg_log_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.log"
+                      let fg_cwd_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.cwd"
+                      let bg_req = Atomic.new(false)
+                      let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { m.put(fg_key, fg_pid_p); 0 })
+                      let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { m.put(fg_key, FgBashRef{sid: sid, bg_req: bg_req}); 0 })
+                      let t_req = ambient.get_int(args, "timeout", cfg.bash_timeout_s)
+                      let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
+                      let t0 = os.clock.now().unix_millis()
+                      let deadline_ms = t0 + timeout_s * 1000
+                      let fg_st: Mutex[FgBashState] = Mutex.new(FgBashState{})
+                      let wrapped_fg = "exec 2>/dev/null\nset -m\n( trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s} ) > \"${fg_log_p}\" 2>&1 &\nP=$!\necho $P > \"${fg_pid_p}\"\nwait $P\nexit $?"
+                      let run_env = bash_env
+                      let owner_sid = sid
+                      bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
+                        var fg_cmd = os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd)
+                        for (ek, ev) in run_env {
+                          fg_cmd = fg_cmd.set_env(ek, ev)
+                        }
+                        let rc = match fg_cmd.output() {
+                          Ok(out) => out.code
+                          Err(_) => 1
+                        }
+                        let done_ms = os.clock.now().unix_millis()
+                        let final_out = os.fs.read_text(fg_log_p) ?? _ => ""
+                        let cap_cwd = (os.fs.read_text(fg_cwd_p) ?? _ => "").trim()
+                        let _ = os.fs.remove(fg_cwd_p).ignore_err("cleanup fg cwd")
+                        let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { let _ = m.remove(fg_key); 0 })
+                        let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { let _ = m.remove(fg_key); 0 })
+                        let (promo_tid, was_canceled) = fg_st.with(fn(var fs0: FgBashState) -> (Str, Bool) {
+                          fs0.done = true
+                          fs0.exit_code = rc
+                          fs0.output = final_out
+                          fs0.captured_cwd = cap_cwd
+                          (fs0.promoted_tid, fs0.canceled)
+                        })
+                        if promo_tid != "" {
+                          let (was_running, had_waiter, elapsed_s) = bg_tasks.with(fn(var tbl: Map[Str, BgTask]) -> (Bool, Bool, Int) {
+                            match tbl.get(promo_tid) {
+                              Some(cur0) => {
+                                var cur = cur0
+                                let run_now = cur.status == "running"
+                                let waited = cur.active_waiters > 0
+                                if run_now {
+                                  cur.status = "done"
+                                  cur.exit_code = rc
+                                  cur.finished_ms = done_ms
+                                }
+                                cur.output = final_out
+                                tbl.put(promo_tid, cur)
+                                (run_now, waited, bg_task_elapsed_s(cur, done_ms))
                               }
+                              None => (false, false, 0)
+                            }
+                          })
+                          if was_running && owner_sid != "" {
+                            let cmd_short = single_line_cmd_preview(cmd_s, 64)
+                            st.push_event(os.clock, owner_sid, "bg_done", 0, "${promo_tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
+                            if !had_waiter {
+                              let tail_out = truncate_head_tail(tail_lines_text(final_out, 40), 2000)
+                              let shown = if tail_out.trim() == "" { "(No output)" } else { tail_out }
+                              let body = "task=${promo_tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\n${shown}"
+                              let _ = st.enqueue_agent_message(owner_sid, AgentMessage{
+                                id: "bg-${promo_tid}-${done_ms}",
+                                from_id: "bg:${promo_tid}",
+                                from_name: promo_tid,
+                                to_id: owner_sid,
+                                body: body,
+                                ts_ms: done_ms,
+                              })
                             }
                           }
-                          os.clock.sleep(20ms)
+                        } else if was_canceled {
+                          let _ = os.fs.remove(fg_pid_p).ignore_err("cleanup canceled fg pid")
+                          let _ = os.fs.remove(fg_log_p).ignore_err("cleanup canceled fg log")
                         }
                       })
-                      bsc.spawn(fn() uses (clock, env, fs.read, proc, sync) {
-                        let (r, new_cwd) = exec_bash_cmd_ex(
-                          os,
-                          ws,
-                          args,
-                          cfg.bash_timeout_s,
-                          cfg.bash_max_bytes,
-                          bash_env,
-                          eff_allowed,
-                          cfg.disallowed_dirs,
-                          eff_cwd,
-                          fg_pid_p,
-                          fg_log_p,
-                          fg_cwd_p,
-                        )
-                        let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
-                        let _ = cwd_box.with(fn(var c: Str) -> Int { c = new_cwd; 0 })
-                        done.set(true)
-                      })
-                    }
-                    let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { let _ = m.remove(fg_key); 0 })
-                    let _ = os.fs.remove(fg_pid_p).ignore_err("cleanup fg pid")
-                    let _ = os.fs.remove(fg_log_p).ignore_err("cleanup fg log")
-                    let _ = os.fs.remove(fg_cwd_p).ignore_err("cleanup fg cwd")
-                    if cflag.get() {
-                      "canceled"
-                    } else if timed_out.get() {
-                      "error: bash command timed out after ${timeout_s}s"
-                    } else {
-                      if sid != "" {
-                        let nc = cwd_box.with(fn(c: Str) -> Str { c })
-                        if nc != "" {
-                          match resolve_tool_path(os.fs, os.env, ws, nc, eff_allowed, cfg.disallowed_dirs) {
-                            Ok(valid_dir) => {
-                              if fs_is_dir(os.fs, valid_dir) {
-                                let _ = session_cwds.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, valid_dir); 0 })
+                      var ptick = 0
+                      var last_prog = ""
+                      var result_str = ""
+                      while true {
+                        let (is_done, rc_done, out_done, cwd_done) = fg_st.with(fn(fs0: FgBashState) -> (Bool, Int, Str, Str) {
+                          (fs0.done, fs0.exit_code, fs0.output, fs0.captured_cwd)
+                        })
+                        if is_done {
+                          let _ = os.fs.remove(fg_pid_p).ignore_err("cleanup fg pid")
+                          let _ = os.fs.remove(fg_log_p).ignore_err("cleanup fg log")
+                          if sid != "" && cwd_done != "" {
+                            match resolve_tool_path(os.fs, os.env, ws, cwd_done, eff_allowed, cfg.disallowed_dirs) {
+                              Ok(valid_dir) => {
+                                if fs_is_dir(os.fs, valid_dir) {
+                                  let _ = session_cwds.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, valid_dir); 0 })
+                                }
+                              }
+                              Err(_) => {}
+                            }
+                          }
+                          let body = truncate_head_tail(out_done, cfg.bash_max_bytes)
+                          result_str = if rc_done != 0 {
+                            "exit ${rc_done}\n${body}"
+                          } else if body.trim() == "" {
+                            "(No output)"
+                          } else {
+                            body
+                          }
+                          break
+                        }
+                        if cflag.get() {
+                          let _ = fg_st.with(fn(var fs0: FgBashState) -> Int { fs0.canceled = true; 0 })
+                          let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { let _ = m.remove(fg_key); 0 })
+                          kill_bg_pid_file(os, fg_pid_p)
+                          result_str = "canceled"
+                          break
+                        }
+                        let user_bg = bg_req.get()
+                        let now_ms = os.clock.now().unix_millis()
+                        if user_bg || now_ms >= deadline_ms {
+                          let promo_res = fg_st.with(fn(var fs0: FgBashState) -> (Bool, Str, Int, Str, Str) {
+                            if fs0.done {
+                              (false, "", fs0.exit_code, fs0.output, fs0.captured_cwd)
+                            } else {
+                              let tid = "bg-${bg_seq.add(1)}"
+                              let tk_promo = BgTask{
+                                id: tid,
+                                owner_sid: sid,
+                                command: cmd_s,
+                                workdir: eff_cwd,
+                                log_path: fg_log_p,
+                                pid_path: fg_pid_p,
+                                status: "running",
+                                exit_code: 0,
+                                output: "",
+                                started_ms: t0,
+                                finished_ms: 0,
+                                active_waiters: 0,
+                              }
+                              bg_task_put(bg_tasks, tid, tk_promo)
+                              fs0.promoted_tid = tid
+                              (true, tid, 0, "", "")
+                            }
+                          })
+                          let (did_promote, tid, rc_done2, out_done2, cwd_done2) = promo_res
+                          if !did_promote {
+                            let _ = os.fs.remove(fg_pid_p).ignore_err("cleanup fg pid")
+                            let _ = os.fs.remove(fg_log_p).ignore_err("cleanup fg log")
+                            if sid != "" && cwd_done2 != "" {
+                              match resolve_tool_path(os.fs, os.env, ws, cwd_done2, eff_allowed, cfg.disallowed_dirs) {
+                                Ok(valid_dir) => {
+                                  if fs_is_dir(os.fs, valid_dir) {
+                                    let _ = session_cwds.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, valid_dir); 0 })
+                                  }
+                                }
+                                Err(_) => {}
                               }
                             }
-                            Err(_) => {}
+                            let body2 = truncate_head_tail(out_done2, cfg.bash_max_bytes)
+                            result_str = if rc_done2 != 0 {
+                              "exit ${rc_done2}\n${body2}"
+                            } else if body2.trim() == "" {
+                              "(No output)"
+                            } else {
+                              body2
+                            }
+                            break
+                          }
+                          let _ = fg_pids.with(fn(var m: Map[Str, Str]) -> Int { let _ = m.remove(fg_key); 0 })
+                          let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { let _ = m.remove(fg_key); 0 })
+                          let live_so_far = os.fs.read_text(fg_log_p) ?? _ => ""
+                          let partial = truncate_head_tail(tail_lines_text(live_so_far, 40), 2000).trim()
+                          let el_s = (now_ms - t0) / 1000
+                          let hdr = if user_bg {
+                            "Moved foreground command to background as ${tid} (Ctrl+B, running ${el_s}s). You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
+                          } else {
+                            "Command still running after ${timeout_s}s — moved to background as ${tid}. You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
+                          }
+                          result_str = if partial != "" { "${hdr}\n\nOutput so far:\n${partial}" } else { hdr }
+                          break
+                        }
+                        ptick = ptick + 1
+                        if sid != "" && ptick % 25 == 0 {
+                          let live_raw = os.fs.read_text(fg_log_p) ?? _ => ""
+                          let ll = last_non_empty_line(live_raw)
+                          if ll != "" {
+                            let pv = "Bash: ${single_line_cmd_preview(ll, 56)}"
+                            if pv != last_prog {
+                              last_prog = pv
+                              st.push_event(os.clock, sid, "tool_progress", turn, pv)
+                            }
                           }
                         }
+                        os.clock.sleep(20ms)
                       }
-                      res_box.with(fn(v: Str) -> Str { v })
+                      result_str
                     }
                   }
                 }
@@ -1371,7 +1525,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Bash",
-    description: "Execute a bash command (`bash -c`, foreground max 600s). Working directory (`cd`) persists across calls within the session (inside allowed dirs); pass workdir to override. Pass background=true for long-running builds/tests/servers with no default timeout (optional timeout in seconds); you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
+    description: "Execute a bash command (`bash -c`, foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs); pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([

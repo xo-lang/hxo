@@ -2829,3 +2829,89 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
   }, os)
   expect(rc) == 0
 }
+
+test "Foreground Bash auto-backgrounds on timeout and promotes on Ctrl+B with completion notification" uses (clock, env, fs, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo-autobg-${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    let st = new_session_store(ws)
+    let s = st.create_session(o.clock, ws, "edit")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let br = new_os_bridge()
+    let cfg = HxoConfig{workspace: ws, state_dir: "${ws}/.state", bash_timeout_s: 120}
+    let _ = rt.mount(bash_tools_plugin(br))?
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, br) })
+
+      // 1. Timeout auto-backgrounds instead of killing and finishes asynchronously with auto-notify!
+      let r1 = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("command", ambient.jstr("echo fg-part-1; sleep 1.6; echo fg-done-1")),
+          ("timeout", ambient.jint(1)),
+        ])),
+      ])) ?? e => fault(e)
+      let s1 = r1.encode()
+      expect(s1.contains("moved to background as bg-1")) == true
+      expect(s1.contains("fg-part-1")) == true
+      expect(br.running_bg_count(s.id)) == 1
+
+      // Wait for promoted bg-1 to finish naturally and deliver inbox auto-notification!
+      var inbox1: List[AgentMessage] = []
+      for _ in 0..50 {
+        inbox1 = drain_all_agent_messages(o.fs, st, s.id)
+        if !inbox1.is_empty() { break }
+        o.clock.sleep(80ms)
+      }
+      expect(inbox1.len()) == 1
+      expect(inbox1[0].from_id) == "bg:bg-1"
+      expect(inbox1[0].body.contains("exit=0")) == true
+      expect(inbox1[0].body.contains("fg-done-1")) == true
+
+      // 2. Manual Ctrl+B promotion (`br.background_foreground(s.id)`) moves running Bash immediately!
+      let ctrlb_out: Mutex[Str] = Mutex.new("")
+      scope bsc {
+        bsc.spawn(fn() {
+          match rt.call_service("tool:Bash", ambient.jobj([
+            ("session_id", ambient.jstr(s.id)),
+            ("workspace", ambient.jstr(ws)),
+            ("args", ambient.jobj([
+              ("command", ambient.jstr("echo ctrlb-part; sleep 1.2; echo ctrlb-done")),
+              ("timeout", ambient.jint(30)),
+            ])),
+          ])) {
+            Ok(json.Value.Str(x)) => { let _ = ctrlb_out.with(fn(var out: Str) -> Int { out = x; 0 }) }
+            _ => {}
+          }
+        })
+        bsc.spawn(fn() {
+          o.clock.sleep(250ms)
+          expect(br.has_foreground_bash(s.id)) == true
+          expect(br.background_foreground(s.id)) == 1
+        })
+      }
+      let s2 = ctrlb_out.with(fn(x: Str) -> Str { x })
+      expect(s2.contains("Moved foreground command to background as bg-2")) == true
+      expect(s2.contains("Ctrl+B")) == true
+      expect(s2.contains("ctrlb-part")) == true
+
+      var inbox2: List[AgentMessage] = []
+      for _ in 0..50 {
+        inbox2 = drain_all_agent_messages(o.fs, st, s.id)
+        if !inbox2.is_empty() { break }
+        o.clock.sleep(80ms)
+      }
+      expect(inbox2.len()) == 1
+      expect(inbox2[0].from_id) == "bg:bg-2"
+      expect(inbox2[0].body.contains("exit=0")) == true
+      expect(inbox2[0].body.contains("ctrlb-done")) == true
+
+      br.stop()
+    }
+    rt.shutdown()
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup autobg test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

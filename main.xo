@@ -846,7 +846,7 @@ fn format_help_lines(cmds: List[tui.SlashCommand], pal: tui.CliPalette) -> Str {
   lines.push("")
   lines.push("${pal.bold}Shortcuts:${pal.reset}")
   lines.push("  ${pal.muted}Type / to open command menu · ↑/↓ navigate · Tab complete · Enter run · Esc dismiss${pal.reset}")
-  lines.push("  ${pal.muted}Shift+Tab cycle edit/plan mode · Ctrl-C stop / clear / press twice to exit${pal.reset}")
+  lines.push("  ${pal.muted}Shift+Tab cycle edit/plan mode · Ctrl-B background Bash · Ctrl-C stop / clear / press twice to exit${pal.reset}")
   lines.join("\n")
 }
 
@@ -3501,6 +3501,20 @@ fn run_chat_tui(
         }
         let kb_sid = read_active_sid(active_sid)
         match k {
+          tui.KeyEvent.CtrlB => {
+            match os_bridge {
+              Some(bg_br) => {
+                let n = bg_br.background_foreground(kb_sid)
+                if n > 0 {
+                  scr.println(os.stdio, pal, "")
+                  scr.print_gutter(os.stdio, pal, "${pal.accent}⚙${pal.reset} ", "  ", 2, 2, "${pal.muted}moving foreground Bash to background…${pal.reset}")
+                  scr.println(os.stdio, pal, "")
+                  scr.set_bg_shell_count(os.stdio, pal, bg_br.running_bg_count(kb_sid) + n)
+                }
+              }
+              None => {}
+            }
+          }
           tui.KeyEvent.CtrlC => {
             if busy.get() || remote_busy.get() {
               let _ = st.cancel_session(kb_sid)
@@ -4097,6 +4111,7 @@ fn run_attached_tui(
         }
         let kb_sid = read_active_sid(active_sid)
         match k {
+          tui.KeyEvent.CtrlB => {}
           tui.KeyEvent.CtrlC => {
             if busy.get() {
               let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")

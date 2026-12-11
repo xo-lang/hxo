@@ -28,6 +28,7 @@ pub enum KeyEvent {
   Home
   End
   CtrlA
+  CtrlB
   CtrlC
   CtrlD
   CtrlE
@@ -120,6 +121,9 @@ pub fn (var p: RawKeyParser) feed(chunk: Bytes) -> List[KeyEvent] {
       i = i + 1
     } else if b == 1 {
       out.push(KeyEvent.CtrlA)
+      i = i + 1
+    } else if b == 2 {
+      out.push(KeyEvent.CtrlB)
       i = i + 1
     } else if b == 3 {
       out.push(KeyEvent.CtrlC)
@@ -656,7 +660,7 @@ pub fn (var ed: LineEditor) handle_key_width(k: KeyEvent, body_w: Int) -> Str? {
       ed.clear()
       Some(line)
     }
-    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.CtrlV | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
+    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.CtrlV | KeyEvent.CtrlB | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
   }
 }
 
@@ -1812,7 +1816,11 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     // right = muted `Ctrl-C stop` flush right.
     let mode_color = if st.mode == "plan" { pal.ok } else if st.mode == "ask" { pal.accent } else { pal.warn }
     let mode_label = if st.mode == "plan" { "plan on" } else if st.mode == "ask" { "ask on" } else { "edit on" }
-    let right_txt = "Ctrl-C stop"
+    let right_txt = if st.activity_line != "" && st.activity_line.contains("Bash") {
+      "Ctrl-B bg · Ctrl-C stop"
+    } else {
+      "Ctrl-C stop"
+    }
     let base_left_cols = 4 + utf8_col_len(mode_label) // " ▸▸ " + mode_label
     let right_cols = utf8_col_len(right_txt) + 1 // right text + 1-col right margin
     let show_right = st.cols >= base_left_cols + right_cols + 2

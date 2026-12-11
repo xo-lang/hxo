@@ -22,7 +22,7 @@ pub struct HxoConfig {
   pub stream: Bool = true
   pub prompt_caching: Bool = true
   pub repeat_breaker: Bool = false
-  pub bash_timeout_s: Int = 30
+  pub bash_timeout_s: Int = 120
   pub llm_timeout_s: Int = 180
   pub mcp_timeout_s: Int = 60
   pub compact_budget_chars: Int = 176000

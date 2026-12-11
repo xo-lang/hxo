@@ -615,4 +615,18 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(th_blk.contains("⎿  ◆ Tool Hint: use built-in Grep")) == true
   let pd_blk = format_tool_done_block("Bash -> Policy denied: blocked", CliPalette{ansi: false}, 80)
   expect(pd_blk.contains("⎿  ✕ Policy Denied: blocked")) == true
+
+  // Ctrl+B key parsing + footer hint while Bash is running
+  var kp = RawKeyParser{}
+  let evs_b = kp.feed(b"\x02")
+  expect(evs_b.len()) == 1
+  let is_ctrl_b = match evs_b[0] {
+    KeyEvent.CtrlB => true
+    _ => false
+  }
+  expect(is_ctrl_b) == true
+  st.activity_line = "⋆ Working... (running Bash · 4s)"
+  let bash_ftr = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(bash_ftr.contains("Ctrl-B bg · Ctrl-C stop")) == true
+  st.activity_line = ""
 }
