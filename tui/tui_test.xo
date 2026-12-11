@@ -629,4 +629,18 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   let bash_ftr = build_footer_ansi(st, CliPalette{ansi: false})
   expect(bash_ftr.contains("Ctrl-B bg · Ctrl-C stop")) == true
   st.activity_line = ""
+
+  // Queued messages render above the top divider with `(↑ to edit)` and exact cursor offset math
+  st.todos = []
+  st.queued = ["/compact", "check tests next"]
+  let q_ftr = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(q_ftr.contains("↳ /compact")) == true
+  expect(q_ftr.contains("↳ check tests next  (↑ to edit)")) == true
+  // 1 leading blank + 2 queued lines + 1 trailing blank + 1 top divider = 5
+  expect(footer_cursor_offset(st)) == 5
+  st.queued = ["one", "two", "three", "four"]
+  let q_many = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(q_many.contains("… (+1 earlier queued)")) == true
+  expect(q_many.contains("↳ four  (↑ to edit)")) == true
+  st.queued = []
 }

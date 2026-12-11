@@ -1,5 +1,6 @@
 // Comprehensive unit and end-to-end tests for hxo (Ambient-powered agent harness).
 use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
 use std/http
 use std/json
 use std/testing
@@ -2992,4 +2993,52 @@ test "native Cmd.new_group and Child.kill_group handle hook timeouts, bg timeout
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "instant slash commands, editable PromptQueue, and SessionStore.pop_pending_steer" uses (clock, sync) {
+  expect(is_instant_slash_command("/plugins")) == true
+  expect(is_instant_slash_command("/status")) == true
+  expect(is_instant_slash_command("/context")) == true
+  expect(is_instant_slash_command("/tasks")) == true
+  expect(is_instant_slash_command("/web")) == true
+  expect(is_instant_slash_command("/compact")) == false
+  expect(is_instant_slash_command("/clear")) == false
+  expect(is_instant_slash_command("/rewind 2")) == false
+  expect(is_instant_slash_command("hello world")) == false
+
+  // PromptQueue supports FIFO execution and LIFO Up-arrow recall
+  let pq = new_prompt_queue()
+  pq.push(QueuedPrompt{sp: tui.SubmittedPrompt{display: "/compact", expanded: "/compact"}, echoed: false})
+  pq.push(QueuedPrompt{sp: tui.SubmittedPrompt{display: "next prompt", expanded: "next prompt"}, echoed: false})
+  expect(pq.previews().len()) == 2
+  expect(pq.previews()[0]) == "/compact"
+  expect(pq.previews()[1]) == "next prompt"
+  match pq.pop_back() {
+    Some(recalled) => expect(recalled.sp.display) == "next prompt"
+    None => fault("expected recalled queued item")
+  }
+  expect(pq.previews().len()) == 1
+  match pq.pop_front() {
+    Some(first) => expect(first.sp.display) == "/compact"
+    None => fault("expected first queued item")
+  }
+  expect(pq.previews().is_empty()) == true
+
+  // SessionStore.pop_pending_steer recalls undelivered steering messages and clears soft-interrupt latch
+  let st = new_session_store(":memory:")
+  let s = st.create_session(os.clock, "/tmp/ws", "edit")
+  expect(st.enqueue_steer(s.id, "first steer")) == true
+  expect(st.enqueue_steer(s.id, "second steer")) == true
+  expect(st.pending_steer_previews(s.id).len()) == 2
+  match st.pop_pending_steer(s.id) {
+    Some(sm) => expect(sm.text) == "second steer"
+    None => fault("expected second steer")
+  }
+  expect(st.is_soft_interrupted(s.id)) == true
+  match st.pop_pending_steer(s.id) {
+    Some(sm) => expect(sm.text) == "first steer"
+    None => fault("expected first steer")
+  }
+  expect(st.is_soft_interrupted(s.id)) == false
+  expect(st.pending_steer_previews(s.id).is_empty()) == true
 }

@@ -954,6 +954,101 @@ fn flush_assistant_md(
   emit_md_lines(io, scr, lines, p, assistant_open)
 }
 
+struct QueuedPrompt {
+  sp: tui.SubmittedPrompt
+  echoed: Bool
+}
+
+struct PromptQueue {
+  items: Mutex[List[QueuedPrompt]]
+  wake: Chan[Int]
+}
+
+fn new_prompt_queue() -> PromptQueue {
+  PromptQueue{items: Mutex.new([]), wake: Chan.new(64)}
+}
+
+fn (q: PromptQueue) push(qp: QueuedPrompt) uses sync {
+  let _ = q.items.with(fn(var xs: List[QueuedPrompt]) -> Int { xs.push(qp); 0 })
+  let _ = q.wake.try_send(1)
+}
+
+fn (q: PromptQueue) pop_front() -> QueuedPrompt? {
+  q.items.with(fn(var xs: List[QueuedPrompt]) -> QueuedPrompt? {
+    if xs.is_empty() { return None }
+    let first = xs[0]
+    xs = if xs.len() > 1 { xs[1..xs.len()] } else { [] }
+    Some(first)
+  })
+}
+
+fn (q: PromptQueue) pop_back() -> QueuedPrompt? {
+  q.items.with(fn(var xs: List[QueuedPrompt]) -> QueuedPrompt? {
+    if xs.is_empty() { return None }
+    let n = xs.len()
+    let last = xs[n - 1]
+    xs = if n > 1 { xs[0..n - 1] } else { [] }
+    Some(last)
+  })
+}
+
+fn (q: PromptQueue) previews() -> List[Str] {
+  q.items.with(fn(xs: List[QueuedPrompt]) -> List[Str] {
+    var out: List[Str] = []
+    for qp in xs {
+      let d = qp.sp.display.trim()
+      let e = qp.sp.expanded.trim()
+      let s = if d != "" { sanitize_login_echo(d) } else if e != "" { sanitize_login_echo(e) } else { "[Image]" }
+      out.push(s)
+    }
+    out
+  })
+}
+
+fn (q: PromptQueue) recv_blocking() -> QueuedPrompt? uses sync {
+  while true {
+    match q.pop_front() {
+      Some(qp) => return Some(qp)
+      None => {
+        match q.wake.recv() {
+          Some(_) => {}
+          None => return q.pop_front()
+        }
+      }
+    }
+  }
+  None
+}
+
+fn (q: PromptQueue) close() uses sync {
+  q.wake.close()
+}
+
+fn sync_queued_footer(
+  io: Stdio,
+  scr: tui.TuiScreen,
+  pal: tui.CliPalette,
+  st: SessionStore,
+  sid: Str,
+  pq: PromptQueue,
+) uses (stdio, sync) {
+  var items: List[Str] = []
+  for s in st.pending_steer_previews(sid) { items.push(s) }
+  for s in pq.previews() { items.push(s) }
+  scr.set_queued(io, pal, items)
+}
+
+fn is_instant_slash_command(raw_ln: Str) -> Bool {
+  let tr = raw_ln.trim()
+  if !tr.starts_with("/") || tr.len() < 2 { return false }
+  let sp = tr.find(" ") ?? tr.len()
+  let cmd = tr[1..sp].to_lower()
+  cmd == "plugins" || cmd == "status" || cmd == "context" || cmd == "help" ||
+    cmd == "web" || cmd == "tasks" || cmd == "watch" || cmd == "diff" ||
+    cmd == "msg" || cmd == "rename" || cmd == "memory" ||
+    cmd == "ask" || cmd == "edit" || cmd == "plan"
+}
+
 fn emit_tui_cmd_output(
   io: Stdio,
   scr: tui.TuiScreen,
@@ -2235,13 +2330,14 @@ fn run_chat_tui(
     None => {}
   }
 
-  let prompt_ch: Chan[tui.SubmittedPrompt] = Chan.new(16)
+  let prompt_q = new_prompt_queue()
   let active_sid: Mutex[Str] = match active_sid_shared {
     Some(m) => { write_active_sid(m, sid); m }
     None => Mutex.new(sid)
   }
   let busy = Atomic.new(false)
   let remote_busy = Atomic.new(false)
+  let tool_interrupted = Atomic.new(false)
   let shared_cursor = Atomic.new(latest_event_seq(st, sid))
   let canceling = Atomic.new(false)
   let watch_auto = Atomic.new(init_watch)
@@ -2256,7 +2352,7 @@ fn run_chat_tui(
     scr.println(os.stdio, pal0, "")
     scr.println(os.stdio, pal0, tui.format_user_prompt_block(pal0, init_prompt, scr.cols()))
     scr.println(os.stdio, pal0, "")
-    let _ = prompt_ch.send(tui.SubmittedPrompt{display: init_prompt, expanded: init_prompt})
+    prompt_q.push(QueuedPrompt{sp: tui.SubmittedPrompt{display: init_prompt, expanded: init_prompt}, echoed: true})
   }
 
   scope sc {
@@ -2337,7 +2433,7 @@ fn run_chat_tui(
         }
         let formatted = format_agent_messages_for_prompt(incoming)
         if watch_auto.get() {
-          let _ = prompt_ch.send(tui.SubmittedPrompt{display: "", expanded: formatted})
+          prompt_q.push(QueuedPrompt{sp: tui.SubmittedPrompt{display: "", expanded: formatted}, echoed: true})
         } else {
           st.append_received_messages(cur_sid, formatted)
           let _ = st.persist_session_file(os.fs, cur_sid).ignore_err("persist idle peer msg")
@@ -2353,6 +2449,7 @@ fn run_chat_tui(
       var r_assistant_open = false
       var r_after_tool = false
       var r_in_tool = false
+      var r_last_tool_start = ""
       var r_deferred_bg: List[Str] = []
       var r_saw_stream = false
       var r_word = ""
@@ -2469,6 +2566,8 @@ fn run_chat_tui(
                 r_assistant_open = false
                 r_after_tool = false
                 r_in_tool = true
+                r_last_tool_start = ev.message
+                tool_interrupted.set(false)
                 let sp = ev.message.find(" ") ?? ev.message.len()
                 r_detail = "running ${ev.message[0..sp]}"
                 scr.println(os.stdio, p2, tui.format_tool_start_block(ev.message, p2, scr.cols()))
@@ -2477,6 +2576,10 @@ fn run_chat_tui(
               } else if ev.kind == "tool_done" {
                 r_detail = ""
                 r_in_tool = false
+                if tool_interrupted.swap(false) && r_last_tool_start != "" {
+                  scr.println(os.stdio, p2, tui.format_tool_start_block(r_last_tool_start, p2, scr.cols()))
+                }
+                r_last_tool_start = ""
                 scr.println(os.stdio, p2, tui.format_tool_done_block(ev.message, p2, scr.cols()))
                 r_after_tool = true
                 r_assistant_open = false
@@ -2634,16 +2737,27 @@ fn run_chat_tui(
     // Worker task executes queued prompts & slash commands while streaming formatted Markdown above.
     sc.spawn(fn() {
       while true {
-        let maybe_p = prompt_ch.recv()
-        let sub_p = match maybe_p {
-          Some(sp) => sp
+        let maybe_p = prompt_q.recv_blocking()
+        let qp = match maybe_p {
+          Some(q) => q
           None => break
         }
+        let sub_p = qp.sp
         let raw_ln = sub_p.expanded.trim()
-        if raw_ln == "" && sub_p.image_paths.is_empty() { continue }
         let cur_sid = read_active_sid(active_sid)
         let cur_cfg = read_cfg_box(cfg_box)
         let pal = active_cli_palette(rt)
+        sync_queued_footer(os.stdio, scr, pal, st, cur_sid, prompt_q)
+        if raw_ln == "" && sub_p.image_paths.is_empty() { continue }
+        if !qp.echoed {
+          let tr_disp = sub_p.display.trim()
+          let safe_disp = if tr_disp != "" { sanitize_login_echo(tr_disp) } else if raw_ln != "" { sanitize_login_echo(raw_ln) } else { "[Image]" }
+          scr.println(os.stdio, pal, "")
+          scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+          if !raw_ln.starts_with("/") {
+            scr.println(os.stdio, pal, "")
+          }
+        }
         // `/clear` and `/new` start a brand-new session with empty context (previous stays in `/resume`),
         // even if the active session was deleted from the Web UI.
         if raw_ln == "/clear" || raw_ln == "/new" {
@@ -2855,6 +2969,7 @@ fn run_chat_tui(
             var saw_stream = false
             var after_tool = false
             var in_tool = false
+            var last_tool_start = ""
             var deferred_bg: List[Str] = []
             var assistant_open = false
             var tick = 0
@@ -2920,6 +3035,8 @@ fn run_chat_tui(
                       assistant_open = false
                       after_tool = false
                       in_tool = true
+                      last_tool_start = ev.message
+                      tool_interrupted.set(false)
                       let sp = ev.message.find(" ") ?? ev.message.len()
                       let tname = ev.message[0..sp]
                       detail = "running ${tname}"
@@ -2929,6 +3046,10 @@ fn run_chat_tui(
                     } else if ev.kind == "tool_done" {
                       detail = ""
                       in_tool = false
+                      if tool_interrupted.swap(false) && last_tool_start != "" {
+                        scr.println(os.stdio, p2, tui.format_tool_start_block(last_tool_start, p2, scr.cols()))
+                      }
+                      last_tool_start = ""
                       scr.println(os.stdio, p2, tui.format_tool_done_block(ev.message, p2, scr.cols()))
                       after_tool = true
                       assistant_open = false
@@ -2984,10 +3105,14 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
-                      scr.set_status_line2(os.stdio, p2, "")
+                      sync_queued_footer(os.stdio, scr, p2, st, eff_sid, prompt_q)
                       scr.println(os.stdio, p2, "")
+                      if ev.message.trim() != "" {
+                        scr.println(os.stdio, p2, tui.format_user_prompt_block(p2, ev.message, scr.cols()))
+                      }
                       scr.print_gutter(os.stdio, p2, "${p2.accent}↳${p2.reset} ", "  ", 2, 2, "${p2.muted}[steering delivered]${p2.reset}")
                       scr.println(os.stdio, p2, "")
+                      if in_tool { tool_interrupted.set(true) }
                     } else if ev.kind == "subagent_start" || ev.kind == "subagent_done" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
@@ -3587,6 +3712,31 @@ fn run_chat_tui(
               break
             }
           }
+          tui.KeyEvent.Up => {
+            if scr.editor_is_empty() && !scr.slash_menu_open() {
+              var recalled = ""
+              match prompt_q.pop_back() {
+                Some(qp) => {
+                  let d = qp.sp.display.trim()
+                  recalled = if d != "" { d } else { qp.sp.expanded.trim() }
+                }
+                None => {
+                  match st.pop_pending_steer(kb_sid) {
+                    Some(sm) => { recalled = sm.text.trim() }
+                    None => {}
+                  }
+                }
+              }
+              if recalled != "" {
+                sync_queued_footer(os.stdio, scr, pal, st, kb_sid, prompt_q)
+                scr.set_editor_text(os.stdio, pal, recalled)
+              } else {
+                let _ = scr.apply_key(os.stdio, pal, k)
+              }
+            } else {
+              let _ = scr.apply_key(os.stdio, pal, k)
+            }
+          }
           tui.KeyEvent.Down => {
             if scr.editor_is_empty() && !scr.slash_menu_open() {
               var opened_bg = false
@@ -3633,19 +3783,76 @@ fn run_chat_tui(
                 }
                 if tr_exp != "" || !sp.image_paths.is_empty() {
                   let safe_disp = if tr_disp != "" { sanitize_login_echo(tr_disp) } else { "[Image]" }
-                  scr.println(os.stdio, pal, "")
-                  scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
-                  if !tr_exp.starts_with("/") {
+                  let is_running = busy.get() || remote_busy.get()
+                  if is_running && is_instant_slash_command(tr_exp) {
                     scr.println(os.stdio, pal, "")
-                  }
-                  var steered = false
-                  if (busy.get() || remote_busy.get()) && !tr_exp.starts_with("/") {
-                    steered = st.enqueue_steer_if_running(kb_sid, tr_exp, sp.image_paths)
-                  }
-                  if steered {
-                    scr.set_status_line2(os.stdio, pal, "steering message queued")
+                    scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+                    tool_interrupted.set(true)
+                    if tr_exp == "/tasks" || tr_exp.starts_with("/tasks ") {
+                      match os_bridge {
+                        Some(bg_br) => {
+                          let all_t = bg_br.list_bg_tasks(kb_sid)
+                          if all_t.is_empty() {
+                            emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+                          } else if all_t.len() == 1 {
+                            let tid = all_t[0].id
+                            match build_bg_task_detail(os, bg_br, tid) {
+                              Some(dp) => {
+                                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskDetail(task_id: tid)); 0 })
+                                scr.set_detail(os.stdio, pal, Some(dp))
+                              }
+                              None => emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+                            }
+                          } else {
+                            let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskList); 0 })
+                            scr.set_picker(os.stdio, pal, Some(build_bg_tasks_picker(os, bg_br, kb_sid)))
+                          }
+                        }
+                        None => emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+                      }
+                    } else if tr_exp == "/watch" || tr_exp.starts_with("/watch ") {
+                      let arg = if tr_exp == "/watch" { "" } else { tr_exp["/watch ".len()..tr_exp.len()].trim().to_lower() }
+                      let next_w = if arg == "on" || arg == "true" { true } else if arg == "off" || arg == "false" { false } else { !watch_auto.get() }
+                      watch_auto.set(next_w)
+                      let stxt = if next_w { "ON (autonomous responses to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
+                      emit_tui_cmd_output(os.stdio, scr, pal, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
+                    } else if tr_exp == "/web" || tr_exp.starts_with("/web ") {
+                      let arg = if tr_exp == "/web" { "" } else { tr_exp["/web ".len()..tr_exp.len()].trim() }
+                      let (ok, msg) = format_web_command_output(os.proc, web_url, kb_sid, arg, pal)
+                      emit_tui_cmd_output(os.stdio, scr, pal, msg, ok)
+                    } else {
+                      let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, kb_sid, tr_exp, true)
+                      if cmd_handled {
+                        let p_now = active_cli_palette(rt)
+                        let ok = ambient.get_bool(cmd_res, "ok", true)
+                        let out_s = ambient.get_str(cmd_res, "output")
+                        if ambient.get_bool(cmd_res, "refresh_slash", false) {
+                          scr.set_slash_commands(collect_slash_commands(rt))
+                        }
+                        let next_mode = ambient.get_str(cmd_res, "mode")
+                        if next_mode != "" {
+                          scr.set_mode(os.stdio, p_now, next_mode)
+                        }
+                        let eff_out = if out_s.trim() != "" { out_s } else if next_mode != "" { "Switched mode -> ${next_mode}" } else { "" }
+                        emit_tui_cmd_output(os.stdio, scr, p_now, eff_out, ok)
+                      }
+                    }
+                  } else if is_running {
+                    var steered = false
+                    if !tr_exp.starts_with("/") {
+                      steered = st.enqueue_steer_if_running(kb_sid, tr_exp, sp.image_paths)
+                    }
+                    if !steered {
+                      prompt_q.push(QueuedPrompt{sp: sp, echoed: false})
+                    }
+                    sync_queued_footer(os.stdio, scr, pal, st, kb_sid, prompt_q)
                   } else {
-                    let _ = prompt_ch.send(sp)
+                    scr.println(os.stdio, pal, "")
+                    scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+                    if !tr_exp.starts_with("/") {
+                      scr.println(os.stdio, pal, "")
+                    }
+                    prompt_q.push(QueuedPrompt{sp: sp, echoed: true})
                   }
                 }
               }
@@ -3659,7 +3866,7 @@ fn run_chat_tui(
     tui_alive.set(false)
     let exit_sid = read_active_sid(active_sid)
     let _ = st.cancel_session(exit_sid)
-    prompt_ch.close()
+    prompt_q.close()
   }
 
   let final_sid = read_active_sid(active_sid)
@@ -3799,6 +4006,7 @@ fn run_attached_tui(
   let active_sid: Mutex[Str] = Mutex.new(sid)
   let cur_mode: Mutex[Str] = Mutex.new(eff_mode)
   let busy = Atomic.new(false)
+  let tool_interrupted = Atomic.new(false)
   let canceling = Atomic.new(false)
   let tui_alive = Atomic.new(true)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
@@ -3875,6 +4083,7 @@ fn run_attached_tui(
       var md_st = tui.CliMdStreamState{}
       var assistant_open = false
       var after_tool = false
+      var last_tool_start = ""
       var saw_stream = false
       var word = ""
       var detail = ""
@@ -3986,6 +4195,8 @@ fn run_attached_tui(
                     if assistant_open || after_tool { scr.println(os.stdio, pal, "") }
                     assistant_open = false
                     after_tool = false
+                    last_tool_start = msg
+                    tool_interrupted.set(false)
                     let sp = msg.find(" ") ?? msg.len()
                     detail = "running ${msg[0..sp]}"
                     scr.println(os.stdio, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
@@ -3993,6 +4204,10 @@ fn run_attached_tui(
                     detail = msg
                   } else if kind == "tool_done" {
                     detail = ""
+                    if tool_interrupted.swap(false) && last_tool_start != "" {
+                      scr.println(os.stdio, pal, tui.format_tool_start_block(last_tool_start, pal, scr.cols()))
+                    }
+                    last_tool_start = ""
                     scr.println(os.stdio, pal, tui.format_tool_done_block(msg, pal, scr.cols()))
                     after_tool = true
                     assistant_open = false
@@ -4174,6 +4389,7 @@ fn run_attached_tui(
                 }
                 if tr_exp != "" {
                   let safe_disp = sanitize_login_echo(if tr_disp != "" { tr_disp } else { tr_exp })
+                  if busy.get() { tool_interrupted.set(true) }
                   scr.println(os.stdio, pal, "")
                   scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
                   if !tr_exp.starts_with("/") {

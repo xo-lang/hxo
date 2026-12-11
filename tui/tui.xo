@@ -1261,6 +1261,7 @@ struct TuiState {
   detail: DetailPanel? = None
   bg_shell_count: Int = 0
   todos: List[TodoItem] = []
+  queued: List[Str] = []
   todo_anim_frame: Int = 0
   editor: LineEditor
   slash_cmds: List[SlashCommand]
@@ -1428,10 +1429,37 @@ fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: Cli
   lines
 }
 
+fn render_queued_lines(items: List[Str], cols: Int, pal: CliPalette) -> List[Str] {
+  if items.is_empty() { return [] }
+  let max_show = 3
+  let start = if items.len() > max_show { items.len() - max_show } else { 0 }
+  var out: List[Str] = []
+  if start > 0 {
+    out.push("  ${pal.muted}… (+${start} earlier queued)${pal.reset}")
+  }
+  let hint_plain = "  (↑ to edit)"
+  var i = start
+  while i < items.len() {
+    let flat = items[i].replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+    let is_last = i == items.len() - 1
+    let reserve = if is_last { 4 + utf8_col_len(hint_plain) + 1 } else { 5 }
+    let budget = if cols > reserve + 8 { cols - reserve } else { 12 }
+    let shown = utf8_clip_cols(flat, budget)
+    if is_last {
+      out.push("  ${pal.accent}↳${pal.reset} ${pal.muted}${shown}${hint_plain}${pal.reset}")
+    } else {
+      out.push("  ${pal.accent}↳${pal.reset} ${pal.muted}${shown}${pal.reset}")
+    }
+    i = i + 1
+  }
+  out
+}
+
 fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
   let has_act = st.activity_line != ""
   let has_todos = !st.todos.is_empty()
-  if !has_act && !has_todos { return }
+  let has_queued = !st.queued.is_empty()
+  if !has_act && !has_todos && !has_queued { return }
   if !st.last_was_blank {
     widths.push(0)
   }
@@ -1450,13 +1478,23 @@ fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
       widths.push(utf8_col_len(ln))
     }
   }
+  if has_queued {
+    if has_act || has_todos {
+      widths.push(0)
+    }
+    let plain_pal = CliPalette{ansi: false}
+    for ln in render_queued_lines(st.queued, st.cols, plain_pal) {
+      widths.push(utf8_col_len(ln))
+    }
+  }
   widths.push(0)
 }
 
 fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalette) {
   let has_act = st.activity_line != ""
   let has_todos = !st.todos.is_empty()
-  if !has_act && !has_todos { return }
+  let has_queued = !st.queued.is_empty()
+  if !has_act && !has_todos && !has_queued { return }
   if !st.last_was_blank {
     sb.write("\r\x1b[2K\r\n")
   }
@@ -1471,6 +1509,14 @@ fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalet
   }
   if has_todos {
     for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, pal) {
+      sb.write("\r\x1b[2K${ln}\r\n")
+    }
+  }
+  if has_queued {
+    if has_act || has_todos {
+      sb.write("\r\x1b[2K\r\n")
+    }
+    for ln in render_queued_lines(st.queued, st.cols, pal) {
       sb.write("\r\x1b[2K${ln}\r\n")
     }
   }
@@ -2628,6 +2674,32 @@ pub fn (tui: TuiScreen) history_entries() -> List[Str] uses sync {
   tui.mu.with(fn(st: TuiState) -> List[Str] { st.editor.history })
 }
 
+pub fn (tui: TuiScreen) set_queued(io: Stdio, pal: CliPalette, items: List[Str]) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    var same = st.queued.len() == items.len()
+    if same {
+      var i = 0
+      while i < items.len() {
+        if st.queued[i] != items[i] {
+          same = false
+          break
+        }
+        i = i + 1
+      }
+    }
+    if same { return 0 }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.queued = items
+    if !st.active { return 0 }
+    let show_cur = if has_overlay_open(st) { "" } else { "\x1b[?25h" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui queued")
+    0
+  })
+}
+
 pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sync) {
   let w_now = io.width()
   let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
@@ -2639,6 +2711,23 @@ pub fn (tui: TuiScreen) clear_editor(io: Stdio, pal: CliPalette) uses (stdio, sy
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + "\x1b[?25h"
     record_drawn_locked(st)
     write_tui_frame_locked(io, out, true, "tui clear")
+    0
+  })
+}
+
+pub fn (tui: TuiScreen) set_editor_text(io: Stdio, pal: CliPalette, text: Str) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    let erase = sync_and_erase_locked(st, w_now)
+    st.editor.clear()
+    st.editor.set_text(text)
+    st.slash_sel = 0
+    st.slash_dismissed = true
+    if !st.active { return 0 }
+    let show_cur = if has_overlay_open(st) { "" } else { "\x1b[?25h" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui set_editor_text")
     0
   })
 }

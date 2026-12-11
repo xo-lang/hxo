@@ -398,6 +398,44 @@ pub fn (st: SessionStore) has_pending_steer(sid: Str) -> Bool {
   })
 }
 
+/// Remove and return the most recently queued (not yet delivered) steering message.
+pub fn (st: SessionStore) pop_pending_steer(sid: Str) -> SteerMsg? {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> SteerMsg? {
+    match m.get(sid) {
+      Some(s0) => {
+        if s0.pending_steers.is_empty() { return None }
+        var s = s0
+        let n = s.pending_steers.len()
+        let popped = s.pending_steers[n - 1]
+        s.pending_steers = if n > 1 { s.pending_steers[0..n - 1] } else { [] }
+        if s.pending_steers.is_empty() {
+          s.soft_interrupt_latch.set(false)
+        }
+        m.put(sid, s)
+        Some(popped)
+      }
+      None => None
+    }
+  })
+}
+
+/// Return display previews of currently pending (undelivered) steering messages.
+pub fn (st: SessionStore) pending_steer_previews(sid: Str) -> List[Str] {
+  st.sessions.with(fn(m: Map[Str, Session]) -> List[Str] {
+    match m.get(sid) {
+      Some(s) => {
+        var out: List[Str] = []
+        for sm in s.pending_steers {
+          let t = sm.text.trim()
+          out.push(if t != "" { t } else { "[Image]" })
+        }
+        out
+      }
+      None => []
+    }
+  })
+}
+
 /// True when a human steering message arrived mid-run and further tool calls
 /// should pause until the model answers the user in text.
 pub fn (st: SessionStore) is_soft_interrupted(sid: Str) -> Bool {
