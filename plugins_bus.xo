@@ -125,7 +125,7 @@ pub fn deliver_peer_message(
         targets.push((ss.id, ss.name))
       }
     }
-    for ap in list_active_presences(os.fs, os.clock, st.state_dir) {
+    for ap in list_active_presences(os.fs, os.clock, st.effective_bus_dir()) {
       if ap.id == from_id || (seen.get(ap.id) ?? false) { continue }
       if ap.name != "" && (seen_names.get(ap.name.to_lower()) ?? false) { continue }
       seen.put(ap.id, true)
@@ -148,7 +148,7 @@ pub fn deliver_peer_message(
       }
       None => {
         let needle_lo = tgt_ref.to_lower()
-        for ap in list_active_presences(os.fs, os.clock, st.state_dir) {
+        for ap in list_active_presences(os.fs, os.clock, st.effective_bus_dir()) {
           if ap.id == tgt_ref || (ap.name != "" && ap.name.to_lower() == needle_lo) {
             resolved_id = ap.id
             resolved_name = ap.name
@@ -243,7 +243,7 @@ pub fn deliver_peer_message(
     let in_mem = st.enqueue_agent_message(tid, am)
     if !in_mem {
       // Cross-process peer: write durable mailbox JSONL so the other CLI/daemon picks it up.
-      append_mailbox_file(os.fs, st.state_dir, tid, am)
+      append_mailbox_file(os.fs, st.effective_bus_dir(), tid, am)
     } else {
       // Push live UI event on recipient session.
       st.push_event(os.clock, tid, "agent_msg", 0, "from ${from_label}: ${single_line_preview(msg_body, 140)}")
@@ -275,7 +275,7 @@ pub fn deliver_peer_message(
 /// Format all incoming agent messages for `sid` (draining both in-memory inbox and durable mailbox).
 pub fn drain_all_agent_messages(fs: Fs, st: SessionStore, sid: Str) -> List[AgentMessage] uses fs {
   var all = st.drain_agent_inbox(sid)
-  for fm in drain_mailbox_file(fs, st.state_dir, sid) {
+  for fm in drain_mailbox_file(fs, st.effective_bus_dir(), sid) {
     all.push(fm)
   }
   all
@@ -304,7 +304,7 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
           let nm = if ss.name != "" { "name=\"${ss.name}\" " } else { "" }
           rows.push("- ${nm}id=${ss.id}${me} status=${ss.status} mode=${ss.mode} turns=${ss.turns}")
         }
-        for ap in list_active_presences(os.fs, os.clock, st.state_dir) {
+        for ap in list_active_presences(os.fs, os.clock, st.effective_bus_dir()) {
           if seen.get(ap.id) ?? false { continue }
           seen.put(ap.id, true)
           let me = if ap.id == sid { " (you)" } else { "" }

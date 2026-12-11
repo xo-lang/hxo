@@ -13,7 +13,8 @@ pub struct AgentxConfig {
   pub model: Str = "qwen4"
   pub effort: Str = "high"
   pub workspace: Str = "."
-  pub state_dir: Str = ".xo-agentx"
+  pub state_dir: Str = ""
+  pub bus_dir: Str = ""
   pub max_turns: Int = 0
   pub max_tokens: Int = 8192
   pub temp: Float = 0.0
@@ -62,6 +63,7 @@ pub fn (c: AgentxConfig) clone_config() -> AgentxConfig {
     effort: c.effort,
     workspace: c.workspace,
     state_dir: c.state_dir,
+    bus_dir: c.bus_dir,
     max_turns: c.max_turns,
     max_tokens: c.max_tokens,
     temp: c.temp,

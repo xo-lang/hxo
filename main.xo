@@ -246,9 +246,22 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (AgentxConfig, Str, List[
   let preset_rt = ambient.new_ambient({})
   mount_builtin_llm_presets(preset_rt)
   defer { preset_rt.shutdown() }
+  let eff_state_dir = if cli.cfg.state_dir != "" {
+    cli.cfg.state_dir
+  } else {
+    default_project_state_dir(os.fs, os.env, cli.cfg.workspace)
+  }
+  let eff_bus_dir = if cli.cfg.bus_dir != "" {
+    cli.cfg.bus_dir
+  } else if cli.cfg.state_dir != "" {
+    cli.cfg.state_dir
+  } else {
+    default_global_bus_dir(os.env, eff_state_dir)
+  }
   var cfg = AgentxConfig{
     workspace: cli.cfg.workspace,
-    state_dir: cli.cfg.state_dir,
+    state_dir: eff_state_dir,
+    bus_dir: eff_bus_dir,
     compact_budget_chars: cli.cfg.compact_budget_chars,
     approval_mode: cli.cfg.approval_mode,
     api_key: cli.cfg.api_key,
@@ -489,7 +502,7 @@ fn run_with_runtime(
   wake_jobs: Chan[WorkJob]? = None,
 ) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
-  let st = new_session_store(cfg.state_dir)
+  let st = new_session_store(cfg.state_dir, cfg.bus_dir)
   let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
   let bridge = new_os_bridge()
   let sub_bridge = new_subagent_bridge()
@@ -835,7 +848,7 @@ fn try_read_clipboard_image(os: Os, state_dir: Str) -> Str? uses (clock, fs, pro
     }
     Err(_) => {}
   }
-  let dir = if state_dir != "" { state_dir } else { ".xo-agentx" }
+  let dir = if state_dir != "" { state_dir } else { "/tmp/hxo-clipboard" }
   let _ = os.fs.create_dir_all(dir).ignore_err("mkdir clip dir")
   let out_path = "${dir}/clip-${os.clock.now().unix_millis()}.png"
   let script = "try\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file \"${out_path}\" with write permission\nwrite d to f\nclose access f\nreturn \"ok\"\nend try\nreturn \"\""
@@ -1642,7 +1655,7 @@ fn run_chat_tui(
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
   let pending_overlay: Mutex[TuiOverlay?] = Mutex.new(None)
   match st.get_session(sid) {
-    Some(s0) => touch_active_presence(os.fs, os.clock, cfg.state_dir, s0)
+    Some(s0) => touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), s0)
     None => {}
   }
   if init_prompt != "" {
@@ -1685,7 +1698,7 @@ fn run_chat_tui(
         if inbox_tick % 125 == 0 {
           let hb_sid = read_active_sid(active_sid)
           match st.get_session(hb_sid) {
-            Some(hs) => touch_active_presence(os.fs, os.clock, cfg.state_dir, hs)
+            Some(hs) => touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), hs)
             None => {}
           }
         }
@@ -1947,11 +1960,11 @@ fn run_chat_tui(
           if st.get_session(cur_sid).is_some() {
             let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before /clear")
           }
-          remove_active_presence(os.fs, cfg.state_dir, cur_sid)
+          remove_active_presence(os.fs, st.effective_bus_dir(), cur_sid)
           let cur_m = rt.get_label("mode") ?? "edit"
           let ns = st.create_session(os.clock, cur_cfg.workspace, cur_m)
           let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist new /clear session")
-          touch_active_presence(os.fs, os.clock, cfg.state_dir, ns)
+          touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), ns)
           write_active_sid(active_sid, ns.id)
           shared_cursor.set(latest_event_seq(st, ns.id))
           emit_tui_cmd_output(os.stdio, scr, pal, "Started new session ${pal.bold}${ns.id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
@@ -1967,8 +1980,8 @@ fn run_chat_tui(
             match load_session_via_ambient(rt, os.fs, st, tgt) {
               Ok(loaded) => {
                 let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before switch")
-                remove_active_presence(os.fs, cfg.state_dir, cur_sid)
-                touch_active_presence(os.fs, os.clock, cfg.state_dir, loaded)
+                remove_active_presence(os.fs, st.effective_bus_dir(), cur_sid)
+                touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), loaded)
                 write_active_sid(active_sid, loaded.id)
                 shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
@@ -2079,11 +2092,11 @@ fn run_chat_tui(
         // Auto-recover if the active session was deleted from the Web UI while CLI was open.
         var eff_sid = cur_sid
         if st.get_session(eff_sid).is_none() {
-          remove_active_presence(os.fs, cfg.state_dir, eff_sid)
+          remove_active_presence(os.fs, st.effective_bus_dir(), eff_sid)
           let cur_m = rt.get_label("mode") ?? "edit"
           let ns = st.create_session(os.clock, cur_cfg.workspace, cur_m)
           let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist recovered session")
-          touch_active_presence(os.fs, os.clock, cfg.state_dir, ns)
+          touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), ns)
           write_active_sid(active_sid, ns.id)
           shared_cursor.set(latest_event_seq(st, ns.id))
           eff_sid = ns.id
@@ -2674,7 +2687,7 @@ fn run_chat_tui(
   }
 
   let final_sid = read_active_sid(active_sid)
-  remove_active_presence(os.fs, cfg.state_dir, final_sid)
+  remove_active_presence(os.fs, st.effective_bus_dir(), final_sid)
   save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
   let _ = st.persist_session_file(os.fs, final_sid).ignore_err("persist on exit")
   let p_exit = active_cli_palette(rt)
@@ -3256,7 +3269,7 @@ fn run_attached_tui(
   }
 
   let final_sid = read_active_sid(active_sid)
-  remove_active_presence(os.fs, cfg.state_dir, final_sid)
+  remove_active_presence(os.fs, if cfg.bus_dir != "" { cfg.bus_dir } else { cfg.state_dir }, final_sid)
   save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
   scr.stop(os.stdio)
   let _ = os.stdio.raw_input(false)
@@ -3563,9 +3576,9 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
   }, ext_hooks)
 }
 
-fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (fs.read, stdio) {
+fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (env, fs.read, stdio) {
   let cli = parse_cli_flags(args)
-  let state_dir = path.join(cli.cfg.workspace, ".xo-agentx")
+  let state_dir = if cli.cfg.state_dir != "" { cli.cfg.state_dir } else { default_project_state_dir(os.fs, os.env, cli.cfg.workspace) }
   let pal = tui.CliPalette{
     ansi: os.stdio.stdout_is_tty(),
     accent: if os.stdio.stdout_is_tty() { "\x1b[38;2;217;119;87m" } else { "" },
@@ -3817,7 +3830,7 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio, sync) {
   0
 }
 
-fn cmd_trace(os: Os, args: List[Str]) -> Int uses (fs, stdio) {
+fn cmd_trace(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
   var workspace = "."
   var state_dir = ""
   var jsonl = false
@@ -3846,7 +3859,7 @@ fn cmd_trace(os: Os, args: List[Str]) -> Int uses (fs, stdio) {
     }
   }
   if state_dir == "" {
-    state_dir = path.join(workspace, ".xo-agentx")
+    state_dir = default_project_state_dir(os.fs, os.env, workspace)
   }
   let is_tty = os.stdio.stdout_is_tty()
   let pal = tui.CliPalette{

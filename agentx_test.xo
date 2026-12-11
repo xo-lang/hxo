@@ -1965,3 +1965,74 @@ test "allowed_dirs hot-reloads from workspace .hxo.json without restarting tools
   }, os)
   expect(rc) == 0
 }
+
+test "hybrid ~/.hxo layout isolates per-project sessions while sharing global active/mailboxes across workspaces" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    expect(encode_workspace_slug("/Users/alice/dev/xo/")) == "-Users-alice-dev-xo"
+    expect(encode_workspace_slug("/Users/alice/dev/xo")) == "-Users-alice-dev-xo"
+
+    let base = "/tmp/hxo_hybrid_state_test_${o.clock.now().unix_millis()}"
+    let g_bus = "${base}/hxo_home"
+    let p1 = "${g_bus}/projects/-tmp-repo-a"
+    let p2 = "${g_bus}/projects/-tmp-repo-b"
+    o.fs.create_dir_all(p1)?
+    o.fs.create_dir_all(p2)?
+
+    let st1 = new_session_store(p1, g_bus)
+    let st2 = new_session_store(p2, g_bus)
+    let rt1 = ambient.new_ambient({"mode": "edit"})
+    let bus1 = new_agent_bus()
+    let _ = rt1.mount(agent_bus_plugin(bus1)).ignore_err("mount bus1")
+
+    scope sc {
+      sc.spawn(fn() { run_agent_bus(o, st1, bus1, Some(rt1)) })
+
+      let s1 = st1.create_session(o.clock, "/tmp/repo-a", "edit")
+      let s1_rn = st1.rename_session(s1.id, "agent-a") ?? s1
+      let _ = st1.persist_session_file(o.fs, s1.id)?
+      touch_active_presence(o.fs, o.clock, st1.effective_bus_dir(), s1_rn)
+
+      let s2 = st2.create_session(o.clock, "/tmp/repo-b", "edit")
+      let s2_rn = st2.rename_session(s2.id, "agent-b") ?? s2
+      let _ = st2.persist_session_file(o.fs, s2.id)?
+      touch_active_presence(o.fs, o.clock, st2.effective_bus_dir(), s2_rn)
+
+      // 1. Saved sessions are strictly isolated per project directory!
+      let saved1 = list_saved_sessions(o.fs, p1, 10)
+      let saved2 = list_saved_sessions(o.fs, p2, 10)
+      expect(saved1.len()) == 1
+      expect(saved1[0].name) == "agent-a"
+      expect(saved2.len()) == 1
+      expect(saved2[0].name) == "agent-b"
+
+      // 2. Live presence & mailboxes are global (`g_bus/active` & `g_bus/mailboxes`), so agent-a in repo-a discovers and messages agent-b in repo-b!
+      let la = rt1.call_service("tool:ListAgents", ambient.jobj([("session_id", ambient.jstr(s1.id))])) ?? e => fault(e)
+      let la_s = match la {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(la_s.contains("agent-b")) == true
+
+      let sm = rt1.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s1.id)),
+        ("args", ambient.jobj([("to", ambient.jstr("agent-b")), ("message", ambient.jstr("cross-worktree hello"))])),
+      ])) ?? e => fault(e)
+      let sm_s = match sm {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(sm_s.contains("Delivered message to agent-b")) == true
+
+      let inbox2 = drain_all_agent_messages(o.fs, st2, s2.id)
+      expect(inbox2.len()) == 1
+      expect(inbox2[0].from_name) == "agent-a"
+      expect(inbox2[0].body) == "cross-worktree hello"
+
+      bus1.stop()
+    }
+    rt1.shutdown()
+    let _ = o.fs.remove_all(base).ignore_err("cleanup hybrid state test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
