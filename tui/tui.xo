@@ -1087,6 +1087,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/help", description: "Show available slash commands and keyboard shortcuts"},
     SlashCommand{name: "/login", description: "Pick a provider and save its API key to ~/.hxo/config.json (/login [provider])"},
     SlashCommand{name: "/logout", description: "Remove saved API key for the active or named provider (/logout [provider])"},
+    SlashCommand{name: "/memory", description: "Inspect or clear persistent project memory files (/memory [show [file]|clear])"},
     SlashCommand{name: "/model", description: "List or switch models/providers live (/model [#|id|provider|refresh|save])"},
     SlashCommand{name: "/models", description: "Auto-discover live models from the active provider's /models endpoint"},
     SlashCommand{name: "/msg", description: "Send a message to another agent session (/msg <name|id|*> <text>)", needs_arg: true},

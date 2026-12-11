@@ -8,6 +8,7 @@
 use github.com/xo-lang/ambient
 use github.com/xo-lang/hxo/tui
 use std/json
+use std/path
 
 pub const CMD_EXEC_PREFIX: Str = "cmd:"
 
@@ -185,6 +186,46 @@ pub fn run_cmd_bridge(
             }
             None => cmd_err("[context] session not found")
           }
+        } else if name == "memory" {
+          let mdir = project_memory_dir(cur_cfg.state_dir)
+          let enabled = active_memory_dir(rt) != ""
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          if mdir == "" {
+            cmd_err("[memory] persistence disabled for this session")
+          } else if sub_lo == "clear" {
+            let n = clear_memory_dir(os.fs, cur_cfg.state_dir)
+            cmd_ok("Cleared ${n} memory file(s) in ${mdir}")
+          } else if sub_lo == "show" || sub_lo.starts_with("show ") {
+            let fname0 = if sub_lo == "show" { "MEMORY.md" } else { sub[5..sub.len()].trim() }
+            let fname = if fname0.ends_with(".md") { fname0 } else { "${fname0}.md" }
+            if fname.contains("/") || fname.contains("..") {
+              cmd_err("[memory] invalid file name '${fname0}'")
+            } else {
+              match os.fs.read_text(path.join(mdir, fname)) {
+                Ok(raw) => if raw.trim() == "" { cmd_ok("${fname} is empty.") } else { cmd_ok("${pal.bold}${fname}${pal.reset} ${pal.muted}(${mdir}/${fname})${pal.reset}\n${raw.trim()}") }
+                Err(_) => cmd_ok("${fname} does not exist yet in ${mdir}")
+              }
+            }
+          } else {
+            let (items, _) = list_memory_file_items(os.fs, cur_cfg.state_dir)
+            let state_lbl = if enabled { "${pal.ok}enabled${pal.reset}" } else { "${pal.warn}disabled${pal.reset} ${pal.muted}(/profile enable memory)${pal.reset}" }
+            var lns: List[Str] = [
+              "${pal.bold}Project memory${pal.reset} (${state_lbl})",
+              "  ${pal.muted}Path:${pal.reset} ${mdir}",
+            ]
+            if items.is_empty() {
+              lns.push("  ${pal.muted}No memory files saved yet.${pal.reset}")
+            } else {
+              lns.push("  ${pal.bold}Files (${items.len()}):${pal.reset}")
+              for (idx, it) in items.indexed() {
+                let br = if idx + 1 == items.len() { "└" } else { "├" }
+                lns.push("  ${pal.muted}${br}${pal.reset} ${it.name} ${pal.muted}(~${it.tokens} tokens)${pal.reset}")
+              }
+            }
+            lns.push("  ${pal.muted}Usage: /memory [show [file]|clear] · toggle with /profile enable|disable memory${pal.reset}")
+            cmd_ok(lns.join("\n"))
+          }
         } else if name == "diff" {
           cmd_ok(format_workspace_diff(os, cur_cfg.workspace, pal))
         } else if name == "model" || name == "models" {
@@ -275,6 +316,7 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("help", "Show available slash commands and keyboard shortcuts", false),
         ("login", "Pick a provider and save its API key to ~/.hxo/config.json (/login [provider] [key])", false),
         ("logout", "Remove saved API key for the active or named provider (/logout [provider])", false),
+        ("memory", "Inspect or clear persistent project memory files (/memory [show [file]|clear])", false),
         ("model", "List or switch models/providers live (/model [#|id|provider|refresh|save])", false),
         ("models", "Auto-discover live models from the active provider's /models endpoint", false),
         ("msg", "Send a message to another agent session (/msg <name|id|*> <text>)", true),

@@ -108,16 +108,29 @@ fn canonicalize_path(fs: Fs, raw: Str) -> Str uses fs.read {
   match path.eval_symlinks(fs, abs_p) {
     Ok(rp) => path.clean(rp)
     Err(_) => {
-      let parent = path.dir(abs_p)
-      let base = path.base(abs_p)
-      if parent == abs_p {
-        abs_p
-      } else {
+      var cur = abs_p
+      var tail: List[Str] = []
+      while true {
+        let parent = path.dir(cur)
+        let base = path.base(cur)
+        if parent == cur {
+          return abs_p
+        }
+        tail.push(base)
         match path.eval_symlinks(fs, parent) {
-          Ok(rp) => path.join(path.clean(rp), base)
-          Err(_) => abs_p
+          Ok(rp) => {
+            var res = path.clean(rp)
+            var i = tail.len() - 1
+            while i >= 0 {
+              res = path.join(res, tail[i])
+              i = i - 1
+            }
+            return path.clean(res)
+          }
+          Err(_) => { cur = parent }
         }
       }
+      abs_p
     }
   }
 }
@@ -807,20 +820,24 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
   let bg_tasks = b.bg_tasks
   let bg_seq = Atomic.new(0)
   let run_nonce = os.clock.now().unix_millis()
+  var eff_allowed: List[Str] = []
+  for d in cfg.allowed_dirs { eff_allowed.push(d) }
+  let mem_dir = project_memory_dir(cfg.state_dir)
+  if mem_dir != "" { eff_allowed.push(mem_dir) }
   scope bg_sc {
     while true {
       match b.ch.recv() {
         Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
           let out_txt = if kind == "Read" {
-            exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, cfg.allowed_dirs, cfg.disallowed_dirs)
+            exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
-            exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), cfg.allowed_dirs, cfg.disallowed_dirs)
+            exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Glob" {
-            exec_glob_files(os.fs, os.env, ws, args, cfg.allowed_dirs, cfg.disallowed_dirs)
+            exec_glob_files(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Write" {
-            exec_write_file(os.fs, os.env, st, sid, turn, ws, args, cfg.allowed_dirs, cfg.disallowed_dirs)
+            exec_write_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Edit" {
-            exec_edit_file(os.fs, os.env, st, sid, turn, ws, args, cfg.allowed_dirs, cfg.disallowed_dirs)
+            exec_edit_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "TaskOutput" {
             let tid = ambient.get_str(args, "task_id").trim()
             if tid == "" {

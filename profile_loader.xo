@@ -433,6 +433,8 @@ pub struct RuntimeBridges {
   pub cmd: CmdBridge? = None
   pub agents_md: Str = ""
   pub git_context: Str = ""
+  pub memory_dir: Str = ""
+  pub memory_index: Str = ""
 }
 
 /// Default base plugin layer enabling all standard built-in hxo plugins.
@@ -463,6 +465,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "telemetry.jsonl", enabled: true})
     rows.push(ambient.PluginRow{name: "store.json", enabled: true})
     rows.push(ambient.PluginRow{name: "prompt.agents_md", enabled: true})
+    rows.push(ambient.PluginRow{name: "memory", enabled: true})
     rows.push(ambient.PluginRow{name: "prompt.git_context", enabled: true})
     rows.push(ambient.PluginRow{name: "commands.core", enabled: true})
     rows.push(ambient.PluginRow{name: "commands.git", enabled: true})
@@ -584,6 +587,12 @@ pub fn builtin_plugin_factories(
   facs.put("prompt.agents_md", ambient.PluginFactory{
     name: "prompt.agents_md",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { agents_md_prompt_plugin(agents_txt) },
+  })
+  let mem_dir = bridges.memory_dir
+  let mem_idx = bridges.memory_index
+  facs.put("memory", ambient.PluginFactory{
+    name: "memory",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { memory_plugin(mem_dir, mem_idx) },
   })
   let git_txt = bridges.git_context
   facs.put("prompt.git_context", ambient.PluginFactory{

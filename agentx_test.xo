@@ -2450,3 +2450,91 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
   }, os)
   expect(rc) == 0
 }
+
+test "memory Ambient plugin auto-allows memory dir, injects prompt, shows in /context, and supports /memory" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = "/tmp/hxo_memory_plugin_test_${o.clock.now().unix_millis()}"
+    let ws = "${base}/repo"
+    let sdir = "${base}/state"
+    o.fs.create_dir_all(ws)?
+    o.fs.create_dir_all(sdir)?
+    let mdir = project_memory_dir(sdir)
+    let st = new_session_store(sdir)
+    let s = st.create_session(o.clock, ws, "edit")
+    let cfg = AgentxConfig{workspace: ws, state_dir: sdir}
+    let cfg_box = Mutex.new(cfg)
+    let bridge = new_os_bridge()
+    let cb = new_cmd_bridge()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let facs = builtin_plugin_factories(st, bridge, RuntimeBridges{
+      cmd: Some(cb),
+      memory_dir: mdir,
+      memory_index: "",
+    })
+    let ctrl = new_profile_controller(facs, [
+      default_profile_layer(false),
+      ambient.ProfileLayer{label: "mem", rows: [
+        ambient.PluginRow{name: "memory", enabled: true},
+        ambient.PluginRow{name: "commands.core", enabled: true},
+      ]},
+    ])
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { run_cmd_bridge(o, rt, st, ctrl, cfg_box, None, cb) })
+      let _ = ctrl.reconcile_current(rt)?
+
+      // 1. Prompt section is active and points to `<sdir>/memory/`
+      let p1 = collect_prompt_sections(rt)
+      expect(p1.contains("## Persistent Memory")) == true
+      expect(p1.contains(mdir)) == true
+
+      // 2. Write & Read inside memory dir succeeds automatically without allowed_dirs!
+      let wv = bridge.exec_tool("Write", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("file_path", ambient.jstr("${mdir}/MEMORY.md")),
+          ("content", ambient.jstr("- Always run xo check before committing.\n")),
+        ])),
+      ])) ?? e => fault(e)
+      let ws_out = match wv {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(ws_out.contains("error:")) == false
+
+      // 3. `/context` includes `memory/MEMORY.md`
+      let bd = compute_context_breakdown(o.fs, rt, s, cfg)
+      var saw_mem = false
+      for mi in bd.memory_file_items {
+        if mi.name == "memory/MEMORY.md" { saw_mem = true }
+      }
+      expect(saw_mem) == true
+
+      // 4. `/memory`, `/memory show`, and `/memory clear` work cleanly
+      let (h1, r1) = dispatch_ambient_command(rt, s.id, "/memory", false)
+      expect(h1) == true
+      expect(ambient.get_str(r1, "output").contains("memory/MEMORY.md")) == true
+
+      let (h2, r2) = dispatch_ambient_command(rt, s.id, "/memory show", false)
+      expect(h2) == true
+      expect(ambient.get_str(r2, "output").contains("Always run xo check")) == true
+
+      let (h3, r3) = dispatch_ambient_command(rt, s.id, "/memory clear", false)
+      expect(h3) == true
+      expect(ambient.get_str(r3, "output").contains("Cleared 1 memory file")) == true
+
+      // 5. Disabling `memory` plugin via Ambient profile removes it from prompt immediately
+      let _ = ctrl.apply_patch(rt, "no-mem", [ambient.PluginRow{name: "memory", enabled: false}])?
+      expect(active_memory_dir(rt)) == ""
+      expect(collect_prompt_sections(rt).contains("## Persistent Memory")) == false
+
+      cb.stop()
+      bridge.stop()
+    }
+    rt.shutdown()
+    let _ = o.fs.remove_all(base).ignore_err("cleanup memory plugin test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

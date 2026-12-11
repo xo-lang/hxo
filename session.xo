@@ -1202,7 +1202,14 @@ pub fn compute_context_breakdown(
 ) -> ContextBreakdown uses (fs.read, sync) {
   let tools = active_tool_defs(rt)
   let base_sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, "").len()
-  let (mem_items, mem_chars) = collect_memory_file_items(fs, sess.workspace, home_dir)
+  let (mem_items0, mem_chars0) = collect_memory_file_items(fs, sess.workspace, home_dir)
+  var mem_items = mem_items0
+  var mem_chars = mem_chars0
+  if active_memory_dir(rt) != "" {
+    let (pm_items, pm_index_chars) = list_memory_file_items(fs, cfg.state_dir)
+    for pi in pm_items { mem_items.push(pi) }
+    mem_chars = mem_chars + pm_index_chars
+  }
   let mcp_raw = active_mcp_instructions(rt)
   let mcp_inst_chars = mcp_raw.len()
   let sys_prompt_tok = (base_sys_chars + 3) / 4

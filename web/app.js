@@ -1215,6 +1215,7 @@ const WEB_SLASH_CMDS = [
   { name: '/msg', desc: 'Message another agent session (/msg <name|id|*> <text>)', needsArg: true },
   { name: '/compact', desc: 'Compact conversation context now (/compact [focus])' },
   { name: '/context', desc: 'Show context window token breakdown vs budget' },
+  { name: '/memory', desc: 'Inspect or clear persistent project memory (/memory [show|clear])' },
   { name: '/model', desc: 'Switch active model live (/model <name>)', needsArg: true },
   { name: '/clear', desc: 'Start a new session with empty context (alias: /new)' },
   { name: '/new', desc: 'Start a new session with empty context (alias for /clear)' },

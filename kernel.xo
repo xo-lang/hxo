@@ -450,7 +450,9 @@ pub fn run_agentx_turn(
     ("workspace", ambient.jstr(s.workspace)),
     ("mode", ambient.jstr(s.mode)),
   ]))
-  let proj_instructions = if plugin_sections != "" {
+  // If `memory` plugin is active, refresh MEMORY.md live from disk so mid-session writes apply immediately.
+  let live_mem_dir = active_memory_dir(rt)
+  let proj_instructions_base = if plugin_sections != "" {
     plugin_sections
   } else {
     let proj_raw = load_workspace_instructions(os.fs, s.workspace)
@@ -462,6 +464,17 @@ pub fn run_agentx_turn(
     } else {
       mcp_raw
     }
+  }
+  let proj_instructions = if live_mem_dir != "" {
+    let live_idx = read_memory_index(os.fs, cfg.state_dir)
+    if live_idx != "" && !proj_instructions_base.contains(live_idx) {
+      let fresh_sec = format_memory_prompt_section(live_mem_dir, live_idx)
+      if proj_instructions_base == "" { fresh_sec } else { "${proj_instructions_base}\n\n${fresh_sec}" }
+    } else {
+      proj_instructions_base
+    }
+  } else {
+    proj_instructions_base
   }
 
   var final_text = ""

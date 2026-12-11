@@ -1,0 +1,132 @@
+// File-based persistent project memory plugin (`memory`) for Hxo.
+//
+// Stores human-readable Markdown memory under `<state_dir>/memory/` (i.e.
+// `~/.hxo/projects/<encoded-ws>/memory/MEMORY.md` plus optional topic `.md` files).
+// Reuses built-in `Read`/`Write`/`Edit` tools (zero extra tool schemas!) and can be
+// toggled live via `/profile disable memory` or `/profile enable memory`.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub const MEMORY_DIR_SERVICE: Str = "memory:dir"
+
+/// Return `<state_dir>/memory` when disk persistence is enabled, else `""`.
+pub fn project_memory_dir(state_dir: Str) -> Str {
+  let sd = state_dir.trim()
+  if sd == "" || sd == ":memory:" {
+    return ""
+  }
+  path.join(sd, "memory")
+}
+
+/// Read `<state_dir>/memory/MEMORY.md`, bounded to the first `max_lines` lines
+/// and `max_bytes` bytes (matching Claude Code's 200-line memory index convention).
+pub fn read_memory_index(fs: Fs, state_dir: Str, max_lines: Int = 200, max_bytes: Int = 16384) -> Str uses fs.read {
+  let mdir = project_memory_dir(state_dir)
+  if mdir == "" { return "" }
+  let raw = fs.read_text(path.join(mdir, "MEMORY.md")) ?? _ => return ""
+  let tr = raw.trim()
+  if tr == "" { return "" }
+  let ls = tr.replace("\r\n", "\n").split("\n")
+  let capped = if ls.len() > max_lines {
+    ls[0..max_lines].join("\n") + "\n... (MEMORY.md truncated at ${max_lines} lines)"
+  } else {
+    tr
+  }
+  truncate_head_tail(capped, max_bytes)
+}
+
+/// List `MEMORY.md` (first) and all topic `.md` files inside `<state_dir>/memory/`
+/// with estimated token counts for `/context` and `/memory`.
+pub fn list_memory_file_items(fs: Fs, state_dir: Str, max_bytes: Int = 16384) -> (List[ContextItem], Int) uses fs.read {
+  let mdir = project_memory_dir(state_dir)
+  if mdir == "" { return ([], 0) }
+  let ents = fs.read_dir(mdir) ?? _ => return ([], 0)
+  var names: List[Str] = []
+  for e in ents {
+    if e.is_dir { continue }
+    let nm = e.name.trim()
+    if nm.ends_with(".md") {
+      names.push(nm)
+    }
+  }
+  if names.is_empty() { return ([], 0) }
+  let sorted = names.sort()
+  var ordered: List[Str] = []
+  for nm in sorted {
+    if nm == "MEMORY.md" { ordered.push(nm) }
+  }
+  for nm in sorted {
+    if nm != "MEMORY.md" { ordered.push(nm) }
+  }
+  var items: List[ContextItem] = []
+  var index_chars = 0
+  for nm in ordered {
+    let raw = (fs.read_text(path.join(mdir, nm)) ?? _ => "").trim()
+    if raw == "" { continue }
+    let clipped = truncate_head_tail(raw, max_bytes)
+    let tok = (clipped.len() + 3) / 4
+    if nm == "MEMORY.md" {
+      index_chars = clipped.len()
+    }
+    items.push(ContextItem{name: "memory/${nm}", tokens: tok, group: "Memory"})
+  }
+  (items, index_chars)
+}
+
+/// Format the persistent memory system-prompt section for `<mem_dir>` and `MEMORY.md`.
+pub fn format_memory_prompt_section(mem_dir: Str, index_body: Str) -> Str {
+  if mem_dir.trim() == "" { return "" }
+  let header = "## Persistent Memory\nYou have a persistent, file-based memory directory at `${mem_dir}/` (directly accessible via `Read`, `Write`, and `Edit`).\n- `MEMORY.md` (first 200 lines) is loaded automatically into future sessions for this workspace. Keep it a concise index linking to topic `.md` files in `${mem_dir}/`.\n- Save durable knowledge: user preferences, recurring build/test quirks, repo pitfalls, and architectural decisions.\n- Do NOT save transient session progress, active task queues, worktree-specific state, or facts easily derived from git/code."
+  let body = index_body.trim()
+  if body == "" {
+    header
+  } else {
+    "${header}\n\n### MEMORY.md\n${body}"
+  }
+}
+
+/// Clear all `.md` files inside `<state_dir>/memory/`. Returns count of removed files.
+pub fn clear_memory_dir(fs: Fs, state_dir: Str) -> Int uses fs {
+  let mdir = project_memory_dir(state_dir)
+  if mdir == "" { return 0 }
+  let ents = fs.read_dir(mdir) ?? _ => return 0
+  var removed = 0
+  for e in ents {
+    if !e.is_dir && e.name.ends_with(".md") {
+      if fs.remove(path.join(mdir, e.name)).is_ok() {
+        removed = removed + 1
+      }
+    }
+  }
+  removed
+}
+
+/// Read an active `memory:dir` service from Ambient (empty string if `memory` plugin is disabled).
+pub fn active_memory_dir(rt: ambient.Ambient) -> Str uses sync {
+  match rt.get_service(MEMORY_DIR_SERVICE) {
+    Some(json.Value.Str(s)) => s.trim()
+    _ => ""
+  }
+}
+
+/// Ambient plugin (`memory`) exposing file-based persistent memory for the workspace.
+/// Toggle live via `/profile disable memory` or `/profile enable memory`.
+pub fn memory_plugin(mem_dir: Str, initial_index: Str = "") -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "memory",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let clean_dir = mem_dir.trim()
+      if clean_dir != "" {
+        let _ = ctx.provide(MEMORY_DIR_SERVICE, ambient.jstr(clean_dir), 10)
+        let body = format_memory_prompt_section(clean_dir, initial_index)
+        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}memory", ambient.jobj([
+          ("title", ambient.jstr("Persistent Memory")),
+          ("priority", ambient.jint(15)),
+          ("body", ambient.jstr(body)),
+        ]), 10)
+      }
+      Ok(())
+    },
+  }
+}

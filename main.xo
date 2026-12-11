@@ -542,6 +542,8 @@ fn run_with_runtime(
   let home_dir = os.env.get("HOME") ?? ""
   let agents_md = load_workspace_instructions(os.fs, cfg.workspace, 16384, home_dir)
   let git_ctx = detect_git_context(os, cfg.workspace)
+  let mem_dir = project_memory_dir(cfg.state_dir)
+  let mem_idx = read_memory_index(os.fs, cfg.state_dir)
   let bridges = RuntimeBridges{
     subagent: Some(sub_bridge),
     ext: Some(ext_bridge),
@@ -552,6 +554,8 @@ fn run_with_runtime(
     cmd: Some(cmd_bridge),
     agents_md: agents_md,
     git_context: git_ctx,
+    memory_dir: mem_dir,
+    memory_index: mem_idx,
   }
   let facs = builtin_plugin_factories(st, bridge, bridges)
   let ctrl = new_profile_controller(facs, profile_layers)
