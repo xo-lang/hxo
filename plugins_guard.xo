@@ -964,6 +964,9 @@ pub fn verify_nudge_plugin() -> ambient.PluginSpec {
 }
 
 /// Lightweight turn/context meter plugin (`before_turn` interceptor).
+/// Stays completely quiet about context usage until >= 75% of `compact_budget_chars`
+/// (and stays silent when auto-compact is disabled with `compact_budget_chars <= 0`),
+/// preventing premature "context anxiety" while still warning before compaction.
 pub fn turn_meter_plugin() -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "turn_meter",
@@ -972,22 +975,35 @@ pub fn turn_meter_plugin() -> ambient.PluginSpec {
         let turn = ambient.get_int(v, "turn", 0)
         let max_t = ambient.get_int(v, "max_turns", 0)
         let chars = ambient.get_int(v, "msg_chars", 0)
+        let budget_chars = ambient.get_int(v, "compact_budget_chars", 0)
         let est_tok = if chars > 0 { (chars + 3) / 4 } else { 0 }
-        let rem = max_t - turn
-        let meter = if max_t > 0 && rem >= 0 && rem <= 4 {
-          "[METER] turn ${turn}/${max_t} (${rem} left — verify and wrap up) | ctx ~${est_tok} tok"
-        } else if max_t > 0 {
-          "[METER] turn ${turn}/${max_t} | ctx ~${est_tok} tok"
-        } else {
-          "[METER] ctx ~${est_tok} tok"
+        let budget_tok = if budget_chars > 0 { (budget_chars + 3) / 4 } else { 0 }
+        let pct = if budget_chars > 0 { (chars * 100) / budget_chars } else { 0 }
+        var parts: List[Str] = []
+        if max_t > 0 {
+          let rem = max_t - turn
+          if rem >= 0 && rem <= 4 {
+            parts.push("turn ${turn}/${max_t} (${rem} left — verify and wrap up)")
+          } else {
+            parts.push("turn ${turn}/${max_t}")
+          }
+        }
+        if budget_chars > 0 && pct >= 75 {
+          parts.push("ctx ~${est_tok}/${budget_tok} tok (${pct}% — auto-compacts at 100%)")
         }
         let prev = ambient.get_str(v, "reminder")
-        let combined = if prev == "" { meter } else { "${prev}\n\n${meter}" }
+        let combined = if parts.is_empty() {
+          prev
+        } else {
+          let meter = "[METER] ${parts.join(" | ")}"
+          if prev == "" { meter } else { "${prev}\n\n${meter}" }
+        }
         Ok(ambient.jobj([
           ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
           ("turn", ambient.jint(turn)),
           ("max_turns", ambient.jint(max_t)),
           ("msg_chars", ambient.jint(chars)),
+          ("compact_budget_chars", ambient.jint(budget_chars)),
           ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
           ("reminder", ambient.jstr(combined)),
         ]))

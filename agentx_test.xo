@@ -2359,3 +2359,43 @@ test "resumed session synthesizes replay events from persisted messages for Web 
   }, os)
   expect(rc) == 0
 }
+
+test "turn_meter stays quiet until 75% of compact_budget_chars and silent when disabled" {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(turn_meter_plugin())?
+  defer { rt.shutdown() }
+
+  // Unlimited turns + below 75% (50%) -> completely silent
+  let low = rt.run_pipeline("before_turn", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("turn", ambient.jint(10)),
+    ("max_turns", ambient.jint(0)),
+    ("msg_chars", ambient.jint(200000)),
+    ("compact_budget_chars", ambient.jint(400000)),
+    ("reminder", ambient.jstr("")),
+  ]))?
+  expect(ambient.get_str(low, "reminder")) == ""
+
+  // Disabled auto-compact (`compact_budget_chars: 0`) -> silent even at huge msg_chars
+  let off = rt.run_pipeline("before_turn", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("turn", ambient.jint(50)),
+    ("max_turns", ambient.jint(0)),
+    ("msg_chars", ambient.jint(900000)),
+    ("compact_budget_chars", ambient.jint(0)),
+    ("reminder", ambient.jstr("")),
+  ]))?
+  expect(ambient.get_str(off, "reminder")) == ""
+
+  // At 80% of budget -> shows numerator, denominator, and percentage cleanly
+  let hi = rt.run_pipeline("before_turn", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("turn", ambient.jint(50)),
+    ("max_turns", ambient.jint(0)),
+    ("msg_chars", ambient.jint(320000)),
+    ("compact_budget_chars", ambient.jint(400000)),
+    ("reminder", ambient.jstr("")),
+  ]))?
+  let hi_rem = ambient.get_str(hi, "reminder")
+  expect(hi_rem.contains("[METER] ctx ~80000/100000 tok (80%")) == true
+}

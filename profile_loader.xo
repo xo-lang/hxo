@@ -158,11 +158,11 @@ pub fn parse_agentx_profile(label: Str, raw_json: Str, workdir: Str = "") -> Age
     _ => {}
   }
   match v.get("compact_budget_tokens") {
-    Some(json.Value.Int(n)) => if n > 0 { doc.has_compact_budget_chars = true; doc.compact_budget_chars = n * 4 }
+    Some(json.Value.Int(n)) => if n >= 0 { doc.has_compact_budget_chars = true; doc.compact_budget_chars = n * 4 }
     _ => {}
   }
   match v.get("compact_budget_chars") {
-    Some(json.Value.Int(n)) => if n > 0 { doc.has_compact_budget_chars = true; doc.compact_budget_chars = n }
+    Some(json.Value.Int(n)) => if n >= 0 { doc.has_compact_budget_chars = true; doc.compact_budget_chars = n }
     _ => {}
   }
   match v.get("stream") {

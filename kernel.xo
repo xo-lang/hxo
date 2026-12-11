@@ -500,7 +500,7 @@ pub fn run_agentx_turn(
 
     // 1. Compaction service slot (swappable via Ambient `compactor` service!).
     let cur_chars = messages_char_len(s.messages)
-    if cur_chars > cfg.compact_budget_chars {
+    if cfg.compact_budget_chars > 0 && cur_chars > cfg.compact_budget_chars {
       var msg_json: List[json.Value] = []
       for m in s.messages {
         msg_json.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
@@ -543,6 +543,7 @@ pub fn run_agentx_turn(
       ("session_turn", ambient.jint(s.turns)),
       ("max_turns", ambient.jint(cfg.max_turns)),
       ("msg_chars", ambient.jint(messages_char_len(s.messages))),
+      ("compact_budget_chars", ambient.jint(cfg.compact_budget_chars)),
       ("effort", ambient.jstr(cfg.effort)),
       ("reminder", ambient.jstr("")),
     ])
