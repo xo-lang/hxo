@@ -2287,3 +2287,33 @@ test "dangerous rm guard blocks variable expansion and root/home/parent wipes wh
   expect(dangerous_rm_reason("rm 'literal$name.txt'")) == ""
   expect(dangerous_rm_reason("echo $HOME && ls -la")) == ""
 }
+
+test "system prompt documents background tasks and layers ~/.hxo/HXO.md, AGENTS.md, and .hxo/HXO.md" uses (clock, fs) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = "/tmp/hxo_instructions_test_${o.clock.now().unix_millis()}"
+    let fake_home = "${base}/home"
+    let ws = "${base}/repo"
+    o.fs.create_dir_all("${fake_home}/.hxo")?
+    o.fs.create_dir_all("${ws}/.hxo")?
+    o.fs.write("${fake_home}/.hxo/HXO.md", "global-rule-alpha\n".bytes())?
+    o.fs.write("${ws}/AGENTS.md", "repo-rule-beta\n".bytes())?
+    o.fs.write("${ws}/.hxo/HXO.md", "local-rule-gamma\n".bytes())?
+
+    let loaded = load_workspace_instructions(o.fs, ws, 16384, fake_home)
+    expect(loaded.contains("Global Instructions (~/.hxo/HXO.md)")) == true
+    expect(loaded.contains("global-rule-alpha")) == true
+    expect(loaded.contains("Project Instructions (AGENTS.md)")) == true
+    expect(loaded.contains("repo-rule-beta")) == true
+    expect(loaded.contains("Local Project Instructions (.hxo/HXO.md)")) == true
+    expect(loaded.contains("local-rule-gamma")) == true
+
+    let sp = base_system_prompt(ws, "edit", [], loaded)
+    expect(sp.contains("Bash(background=true)")) == true
+    expect(sp.contains("automatically notifies you")) == true
+    expect(sp.contains("local-rule-gamma")) == true
+
+    let _ = o.fs.remove_all(base).ignore_err("cleanup instructions test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

@@ -539,7 +539,8 @@ fn run_with_runtime(
   let store_bridge = new_store_bridge()
   let llm_bridge = new_llm_bridge()
   let cmd_bridge = new_cmd_bridge()
-  let agents_md = load_workspace_instructions(os.fs, cfg.workspace)
+  let home_dir = os.env.get("HOME") ?? ""
+  let agents_md = load_workspace_instructions(os.fs, cfg.workspace, 16384, home_dir)
   let git_ctx = detect_git_context(os, cfg.workspace)
   let bridges = RuntimeBridges{
     subagent: Some(sub_bridge),
@@ -554,7 +555,6 @@ fn run_with_runtime(
   }
   let facs = builtin_plugin_factories(st, bridge, bridges)
   let ctrl = new_profile_controller(facs, profile_layers)
-  let home_dir = os.env.get("HOME") ?? ""
   var rc = 0
   scope sc {
     sc.spawn(fn() {

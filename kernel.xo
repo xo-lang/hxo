@@ -82,21 +82,54 @@ fn fill_missing_results(calls: List[ToolUse], var results: List[json.Value], rea
 
 /// Auto-load workspace instruction file (`AGENTS.md`, falling back to `CLAUDE.md`)
 /// so the agent follows repo conventions from turn 1 without spending a Read turn.
-pub fn load_workspace_instructions(fs: Fs, workspace: Str, max_bytes: Int = 16384) -> Str uses fs.read {
+/// Load layered agent instructions from global `~/.hxo/HXO.md`, tracked project
+/// `AGENTS.md`/`CLAUDE.md`, and untracked local `<workspace>/.hxo/HXO.md` / `AGENTS.local.md`.
+pub fn load_workspace_instructions(
+  fs: Fs,
+  workspace: Str,
+  max_bytes: Int = 16384,
+  home_dir: Str = "",
+) -> Str uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
-  for fname in ["AGENTS.md", "CLAUDE.md"] {
-    let p = if ws.ends_with("/") { "${ws}${fname}" } else { "${ws}/${fname}" }
-    match fs.read_text(p) {
+  let ws_slash = if ws.ends_with("/") { ws } else { "${ws}/" }
+  var sections: List[Str] = []
+  let home = home_dir.trim()
+  if home != "" {
+    let gpath = if home.ends_with("/") { "${home}.hxo/HXO.md" } else { "${home}/.hxo/HXO.md" }
+    match fs.read_text(gpath) {
       Ok(raw) => {
         let tr = raw.trim()
         if tr != "" {
-          return "## Project Instructions (${fname})\n${truncate_head_tail(tr, max_bytes)}"
+          sections.push("## Global Instructions (~/.hxo/HXO.md)\n${truncate_head_tail(tr, max_bytes)}")
         }
       }
       Err(_) => {}
     }
   }
-  ""
+  for fname in ["AGENTS.md", "CLAUDE.md"] {
+    match fs.read_text("${ws_slash}${fname}") {
+      Ok(raw) => {
+        let tr = raw.trim()
+        if tr != "" {
+          sections.push("## Project Instructions (${fname})\n${truncate_head_tail(tr, max_bytes)}")
+          break
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  for lfname in [".hxo/HXO.md", "AGENTS.local.md"] {
+    match fs.read_text("${ws_slash}${lfname}") {
+      Ok(raw) => {
+        let tr = raw.trim()
+        if tr != "" {
+          sections.push("## Local Project Instructions (${lfname})\n${truncate_head_tail(tr, max_bytes)}")
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  sections.join("\n\n")
 }
 
 pub fn active_mcp_instructions(rt: ambient.Ambient) -> Str uses sync {
@@ -126,7 +159,7 @@ pub fn active_mcp_instructions(rt: ambient.Ambient) -> Str uses sync {
 pub fn base_system_prompt(workspace: Str, mode: Str, tools: List[ToolDef], proj_instructions: Str = "") -> Str {
   var names: List[Str] = []
   for t in tools { names.push(t.name) }
-  var header = "You are a general-purpose software engineering agent running inside the Ambient-powered Hxo harness.\nWorkspace root: `${workspace}` (pass paths relative to this workspace root).\nActive mode: `${mode}`.\nActive tools: ${names.join(", ")}.\nBe thorough, make surgical edits, verify changes by running the project's build/test command before finishing, and report exact outcomes."
+  var header = "You are a general-purpose software engineering agent running inside the Ambient-powered Hxo harness.\nWorkspace root: `${workspace}` (pass paths relative to this workspace root).\nActive mode: `${mode}`.\nActive tools: ${names.join(", ")}.\nBe thorough, make surgical edits, verify changes by running the project's build/test command before finishing, and report exact outcomes.\nBackground tasks: `Bash(background=true)` has no default timeout, stays alive across turns for the lifetime of this `hxo` session, and automatically notifies you when it finishes — do not busy-poll `TaskOutput`; end your turn or do other work and wait for the completion notification. In-session background tasks are stopped only when the `hxo` process itself exits (detach a job only if it must survive an `hxo` restart)."
   if mode == "plan" {
     header = header + "\nYou are in read-only `plan` mode: mutating tools are unmounted. Analyze the codebase and propose a concise plan."
   }
