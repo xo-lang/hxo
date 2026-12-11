@@ -2054,6 +2054,7 @@ fn replay_session_history_tui(
   scr.println(io, pal, "")
 
   var after_tool = false
+  var paired_results: Map[Str, Bool] = {}
   var i = start
   while i < total {
     let m = s.messages[i]
@@ -2070,6 +2071,10 @@ fn replay_session_history_tui(
           for blk in blocks {
             let bt = ambient.get_str(blk, "type")
             if bt == "tool_result" {
+              let tuid = ambient.get_str(blk, "tool_use_id")
+              if tuid != "" && (paired_results.get(tuid) ?? false) {
+                continue
+              }
               let rtxt = extract_tool_result_text(blk)
               scr.println(io, pal, tui.format_tool_done_block(truncate_head_tail(rtxt, 800), pal, scr.cols()))
               after_tool = true
@@ -2093,6 +2098,24 @@ fn replay_session_history_tui(
     } else if m.role == "assistant" {
       var md_st = tui.CliMdStreamState{}
       var assistant_open = false
+      // Look ahead at the immediately following user message so parallel tool_use blocks
+      // pair inline with their matching tool_result blocks (with a blank line between each pair).
+      var next_results: Map[Str, Str] = {}
+      if i + 1 < total && s.messages[i + 1].role == "user" {
+        match s.messages[i + 1].content {
+          json.Value.List(nblocks) => {
+            for nb in nblocks {
+              if ambient.get_str(nb, "type") == "tool_result" {
+                let tid = ambient.get_str(nb, "tool_use_id")
+                if tid != "" {
+                  next_results.put(tid, extract_tool_result_text(nb))
+                }
+              }
+            }
+          }
+          _ => {}
+        }
+      }
       match m.content {
         json.Value.Str(txt) => {
           if txt.trim() != "" {
@@ -2127,12 +2150,23 @@ fn replay_session_history_tui(
               if assistant_open || after_tool { scr.println(io, pal, "") }
               assistant_open = false
               after_tool = false
+              let tuid = ambient.get_str(blk, "id")
               let tname = ambient.get_str(blk, "name")
               let tinp = match blk.get("input") {
                 Some(v) => v.encode()
                 None => "{}"
               }
               scr.println(io, pal, tui.format_tool_start_block("${tname} ${truncate_head_tail(tinp, 4096)}", pal, scr.cols()))
+              if tuid != "" {
+                match next_results.get(tuid) {
+                  Some(rtxt) => {
+                    scr.println(io, pal, tui.format_tool_done_block(truncate_head_tail(rtxt, 800), pal, scr.cols()))
+                    paired_results.put(tuid, true)
+                    after_tool = true
+                  }
+                  None => {}
+                }
+              }
             }
           }
           flush_assistant_md(io, scr, pal, md_st, assistant_open)

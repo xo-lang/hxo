@@ -2685,7 +2685,22 @@ test "before_turn and user_prompt declarative hooks inject context with session 
   let synth_hc = synthesize_events_from_messages([
     ChatMsg{role: "user", content: ambient.jstr("<hook-context>\nonly hook\n</hook-context>")},
     ChatMsg{role: "user", content: ambient.jstr("real prompt\n\n<hook-context>\nctx\n</hook-context>")},
+    ChatMsg{role: "assistant", content: ambient.jlist([
+      ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr("tu1")), ("name", ambient.jstr("Bash")), ("input", ambient.jobj([("command", ambient.jstr("echo one"))]))]),
+      ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr("tu2")), ("name", ambient.jstr("Bash")), ("input", ambient.jobj([("command", ambient.jstr("echo two"))]))]),
+    ])},
+    ChatMsg{role: "user", content: ambient.jlist([
+      ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("tu1")), ("content", ambient.jstr("out1"))]),
+      ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("tu2")), ("content", ambient.jstr("out2"))]),
+    ])},
   ], 100)
-  expect(synth_hc.len()) == 1
+  // Expect: user, tool_start(tu1), tool_done(tu1), tool_start(tu2), tool_done(tu2)
+  expect(synth_hc.len()) == 5
   expect(synth_hc[0].message) == "real prompt"
+  expect(synth_hc[1].kind) == "tool_start"
+  expect(synth_hc[2].kind) == "tool_done"
+  expect(synth_hc[2].message.contains("out1")) == true
+  expect(synth_hc[3].kind) == "tool_start"
+  expect(synth_hc[4].kind) == "tool_done"
+  expect(synth_hc[4].message.contains("out2")) == true
 }

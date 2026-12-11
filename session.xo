@@ -886,8 +886,12 @@ pub fn strip_hook_context_blocks(raw: Str) -> Str {
 pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[TurnEvent] {
   var evs: List[TurnEvent] = []
   var tool_names: Map[Str, Str] = {}
+  var paired_results: Map[Str, Bool] = {}
   var turn_num = 0
-  for m in msgs {
+  let total = msgs.len()
+  var mi = 0
+  while mi < total {
+    let m = msgs[mi]
     if m.role == "user" {
       match m.content {
         json.Value.Str(txt) => {
@@ -909,6 +913,9 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
             let bt = ambient.get_str(blk, "type")
             if bt == "tool_result" {
               let tuid = ambient.get_str(blk, "tool_use_id")
+              if tuid != "" && (paired_results.get(tuid) ?? false) {
+                continue
+              }
               let tname = tool_names.get(tuid) ?? "Tool"
               let rtxt = synth_tool_result_text(blk)
               let shown = if rtxt.trim() == "" { "(No output)" } else { truncate_head_tail(rtxt, 800) }
@@ -933,6 +940,22 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
       }
     } else if m.role == "assistant" {
       if turn_num == 0 { turn_num = 1 }
+      var next_results: Map[Str, Str] = {}
+      if mi + 1 < total && msgs[mi + 1].role == "user" {
+        match msgs[mi + 1].content {
+          json.Value.List(nblocks) => {
+            for nb in nblocks {
+              if ambient.get_str(nb, "type") == "tool_result" {
+                let tid = ambient.get_str(nb, "tool_use_id")
+                if tid != "" {
+                  next_results.put(tid, synth_tool_result_text(nb))
+                }
+              }
+            }
+          }
+          _ => {}
+        }
+      }
       match m.content {
         json.Value.Str(txt) => {
           if txt.trim() != "" {
@@ -961,12 +984,23 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
                 None => "{}"
               }
               evs.push(TurnEvent{seq: evs.len() + 1, kind: "tool_start", turn: turn_num, message: "${tname} ${truncate_head_tail(tinp, 4096)}", ts_ms: ts_ms})
+              if tuid != "" {
+                match next_results.get(tuid) {
+                  Some(rtxt) => {
+                    let shown = if rtxt.trim() == "" { "(No output)" } else { truncate_head_tail(rtxt, 800) }
+                    evs.push(TurnEvent{seq: evs.len() + 1, kind: "tool_done", turn: turn_num, message: "${tname} -> ${shown}", ts_ms: ts_ms})
+                    paired_results.put(tuid, true)
+                  }
+                  None => {}
+                }
+              }
             }
           }
         }
         _ => {}
       }
     }
+    mi = mi + 1
   }
   evs
 }
