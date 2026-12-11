@@ -552,6 +552,8 @@ pub fn run_agentx_turn(
     // 3. `before_turn` interceptor pipeline (reminders, effort overrides, prompt hooks).
     let bt_in = ambient.jobj([
       ("session_id", ambient.jstr(sid)),
+      ("session_name", ambient.jstr(s.name)),
+      ("workspace", ambient.jstr(s.workspace)),
       ("turn", ambient.jint(turn_i)),
       ("session_turn", ambient.jint(s.turns)),
       ("max_turns", ambient.jint(cfg.max_turns)),
@@ -559,9 +561,34 @@ pub fn run_agentx_turn(
       ("compact_budget_chars", ambient.jint(cfg.compact_budget_chars)),
       ("effort", ambient.jstr(cfg.effort)),
       ("reminder", ambient.jstr("")),
+      ("hook_context", ambient.jstr("")),
     ])
     let bt_out = rt.run_pipeline("before_turn", bt_in) ?? _ => bt_in
     let reminder = ambient.get_str(bt_out, "reminder")
+    let hook_ctx = ambient.get_str(bt_out, "hook_context").trim()
+    if hook_ctx != "" {
+      let wrapped_ctx = "<hook-context>\n${hook_ctx}\n</hook-context>"
+      if !s.messages.is_empty() && s.messages[s.messages.len() - 1].role == "user" {
+        let li = s.messages.len() - 1
+        var lm = s.messages[li]
+        match lm.content {
+          json.Value.Str(txt) => {
+            lm.content = ambient.jstr(if txt == "" { wrapped_ctx } else { "${txt}\n\n${wrapped_ctx}" })
+          }
+          json.Value.List(blocks) => {
+            var nb: List[json.Value] = []
+            for b in blocks { nb.push(b) }
+            nb.push(ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(wrapped_ctx))]))
+            lm.content = ambient.jlist(nb)
+          }
+          _ => {}
+        }
+        s.messages[li] = lm
+      } else {
+        s.messages.push(ChatMsg{role: "user", content: ambient.jstr(wrapped_ctx)})
+      }
+      let _ = st.save_session_preserving_live(sid, s)
+    }
     var call_cfg = cfg.clone_config()
     call_cfg.session_key = sid
     let eff_ovr = ambient.get_str(bt_out, "effort")

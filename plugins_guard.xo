@@ -1000,12 +1000,16 @@ pub fn turn_meter_plugin() -> ambient.PluginSpec {
         }
         Ok(ambient.jobj([
           ("session_id", ambient.jstr(ambient.get_str(v, "session_id"))),
+          ("session_name", ambient.jstr(ambient.get_str(v, "session_name"))),
+          ("workspace", ambient.jstr(ambient.get_str(v, "workspace"))),
           ("turn", ambient.jint(turn)),
+          ("session_turn", ambient.jint(ambient.get_int(v, "session_turn", 0))),
           ("max_turns", ambient.jint(max_t)),
           ("msg_chars", ambient.jint(chars)),
           ("compact_budget_chars", ambient.jint(budget_chars)),
           ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
           ("reminder", ambient.jstr(combined)),
+          ("hook_context", ambient.jstr(ambient.get_str(v, "hook_context"))),
         ]))
       })
       Ok(())

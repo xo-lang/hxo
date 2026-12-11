@@ -2588,3 +2588,77 @@ test "todo Ambient plugin executes TodoWrite, emits todo_update, and persists ac
   }, os)
   expect(rc) == 0
 }
+
+test "before_turn and user_prompt declarative hooks inject context with session env interpolation" uses (clock, env, fs, net.dial, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo-before-turn-hook-${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    let rt = ambient.new_ambient({})
+    let eb = new_ext_bridge()
+    let cfg_env: Map[Str, Str] = {
+      "AGENT_ALIAS": "\${session_name}",
+    }
+    let rules = [
+      HookRule{
+        event: "user_prompt",
+        command: "printf 'prompt-only:%s:%s' \"$HXO_SESSION_ID\" \"$AGENT_ALIAS\"",
+        timeout_s: 5,
+      },
+      HookRule{
+        event: "before_turn",
+        command: "printf '{\"hookSpecificOutput\":{\"additionalContext\":\"turn-%s-decision\"}}' \"$HXO_TURN\"",
+        timeout_s: 5,
+      },
+    ]
+    scope sc {
+      sc.spawn(fn() { run_ext_bridge(o, eb, cfg_env) })
+      let _ = rt.mount(hooks_plugin(eb, rules, ws))?
+      let _ = rt.mount(turn_meter_plugin())?
+
+      // Turn 1 runs both `user_prompt` and `before_turn` hooks and preserves hook_context through turn_meter.
+      let bt1 = rt.run_pipeline("before_turn", ambient.jobj([
+        ("session_id", ambient.jstr("s-hook-1")),
+        ("session_name", ambient.jstr("worker-z")),
+        ("workspace", ambient.jstr(ws)),
+        ("turn", ambient.jint(1)),
+        ("session_turn", ambient.jint(1)),
+        ("max_turns", ambient.jint(0)),
+        ("msg_chars", ambient.jint(100)),
+        ("compact_budget_chars", ambient.jint(0)),
+        ("effort", ambient.jstr("medium")),
+        ("reminder", ambient.jstr("")),
+        ("hook_context", ambient.jstr("")),
+      ]))?
+      let hc1 = ambient.get_str(bt1, "hook_context")
+      expect(hc1.contains("prompt-only:s-hook-1:worker-z")) == true
+      expect(hc1.contains("turn-1-decision")) == true
+
+      // Turn 2 skips `user_prompt` and still runs `before_turn`.
+      let bt2 = rt.run_pipeline("before_turn", ambient.jobj([
+        ("session_id", ambient.jstr("s-hook-1")),
+        ("session_name", ambient.jstr("worker-z")),
+        ("workspace", ambient.jstr(ws)),
+        ("turn", ambient.jint(2)),
+        ("session_turn", ambient.jint(2)),
+        ("max_turns", ambient.jint(0)),
+        ("msg_chars", ambient.jint(100)),
+        ("compact_budget_chars", ambient.jint(0)),
+        ("effort", ambient.jstr("medium")),
+        ("reminder", ambient.jstr("")),
+        ("hook_context", ambient.jstr("")),
+      ]))?
+      let hc2 = ambient.get_str(bt2, "hook_context")
+      expect(hc2.contains("prompt-only:")) == false
+      expect(hc2.contains("turn-2-decision")) == true
+
+      eb.stop()
+      rt.shutdown()
+    }
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup before_turn hook test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+  expect(extract_hook_context("  plain text  ")) == "plain text"
+  expect(extract_hook_context("{\"additionalContext\":\"ctx2\"}")) == "ctx2"
+  expect(extract_hook_context("{\"hookSpecificOutput\":{}}")) == ""
+}
