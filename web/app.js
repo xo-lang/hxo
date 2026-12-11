@@ -348,7 +348,7 @@ function ensureTodoBrailleTimer() {
     els.forEach((el) => {
       el.textContent = glyph;
     });
-  }, 170);
+  }, 120);
 }
 const THINK_WORDS = [
   'Accomplishing', 'Architecting', 'Brewing', 'Calculating', 'Cerebrating',

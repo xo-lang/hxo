@@ -427,7 +427,7 @@ html, body {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: todoSweep 4.8s linear infinite;
+  animation: todoSweep 3.6s linear infinite;
 }
 
 [data-palette='light'] .todo-sweep-text {
