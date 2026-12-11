@@ -2468,6 +2468,7 @@ fn run_chat_tui(
                   r_after_tool = false
                 }
                 r_assistant_open = false
+                scr.println(os.stdio, p2, "")
                 scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
                 scr.println(os.stdio, p2, "")
               } else if ev.kind == "llm_retry" {
@@ -2919,7 +2920,9 @@ fn run_chat_tui(
                         after_tool = false
                       }
                       assistant_open = false
+                      scr.println(os.stdio, p2, "")
                       scr.print_gutter(os.stdio, p2, "${p2.accent}⚙${p2.reset} ", "  ", 2, 2, "${p2.muted}${ev.message}${p2.reset}")
+                      scr.println(os.stdio, p2, "")
                     } else if ev.kind == "llm_retry" {
                       if md_buf != "" {
                         emit_assistant_md_line(os.stdio, scr, md_buf, p2, md_st, assistant_open)
