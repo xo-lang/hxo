@@ -1630,6 +1630,10 @@ fn run_chat_tui(
   let tui_alive = Atomic.new(true)
   let pending_ap: Mutex[(Str, Str)?] = Mutex.new(None)
   let pending_overlay: Mutex[TuiOverlay?] = Mutex.new(None)
+  match st.get_session(sid) {
+    Some(s0) => touch_active_presence(os.fs, os.clock, cfg.state_dir, s0)
+    None => {}
+  }
   if init_prompt != "" {
     scr.println(os.stdio, pal0, "")
     scr.println(os.stdio, pal0, tui.format_user_prompt_block(pal0, init_prompt, scr.cols()))
@@ -1667,6 +1671,13 @@ fn run_chat_tui(
           None => {}
         }
         inbox_tick = inbox_tick + 1
+        if inbox_tick % 125 == 0 {
+          let hb_sid = read_active_sid(active_sid)
+          match st.get_session(hb_sid) {
+            Some(hs) => touch_active_presence(os.fs, os.clock, cfg.state_dir, hs)
+            None => {}
+          }
+        }
         if inbox_tick % 6 != 0 { continue }
         if busy.get() || remote_busy.get() { continue }
         let cur_sid = read_active_sid(active_sid)
@@ -1925,9 +1936,11 @@ fn run_chat_tui(
           if st.get_session(cur_sid).is_some() {
             let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before /clear")
           }
+          remove_active_presence(os.fs, cfg.state_dir, cur_sid)
           let cur_m = rt.get_label("mode") ?? "edit"
           let ns = st.create_session(os.clock, cur_cfg.workspace, cur_m)
           let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist new /clear session")
+          touch_active_presence(os.fs, os.clock, cfg.state_dir, ns)
           write_active_sid(active_sid, ns.id)
           shared_cursor.set(latest_event_seq(st, ns.id))
           emit_tui_cmd_output(os.stdio, scr, pal, "Started new session ${pal.bold}${ns.id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
@@ -1943,6 +1956,8 @@ fn run_chat_tui(
             match load_session_via_ambient(rt, os.fs, st, tgt) {
               Ok(loaded) => {
                 let _ = persist_session_via_ambient(rt, os.fs, st, cur_sid).ignore_err("persist before switch")
+                remove_active_presence(os.fs, cfg.state_dir, cur_sid)
+                touch_active_presence(os.fs, os.clock, cfg.state_dir, loaded)
                 write_active_sid(active_sid, loaded.id)
                 shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
@@ -2053,9 +2068,11 @@ fn run_chat_tui(
         // Auto-recover if the active session was deleted from the Web UI while CLI was open.
         var eff_sid = cur_sid
         if st.get_session(eff_sid).is_none() {
+          remove_active_presence(os.fs, cfg.state_dir, eff_sid)
           let cur_m = rt.get_label("mode") ?? "edit"
           let ns = st.create_session(os.clock, cur_cfg.workspace, cur_m)
           let _ = persist_session_via_ambient(rt, os.fs, st, ns.id).ignore_err("persist recovered session")
+          touch_active_presence(os.fs, os.clock, cfg.state_dir, ns)
           write_active_sid(active_sid, ns.id)
           shared_cursor.set(latest_event_seq(st, ns.id))
           eff_sid = ns.id
@@ -2646,6 +2663,7 @@ fn run_chat_tui(
   }
 
   let final_sid = read_active_sid(active_sid)
+  remove_active_presence(os.fs, cfg.state_dir, final_sid)
   save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
   let _ = st.persist_session_file(os.fs, final_sid).ignore_err("persist on exit")
   let p_exit = active_cli_palette(rt)
@@ -3227,6 +3245,7 @@ fn run_attached_tui(
   }
 
   let final_sid = read_active_sid(active_sid)
+  remove_active_presence(os.fs, cfg.state_dir, final_sid)
   save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
   scr.stop(os.stdio)
   let _ = os.stdio.raw_input(false)

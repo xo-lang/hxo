@@ -21,6 +21,16 @@ pub struct AgentMessage {
   pub ts_ms: Int = 0
 } derive Json
 
+pub struct ActivePresence {
+  pub id: Str
+  pub name: Str = ""
+  pub workspace: Str = ""
+  pub mode: Str = "edit"
+  pub updated_ms: Int = 0
+} derive Json
+
+pub const PRESENCE_TTL_MS: Int = 20000
+
 pub struct Session {
   pub id: Str
   pub name: Str = ""
@@ -416,9 +426,15 @@ pub fn append_mailbox_file(fs: Fs, state_dir: Str, to_sid: Str, msg: AgentMessag
   if state_dir == "" || state_dir == ":memory:" || to_sid == "" { return }
   let mdir = path.join(state_dir, "mailboxes")
   let _ = fs.create_dir_all(mdir).ignore_err("mkdir mailboxes")
+  let lock_fp = path.join(mdir, "${to_sid}.lock")
+  let lk = fs.lock(lock_fp)
   let fp = path.join(mdir, "${to_sid}.jsonl")
   let line = json.encode_str(msg) + "\n"
   let _ = fs.append(fp, line.bytes()).ignore_err("append mailbox")
+  match lk {
+    Ok(l) => l.unlock()
+    Err(_) => {}
+  }
 }
 
 fn parse_mailbox_jsonl(raw: Str, var out: List[AgentMessage]) {
@@ -443,13 +459,18 @@ fn parse_mailbox_jsonl(raw: Str, var out: List[AgentMessage]) {
 }
 
 /// Atomically drain any cross-process messages in `<state_dir>/mailboxes/<sid>.jsonl`
-/// via `rename` to `<sid>.jsonl.draining`, reading any leftover `.draining` file first
-/// so concurrently appended messages are never dropped.
+/// via flock + `rename` to `<sid>.jsonl.draining`, reading any leftover `.draining`
+/// file first so concurrently appended messages are never dropped.
 pub fn drain_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage] uses fs {
   if state_dir == "" || state_dir == ":memory:" || sid == "" { return [] }
   let mdir = path.join(state_dir, "mailboxes")
   let fp = path.join(mdir, "${sid}.jsonl")
   let drain_fp = path.join(mdir, "${sid}.jsonl.draining")
+  if !(fs.exists(fp) ?? _ => false) && !(fs.exists(drain_fp) ?? _ => false) {
+    return []
+  }
+  let lock_fp = path.join(mdir, "${sid}.lock")
+  let lk = fs.lock(lock_fp)
   var out: List[AgentMessage] = []
   match fs.read_text(drain_fp) {
     Ok(prev_raw) => {
@@ -464,6 +485,75 @@ pub fn drain_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage
       Err(_) => {}
     }
     let _ = fs.remove(drain_fp).ignore_err("remove drained mailbox")
+  }
+  match lk {
+    Ok(l) => l.unlock()
+    Err(_) => {}
+  }
+  out
+}
+
+/// Write or refresh a live session presence record at `<state_dir>/active/<sid>.json`.
+pub fn touch_active_presence(fs: Fs, clock: Clock, state_dir: Str, s: Session) uses (clock, fs) {
+  if state_dir == "" || state_dir == ":memory:" || s.id == "" { return }
+  let adir = path.join(state_dir, "active")
+  let _ = fs.create_dir_all(adir).ignore_err("mkdir active presence")
+  let fp = path.join(adir, "${s.id}.json")
+  let p = ActivePresence{
+    id: s.id,
+    name: s.name,
+    workspace: s.workspace,
+    mode: s.mode,
+    updated_ms: clock.now().unix_millis(),
+  }
+  let _ = fs.write(fp, "${json.encode_str(p)}\n".bytes()).ignore_err("write active presence")
+}
+
+/// Remove `<state_dir>/active/<sid>.json` when a session exits or switches.
+pub fn remove_active_presence(fs: Fs, state_dir: Str, sid: Str) uses fs {
+  if state_dir == "" || state_dir == ":memory:" || sid == "" { return }
+  let fp = path.join(path.join(state_dir, "active"), "${sid}.json")
+  let _ = fs.remove(fp).ignore_err("remove active presence")
+}
+
+/// List currently live cross-process sessions from `<state_dir>/active/*.json`,
+/// pruning stale records older than `ttl_ms`. Sorted newest heartbeat first.
+pub fn list_active_presences(fs: Fs, clock: Clock, state_dir: Str, ttl_ms: Int = PRESENCE_TTL_MS) -> List[ActivePresence] uses (clock, fs) {
+  if state_dir == "" || state_dir == ":memory:" { return [] }
+  let adir = path.join(state_dir, "active")
+  let entries = fs.read_dir(adir) ?? _ => return []
+  let now = clock.now().unix_millis()
+  var out: List[ActivePresence] = []
+  for ent in entries {
+    if ent.is_dir || !ent.name.ends_with(".json") { continue }
+    let fp = path.join(adir, ent.name)
+    let raw = fs.read_text(fp) ?? _ => continue
+    let v = json.parse_value(raw) ?? _ => continue
+    let pid = ambient.get_str(v, "id").trim()
+    let upd = ambient.get_int(v, "updated_ms", 0)
+    if pid == "" { continue }
+    if ttl_ms > 0 && upd > 0 && now - upd > ttl_ms {
+      let _ = fs.remove(fp).ignore_err("prune stale presence")
+      continue
+    }
+    out.push(ActivePresence{
+      id: pid,
+      name: ambient.get_str(v, "name"),
+      workspace: ambient.get_str(v, "workspace"),
+      mode: ambient.get_str(v, "mode"),
+      updated_ms: upd,
+    })
+  }
+  var i = 1
+  while i < out.len() {
+    let cur = out[i]
+    var j = i - 1
+    while j >= 0 && out[j].updated_ms < cur.updated_ms {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = cur
+    i = i + 1
   }
   out
 }

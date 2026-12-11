@@ -1081,11 +1081,22 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
         None => fault("expected auto-wake WorkJob for frontend peer")
       }
 
-      // Cross-process durable mailbox test: separate SessionStore sharing `state_dir`
+      // Cross-process durable mailbox test: separate live SessionStore sharing `state_dir`
       let ext_st = new_session_store(state_dir)
       let s_ext = ext_st.create_session(o.clock, ws, "edit")
-      let _ = ext_st.rename_session(s_ext.id, "worker-cli")
+      let s_ext_rn = ext_st.rename_session(s_ext.id, "worker-cli") ?? s_ext
       let _ = ext_st.persist_session_file(o.fs, s_ext.id)?
+      touch_active_presence(o.fs, o.clock, state_dir, s_ext_rn)
+
+      // Saved-only (non-running) historical session must NOT be listed or messaged by name or `*` broadcast.
+      let dead_st = new_session_store(state_dir)
+      let s_dead = dead_st.create_session(o.clock, ws, "edit")
+      let _ = dead_st.rename_session(s_dead.id, "stale-saved")
+      let _ = dead_st.persist_session_file(o.fs, s_dead.id)?
+
+      let list_v2 = rt.call_service("tool:ListAgents", ambient.jobj([("session_id", ambient.jstr(s_back.id))]))?
+      expect(list_v2.encode().contains("worker-cli")) == true
+      expect(list_v2.encode().contains("stale-saved")) == false
 
       let cross_v = rt.call_service("tool:SendMessage", ambient.jobj([
         ("session_id", ambient.jstr(s_back.id)),
@@ -1096,10 +1107,42 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
       ]))?
       expect(cross_v.encode().contains("worker-cli")) == true
 
+      let dead_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([
+          ("to", ambient.jstr("stale-saved")),
+          ("message", ambient.jstr("Should not deliver")),
+        ])),
+      ]))?
+      expect(dead_v.encode().contains("not found")) == true
+
+      let bcast_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([
+          ("to", ambient.jstr("*")),
+          ("message", ambient.jstr("Broadcast live only")),
+          ("wake", ambient.jbool(false)),
+        ])),
+      ]))?
+      expect(bcast_v.encode().contains("worker-cli")) == true
+      expect(bcast_v.encode().contains("stale-saved")) == false
+      expect(drain_mailbox_file(o.fs, state_dir, s_dead.id).len()) == 0
+
       let drained = drain_all_agent_messages(o.fs, ext_st, s_ext.id)
-      expect(drained.len()) == 1
+      expect(drained.len()) == 2
       expect(drained[0].from_name) == "backend"
       expect(drained[0].body) == "Run cargo bench next"
+      expect(drained[1].body) == "Broadcast live only"
+
+      remove_active_presence(o.fs, state_dir, s_ext.id)
+      let gone_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([
+          ("to", ambient.jstr("worker-cli")),
+          ("message", ambient.jstr("After exit")),
+        ])),
+      ]))?
+      expect(gone_v.encode().contains("not found")) == true
 
       // Team sidebar bus endpoint returns the recorded peer messages!
       let tm = router.call(http.new_request("GET", "http://x/team/messages", {}, b""))

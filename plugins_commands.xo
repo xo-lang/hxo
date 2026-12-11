@@ -155,6 +155,7 @@ pub fn run_cmd_bridge(
             match st.rename_session(sid, arg) {
               Some(s) => {
                 let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist rename")
+                touch_active_presence(os.fs, os.clock, st.state_dir, s)
                 cmd_ok("Renamed session ${s.id} -> ${s.name}")
               }
               None => cmd_err("[rename] session not found")

@@ -395,6 +395,7 @@ pub fn build_daemon_router(
       }
     }
     let _ = st.persist_session_file(os.fs, s.id).ignore_err("persist new session")
+    touch_active_presence(os.fs, os.clock, st.state_dir, s)
     Ok(json_resp(201, json.encode_str(s.summary())))
   })
 
@@ -411,6 +412,7 @@ pub fn build_daemon_router(
     if !st.delete_session(os.fs, sid) {
       return Ok(json_err(404, "session not found: ${sid}"))
     }
+    remove_active_presence(os.fs, st.state_dir, sid)
     Ok(json_resp(200, ambient.jobj([("deleted", ambient.jbool(true)), ("id", ambient.jstr(sid))]).encode()))
   })
 
@@ -587,6 +589,7 @@ pub fn build_daemon_router(
     match st.rename_session(sid, name) {
       Some(s) => {
         let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after web rename")
+        touch_active_presence(os.fs, os.clock, st.state_dir, s)
         Ok(json_resp(200, json.encode_str(s.summary())))
       }
       None => Ok(json_err(404, "session not found: ${sid}"))
