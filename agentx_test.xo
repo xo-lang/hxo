@@ -2134,3 +2134,18 @@ test "llm retry: detects 429/529/5xx and parses retry_after_seconds and retry-af
   expect(is_retryable_llm_error("LLM HTTP 401: unauthorized")) == false
   expect(is_retryable_llm_error("LLM HTTP 500: internal error")) == false
 }
+
+test "resume history replay start index avoids splitting tool_use/tool_result pairs" {
+  let msgs = [
+    ChatMsg{role: "user", content: ambient.jstr("first prompt")},
+    ChatMsg{role: "assistant", content: ambient.jlist([ambient.jobj([("type", ambient.jstr("tool_use")), ("name", ambient.jstr("Bash"))])])},
+    ChatMsg{role: "user", content: ambient.jlist([ambient.jobj([("type", ambient.jstr("tool_result")), ("content", ambient.jstr("ok"))])])},
+    ChatMsg{role: "assistant", content: ambient.jstr("done")},
+  ]
+  // All messages fit -> start at 0
+  expect(replay_history_start_index(msgs, 10)) == 0
+  // max_msgs=2 would land on index 2 (tool_result-only), so it backs up to index 1 (matching tool_use)
+  expect(replay_history_start_index(msgs, 2)) == 1
+  // max_msgs=1 lands on index 3 (assistant text) -> stays at 3
+  expect(replay_history_start_index(msgs, 1)) == 3
+}

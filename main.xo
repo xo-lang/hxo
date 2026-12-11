@@ -1623,6 +1623,200 @@ fn latest_event_seq(st: SessionStore, sid: Str) -> Int {
   mx
 }
 
+fn extract_tool_result_text(blk: json.Value) -> Str {
+  match blk.get("content") {
+    Some(json.Value.Str(s)) => s
+    Some(json.Value.List(items)) => {
+      var parts: List[Str] = []
+      for it in items {
+        let t = ambient.get_str(it, "text")
+        if t != "" { parts.push(t) }
+      }
+      parts.join("\n")
+    }
+    Some(other) => other.encode()
+    None => ""
+  }
+}
+
+fn is_tool_result_only_msg(m: ChatMsg) -> Bool {
+  if m.role != "user" { return false }
+  match m.content {
+    json.Value.List(blocks) => {
+      if blocks.is_empty() { return false }
+      for blk in blocks {
+        if ambient.get_str(blk, "type") != "tool_result" { return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Choose a clean starting message index for TUI history replay so we don't begin
+/// mid-pair on an orphaned `tool_result` message.
+pub fn replay_history_start_index(msgs: List[ChatMsg], max_msgs: Int) -> Int {
+  let n = msgs.len()
+  if n <= max_msgs || max_msgs <= 0 { return 0 }
+  var start = n - max_msgs
+  if start > 0 && is_tool_result_only_msg(msgs[start]) {
+    start = start - 1
+  }
+  start
+}
+
+fn emit_replayed_user_text(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, raw: Str) uses (stdio, sync) {
+  let tr = raw.trim()
+  if tr == "" { return }
+  if tr.starts_with("[Incoming message from agent ") {
+    scr.print_gutter(io, pal, "${pal.accent}⇄${pal.reset} ", "  ", 2, 2, "${pal.muted}${truncate_head_tail(tr, 800)}${pal.reset}")
+    scr.println(io, pal, "")
+  } else if tr.starts_with("[Background task completed") {
+    scr.print_gutter(io, pal, "${pal.accent}⚙${pal.reset} ", "  ", 2, 2, "${pal.muted}${truncate_head_tail(tr, 800)}${pal.reset}")
+    scr.println(io, pal, "")
+  } else {
+    scr.println(io, pal, tui.format_user_prompt_block(pal, truncate_head_tail(tr, 1500), scr.cols()))
+    scr.println(io, pal, "")
+  }
+}
+
+/// Replay a resumed session's recent conversation history into the CLI TUI scrollback
+/// using the exact same Markdown, user prompt, and tool renderers as live turns.
+fn replay_session_history_tui(
+  io: Stdio,
+  scr: tui.TuiScreen,
+  pal: tui.CliPalette,
+  s: Session,
+  max_msgs: Int = 30,
+) uses (stdio, sync) {
+  if s.messages.is_empty() { return }
+  let total = s.messages.len()
+  let start = replay_history_start_index(s.messages, max_msgs)
+  let tok_str = if s.input_tokens > 0 || s.output_tokens > 0 {
+    " · ${tui.format_tok_short(s.input_tokens)} in / ${tui.format_tok_short(s.output_tokens)} out"
+  } else {
+    ""
+  }
+  scr.println(io, pal, "")
+  scr.print_gutter(
+    io,
+    pal,
+    "${pal.accent}↺${pal.reset} ",
+    "  ",
+    2,
+    2,
+    "${pal.bold}Resumed ${s.display_label()}${pal.reset} ${pal.muted}(${s.turns} turns · ${s.tool_calls} tools${tok_str})${pal.reset}",
+  )
+  if start > 0 {
+    scr.print_gutter(
+      io,
+      pal,
+      "  ",
+      "  ",
+      2,
+      2,
+      "${pal.muted}… showing last ${total - start} of ${total} messages (full history loaded in context)${pal.reset}",
+    )
+  }
+  scr.println(io, pal, "")
+
+  var after_tool = false
+  var i = start
+  while i < total {
+    let m = s.messages[i]
+    if m.role == "user" {
+      match m.content {
+        json.Value.Str(txt) => {
+          if after_tool {
+            scr.println(io, pal, "")
+            after_tool = false
+          }
+          emit_replayed_user_text(io, scr, pal, txt)
+        }
+        json.Value.List(blocks) => {
+          for blk in blocks {
+            let bt = ambient.get_str(blk, "type")
+            if bt == "tool_result" {
+              let rtxt = extract_tool_result_text(blk)
+              scr.println(io, pal, tui.format_tool_done_block(truncate_head_tail(rtxt, 800), pal, scr.cols()))
+              after_tool = true
+            } else if bt == "text" {
+              if after_tool {
+                scr.println(io, pal, "")
+                after_tool = false
+              }
+              emit_replayed_user_text(io, scr, pal, ambient.get_str(blk, "text"))
+            } else if bt == "image" {
+              if after_tool {
+                scr.println(io, pal, "")
+                after_tool = false
+              }
+              scr.print_gutter(io, pal, "  ", "  ", 2, 2, "${pal.muted}[attached image]${pal.reset}")
+            }
+          }
+        }
+        _ => {}
+      }
+    } else if m.role == "assistant" {
+      var md_st = tui.CliMdStreamState{}
+      var assistant_open = false
+      match m.content {
+        json.Value.Str(txt) => {
+          if txt.trim() != "" {
+            if after_tool {
+              scr.println(io, pal, "")
+              after_tool = false
+            }
+            for ln in txt.split("\n") {
+              emit_assistant_md_line(io, scr, ln, pal, md_st, assistant_open)
+            }
+            flush_assistant_md(io, scr, pal, md_st, assistant_open)
+            scr.println(io, pal, "")
+          }
+        }
+        json.Value.List(blocks) => {
+          for blk in blocks {
+            let bt = ambient.get_str(blk, "type")
+            if bt == "text" {
+              let txt = ambient.get_str(blk, "text")
+              if txt.trim() != "" {
+                if after_tool {
+                  scr.println(io, pal, "")
+                  after_tool = false
+                }
+                for ln in txt.split("\n") {
+                  emit_assistant_md_line(io, scr, ln, pal, md_st, assistant_open)
+                }
+                flush_assistant_md(io, scr, pal, md_st, assistant_open)
+              }
+            } else if bt == "tool_use" {
+              flush_assistant_md(io, scr, pal, md_st, assistant_open)
+              if assistant_open || after_tool { scr.println(io, pal, "") }
+              assistant_open = false
+              after_tool = false
+              let tname = ambient.get_str(blk, "name")
+              let tinp = match blk.get("input") {
+                Some(v) => v.encode()
+                None => "{}"
+              }
+              scr.println(io, pal, tui.format_tool_start_block("${tname} ${truncate_head_tail(tinp, 4096)}", pal, scr.cols()))
+            }
+          }
+          flush_assistant_md(io, scr, pal, md_st, assistant_open)
+          if assistant_open {
+            scr.println(io, pal, "")
+          }
+        }
+        _ => {}
+      }
+    }
+    i = i + 1
+  }
+  if after_tool {
+    scr.println(io, pal, "")
+  }
+}
+
 fn run_chat_tui(
   os: Os,
   rt: ambient.Ambient,
@@ -1647,8 +1841,21 @@ fn run_chat_tui(
   }
   let pal0 = active_cli_palette(rt)
   scr.seed_history(load_cli_history(os.fs, cfg.state_dir))
-  let banner = tui.render_tui_banner(pal0, cfg.model, cfg.api_format, cfg.workspace, sid, active_tool_defs(rt).len(), rt.status().len(), web_url)
+  let init_sess_opt = st.get_session(sid)
+  let banner_sid = match init_sess_opt {
+    Some(s0) => s0.display_label()
+    None => sid
+  }
+  let banner = tui.render_tui_banner(pal0, cfg.model, cfg.api_format, cfg.workspace, banner_sid, active_tool_defs(rt).len(), rt.status().len(), web_url)
   scr.start(os.stdio, pal0, banner)
+  match init_sess_opt {
+    Some(s0) => {
+      if !s0.messages.is_empty() {
+        replay_session_history_tui(os.stdio, scr, pal0, s0)
+      }
+    }
+    None => {}
+  }
 
   let prompt_ch: Chan[tui.SubmittedPrompt] = Chan.new(16)
   let active_sid: Mutex[Str] = match active_sid_shared {
@@ -2024,7 +2231,11 @@ fn run_chat_tui(
                 shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
                 scr.set_mode(os.stdio, pal, loaded.mode)
-                emit_tui_cmd_output(os.stdio, scr, pal, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
+                if !loaded.messages.is_empty() {
+                  replay_session_history_tui(os.stdio, scr, pal, loaded)
+                } else {
+                  emit_tui_cmd_output(os.stdio, scr, pal, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode})${pal.reset}")
+                }
               }
               Err(e) => emit_tui_cmd_output(os.stdio, scr, pal, "[resume] ${e}", false)
             }
@@ -2848,17 +3059,41 @@ fn run_attached_tui(
   }
   let pal = cli_default_palette()
   scr.seed_history(load_cli_history(os.fs, cfg.state_dir))
+  let resumed_sess_opt: Session? = if req_sid != "" {
+    let fp = path.join(path.join(cfg.state_dir, "sessions"), "${sid}.json")
+    match os.fs.read_text(fp) {
+      Ok(raw_s) => match json.parse_value(raw_s) {
+        Ok(jv) => Some(decode_session_value(jv))
+        Err(_) => None
+      }
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+  let att_banner_sid = match resumed_sess_opt {
+    Some(rs) => rs.display_label()
+    None => sid
+  }
   let banner = tui.render_tui_banner(
     pal,
     if model != "" { model } else { cfg.model },
     if api_fmt != "" { api_fmt } else { cfg.api_format },
     cfg.workspace,
-    sid,
+    att_banner_sid,
     tools_n,
     plugins_n,
     "${base_url}/s/${sid} (attached)",
   )
   scr.start(os.stdio, pal, banner)
+  match resumed_sess_opt {
+    Some(rs) => {
+      if !rs.messages.is_empty() {
+        replay_session_history_tui(os.stdio, scr, pal, rs)
+      }
+    }
+    None => {}
+  }
 
   let active_sid: Mutex[Str] = Mutex.new(sid)
   let cur_mode: Mutex[Str] = Mutex.new(eff_mode)
