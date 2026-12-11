@@ -11,13 +11,76 @@ enum OsToolOp {
   Shutdown
 }
 
+pub struct BgTask {
+  pub id: Str
+  pub owner_sid: Str
+  pub command: Str
+  pub workdir: Str
+  pub log_path: Str
+  pub pid_path: Str
+  pub status: Str
+  pub exit_code: Int
+  pub output: Str
+  pub started_ms: Int
+  pub finished_ms: Int = 0
+  pub active_waiters: Int = 0
+}
+
+pub fn bg_task_elapsed_s(tk: BgTask, now_ms: Int) -> Int {
+  let end_ms = if tk.finished_ms > 0 { tk.finished_ms } else { now_ms }
+  let d = (end_ms - tk.started_ms) / 1000
+  if d < 0 { 0 } else { d }
+}
+
 /// Thread-safe handle for dispatching workspace FS/proc operations from Ambient tool plugins.
 pub struct OsBridge {
   ch: Chan[OsToolOp]
+  bg_tasks: Mutex[Map[Str, BgTask]]
 }
 
 pub fn new_os_bridge() -> OsBridge {
-  OsBridge{ch: Chan.new(64)}
+  OsBridge{ch: Chan.new(64), bg_tasks: Mutex.new({})}
+}
+
+pub fn (b: OsBridge) get_bg_task(tid: Str) -> BgTask? {
+  b.bg_tasks.with(fn(tbl: Map[Str, BgTask]) -> BgTask? { tbl.get(tid) })
+}
+
+pub fn (b: OsBridge) list_bg_tasks(sid: Str = "") -> List[BgTask] {
+  var out = b.bg_tasks.with(fn(tbl: Map[Str, BgTask]) -> List[BgTask] {
+    var xs: List[BgTask] = []
+    for (_, v) in tbl {
+      if sid == "" || v.owner_sid == "" || v.owner_sid == sid {
+        xs.push(v)
+      }
+    }
+    xs
+  })
+  // Sort by started_ms ascending (running tasks stay in stable creation order: bg-1, bg-2, ...).
+  var i = 1
+  while i < out.len() {
+    var j = i
+    while j > 0 && out[j - 1].started_ms > out[j].started_ms {
+      let tmp = out[j - 1]
+      out[j - 1] = out[j]
+      out[j] = tmp
+      j = j - 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn (b: OsBridge) running_bg_count(sid: Str = "") -> Int {
+  b.bg_tasks.with(fn(tbl: Map[Str, BgTask]) -> Int {
+    var n = 0
+    for (_, v) in tbl {
+      if v.status == "running" && (sid == "" || v.owner_sid == "" || v.owner_sid == sid) {
+        n = n + 1
+      }
+    }
+    n
+  })
 }
 
 pub fn (b: OsBridge) stop() uses sync {
@@ -696,27 +759,6 @@ fn exec_bash_cmd(
   }
 }
 
-struct BgTask {
-  id: Str
-  owner_sid: Str
-  command: Str
-  workdir: Str
-  log_path: Str
-  pid_path: Str
-  status: Str
-  exit_code: Int
-  output: Str
-  started_ms: Int
-  finished_ms: Int = 0
-  active_waiters: Int = 0
-}
-
-fn bg_task_elapsed_s(tk: BgTask, now_ms: Int) -> Int {
-  let end_ms = if tk.finished_ms > 0 { tk.finished_ms } else { now_ms }
-  let d = (end_ms - tk.started_ms) / 1000
-  if d < 0 { 0 } else { d }
-}
-
 fn tail_lines_text(raw: Str, max_lines: Int) -> Str {
   let ls = raw.split("\n")
   if ls.len() <= max_lines { return raw }
@@ -762,7 +804,7 @@ fn kill_bg_pid_file(os: Os, pid_path: Str) uses (fs.read, proc) {
 
 /// Actor loop owning OS FS/proc tool execution, background Bash tasks, and `/rewind` file restoration.
 pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, env, fs, proc, sync) {
-  let bg_tasks: Mutex[Map[Str, BgTask]] = Mutex.new({})
+  let bg_tasks = b.bg_tasks
   let bg_seq = Atomic.new(0)
   let run_nonce = os.clock.now().unix_millis()
   scope bg_sc {

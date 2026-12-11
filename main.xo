@@ -358,8 +358,14 @@ fn active_cli_palette(rt: ambient.Ambient) -> tui.CliPalette uses sync {
   tui.palette_from_theme_json(rt.get_service("ui:cli_theme"))
 }
 
-fn format_turn_done(word: Str, elapsed_secs: Int, out: RunOutcome, pal: tui.CliPalette) -> Str {
-  tui.format_done_line(word, elapsed_secs, out.turns, out.tool_calls, out.input_tokens, out.output_tokens, out.stopped_by, pal)
+fn format_turn_done(word: Str, elapsed_secs: Int, out: RunOutcome, pal: tui.CliPalette, running_bg: Int = 0) -> Str {
+  let base = tui.format_done_line(word, elapsed_secs, out.turns, out.tool_calls, out.input_tokens, out.output_tokens, out.stopped_by, pal)
+  if running_bg > 0 {
+    let sh = if running_bg == 1 { "shell" } else { "shells" }
+    "${base}${pal.muted} · ${running_bg} ${sh} still running${pal.reset}"
+  } else {
+    base
+  }
 }
 
 fn flush_cli_md(os: Os, pal: tui.CliPalette, var md_buf: Str, var in_code: Bool) uses stdio {
@@ -520,11 +526,12 @@ fn run_with_runtime(
   body: fn(ambient.Ambient, SessionStore, ProfileController, Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync),
   ext_hooks: List[HookRule] = [],
   wake_jobs: Chan[WorkJob]? = None,
+  ext_os_bridge: OsBridge? = None,
 ) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
   let cfg_box: Mutex[AgentxConfig] = Mutex.new(cfg.clone_config())
-  let bridge = new_os_bridge()
+  let bridge = ext_os_bridge ?? new_os_bridge()
   let sub_bridge = new_subagent_bridge()
   let ext_bridge = new_ext_bridge()
   let agent_bus = new_agent_bus(wake_jobs)
@@ -1509,6 +1516,98 @@ enum TuiOverlay {
   PickProvider
   PasteKey(provider: Str, env_name: Str, buf: Str)
   PickModel
+  BgTaskList
+  BgTaskDetail(task_id: Str)
+}
+
+pub fn format_bg_runtime(secs: Int) -> Str {
+  let s0 = if secs < 0 { 0 } else { secs }
+  if s0 < 60 { return "${s0}s" }
+  let m = s0 / 60
+  let rem_s = s0 % 60
+  if m < 60 { return "${m}m ${rem_s}s" }
+  let h = m / 60
+  let rem_m = m % 60
+  "${h}h ${rem_m}m"
+}
+
+fn build_bg_tasks_picker(os: Os, bridge: OsBridge, sid: Str, prev_val: Str = "") -> tui.PickerMenu uses clock {
+  let tasks = bridge.list_bg_tasks(sid)
+  let now_ms = os.clock.now().unix_millis()
+  var items: List[tui.PickerItem] = []
+  var sel = 0
+  var running_n = 0
+  for (idx, tk) in tasks.indexed() {
+    if tk.id == prev_val { sel = idx }
+    if tk.status == "running" { running_n = running_n + 1 }
+    let rt_s = format_bg_runtime(bg_task_elapsed_s(tk, now_ms))
+    let st_txt = if tk.status == "running" {
+      "running · ${rt_s}"
+    } else {
+      "${tk.status} (exit ${tk.exit_code}) · ${rt_s}"
+    }
+    let cmd_one = tk.command.replace("\r\n", " ").replace("\n", " ").trim()
+    items.push(tui.PickerItem{
+      value: tk.id,
+      label: tk.id,
+      description: "${st_txt} · ${truncate_head_tail(cmd_one, 64)}",
+      active: tk.status == "running",
+    })
+  }
+  let sub = if running_n > 0 {
+    "${running_n} running · ${tasks.len()} total"
+  } else {
+    "${tasks.len()} completed"
+  }
+  tui.PickerMenu{
+    title: "Background tasks",
+    subtitle: sub,
+    items: items,
+    selected: sel,
+    footer_hint: "↑/↓ to navigate · Enter to inspect · x to stop · Esc to close",
+  }
+}
+
+fn build_bg_task_detail(os: Os, bridge: OsBridge, tid: Str) -> tui.DetailPanel? uses (clock, fs.read) {
+  let tk = match bridge.get_bg_task(tid) {
+    Some(t) => t
+    None => return None
+  }
+  let now_ms = os.clock.now().unix_millis()
+  let rt_s = format_bg_runtime(bg_task_elapsed_s(tk, now_ms))
+  let st_val = if tk.status == "running" {
+    "running"
+  } else {
+    "${tk.status} (exit ${tk.exit_code})"
+  }
+  let raw_log = (os.fs.read_text(tk.log_path) ?? _ => tk.output).replace("\r\n", "\n").trim()
+  var out_lines: List[Str] = []
+  if raw_log != "" {
+    let all_lns = raw_log.split("\n")
+    let start_l = if all_lns.len() > 8 { all_lns.len() - 8 } else { 0 }
+    var li = start_l
+    while li < all_lns.len() {
+      out_lines.push(all_lns[li])
+      li = li + 1
+    }
+  }
+  let hint = if tk.status == "running" {
+    "← to go back · x to stop · Enter/Space to close · Esc to close"
+  } else {
+    "← to go back · Enter/Space to close · Esc to close"
+  }
+  Some(tui.DetailPanel{
+    title: tk.id,
+    subtitle: "shell",
+    fields: [
+      tui.DetailField{label: "Status", value: st_val},
+      tui.DetailField{label: "Runtime", value: rt_s},
+      tui.DetailField{label: "Command", value: tk.command},
+    ],
+    section_title: "Output",
+    body_lines: out_lines,
+    footer_hint: hint,
+  })
 }
 
 fn mask_dots(n: Int) -> Str {
@@ -1840,6 +1939,7 @@ fn run_chat_tui(
   init_watch: Bool = false,
   web_url: Str = "",
   active_sid_shared: Mutex[Str]? = None,
+  os_bridge: OsBridge? = None,
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let cfg = read_cfg_box(cfg_box)
   let (rows, cols) = tui.detect_term_size(os)
@@ -1930,11 +2030,33 @@ fn run_chat_tui(
           }
         }
         if inbox_tick % 6 != 0 { continue }
-        if busy.get() || remote_busy.get() { continue }
         let cur_sid = read_active_sid(active_sid)
+        let p_in = active_cli_palette(rt)
+        match os_bridge {
+          Some(bg_br) => {
+            scr.set_bg_shell_count(os.stdio, p_in, bg_br.running_bg_count(cur_sid))
+            if inbox_tick % 24 == 0 {
+              let ov_now = pending_overlay.with(fn(ov: TuiOverlay?) -> TuiOverlay? { ov })
+              match ov_now {
+                Some(TuiOverlay.BgTaskDetail(task_id: tid)) => {
+                  match build_bg_task_detail(os, bg_br, tid) {
+                    Some(dp) => scr.set_detail(os.stdio, p_in, Some(dp))
+                    None => {}
+                  }
+                }
+                Some(TuiOverlay.BgTaskList) => {
+                  let cur_sel = scr.picker_selected_value() ?? ""
+                  scr.set_picker(os.stdio, p_in, Some(build_bg_tasks_picker(os, bg_br, cur_sid, cur_sel)))
+                }
+                _ => {}
+              }
+            }
+          }
+          None => {}
+        }
+        if busy.get() || remote_busy.get() { continue }
         let incoming = drain_all_agent_messages(os.fs, st, cur_sid)
         if incoming.is_empty() { continue }
-        let p_in = active_cli_palette(rt)
         for am in incoming {
           if !am.from_id.starts_with("bg:") {
             let who = if am.from_name != "" { "${am.from_name} (${am.from_id})" } else { am.from_id }
@@ -2250,6 +2372,30 @@ fn run_chat_tui(
               }
               Err(e) => emit_tui_cmd_output(os.stdio, scr, pal, "[resume] ${e}", false)
             }
+          }
+          continue
+        }
+        if raw_ln == "/tasks" || raw_ln.starts_with("/tasks ") {
+          match os_bridge {
+            Some(bg_br) => {
+              let all_t = bg_br.list_bg_tasks(cur_sid)
+              if all_t.is_empty() {
+                emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+              } else if all_t.len() == 1 {
+                let tid = all_t[0].id
+                match build_bg_task_detail(os, bg_br, tid) {
+                  Some(dp) => {
+                    let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskDetail(task_id: tid)); 0 })
+                    scr.set_detail(os.stdio, pal, Some(dp))
+                  }
+                  None => emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+                }
+              } else {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskList); 0 })
+                scr.set_picker(os.stdio, pal, Some(build_bg_tasks_picker(os, bg_br, cur_sid)))
+              }
+            }
+            None => emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
           }
           continue
         }
@@ -2613,8 +2759,13 @@ fn run_chat_tui(
           flush_assistant_md(os.stdio, scr, p_end, end_st, end_open)
         }
         let elapsed_total = (os.clock.now().unix_millis() - start_ms) / 1000
+        let bg_running = match os_bridge {
+          Some(bg_br) => bg_br.running_bg_count(eff_sid)
+          None => 0
+        }
+        scr.set_bg_shell_count(os.stdio, p_end, bg_running)
         scr.println(os.stdio, p_end, "")
-        scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end))
+        scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end, bg_running))
         scr.println(os.stdio, p_end, "")
         shared_cursor.set(latest_event_seq(st, eff_sid))
         canceling.set(false)
@@ -2759,6 +2910,127 @@ fn run_chat_tui(
                 } else {
                   match Int.parse(ch) {
                     Some(d) => if d >= 1 && d <= 9 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
+                    None => {}
+                  }
+                }
+              }
+              _ => {}
+            }
+            continue
+          }
+          Some(TuiOverlay.BgTaskList) => {
+            let kb_sid = read_active_sid(active_sid)
+            match k {
+              tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => {
+                let _ = scr.move_picker(os.stdio, pal, -1)
+              }
+              tui.KeyEvent.Down | tui.KeyEvent.Tab => {
+                let _ = scr.move_picker(os.stdio, pal, 1)
+              }
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_picker(os.stdio, pal, None)
+              }
+              tui.KeyEvent.Enter => {
+                let chosen = scr.picker_selected_value() ?? ""
+                match os_bridge {
+                  Some(bg_br) => {
+                    if chosen != "" {
+                      match build_bg_task_detail(os, bg_br, chosen) {
+                        Some(dp) => {
+                          let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskDetail(task_id: chosen)); 0 })
+                          scr.set_detail(os.stdio, pal, Some(dp))
+                        }
+                        None => {
+                          let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                          scr.set_picker(os.stdio, pal, None)
+                        }
+                      }
+                    } else {
+                      let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                      scr.set_picker(os.stdio, pal, None)
+                    }
+                  }
+                  None => {
+                    let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                    scr.set_picker(os.stdio, pal, None)
+                  }
+                }
+              }
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "k" {
+                  let _ = scr.move_picker(os.stdio, pal, -1)
+                } else if lc == "j" {
+                  let _ = scr.move_picker(os.stdio, pal, 1)
+                } else if lc == "x" {
+                  let chosen = scr.picker_selected_value() ?? ""
+                  match os_bridge {
+                    Some(bg_br) => {
+                      if chosen != "" {
+                        let _ = bg_br.exec_tool("TaskStop", ambient.jobj([
+                          ("session_id", ambient.jstr(kb_sid)),
+                          ("workspace", ambient.jstr(cfg.workspace)),
+                          ("args", ambient.jobj([("task_id", ambient.jstr(chosen))])),
+                        ])).ignore_err("stop bg task from list")
+                        scr.set_bg_shell_count(os.stdio, pal, bg_br.running_bg_count(kb_sid))
+                        scr.set_picker(os.stdio, pal, Some(build_bg_tasks_picker(os, bg_br, kb_sid, chosen)))
+                      }
+                    }
+                    None => {}
+                  }
+                } else {
+                  match Int.parse(ch) {
+                    Some(d) => if d >= 1 && d <= 9 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
+                    None => {}
+                  }
+                }
+              }
+              _ => {}
+            }
+            continue
+          }
+          Some(TuiOverlay.BgTaskDetail(task_id: tid)) => {
+            let kb_sid = read_active_sid(active_sid)
+            match k {
+              tui.KeyEvent.Left => {
+                match os_bridge {
+                  Some(bg_br) => {
+                    let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskList); 0 })
+                    scr.set_picker(os.stdio, pal, Some(build_bg_tasks_picker(os, bg_br, kb_sid, tid)))
+                  }
+                  None => {
+                    let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                    scr.set_detail(os.stdio, pal, None)
+                  }
+                }
+              }
+              tui.KeyEvent.Enter | tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+                let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                scr.set_detail(os.stdio, pal, None)
+              }
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if ch == " " {
+                  let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                  scr.set_detail(os.stdio, pal, None)
+                } else if lc == "x" {
+                  match os_bridge {
+                    Some(bg_br) => {
+                      let _ = bg_br.exec_tool("TaskStop", ambient.jobj([
+                        ("session_id", ambient.jstr(kb_sid)),
+                        ("workspace", ambient.jstr(cfg.workspace)),
+                        ("args", ambient.jobj([("task_id", ambient.jstr(tid))])),
+                      ])).ignore_err("stop bg task from detail")
+                      scr.set_bg_shell_count(os.stdio, pal, bg_br.running_bg_count(kb_sid))
+                      match build_bg_task_detail(os, bg_br, tid) {
+                        Some(dp) => scr.set_detail(os.stdio, pal, Some(dp))
+                        None => {
+                          let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = None; 0 })
+                          scr.set_detail(os.stdio, pal, None)
+                        }
+                      }
+                    }
                     None => {}
                   }
                 }
@@ -2926,6 +3198,37 @@ fn run_chat_tui(
             if scr.editor_is_empty() {
               should_quit = true
               break
+            }
+          }
+          tui.KeyEvent.Down => {
+            if scr.editor_is_empty() && !scr.slash_menu_open() {
+              var opened_bg = false
+              match os_bridge {
+                Some(bg_br) => {
+                  let all_t = bg_br.list_bg_tasks(kb_sid)
+                  if all_t.len() == 1 {
+                    let tid = all_t[0].id
+                    match build_bg_task_detail(os, bg_br, tid) {
+                      Some(dp) => {
+                        let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskDetail(task_id: tid)); 0 })
+                        scr.set_detail(os.stdio, pal, Some(dp))
+                        opened_bg = true
+                      }
+                      None => {}
+                    }
+                  } else if all_t.len() > 1 {
+                    let _ = pending_overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = Some(TuiOverlay.BgTaskList); 0 })
+                    scr.set_picker(os.stdio, pal, Some(build_bg_tasks_picker(os, bg_br, kb_sid)))
+                    opened_bg = true
+                  }
+                }
+                None => {}
+              }
+              if !opened_bg {
+                let _ = scr.apply_key(os.stdio, pal, k)
+              }
+            } else {
+              let _ = scr.apply_key(os.stdio, pal, k)
             }
           }
           _ => {
@@ -3627,6 +3930,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   }
 
   let jobs: Chan[WorkJob] = Chan.new(64)
+  let chat_os_bridge = new_os_bridge()
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[AgentxConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let will_tui = tty_ok && tui_plugin_enabled(rt)
     let sid = if req_sid != "" {
@@ -3705,7 +4009,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
             let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("embedded web stop")
           })
           if will_tui {
-            let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox, web_url, Some(active_sid_box))
+            let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox, web_url, Some(active_sid_box), Some(chat_os_bridge))
             if tui_rc >= 0 {
               exit_rc = tui_rc
             } else {
@@ -3726,13 +4030,13 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       }
     }
     if will_tui {
-      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox, "", Some(active_sid_box))
+      let tui_rc = run_chat_tui(os, rt, st, ctrl, sid, cfg_box, init_prompt, interactive_ap, cli.watch_inbox, "", Some(active_sid_box), Some(chat_os_bridge))
       if tui_rc >= 0 {
         return tui_rc
       }
     }
     run_chat_plain(os, rt, st, sid, cfg_box, init_prompt, interactive_ap)
-  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir), Some(jobs))
+  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir), Some(jobs), Some(chat_os_bridge))
 }
 
 fn run_chat_plain(

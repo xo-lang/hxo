@@ -513,3 +513,54 @@ test "terminal resize reflows wrapped divider rows cleanly on shrink" {
   expect(rep.contains("line 30")) == true
   expect(rep.contains("line 1\r\n")) == false
 }
+
+test "TUI footer displays background shell badge and renders DetailPanel overlay cleanly" {
+  let pal = CliPalette{ansi: false}
+  var st = TuiState{
+    rows: 24,
+    cols: 80,
+    mode: "edit",
+    status_hint: "(shift+tab to cycle)",
+    status_line2: "",
+    activity_line: "",
+    tip_line: "",
+    approval_prompt: "",
+    bg_shell_count: 1,
+    editor: LineEditor{},
+    slash_cmds: [],
+    slash_sel: 0,
+    slash_dismissed: false,
+    active: true,
+    footer_drawn: false,
+    cursor_from_top: 1,
+    last_was_blank: false,
+  }
+  let f1 = build_footer_ansi(st, pal)
+  expect(f1.contains("▸▸ edit on")) == true
+  expect(f1.contains("1 shell")) == true
+  expect(f1.contains("↓ to manage")) == true
+
+  st.bg_shell_count = 3
+  let f3 = build_footer_ansi(st, pal)
+  expect(f3.contains("3 shells")) == true
+
+  st.detail = Some(DetailPanel{
+    title: "bg-1",
+    subtitle: "shell",
+    fields: [
+      DetailField{label: "Status", value: "running"},
+      DetailField{label: "Runtime", value: "4m 21s"},
+      DetailField{label: "Command", value: "xo test ./std/log"},
+    ],
+    section_title: "Output",
+    body_lines: [],
+    footer_hint: "← to go back · x to stop · Enter/Space to close · Esc to close",
+  })
+  let dp_out = build_footer_ansi(st, pal)
+  expect(dp_out.contains("bg-1")) == true
+  expect(dp_out.contains("Status:")) == true
+  expect(dp_out.contains("4m 21s")) == true
+  expect(dp_out.contains("No output yet")) == true
+  expect(dp_out.contains("x to stop")) == true
+  expect(footer_cursor_offset(st)) == 0
+}

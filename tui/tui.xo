@@ -1098,6 +1098,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/resume", description: "List or switch to a saved session (/resume [name|id|#])"},
     SlashCommand{name: "/rewind", description: "Restore conversation and files to an earlier turn (/rewind <turn>)", needs_arg: true},
     SlashCommand{name: "/status", description: "Show session ID, name, mode, turns, snapshots, and tool calls"},
+    SlashCommand{name: "/tasks", description: "Inspect or stop running background shells (or press ↓ on an empty prompt)"},
     SlashCommand{name: "/watch", description: "Toggle autonomous responses to incoming peer messages (/watch [on|off])"},
   ]
 }
@@ -1199,6 +1200,23 @@ pub struct PickerMenu {
   pub footer_hint: Str = "↑/↓ to navigate · Enter to select · Esc to cancel"
 }
 
+/// Key-value field rendered inside a Claude-style `DetailPanel` overlay.
+pub struct DetailField {
+  pub label: Str
+  pub value: Str
+}
+
+/// Interactive detail overlay (e.g. background task inspector) rendered in-place
+/// inside the composer region with aligned metadata fields and a scrollable body section.
+pub struct DetailPanel {
+  pub title: Str
+  pub subtitle: Str = ""
+  pub fields: List[DetailField] = []
+  pub section_title: Str = ""
+  pub body_lines: List[Str] = []
+  pub footer_hint: Str = "← to go back · Enter/Space to close · Esc to close"
+}
+
 struct TuiState {
   rows: Int
   cols: Int
@@ -1209,6 +1227,8 @@ struct TuiState {
   tip_line: Str
   approval_prompt: Str
   picker: PickerMenu? = None
+  detail: DetailPanel? = None
+  bg_shell_count: Int = 0
   editor: LineEditor
   slash_cmds: List[SlashCommand]
   slash_sel: Int
@@ -1221,6 +1241,10 @@ struct TuiState {
   drawn_above_lens: List[Int] = []
   drawn_cursor_col: Int = 1
   transcript_lines: List[Str] = []
+}
+
+fn has_overlay_open(st: TuiState) -> Bool {
+  st.picker.is_some() || st.detail.is_some()
 }
 
 /// Thread-safe inline bottom-following TUI renderer: the bordered composer
@@ -1257,7 +1281,7 @@ pub fn new_tui_screen(rows: Int, cols: Int, initial_mode: Str) -> TuiScreen {
 
 /// Return matching slash commands when the interactive `/` popup should be visible.
 fn active_slash_matches(st: TuiState) -> List[SlashCommand] {
-  if st.picker.is_some() || st.approval_prompt != "" || st.slash_dismissed {
+  if has_overlay_open(st) || st.approval_prompt != "" || st.slash_dismissed {
     return []
   }
   let txt = st.editor.text()
@@ -1349,7 +1373,7 @@ fn compute_above_line_widths(st: TuiState) -> (List[Int], Int) {
     }
     widths.push(0)
   }
-  if st.picker.is_some() {
+  if has_overlay_open(st) {
     return (widths, 1)
   }
   // Top divider rule spans `st.cols` columns.
@@ -1484,11 +1508,137 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
   sb.freeze()
 }
 
+fn detail_panel_body_rows(dp: DetailPanel) -> Int {
+  var rows = 1 + 1 // rule + title
+  if dp.subtitle.trim() != "" { rows = rows + 1 }
+  if !dp.fields.is_empty() {
+    rows = rows + 1 // blank
+    for f in dp.fields {
+      let lns = f.value.replace("\r\n", "\n").split("\n")
+      let n = if lns.len() > 6 { 6 } else if lns.is_empty() { 1 } else { lns.len() }
+      rows = rows + n
+    }
+  }
+  if dp.section_title.trim() != "" || !dp.body_lines.is_empty() {
+    rows = rows + 1 // blank
+    if dp.section_title.trim() != "" { rows = rows + 1 }
+    let bl = if dp.body_lines.is_empty() { 1 } else if dp.body_lines.len() > 8 { 8 } else { dp.body_lines.len() }
+    rows = rows + bl
+  }
+  rows = rows + 2 // blank + hint
+  rows
+}
+
+fn build_detail_ansi(st: TuiState, dp: DetailPanel, pal: CliPalette) -> Str {
+  let rule = repeat_str("─", st.cols)
+  var sb = StrBuilder.new()
+  sb.write("\x1b[?7l")
+  if st.activity_line != "" {
+    if !st.last_was_blank {
+      sb.write("\r\x1b[2K\r\n")
+    }
+    sb.write("\r\x1b[2K${st.activity_line}\r\n")
+    if st.tip_line != "" {
+      sb.write("\r\x1b[2K${st.tip_line}\r\n")
+    }
+    sb.write("\r\x1b[2K\r\n")
+  }
+  var lines_after_rule = 0
+  let max_w = if st.cols > 4 { st.cols - 4 } else { 16 }
+  sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}")
+  // Title
+  let title_vis = utf8_clip_cols(dp.title, max_w)
+  sb.write("\r\n\r\x1b[2K  ${pal.bold}${title_vis}${pal.reset}")
+  lines_after_rule = lines_after_rule + 1
+  // Subtitle
+  if dp.subtitle.trim() != "" {
+    let sub_vis = utf8_clip_cols(dp.subtitle, max_w)
+    sb.write("\r\n\r\x1b[2K  ${pal.muted}${sub_vis}${pal.reset}")
+    lines_after_rule = lines_after_rule + 1
+  }
+  // Aligned key-value metadata rows
+  if !dp.fields.is_empty() {
+    sb.write("\r\n\r\x1b[2K")
+    lines_after_rule = lines_after_rule + 1
+    var lbl_w = 8
+    for f in dp.fields {
+      let w = utf8_col_len(f.label) + 1 // label + ":"
+      if w > lbl_w { lbl_w = w }
+    }
+    if lbl_w > 18 { lbl_w = 18 }
+    let val_w = if st.cols > 4 + lbl_w + 2 { st.cols - (4 + lbl_w + 2) } else { 12 }
+    let cont_pad = repeat_str(" ", lbl_w + 2)
+    for f in dp.fields {
+      let lpad = pad_right_cols("${f.label}:", lbl_w)
+      let lns = f.value.replace("\r\n", "\n").split("\n")
+      let lim = if lns.len() > 6 { 6 } else { lns.len() }
+      var li = 0
+      while li < lim {
+        let raw_v = sanitize_terminal_line(lns[li])
+        let clipped = if li == lim - 1 && lns.len() > lim {
+          utf8_clip_cols(raw_v, if val_w > 3 { val_w - 3 } else { val_w }) + "..."
+        } else {
+          utf8_clip_cols(raw_v, val_w)
+        }
+        if li == 0 {
+          sb.write("\r\n\r\x1b[2K  ${pal.bold}${lpad}${pal.reset}  ${clipped}")
+        } else {
+          sb.write("\r\n\r\x1b[2K  ${cont_pad}${clipped}")
+        }
+        lines_after_rule = lines_after_rule + 1
+        li = li + 1
+      }
+      if lim == 0 {
+        sb.write("\r\n\r\x1b[2K  ${pal.bold}${lpad}${pal.reset}")
+        lines_after_rule = lines_after_rule + 1
+      }
+    }
+  }
+  // Optional output/body section
+  if dp.section_title.trim() != "" || !dp.body_lines.is_empty() {
+    sb.write("\r\n\r\x1b[2K")
+    lines_after_rule = lines_after_rule + 1
+    if dp.section_title.trim() != "" {
+      sb.write("\r\n\r\x1b[2K  ${pal.bold}${utf8_clip_cols(dp.section_title, max_w)}${pal.reset}")
+      lines_after_rule = lines_after_rule + 1
+    }
+    if dp.body_lines.is_empty() {
+      sb.write("\r\n\r\x1b[2K  ${pal.muted}No output yet${pal.reset}")
+      lines_after_rule = lines_after_rule + 1
+    } else {
+      let blim = if dp.body_lines.len() > 8 { 8 } else { dp.body_lines.len() }
+      var bi = 0
+      while bi < blim {
+        let ln = utf8_clip_cols(sanitize_terminal_line(dp.body_lines[bi]), max_w)
+        sb.write("\r\n\r\x1b[2K  ${pal.muted}${ln}${pal.reset}")
+        lines_after_rule = lines_after_rule + 1
+        bi = bi + 1
+      }
+    }
+  }
+  // Blank spacer + footer hint
+  sb.write("\r\n\r\x1b[2K")
+  lines_after_rule = lines_after_rule + 1
+  let hint_vis = utf8_clip_cols(dp.footer_hint, max_w)
+  sb.write("\r\n\r\x1b[2K  ${pal.muted}${hint_vis}${pal.reset}")
+  lines_after_rule = lines_after_rule + 1
+
+  if lines_after_rule > 0 {
+    sb.write("\x1b[${lines_after_rule}A\r")
+  }
+  sb.write("\x1b[?7h")
+  sb.freeze()
+}
+
 /// Build the ANSI sequence that paints the optional animated spinner/tip rows
 /// (with breathing space before the composer border) plus either the active
-/// Claude-style arrow picker or the multiline inline composer block and
+/// Claude-style arrow picker/detail overlay or the multiline inline composer block and
 /// slash popup / 2-line footer, leaving the cursor on the active row.
 pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
+  match st.detail {
+    Some(dp) => return build_detail_ansi(st, dp, pal)
+    None => {}
+  }
   match st.picker {
     Some(pm) => return build_picker_ansi(st, pm, pal)
     None => {}
@@ -1595,9 +1745,29 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     } else {
       0
     }
-    let hint_vis = utf8_clip_cols(st.status_hint, hint_budget)
-    let hint_part = if hint_vis != "" { " ${pal.muted}${hint_vis}${pal.reset}" } else { "" }
-    let left_cols = base_left_cols + (if hint_vis != "" { 1 + utf8_col_len(hint_vis) } else { 0 })
+    var hint_part = ""
+    var hint_cols = 0
+    if st.bg_shell_count > 0 {
+      let sh_word = if st.bg_shell_count == 1 { "shell" } else { "shells" }
+      let badge_txt = "${st.bg_shell_count} ${sh_word}"
+      let full_raw = "· ${badge_txt} · ↓ to manage"
+      let short_raw = "· ${badge_txt}"
+      let cyan = if pal.ansi { "\x1b[38;2;86;212;221m" } else { "" }
+      if utf8_col_len(full_raw) <= hint_budget {
+        hint_part = " ${pal.muted}·${pal.reset} ${cyan}${badge_txt}${pal.reset} ${pal.muted}· ↓ to manage${pal.reset}"
+        hint_cols = 1 + utf8_col_len(full_raw)
+      } else if utf8_col_len(short_raw) <= hint_budget {
+        hint_part = " ${pal.muted}·${pal.reset} ${cyan}${badge_txt}${pal.reset}"
+        hint_cols = 1 + utf8_col_len(short_raw)
+      }
+    } else {
+      let hint_vis = utf8_clip_cols(st.status_hint, hint_budget)
+      if hint_vis != "" {
+        hint_part = " ${pal.muted}${hint_vis}${pal.reset}"
+        hint_cols = 1 + utf8_col_len(hint_vis)
+      }
+    }
+    let left_cols = base_left_cols + hint_cols
     if show_right {
       let gap = if st.cols > left_cols + right_cols { st.cols - left_cols - right_cols } else { 1 }
       sb.write("\r\x1b[2K ${mode_color}▸▸ ${mode_label}${pal.reset}${hint_part}${repeat_str(" ", gap)}${pal.muted}${right_txt}${pal.reset}\r\n")
@@ -1676,6 +1846,13 @@ fn footer_visual_rows(st: TuiState) -> Int {
     if st.tip_line != "" { total = total + 1 }
     total = total + 1
   }
+  match st.detail {
+    Some(dp) => {
+      total = total + detail_panel_body_rows(dp)
+      return total
+    }
+    None => {}
+  }
   match st.picker {
     Some(pm) => {
       total = total + 1 + 1 // rule + title
@@ -1742,7 +1919,7 @@ pub fn build_resize_repaint_ansi(st: TuiState, pal: CliPalette) -> Str {
     keep_from = keep_from - 1
   }
   var sb = StrBuilder.new()
-  let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+  let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
   sb.write("\x1b[?2026h\x1b[?25l\x1b[H\x1b[J")
   var i = keep_from
   while i < st.transcript_lines.len() {
@@ -1858,7 +2035,7 @@ pub fn (tui: TuiScreen) println(io: Stdio, pal: CliPalette, text: Str) uses (std
       sb.write("\r\n")
     }
     sb.write(build_footer_ansi(st, pal))
-    if st.picker.is_none() { sb.write("\x1b[?25h") }
+    if !has_overlay_open(st) { sb.write("\x1b[?25h") }
     record_drawn_locked(st)
     sb.freeze()
   })
@@ -1871,7 +2048,7 @@ pub fn (tui: TuiScreen) set_mode(io: Stdio, pal: CliPalette, mode: Str) uses (st
     let erase = sync_and_erase_locked(st, w_now)
     st.mode = if mode == "plan" { "plan" } else if mode == "ask" { "ask" } else { "edit" }
     if !st.active { return "" }
-    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     out
@@ -1887,7 +2064,7 @@ pub fn (tui: TuiScreen) set_status_line2(io: Stdio, pal: CliPalette, line2: Str)
     let erase = sync_and_erase_locked(st, w_now)
     st.status_line2 = line2
     if !st.active { return "" }
-    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     out
@@ -1907,7 +2084,7 @@ pub fn (tui: TuiScreen) set_activity(io: Stdio, pal: CliPalette, activity: Str, 
     let tip_cap = if st.cols > 16 { st.cols - 12 } else { 8 }
     st.tip_line = if tip != "" { format_tip_subline(utf8_clip_cols(tip, tip_cap), pal) } else { "" }
     if !st.active { return "" }
-    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     out
@@ -1923,7 +2100,7 @@ pub fn (tui: TuiScreen) set_approval_prompt(io: Stdio, pal: CliPalette, prompt: 
     let erase = sync_and_erase_locked(st, w_now)
     st.approval_prompt = prompt
     if !st.active { return "" }
-    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     out
@@ -1939,8 +2116,9 @@ pub fn (tui: TuiScreen) set_picker(io: Stdio, pal: CliPalette, picker: PickerMen
   let seq = tui.mu.with(fn(var st: TuiState) -> Str {
     let erase = sync_and_erase_locked(st, w_now)
     st.picker = picker
+    if picker.is_some() { st.detail = None }
     if !st.active { return "" }
-    let show_cur = if st.picker.is_none() { "\x1b[?25h" } else { "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     out
@@ -1948,6 +2126,47 @@ pub fn (tui: TuiScreen) set_picker(io: Stdio, pal: CliPalette, picker: PickerMen
   if seq != "" {
     let _ = io.write(seq.bytes()).ignore_err("tui picker")
   }
+}
+
+/// Show (or clear with `None`) a Claude-style detail overlay (e.g. background task inspector).
+pub fn (tui: TuiScreen) set_detail(io: Stdio, pal: CliPalette, detail: DetailPanel?) uses (stdio, sync) {
+  let w_now = io.width()
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    let erase = sync_and_erase_locked(st, w_now)
+    st.detail = detail
+    if detail.is_some() { st.picker = None }
+    if !st.active { return "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui detail")
+  }
+}
+
+/// Update the running background-shell count badge in the bottom footer (`· 1 shell · ↓ to manage`).
+pub fn (tui: TuiScreen) set_bg_shell_count(io: Stdio, pal: CliPalette, count: Int) uses (stdio, sync) {
+  let c = if count < 0 { 0 } else { count }
+  let w_now = io.width()
+  let seq = tui.mu.with(fn(var st: TuiState) -> Str {
+    if st.bg_shell_count == c { return "" }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.bg_shell_count = c
+    if !st.active { return "" }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    out
+  })
+  if seq != "" {
+    let _ = io.write(seq.bytes()).ignore_err("tui bg count")
+  }
+}
+
+pub fn (tui: TuiScreen) is_editor_empty() -> Bool uses sync {
+  tui.mu.with(fn(st: TuiState) -> Bool { st.editor.buf.is_empty() && st.approval_prompt == "" })
 }
 
 /// Move the active picker's highlight by `delta` (+1 down / -1 up, wrapping cleanly) and redraw in-place.
