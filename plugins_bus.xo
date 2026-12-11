@@ -9,6 +9,16 @@
 use github.com/xo-lang/ambient
 use std/json
 
+/// Optional Ambient service slot (`ctx.provide_fn`) invoked when `SendMessage`
+/// targets a peer name/ID not found among local Hxo sessions (e.g. an external
+/// bridge plugin for another agent harness or chat transport).
+pub const BUS_FALLBACK_SEND_SVC: Str = "bus:fallback_send"
+
+/// Optional Ambient service slot (`ctx.provide` or `ctx.provide_fn`) returning
+/// external peers (JSON array of strings or `{name, id, status}` objects) merged
+/// into `ListAgents`.
+pub const BUS_EXTERNAL_AGENTS_SVC: Str = "bus:external_agents"
+
 pub enum BusOp {
   ListAgents(sender_sid: Str, reply: Chan[Str])
   SendMessage(sender_sid: Str, to_ref: Str, body: Str, wake: Bool, reply: Chan[Str])
@@ -132,6 +142,58 @@ pub fn deliver_peer_message(
       }
     }
     if resolved_id == "" {
+      match rt {
+        Some(art) => {
+          if rt_has_service(art, BUS_FALLBACK_SEND_SVC) {
+            let fb_req = ambient.jobj([
+              ("from_id", ambient.jstr(from_id)),
+              ("from_name", ambient.jstr(from_name)),
+              ("to", ambient.jstr(tgt_ref)),
+              ("message", ambient.jstr(msg_body)),
+              ("wake", ambient.jbool(wake)),
+            ])
+            match art.call_service(BUS_FALLBACK_SEND_SVC, fb_req) {
+              Ok(rv) => {
+                let res_txt = match rv {
+                  json.Value.Str(s) => if s.trim() != "" { s.trim() } else { "Delivered message to ${tgt_ref} via external bus" }
+                  _ => {
+                    let s = ambient.get_str(rv, "result").trim()
+                    if s != "" { s } else { "Delivered message to ${tgt_ref} via external bus" }
+                  }
+                }
+                let mid = "msg-${now}-${seq_counter.add(1)}"
+                let am = AgentMessage{
+                  id: mid,
+                  from_id: from_id,
+                  from_name: from_name,
+                  to_id: tgt_ref,
+                  to_name: tgt_ref,
+                  body: msg_body,
+                  ts_ms: now,
+                }
+                st.record_bus_message(am)
+                art.emit("peer_msg", ambient.jobj([
+                  ("kind", ambient.jstr("peer_msg")),
+                  ("ts_ms", ambient.jint(now)),
+                  ("session_id", ambient.jstr(from_id)),
+                  ("from_id", ambient.jstr(from_id)),
+                  ("from_name", ambient.jstr(from_name)),
+                  ("to_id", ambient.jstr(tgt_ref)),
+                  ("to_name", ambient.jstr(tgt_ref)),
+                  ("external", ambient.jbool(true)),
+                  ("body_bytes", ambient.jint(msg_body.len())),
+                ]))
+                if sender_sid != "" {
+                  st.push_event(os.clock, sender_sid, "agent_msg", 0, "to ${tgt_ref} (external): ${truncate_head_tail(msg_body, 220)}")
+                }
+                return res_txt
+              }
+              Err(e) => return "error: external bus delivery to '${tgt_ref}' failed: ${e}"
+            }
+          }
+        }
+        None => {}
+      }
       return "error: peer session '${tgt_ref}' not found (call ListAgents to see available sessions and names)"
     }
     targets.push((resolved_id, resolved_name))
@@ -238,6 +300,46 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
           let me = if sv.id == sid { " (you)" } else { "" }
           let nm = if sv.name != "" { "name=\"${sv.name}\" " } else { "" }
           rows.push("- ${nm}id=${sv.id}${me} status=saved mode=${sv.mode} turns=${sv.turns}")
+        }
+        match rt {
+          Some(art) => {
+            if rt_has_service(art, BUS_EXTERNAL_AGENTS_SVC) {
+              let ext_opt: json.Value? = match art.get_service(BUS_EXTERNAL_AGENTS_SVC) {
+                Some(v) => Some(v)
+                None => match art.call_service(BUS_EXTERNAL_AGENTS_SVC, ambient.jobj([("session_id", ambient.jstr(sid))])) {
+                  Ok(v) => Some(v)
+                  Err(_) => None
+                }
+              }
+              match ext_opt {
+                Some(json.Value.List(xs)) => {
+                  for item in xs {
+                    match item {
+                      json.Value.Str(s) => if s.trim() != "" { rows.push("- ${s.trim()} status=external") }
+                      _ => {
+                        let enm = ambient.get_str(item, "name").trim()
+                        let eid = ambient.get_str(item, "id").trim()
+                        let est = ambient.get_str(item, "status").trim()
+                        let st_s = if est != "" { est } else { "external" }
+                        let nm_part = if enm != "" { "name=\"${enm}\" " } else { "" }
+                        let id_part = if eid != "" { "id=${eid} " } else { "" }
+                        if nm_part != "" || id_part != "" {
+                          rows.push("- ${nm_part}${id_part}status=${st_s}")
+                        }
+                      }
+                    }
+                  }
+                }
+                Some(json.Value.Str(s)) => {
+                  for ln in s.split("\n") {
+                    if ln.trim() != "" { rows.push(ln.trim()) }
+                  }
+                }
+                _ => {}
+              }
+            }
+          }
+          None => {}
         }
         let txt = if rows.is_empty() {
           "(no peer sessions registered)"

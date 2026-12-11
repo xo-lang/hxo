@@ -1634,3 +1634,104 @@ test "embedded web config flags, daemon.json discovery, active_sid health, and m
   }, os)
   expect(rc) == 0
 }
+
+test "Bash forwards cfg.env + live HXO_SESSION_NAME interpolation and agent_bus invokes external bridge plugins" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo_env_bus_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("${ws}/.state")
+    let bridge = new_os_bridge()
+    let bus = new_agent_bus()
+    let cfg = AgentxConfig{
+      workspace: ws,
+      state_dir: "${ws}/.state",
+      env: {
+        "AGENT_ALIAS": "\${session_name}",
+        "STATIC_DEMO_TOKEN": "demo-123",
+      },
+    }
+    let _ = rt.mount(bash_tools_plugin(bridge)).ignore_err("mount bash tools")
+    let _ = rt.mount(agent_bus_plugin(bus)).ignore_err("mount agent bus")
+
+    // Mount an external bridge plugin providing `bus:fallback_send` and `bus:external_agents`.
+    let fb_seen: Mutex[Str] = Mutex.new("")
+    let ext_bus_plugin = ambient.PluginSpec{
+      name: "bus.external.demo",
+      apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        let _ = ctx.provide_fn(BUS_FALLBACK_SEND_SVC, fn(inp: json.Value) -> json.Value ! Str uses sync {
+          let to_s = ambient.get_str(inp, "to")
+          let fr_s = ambient.get_str(inp, "from_name")
+          let msg_s = ambient.get_str(inp, "message")
+          let _ = fb_seen.with(fn(var s: Str) -> Int { s = "${fr_s}->${to_s}:${msg_s}"; 0 })
+          Ok(ambient.jstr("Delivered via bridge to ${to_s}"))
+        }, 10)
+        let _ = ctx.provide(BUS_EXTERNAL_AGENTS_SVC, ambient.jlist([
+          ambient.jobj([("name", ambient.jstr("remote-lead")), ("id", ambient.jstr("ext-1")), ("status", ambient.jstr("online"))]),
+        ]), 10)
+        Ok(())
+      },
+    }
+    let _ = rt.mount(ext_bus_plugin).ignore_err("mount ext bus")
+
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { run_agent_bus(o, st, bus, Some(rt)) })
+
+      let s = st.create_session(o.clock, ws, "edit")
+      let _ = st.rename_session(s.id, "worker-a")
+
+      // 1. Bash receives live HXO_SESSION_ID, HXO_SESSION_NAME, static cfg.env, and interpolated `${session_name}`.
+      let b1 = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("printf '%s|%s|%s|%s\\n' \"$HXO_SESSION_ID\" \"$HXO_SESSION_NAME\" \"$AGENT_ALIAS\" \"$STATIC_DEMO_TOKEN\""))])),
+      ])) ?? e => fault(e)
+      let out1 = match b1 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(out1.contains("${s.id}|worker-a|worker-a|demo-123")) == true
+
+      // 2. Live rename immediately updates `HXO_SESSION_NAME` and `${session_name}` on the very next Bash call.
+      let _ = st.rename_session(s.id, "worker-b")
+      let b2 = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("printf '%s|%s\\n' \"$HXO_SESSION_NAME\" \"$AGENT_ALIAS\""))])),
+      ])) ?? e => fault(e)
+      let out2 = match b2 {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(out2.contains("worker-b|worker-b")) == true
+
+      // 3. ListAgents merges peers from `bus:external_agents`.
+      let la = rt.call_service("tool:ListAgents", ambient.jobj([("session_id", ambient.jstr(s.id))])) ?? e => fault(e)
+      let la_txt = match la {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(la_txt.contains("name=\"remote-lead\"")) == true
+
+      // 4. SendMessage falls back to `bus:fallback_send` for unknown non-local peer names.
+      let sm = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("args", ambient.jobj([("to", ambient.jstr("remote-lead")), ("message", ambient.jstr("ready"))])),
+      ])) ?? e => fault(e)
+      let sm_txt = match sm {
+        json.Value.Str(x) => x
+        _ => ""
+      }
+      expect(sm_txt) == "Delivered via bridge to remote-lead"
+      expect(fb_seen.with(fn(x: Str) -> Str { x })) == "worker-b->remote-lead:ready"
+
+      bridge.stop()
+      bus.stop()
+    }
+    rt.shutdown()
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup env bus test")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

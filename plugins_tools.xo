@@ -401,7 +401,59 @@ fn exec_edit_file(fs: Fs, st: SessionStore, sid: Str, turn: Int, ws: Str, args: 
   "Edited ${fp}\n${format_unified_diff(fp, old_s, new_s, 36)}"
 }
 
-fn exec_bash_cmd(os: Os, ws: Str, args: json.Value, default_timeout_s: Int, max_bytes: Int) -> Str uses (clock, fs.read, proc) {
+/// Build per-session environment pairs forwarded to `Bash` subprocesses:
+/// - Always injects `HXO_SESSION_ID`, `HXO_SESSION_NAME` (when named), and `HXO_WORKSPACE`.
+/// - Forwards `cfg.env` entries, interpolating `${session_name}`, `${session_id}`,
+///   `${session_label}`, and `${workspace}` dynamically from the live session state.
+/// - Dynamic interpolated entries override inherited shell env (so `/rename` takes effect
+///   immediately); static literal entries preserve shell-env precedence.
+pub fn build_session_env_pairs(
+  env: Env,
+  cfg_env: Map[Str, Str],
+  sid: Str,
+  sname: Str,
+  ws: Str,
+) -> List[(Str, Str)] uses env {
+  var pairs: List[(Str, Str)] = []
+  let clean_sid = sid.trim()
+  let clean_name = sname.trim()
+  let clean_ws = ws.trim()
+  let label = if clean_name != "" { clean_name } else { clean_sid }
+  if clean_sid != "" { pairs.push(("HXO_SESSION_ID", clean_sid)) }
+  if clean_name != "" { pairs.push(("HXO_SESSION_NAME", clean_name)) }
+  if clean_ws != "" { pairs.push(("HXO_WORKSPACE", clean_ws)) }
+  let tok_name = "\${session_name}"
+  let tok_id = "\${session_id}"
+  let tok_label = "\${session_label}"
+  let tok_ws = "\${workspace}"
+  for (ek, raw_v) in cfg_env {
+    let k = ek.trim()
+    if k == "" { continue }
+    let has_dyn = raw_v.contains(tok_name) || raw_v.contains(tok_id) || raw_v.contains(tok_label) || raw_v.contains(tok_ws)
+    if has_dyn {
+      let expanded = raw_v
+        .replace(tok_name, clean_name)
+        .replace(tok_id, clean_sid)
+        .replace(tok_label, label)
+        .replace(tok_ws, clean_ws)
+      if expanded.trim() != "" {
+        pairs.push((k, expanded))
+      }
+    } else if (env.get(k) ?? "").trim() == "" {
+      pairs.push((k, raw_v))
+    }
+  }
+  pairs
+}
+
+fn exec_bash_cmd(
+  os: Os,
+  ws: Str,
+  args: json.Value,
+  default_timeout_s: Int,
+  max_bytes: Int,
+  env_pairs: List[(Str, Str)] = [],
+) -> Str uses (clock, fs.read, proc) {
   let cmd_s = ambient.get_str(args, "command").trim()
   if cmd_s == "" {
     return "error: Bash requires non-empty command"
@@ -418,7 +470,11 @@ fn exec_bash_cmd(os: Os, ws: Str, args: json.Value, default_timeout_s: Int, max_
   // in a pipeline (e.g. `grep | grep | head` or `sleep 30 | cat`) atomically.
   let wrapped = "set -m\n( ${cmd_s} ) &\nP=$!\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
   let t0 = os.clock.now().unix_millis()
-  let res = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir).output()
+  var cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
+  for (ek, ev) in env_pairs {
+    cmd = cmd.set_env(ek, ev)
+  }
+  let res = cmd.output()
   let elapsed_ms = os.clock.now().unix_millis() - t0
   match res {
     Ok(out) => {
@@ -483,7 +539,7 @@ fn kill_bg_pid_file(os: Os, pid_path: Str) uses (fs.read, proc) {
 }
 
 /// Actor loop owning OS FS/proc tool execution, background Bash tasks, and `/rewind` file restoration.
-pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, fs, proc, sync) {
+pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) uses (clock, env, fs, proc, sync) {
   let bg_tasks: Mutex[Map[Str, BgTask]] = Mutex.new({})
   let bg_seq = Atomic.new(0)
   let run_nonce = os.clock.now().unix_millis()
@@ -555,6 +611,11 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
               None => "error: background task not found: ${tid}"
             }
           } else if kind == "Bash" {
+            let sname = match st.get_session(sid) {
+              Some(s) => s.name
+              None => ""
+            }
+            let bash_env = build_session_env_pairs(os.env, cfg.env, sid, sname, ws)
             let is_bg = ambient.get_bool(args, "background", false)
             if is_bg {
               let cmd_s = ambient.get_str(args, "command").trim()
@@ -589,8 +650,13 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                     }
                     bg_task_put(bg_tasks, tid, tk0)
                     let wrapped = "set -m\n( ${cmd_s} ) > \"${log_p}\" 2>&1 &\nP=$!\necho $P > \"${pid_p}\"\n( sleep ${timeout_s}; kill -9 -$P 2>/dev/null; pkill -9 -P $P 2>/dev/null; kill -9 $P 2>/dev/null ) </dev/null >/dev/null 2>&1 &\nW=$!\nwait $P\nRC=$?\npkill -P $W 2>/dev/null || true\nkill $W 2>/dev/null || true\nexit $RC"
+                    let bg_env = bash_env
                     bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
-                      let rc = match os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir).output() {
+                      var bg_cmd = os.proc.cmd("sh", ["-c", wrapped]).dir(run_dir)
+                      for (ek, ev) in bg_env {
+                        bg_cmd = bg_cmd.set_env(ek, ev)
+                      }
+                      let rc = match bg_cmd.output() {
                         Ok(out) => out.code
                         Err(_) => 1
                       }
@@ -642,7 +708,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: AgentxConfig, b: OsBridge) u
                     }
                   })
                   bsc.spawn(fn() uses (clock, fs, proc, sync) {
-                    let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes)
+                    let r = exec_bash_cmd(os, ws, args, cfg.bash_timeout_s, cfg.bash_max_bytes, bash_env)
                     let _ = res_box.with(fn(var v: Str) -> Int { v = r; 0 })
                     done.set(true)
                   })
