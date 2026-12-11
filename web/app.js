@@ -1228,10 +1228,11 @@ function renderEvent(ev) {
     hideThinking();
     if (ev.kind !== 'done' && thinkStartMs > 0) {
       const secs = Math.max(1, Math.floor((Date.now() - thinkStartMs) / 1000));
+      const doneAt = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
       const label = ev.kind === 'canceled' ? `Canceled after ${secs}s` : `${pastTenseWord(thinkWordCur)} for ${secs}s`;
       const doneEl = document.createElement('div');
       doneEl.className = 'turn-bar';
-      doneEl.textContent = `✻ ${label}`;
+      doneEl.textContent = `✻ ${label} · done ${doneAt}`;
       chat.appendChild(doneEl);
       thinkStartMs = 0;
     } else if (ev.kind === 'done') {

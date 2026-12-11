@@ -247,8 +247,19 @@ pub fn past_tense_word(word: Str) -> Str {
   stem + "ed"
 }
 
+/// Format a 24-hour clock `(hour, minute)` into a compact 12-hour string
+/// like `"2:50 AM"` or `"12:05 PM"`.
+pub fn format_clock_12h(hour24: Int, minute: Int) -> Str {
+  let h_norm = ((hour24 % 24) + 24) % 24
+  let m_norm = ((minute % 60) + 60) % 60
+  let ampm = if h_norm < 12 { "AM" } else { "PM" }
+  let h12 = if h_norm == 0 { 12 } else if h_norm > 12 { h_norm - 12 } else { h_norm }
+  let min_s = if m_norm < 10 { "0${m_norm}" } else { "${m_norm}" }
+  "${h12}:${min_s} ${ampm}"
+}
+
 /// Format the Claude-style post-turn summary line (no `---` dashes):
-///   `✻ Warped for 5s · 2 turns · 3 tools · 4.2k in / 812 out`
+///   `✻ Warped for 5s · done 2:50 AM · 2 turns · 3 tools · 4.2k in / 812 out`
 pub fn format_done_line(
   word: Str,
   elapsed_secs: Int,
@@ -258,6 +269,7 @@ pub fn format_done_line(
   output_tokens: Int,
   stopped_by: Str,
   pal: CliPalette,
+  done_at: Str = "",
 ) -> Str {
   let verb = if stopped_by == "canceled" {
     "Canceled after"
@@ -266,6 +278,9 @@ pub fn format_done_line(
   }
   let dur = format_elapsed_secs(if elapsed_secs < 1 { 1 } else { elapsed_secs })
   var parts: List[Str] = ["${verb} ${dur}"]
+  if done_at.trim() != "" {
+    parts.push("done ${done_at.trim()}")
+  }
   if turns > 1 {
     parts.push("${turns} turns")
   }

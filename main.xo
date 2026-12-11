@@ -10,6 +10,7 @@ use github.com/xo-lang/hxo/tui
 use std/http
 use std/json
 use std/path
+use std/time
 
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
@@ -358,8 +359,14 @@ fn active_cli_palette(rt: ambient.Ambient) -> tui.CliPalette uses sync {
   tui.palette_from_theme_json(rt.get_service("ui:cli_theme"))
 }
 
-fn format_turn_done(word: Str, elapsed_secs: Int, out: RunOutcome, pal: tui.CliPalette, running_bg: Int = 0) -> Str {
-  let base = tui.format_done_line(word, elapsed_secs, out.turns, out.tool_calls, out.input_tokens, out.output_tokens, out.stopped_by, pal)
+fn local_clock_time_str(os: Os) -> Str uses (clock, env) {
+  let z = time.local(os.env) ?? _ => time.utc()
+  let c = time.civil(os.clock.now(), z)
+  tui.format_clock_12h(c.time.hour, c.time.minute)
+}
+
+fn format_turn_done(word: Str, elapsed_secs: Int, out: RunOutcome, pal: tui.CliPalette, running_bg: Int = 0, done_at: Str = "") -> Str {
+  let base = tui.format_done_line(word, elapsed_secs, out.turns, out.tool_calls, out.input_tokens, out.output_tokens, out.stopped_by, pal, done_at)
   if running_bg > 0 {
     let sh = if running_bg == 1 { "shell" } else { "shells" }
     "${base}${pal.muted} · ${running_bg} ${sh} still running${pal.reset}"
@@ -2586,7 +2593,7 @@ fn run_chat_tui(
                     None => RunOutcome{final_text: "", turns: ev.turn, tool_calls: 0, input_tokens: 0, output_tokens: 0}
                   }
                   scr.println(os.stdio, p2, "")
-                  scr.println(os.stdio, p2, format_turn_done(if r_word != "" { r_word } else { "Baked" }, elapsed, done_out, p2))
+                  scr.println(os.stdio, p2, format_turn_done(if r_word != "" { r_word } else { "Baked" }, elapsed, done_out, p2, 0, local_clock_time_str(os)))
                   scr.println(os.stdio, p2, "")
                 }
                 remote_busy.set(false)
@@ -3131,7 +3138,7 @@ fn run_chat_tui(
         }
         scr.set_bg_shell_count(os.stdio, p_end, bg_running)
         scr.println(os.stdio, p_end, "")
-        scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end, bg_running))
+        scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end, bg_running, local_clock_time_str(os)))
         scr.println(os.stdio, p_end, "")
         shared_cursor.set(latest_event_seq(st, eff_sid))
         canceling.set(false)
@@ -4016,7 +4023,7 @@ fn run_attached_tui(
                       stopped_by: if kind == "canceled" { "canceled" } else { "end_turn" },
                     }
                     scr.println(os.stdio, pal, "")
-                    scr.println(os.stdio, pal, format_turn_done(if word != "" { word } else { "Baked" }, elapsed, done_out, pal))
+                    scr.println(os.stdio, pal, format_turn_done(if word != "" { word } else { "Baked" }, elapsed, done_out, pal, 0, local_clock_time_str(os)))
                     scr.println(os.stdio, pal, "")
                     busy.set(false)
                     canceling.set(false)
@@ -4431,7 +4438,7 @@ fn run_chat_plain(
         os.stdio.println(tui.render_cli_markdown(out0.final_text, active_cli_palette(rt)))
       }
       let dt0 = (os.clock.now().unix_millis() - t0) / 1000
-      os.stdio.eprintln(format_turn_done(tui.pick_think_word(t0), dt0, out0, active_cli_palette(rt)))
+      os.stdio.eprintln(format_turn_done(tui.pick_think_word(t0), dt0, out0, active_cli_palette(rt), 0, local_clock_time_str(os)))
     }
 
     while true {
@@ -4504,7 +4511,7 @@ fn run_chat_plain(
         os.stdio.println(tui.render_cli_markdown(out.final_text, active_cli_palette(rt)))
       }
       let dt1 = (os.clock.now().unix_millis() - t1) / 1000
-      os.stdio.eprintln(format_turn_done(tui.pick_think_word(t1), dt1, out, active_cli_palette(rt)))
+      os.stdio.eprintln(format_turn_done(tui.pick_think_word(t1), dt1, out, active_cli_palette(rt), 0, local_clock_time_str(os)))
     }
     0
 }

@@ -120,6 +120,12 @@ test "build_footer_ansi renders bordered inline composer, placeholder, approval 
   let done_ln = format_done_line("Working", 5, 2, 3, 2100, 250, "model", pal)
   expect(done_ln.contains("✻ Worked for 5s · 2 turns · 3 tools · 2.1k in / 250 out")) == true
   expect(done_ln.contains("---")) == false
+  expect(format_clock_12h(0, 5)) == "12:05 AM"
+  expect(format_clock_12h(2, 50)) == "2:50 AM"
+  expect(format_clock_12h(12, 0)) == "12:00 PM"
+  expect(format_clock_12h(23, 59)) == "11:59 PM"
+  let done_ts = format_done_line("Baking", 16, 1, 0, 0, 0, "model", pal, "2:50 AM")
+  expect(done_ts.contains("✻ Baked for 16s · done 2:50 AM")) == true
 
   st.approval_prompt = "Allow Bash? [y]es/[n]o/[a]lways"
   let ap_out = build_footer_ansi(st, pal)
