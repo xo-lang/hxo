@@ -1798,7 +1798,7 @@ fn build_bg_tasks_picker(os: Os, bridge: OsBridge, sid: Str, prev_val: Str = "")
   }
 }
 
-fn build_bg_task_detail(os: Os, bridge: OsBridge, tid: Str) -> tui.DetailPanel? uses (clock, fs.read) {
+fn build_bg_task_detail(os: Os, bridge: OsBridge, tid: Str) -> tui.DetailPanel? uses clock {
   let tk = match bridge.get_bg_task(tid) {
     Some(t) => t
     None => return None
@@ -1810,7 +1810,7 @@ fn build_bg_task_detail(os: Os, bridge: OsBridge, tid: Str) -> tui.DetailPanel? 
   } else {
     "${tk.status} (exit ${tk.exit_code})"
   }
-  let raw_log = (os.fs.read_text(tk.log_path) ?? _ => tk.output).replace("\r\n", "\n").trim()
+  let raw_log = tk.output.replace("\r\n", "\n").trim()
   var out_lines: List[Str] = []
   if raw_log != "" {
     let all_lns = raw_log.split("\n")

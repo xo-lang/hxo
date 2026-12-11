@@ -2915,3 +2915,81 @@ test "Foreground Bash auto-backgrounds on timeout and promotes on Ctrl+B with co
   }, os)
   expect(rc) == 0
 }
+
+test "native Cmd.new_group and Child.kill_group handle hook timeouts, bg timeouts, and detached jobs" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo_native_pg_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(ws).ignore_err("cleanup native pg test") }
+
+    // 1. Hook timeout kills piped children via Child.kill_group("KILL") without hanging.
+    let t0 = o.clock.now().unix_millis()
+    let (hrc, hout) = exec_hook_now(o, "sleep 30 | cat", ws, 1, [])
+    let h_el = o.clock.now().unix_millis() - t0
+    expect(hrc) == 137
+    expect(h_el < 4000) == true
+    expect(hout.contains("hook timed out after 1s")) == true
+
+    // 2. Background Bash timeout + detached foreground child survive/cleanup via OsBridge.
+    let cfg = HxoConfig{workspace: ws, state_dir: "${ws}/.state", bash_timeout_s: 120}
+    let st = new_session_store(ws)
+    let s = st.create_session(o.clock, ws, "edit")
+    let br = new_os_bridge()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let _ = rt.mount(bash_tools_plugin(br))?
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, br) })
+
+      // 2a. Background task with timeout=1 kills piped group cleanly.
+      let t1 = o.clock.now().unix_millis()
+      let _ = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("command", ambient.jstr("echo bg-start; sleep 30 | cat")),
+          ("background", ambient.jbool(true)),
+          ("timeout", ambient.jint(1)),
+        ])),
+      ])) ?? e => fault(e)
+      let tout = rt.call_service("tool:TaskOutput", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("task_id", ambient.jstr("bg-1")),
+          ("wait_s", ambient.jint(5)),
+        ])),
+      ])) ?? e => fault(e)
+      let bg_el = o.clock.now().unix_millis() - t1
+      let ts = tout.encode()
+      expect(bg_el < 4500) == true
+      expect(ts.contains("status=done")) == true
+      expect(ts.contains("bg-start")) == true
+
+      // 2b. Properly detached child in foreground Bash returns immediately and stays alive.
+      let t2 = o.clock.now().unix_millis()
+      let d_res = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("command", ambient.jstr("nohup sleep 2 >/dev/null 2>&1 </dev/null & echo $!")),
+          ("timeout", ambient.jint(10)),
+        ])),
+      ])) ?? e => fault(e)
+      let det_el = o.clock.now().unix_millis() - t2
+      expect(det_el < 1500) == true
+      let pid_s = match d_res {
+        json.Value.Str(x) => x.trim()
+        _ => ""
+      }
+      expect(pid_s != "") == true
+      let alive_out = o.proc.cmd("kill", ["-0", pid_s]).output()?
+      expect(alive_out.code) == 0
+      let _ = o.proc.cmd("kill", ["-9", pid_s]).output().ignore_err("cleanup detached sleep")
+
+      br.stop()
+    }
+    rt.shutdown()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
