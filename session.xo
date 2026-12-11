@@ -849,6 +849,40 @@ fn synth_tool_result_text(blk: json.Value) -> Str {
 /// Synthesize replayable `TurnEvent`s from persisted `ChatMsg` history so opening
 /// a resumed or saved session in the Web UI (or `/sessions/{id}/events`) displays
 /// the full conversation, tool calls, and outputs instead of an empty screen.
+/// Strip internal `<hook-context>...</hook-context>` blocks injected by
+/// `before_turn` / `user_prompt` hooks so they are not replayed as fake user
+/// prompts in CLI `--resume` or Web UI history.
+pub fn strip_hook_context_blocks(raw: Str) -> Str {
+  var s = raw
+  let open_tag = "<hook-context>"
+  let close_tag = "</hook-context>"
+  while true {
+    match s.find(open_tag) {
+      Some(st_idx) => {
+        let after_open = st_idx + open_tag.len()
+        let tail = s[after_open..s.len()]
+        match tail.find(close_tag) {
+          Some(rel_end) => {
+            let end_idx = after_open + rel_end + close_tag.len()
+            let left = s[0..st_idx].trim_end()
+            let right = s[end_idx..s.len()].trim_start()
+            s = if left == "" {
+              right
+            } else if right == "" {
+              left
+            } else {
+              "${left}\n\n${right}"
+            }
+          }
+          None => break
+        }
+      }
+      None => break
+    }
+  }
+  s.trim()
+}
+
 pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[TurnEvent] {
   var evs: List[TurnEvent] = []
   var tool_names: Map[Str, Str] = {}
@@ -857,7 +891,7 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
     if m.role == "user" {
       match m.content {
         json.Value.Str(txt) => {
-          let tr = txt.trim()
+          let tr = strip_hook_context_blocks(txt)
           if tr != "" {
             let kind = if tr.starts_with("[Incoming message from agent ") {
               "agent_msg"
@@ -880,7 +914,7 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
               let shown = if rtxt.trim() == "" { "(No output)" } else { truncate_head_tail(rtxt, 800) }
               evs.push(TurnEvent{seq: evs.len() + 1, kind: "tool_done", turn: if turn_num > 0 { turn_num } else { 1 }, message: "${tname} -> ${shown}", ts_ms: ts_ms})
             } else if bt == "text" {
-              let tr = ambient.get_str(blk, "text").trim()
+              let tr = strip_hook_context_blocks(ambient.get_str(blk, "text"))
               if tr != "" {
                 let kind = if tr.starts_with("[Incoming message from agent ") {
                   "agent_msg"

@@ -1999,7 +1999,7 @@ pub fn replay_history_start_index(msgs: List[ChatMsg], max_msgs: Int) -> Int {
 }
 
 fn emit_replayed_user_text(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, raw: Str) uses (stdio, sync) {
-  let tr = raw.trim()
+  let tr = strip_hook_context_blocks(raw)
   if tr == "" { return }
   if tr.starts_with("[Incoming message from agent ") {
     scr.print_gutter(io, pal, "${pal.accent}⇄${pal.reset} ", "  ", 2, 2, "${pal.muted}${truncate_head_tail(tr, 800)}${pal.reset}")

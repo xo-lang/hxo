@@ -2651,6 +2651,25 @@ test "before_turn and user_prompt declarative hooks inject context with session 
       expect(hc2.contains("prompt-only:")) == false
       expect(hc2.contains("turn-2-decision")) == true
 
+      // Silent hook (`true`) must produce zero output (no sh job-control `[1]- Done` leak!).
+      let rt_silent = ambient.new_ambient({})
+      let _ = rt_silent.mount(hooks_plugin(eb, [HookRule{event: "before_turn", command: "true", timeout_s: 5}], ws))?
+      let bts = rt_silent.run_pipeline("before_turn", ambient.jobj([
+        ("session_id", ambient.jstr("s-hook-silent")),
+        ("session_name", ambient.jstr("worker-z")),
+        ("workspace", ambient.jstr(ws)),
+        ("turn", ambient.jint(1)),
+        ("session_turn", ambient.jint(1)),
+        ("max_turns", ambient.jint(0)),
+        ("msg_chars", ambient.jint(0)),
+        ("compact_budget_chars", ambient.jint(0)),
+        ("effort", ambient.jstr("medium")),
+        ("reminder", ambient.jstr("")),
+        ("hook_context", ambient.jstr("")),
+      ]))?
+      expect(ambient.get_str(bts, "hook_context")) == ""
+      rt_silent.shutdown()
+
       eb.stop()
       rt.shutdown()
     }
@@ -2661,4 +2680,12 @@ test "before_turn and user_prompt declarative hooks inject context with session 
   expect(extract_hook_context("  plain text  ")) == "plain text"
   expect(extract_hook_context("{\"additionalContext\":\"ctx2\"}")) == "ctx2"
   expect(extract_hook_context("{\"hookSpecificOutput\":{}}")) == ""
+  expect(strip_hook_context_blocks("<hook-context>\nsecret\n</hook-context>")) == ""
+  expect(strip_hook_context_blocks("hello user\n\n<hook-context>\nextra\n</hook-context>")) == "hello user"
+  let synth_hc = synthesize_events_from_messages([
+    ChatMsg{role: "user", content: ambient.jstr("<hook-context>\nonly hook\n</hook-context>")},
+    ChatMsg{role: "user", content: ambient.jstr("real prompt\n\n<hook-context>\nctx\n</hook-context>")},
+  ], 100)
+  expect(synth_hc.len()) == 1
+  expect(synth_hc[0].message) == "real prompt"
 }
