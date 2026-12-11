@@ -1,4 +1,4 @@
-# Hxo — Ambient-Powered Coding Agent Harness
+# Hxo (Harness Xo) - Ambient-Powered Coding Agent Harness
 
 `hxo` is a general-purpose, zero-Python coding agent harness written in native Xo and built on the [Ambient Framework](https://github.com/xo-lang/ambient). Tools, policies, guardrails, compaction, subagents, peer agent messaging, MCP servers, and both the CLI TUI and Web UI are all composed as live Ambient plugins.
 
