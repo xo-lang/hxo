@@ -203,6 +203,14 @@ test "gutter wrapping keeps icon column reserved across wrapped lines and tool b
   let td_ok_no_out = format_tool_done_block("Bash -> (ok, no output)", pal, 80)
   expect(td_ok_no_out.contains("(No output)")) == true
 
+  // Bare `\r` progress overwrites (e.g. git checkout) must collapse and never leak `\r` to col 0.
+  let td_cr = format_tool_done_block("Bash -> branch 'main'\nUpdating files: 10%\rUpdating files: 55%\rUpdating files: 100%", pal, 80)
+  expect(td_cr.contains("\r")) == false
+  expect(td_cr.contains("Updating files: 100%")) == true
+  expect(td_cr.contains("Updating files: 10%")) == false
+  let td_cr_lines = td_cr.split("\n")
+  expect(td_cr_lines[1].starts_with("     ")) == true
+
   let cmd_empty = format_cmd_output_block("", true, pal, 80)
   expect(cmd_empty.contains("⎿")) == true
   expect(cmd_empty.contains("(No output)")) == true

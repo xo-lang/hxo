@@ -944,7 +944,7 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
       Err(_) => {}
     }
   }
-  let clipped_arg = utf8_clip_cols(arg_summary.replace("\r\n", " ").replace("\n", " "), 140)
+  let clipped_arg = utf8_clip_cols(arg_summary.replace("\r\n", " ").replace("\r", " ").replace("\n", " "), 140)
   let body = if clipped_arg != "" {
     "${pal.bold}${tname}${pal.reset}${pal.muted}(${clipped_arg})${pal.reset}"
   } else {
@@ -954,6 +954,21 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
   wrap_gutter_line(dot, "  ", 2, 2, body, cols).join("\n")
 }
 
+/// Collapse bare `\r` progress overwrites (e.g. `git` checkout progress) to the
+/// final visible frame and expand tabs so tool/command lines never jump back to col 0
+/// and overwrite the left gutter.
+fn sanitize_terminal_line(ln: Str) -> Str {
+  var s = ln
+  if s.contains("\r") {
+    var last = ""
+    for part in s.split("\r") {
+      if part != "" { last = part }
+    }
+    s = last
+  }
+  s.replace("\t", "    ")
+}
+
 /// Format Claude-style indented tool output lines (`  ⎿  <first>\n     <rest>`)
 /// so tool output never enters the 2-column icon gutter.
 pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
@@ -961,9 +976,10 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
     Some(idx) => if idx + 4 < msg.len() { msg[idx + 4..msg.len()] } else { "" }
     None => msg
   }
-  let raw_lines = body0.trim().split("\n")
+  let raw_lines = body0.replace("\r\n", "\n").trim().split("\n")
   var lines: List[Str] = []
-  for ln in raw_lines {
+  for raw_ln in raw_lines {
+    let ln = sanitize_terminal_line(raw_ln)
     if ln.trim() != "" || !lines.is_empty() {
       lines.push(ln)
     }
@@ -1016,7 +1032,8 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
 pub fn format_cmd_output_block(output: Str, ok: Bool, pal: CliPalette, cols: Int) -> Str {
   let raw_lines = output.replace("\r\n", "\n").split("\n")
   var lines: List[Str] = []
-  for ln in raw_lines {
+  for raw_ln in raw_lines {
+    let ln = sanitize_terminal_line(raw_ln)
     if ln.trim() != "" || !lines.is_empty() {
       lines.push(ln)
     }

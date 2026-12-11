@@ -199,9 +199,6 @@ pub fn deliver_peer_message(
                   ("external", ambient.jbool(true)),
                   ("body_bytes", ambient.jint(msg_body.len())),
                 ]))
-                if sender_sid != "" {
-                  st.push_event(os.clock, sender_sid, "agent_msg", 0, "to ${tgt_ref} (external): ${single_line_preview(msg_body, 140)}")
-                }
                 return res_txt
               }
               Err(e) => return "error: external bus delivery to '${tgt_ref}' failed: ${e}"
