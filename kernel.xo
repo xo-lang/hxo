@@ -617,6 +617,12 @@ pub fn run_hxo_turn(
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
   let ucontent = build_user_content(os.fs, user_prompt, image_paths)
   s.messages.push(ChatMsg{role: "user", content: ucontent})
+  // Auto-clear a fully completed checklist when starting a fresh user prompt.
+  if !s.todos.is_empty() && !has_active_todos(s.todos) {
+    s.todos = []
+    st.set_todos(sid, [])
+    st.push_event(os.clock, sid, "todo_update", next_user_turn, "[]")
+  }
   let _ = st.save_session_preserving_live(sid, s)
   st.push_event(os.clock, sid, "user", next_user_turn, truncate_head_tail(user_prompt, 400))
 

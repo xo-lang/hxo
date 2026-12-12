@@ -3396,3 +3396,86 @@ test "unified /model lists all authenticated providers and resume restores per-s
   expect(cli_ovr.provider) == "anthropic"
   expect(cli_ovr.model) == "claude-opus-5-5"
 }
+
+test "todo plugin emits KV-cache-safe staleness reminder after 4 turns and supports /todo clear" uses (clock, sync) {
+  let st = new_session_store("")
+  let s = st.create_session(os.clock, ".", "edit")
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(todo_plugin(st, 4))?
+  defer { rt.shutdown() }
+
+  // Helper to run `before_turn` pipeline at a given session_turn
+  let run_bt = fn(turn_n: Int) -> Str uses sync {
+    let inp = ambient.jobj([
+      ("session_id", ambient.jstr(s.id)),
+      ("session_name", ambient.jstr("")),
+      ("workspace", ambient.jstr(".")),
+      ("turn", ambient.jint(turn_n)),
+      ("session_turn", ambient.jint(turn_n)),
+      ("max_turns", ambient.jint(0)),
+      ("msg_chars", ambient.jint(100)),
+      ("compact_budget_chars", ambient.jint(0)),
+      ("effort", ambient.jstr("high")),
+      ("reminder", ambient.jstr("")),
+      ("hook_context", ambient.jstr("")),
+    ])
+    let out = rt.run_pipeline("before_turn", inp) ?? _ => inp
+    ambient.get_str(out, "reminder")
+  }
+
+  // 1. Silent when no todos exist
+  expect(run_bt(1)) == ""
+  expect(run_bt(10)) == ""
+
+  // 2. Write a 3-step checklist at turn 1
+  let _ = rt.call_service("tool:TodoWrite", ambient.jobj([
+    ("session_id", ambient.jstr(s.id)),
+    ("turn", ambient.jint(1)),
+    ("args", ambient.jobj([
+      ("steps", ambient.jlist([
+        ambient.jobj([("title", ambient.jstr("Inspect code")), ("status", ambient.jstr("done"))]),
+        ambient.jobj([("title", ambient.jstr("Run race suite")), ("status", ambient.jstr("in_progress"))]),
+        ambient.jobj([("title", ambient.jstr("Commit fix")), ("status", ambient.jstr("pending"))]),
+      ])),
+    ])),
+  ])) ?? e => fault(e)
+
+  // Silent on turns 2, 3, 4 (stale_turns = 1, 2, 3 < 4)
+  expect(run_bt(2)) == ""
+  expect(run_bt(3)) == ""
+  expect(run_bt(4)) == ""
+
+  // Fires concise 1-line `[TODO: ...]` reminder at turn 5 (stale_turns = 4)
+  let rem5 = run_bt(5)
+  expect(rem5.contains("[TODO: 1/3 done")) == true
+  expect(rem5.contains("Run race suite")) == true
+  expect(rem5.contains("4 turns since last update")) == true
+
+  // Updating TodoWrite at turn 5 resets the staleness counter immediately
+  let _ = rt.call_service("tool:TodoWrite", ambient.jobj([
+    ("session_id", ambient.jstr(s.id)),
+    ("turn", ambient.jint(5)),
+    ("args", ambient.jobj([
+      ("steps", ambient.jlist([
+        ambient.jobj([("title", ambient.jstr("Inspect code")), ("status", ambient.jstr("done"))]),
+        ambient.jobj([("title", ambient.jstr("Run race suite")), ("status", ambient.jstr("done"))]),
+        ambient.jobj([("title", ambient.jstr("Commit fix")), ("status", ambient.jstr("in_progress"))]),
+      ])),
+    ])),
+  ])) ?? e => fault(e)
+  expect(run_bt(6)) == ""
+  expect(run_bt(8)) == ""
+  expect(run_bt(9).contains("Commit fix")) == true
+
+  // 3. `/todo` shows list and `/todo clear` clears it (and is an instant slash command)
+  expect(is_instant_slash_command("/todo")) == true
+  expect(is_instant_slash_command("/todo clear")) == true
+  let (h_list, r_list) = dispatch_ambient_command(rt, s.id, "/todo", false)
+  expect(h_list) == true
+  expect(ambient.get_str(r_list, "output").contains("2/3 done")) == true
+  let (h_clr, r_clr) = dispatch_ambient_command(rt, s.id, "/todo clear", false)
+  expect(h_clr) == true
+  expect(ambient.get_str(r_clr, "output").contains("Cleared")) == true
+  expect(st.get_todos(s.id).is_empty()) == true
+  expect(run_bt(20)) == ""
+}

@@ -85,14 +85,100 @@ fn push_todo_event_sync(st: SessionStore, sid: Str, turn: Int, payload: Str) {
   })
 }
 
-/// Ambient plugin (`todo`) providing the `TodoWrite` live checklist tool.
-pub fn todo_plugin(st: SessionStore) -> ambient.PluginSpec {
+/// Build a transient, KV-cache-safe 1-line reminder when an active checklist has
+/// gone `threshold`+ turns without a `TodoWrite` update. Returns `""` when quiet.
+pub fn build_todo_stale_reminder(
+  steps: List[TodoStep],
+  stale_turns: Int,
+  threshold: Int = 4,
+) -> Str {
+  if steps.is_empty() || stale_turns < threshold {
+    return ""
+  }
+  var done_n = 0
+  var active_n = 0
+  var cur_title = ""
+  for s in steps {
+    if s.status == "done" {
+      done_n = done_n + 1
+    } else if s.status == "in_progress" {
+      active_n = active_n + 1
+      if cur_title == "" { cur_title = s.title }
+    } else if s.status == "pending" || s.status == "failed" {
+      active_n = active_n + 1
+    }
+  }
+  if active_n == 0 {
+    return ""
+  }
+  let cur_part = if cur_title != "" { ", in_progress=\"${cur_title}\"" } else { "" }
+  "[TODO: ${done_n}/${steps.len()} done${cur_part} (${stale_turns} turns since last update) — call TodoWrite in parallel with your next tool call to keep statuses current, or pass [] to clear]"
+}
+
+/// Format the session's current todo checklist for `/todo`.
+pub fn format_todo_list_text(steps: List[TodoStep]) -> Str {
+  if steps.is_empty() {
+    return "(no active todo checklist)"
+  }
+  var done_n = 0
+  for s in steps {
+    if s.status == "done" { done_n = done_n + 1 }
+  }
+  var lines: List[Str] = ["Todo checklist (${done_n}/${steps.len()} done · Ctrl+T fold/expand · /todo clear):"]
+  for (idx, s) in steps.indexed() {
+    let icon = if s.status == "done" {
+      "✓"
+    } else if s.status == "in_progress" {
+      "●"
+    } else if s.status == "failed" {
+      "✕"
+    } else if s.status == "skipped" {
+      "–"
+    } else {
+      "○"
+    }
+    lines.push("  ${idx + 1}. ${icon} ${s.title} [${s.status}]")
+  }
+  lines.join("\n")
+}
+
+fn record_todo_turn(m: Mutex[Map[Str, Int]], sid: Str, turn: Int, clear: Bool) {
+  let _ = m.with(fn(var tbl: Map[Str, Int]) -> Int {
+    if clear {
+      let _ = tbl.remove(sid)
+    } else {
+      tbl.put(sid, turn)
+    }
+    0
+  })
+}
+
+fn compute_todo_stale_turns(m: Mutex[Map[Str, Int]], sid: Str, cur_turn: Int) -> Int {
+  m.with(fn(var tbl: Map[Str, Int]) -> Int {
+    match tbl.get(sid) {
+      Some(prev_t) => cur_turn - prev_t
+      None => {
+        // Resumed session with pre-existing todos: seed baseline so we stay quiet until threshold turns pass.
+        tbl.put(sid, cur_turn)
+        0
+      }
+    }
+  })
+}
+
+/// Ambient plugin (`todo`) providing the `TodoWrite` live checklist tool,
+/// a KV-cache-safe `before_turn` staleness reminder, and the `/todo` command.
+pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "todo",
+    config: ambient.jobj([("stale_threshold", ambient.jint(stale_threshold))]),
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let threshold = ambient.get_int(ctx.config, "stale_threshold", 4)
+      let last_todo_turn: Mutex[Map[Str, Int]] = Mutex.new({})
+
       register_tool(ctx, ToolDef{
         name: "TodoWrite",
-        description: "Update the live checklist shown to the user for multi-step work (3-12 steps; skip for simple 1-2 step replies). Always pass the full ordered list; call in parallel with other tools. Pass [] to clear.",
+        description: "Maintain the live checklist shown to the user for multi-step work (3-12 steps; skip for simple 1-2 step questions or tasks). Always pass the full ordered list, calling TodoWrite in parallel with your next tool call whenever a step finishes or starts (mark the finished step 'done' and the next 'in_progress' in the same call). Before giving your final reply, mark every finished step 'done' or pass [] to clear.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
@@ -129,9 +215,60 @@ pub fn todo_plugin(st: SessionStore) -> ambient.PluginSpec {
         if sid != "" {
           st.set_todos(sid, steps)
           push_todo_event_sync(st, sid, turn, json.encode_str(steps))
+          record_todo_turn(last_todo_turn, sid, turn, steps.is_empty())
         }
         Ok(ambient.jstr(summarize_todo_steps(steps)))
       })
+
+      let _ = ctx.intercept("before_turn", 55, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        if sid == "" || threshold <= 0 {
+          return Ok(v)
+        }
+        let steps = st.get_todos(sid)
+        if steps.is_empty() {
+          return Ok(v)
+        }
+        let turn = ambient.get_int(v, "turn", 0)
+        let sess_turn = ambient.get_int(v, "session_turn", 0)
+        let cur_turn = if sess_turn > 0 { sess_turn } else { turn }
+        let stale = compute_todo_stale_turns(last_todo_turn, sid, cur_turn)
+        let todo_rem = build_todo_stale_reminder(steps, stale, threshold)
+        if todo_rem == "" {
+          return Ok(v)
+        }
+        let prev = ambient.get_str(v, "reminder")
+        let combined = if prev == "" { todo_rem } else { "${prev}\n\n${todo_rem}" }
+        Ok(ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("session_name", ambient.jstr(ambient.get_str(v, "session_name"))),
+          ("workspace", ambient.jstr(ambient.get_str(v, "workspace"))),
+          ("turn", ambient.jint(turn)),
+          ("session_turn", ambient.jint(sess_turn)),
+          ("max_turns", ambient.jint(ambient.get_int(v, "max_turns", 0))),
+          ("msg_chars", ambient.jint(ambient.get_int(v, "msg_chars", 0))),
+          ("compact_budget_chars", ambient.jint(ambient.get_int(v, "compact_budget_chars", 0))),
+          ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
+          ("reminder", ambient.jstr(combined)),
+          ("hook_context", ambient.jstr(ambient.get_str(v, "hook_context"))),
+        ]))
+      })
+
+      register_command(ctx, "todo", "Show or clear the active todo checklist (/todo [clear])", false, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id")
+        let arg = ambient.get_str(inp, "arg").trim().to_lower()
+        if sid == "" {
+          return Ok(cmd_err("[todo] no active session"))
+        }
+        if arg == "clear" || arg == "reset" || arg == "off" {
+          st.set_todos(sid, [])
+          push_todo_event_sync(st, sid, 0, "[]")
+          record_todo_turn(last_todo_turn, sid, 0, true)
+          return Ok(cmd_ok("Cleared todo checklist."))
+        }
+        Ok(cmd_ok(format_todo_list_text(st.get_todos(sid))))
+      })
+
       Ok(())
     },
   }

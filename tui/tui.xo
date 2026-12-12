@@ -33,6 +33,7 @@ pub enum KeyEvent {
   CtrlD
   CtrlE
   CtrlK
+  CtrlT
   CtrlU
   CtrlV
   CtrlW
@@ -136,6 +137,9 @@ pub fn (var p: RawKeyParser) feed(chunk: Bytes) -> List[KeyEvent] {
       i = i + 1
     } else if b == 11 {
       out.push(KeyEvent.CtrlK)
+      i = i + 1
+    } else if b == 20 {
+      out.push(KeyEvent.CtrlT)
       i = i + 1
     } else if b == 21 {
       out.push(KeyEvent.CtrlU)
@@ -660,7 +664,7 @@ pub fn (var ed: LineEditor) handle_key_width(k: KeyEvent, body_w: Int) -> Str? {
       ed.clear()
       Some(line)
     }
-    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.CtrlV | KeyEvent.CtrlB | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
+    KeyEvent.CtrlC | KeyEvent.CtrlD | KeyEvent.CtrlT | KeyEvent.CtrlV | KeyEvent.CtrlB | KeyEvent.Tab | KeyEvent.ShiftTab | KeyEvent.Esc | KeyEvent.Unknown => None
   }
 }
 
@@ -1261,6 +1265,8 @@ struct TuiState {
   detail: DetailPanel? = None
   bg_shell_count: Int = 0
   todos: List[TodoItem] = []
+  todos_collapsed: Bool = false
+  todos_paused: Bool = false
   queued: List[Str] = []
   todo_anim_frame: Int = 0
   editor: LineEditor
@@ -1399,22 +1405,54 @@ fn has_in_progress_todo(todos: List[TodoItem]) -> Bool {
   false
 }
 
-fn render_todo_lines(todos: List[TodoItem], cols: Int, anim_frame: Int, pal: CliPalette) -> List[Str] {
+fn render_todo_lines(
+  todos: List[TodoItem],
+  cols: Int,
+  anim_frame: Int,
+  pal: CliPalette,
+  collapsed: Bool = false,
+  paused: Bool = false,
+) -> List[Str] {
   if todos.is_empty() { return [] }
   var done_n = 0
+  var cur_title = ""
   for td in todos {
     if td.status == "done" { done_n = done_n + 1 }
+    if cur_title == "" && td.status == "in_progress" { cur_title = td.title }
+  }
+  if collapsed {
+    let hint_s = if cols >= 44 { " · Ctrl+T" } else { "" }
+    let state_s = if paused { " · paused" } else { "" }
+    let base_hdr = "▸ ${done_n}/${todos.len()} steps${state_s}"
+    let line = if cur_title != "" && cols >= 48 {
+      let avail = cols - utf8_col_len(base_hdr) - utf8_col_len(hint_s) - 4
+      if avail >= 10 {
+        let clip_cur = utf8_clip_cols(sanitize_terminal_line(cur_title), avail)
+        "${base_hdr} · ${clip_cur}${hint_s}"
+      } else {
+        "${base_hdr}${hint_s}"
+      }
+    } else {
+      "${base_hdr}${hint_s}"
+    }
+    return ["${pal.muted}${line}${pal.reset}"]
   }
   let max_t = if cols > 10 { cols - 8 } else { 12 }
   let spin_col = if pal.ansi { if pal.accent != "" { pal.accent } else { "\x1b[38;2;217;119;87m" } } else { "" }
-  var lines: List[Str] = ["${pal.muted}⠿ ${done_n}/${todos.len()} steps${pal.reset}"]
+  let hdr_state = if paused { " · paused" } else { "" }
+  let hdr_hint = if cols >= 48 { "  (Ctrl+T)" } else { "" }
+  var lines: List[Str] = ["${pal.muted}⠿ ${done_n}/${todos.len()} steps${hdr_state}${hdr_hint}${pal.reset}"]
   for (idx, td) in todos.indexed() {
     let pfx = if idx == 0 { "${pal.muted}  └ ${pal.reset}" } else { "    " }
     let clip = utf8_clip_cols(sanitize_terminal_line(td.title), max_t)
     let row = if td.status == "in_progress" {
-      let sp = braille_spinner_glyph(anim_frame)
-      let lit = render_sweep_shimmer(anim_frame, clip, pal.ansi)
-      "${pfx}${spin_col}${sp}${pal.reset} ${lit}"
+      if paused {
+        "${pfx}${spin_col}◌${pal.reset} ${pal.muted}${clip}${pal.reset}"
+      } else {
+        let sp = braille_spinner_glyph(anim_frame)
+        let lit = render_sweep_shimmer(anim_frame, clip, pal.ansi)
+        "${pfx}${spin_col}${sp}${pal.reset} ${lit}"
+      }
     } else if td.status == "done" {
       "${pfx}${pal.ok}✓${pal.reset} ${pal.muted}${clip}${pal.reset}"
     } else if td.status == "failed" {
@@ -1474,7 +1512,7 @@ fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
   }
   if has_todos {
     let plain_pal = CliPalette{ansi: false}
-    for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, plain_pal) {
+    for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, plain_pal, st.todos_collapsed, st.todos_paused) {
       widths.push(utf8_col_len(ln))
     }
   }
@@ -1508,7 +1546,7 @@ fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalet
     sb.write("\r\x1b[2K\r\n")
   }
   if has_todos {
-    for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, pal) {
+    for ln in render_todo_lines(st.todos, st.cols, st.todo_anim_frame, pal, st.todos_collapsed, st.todos_paused) {
       sb.write("\r\x1b[2K${ln}\r\n")
     }
   }
@@ -2301,6 +2339,10 @@ pub fn (tui: TuiScreen) set_todos(io: Stdio, pal: CliPalette, items: List[TodoIt
   let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
     let erase = sync_and_erase_locked(st, w_now)
     st.todos = items
+    if items.is_empty() {
+      st.todos_collapsed = false
+      st.todos_paused = false
+    }
     if !st.active { return 0 }
     let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
@@ -2310,13 +2352,49 @@ pub fn (tui: TuiScreen) set_todos(io: Stdio, pal: CliPalette, items: List[TodoIt
   })
 }
 
+/// Pause & auto-collapse unfinished todos when the agent goes idle (and resume/expand
+/// when the agent starts working again). No-op with zero I/O when no todos are visible.
+pub fn (tui: TuiScreen) set_todos_idle(io: Stdio, pal: CliPalette, idle: Bool) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.todos.is_empty() || (st.todos_paused == idle && st.todos_collapsed == idle) {
+      return 0
+    }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.todos_paused = idle
+    st.todos_collapsed = idle
+    if !st.active { return 0 }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui todos idle")
+    0
+  })
+}
+
+/// Toggle collapsed/expanded display of the live todo checklist (`Ctrl+T`).
+pub fn (tui: TuiScreen) toggle_todos_collapsed(io: Stdio, pal: CliPalette) -> Bool uses (stdio, sync) {
+  let w_now = io.width()
+  tui.mu.with(fn(var st: TuiState) -> Bool uses stdio {
+    if st.todos.is_empty() { return false }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.todos_collapsed = !st.todos_collapsed
+    if !st.active { return true }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui todos toggle")
+    true
+  })
+}
+
 /// Advance the Braille spinner & light-wave sweep animation on any `in_progress`
-/// todo items and repaint the footer in place. No-op with zero I/O when no
-/// todo item is `in_progress` or an overlay is open.
+/// todo items and repaint the footer in place. No-op with zero I/O when paused,
+/// collapsed, no todo item is `in_progress`, or an overlay is open.
 pub fn (tui: TuiScreen) tick_todo_anim(io: Stdio, pal: CliPalette) uses (stdio, sync) {
   let w_now = io.width()
   let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
-    if !st.active || has_overlay_open(st) || !has_in_progress_todo(st.todos) {
+    if !st.active || has_overlay_open(st) || st.todos_paused || st.todos_collapsed || !has_in_progress_todo(st.todos) {
       return 0
     }
     let erase = sync_and_erase_locked(st, w_now)

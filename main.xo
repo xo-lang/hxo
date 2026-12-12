@@ -1051,7 +1051,7 @@ fn is_instant_slash_command(raw_ln: Str) -> Bool {
   let cmd = tr[1..sp].to_lower()
   cmd == "plugins" || cmd == "status" || cmd == "context" || cmd == "help" ||
     cmd == "web" || cmd == "tasks" || cmd == "watch" || cmd == "diff" ||
-    cmd == "msg" || cmd == "rename" || cmd == "memory" ||
+    cmd == "msg" || cmd == "rename" || cmd == "memory" || cmd == "todo" ||
     cmd == "ask" || cmd == "edit" || cmd == "plan"
 }
 
@@ -2650,6 +2650,7 @@ fn run_chat_tui(
       }
       if has_active_todos(s0.todos) {
         scr.set_todos(os.stdio, pal0, to_tui_todos(s0.todos))
+        scr.set_todos_idle(os.stdio, pal0, true)
       }
     }
     None => {}
@@ -3004,6 +3005,9 @@ fn run_chat_tui(
               } else if ev.kind == "todo_update" {
                 let steps = parse_todo_steps_json(ev.message)
                 scr.set_todos(os.stdio, p2, to_tui_todos(steps))
+                if !steps.is_empty() && remote_busy.get() {
+                  scr.set_todos_idle(os.stdio, p2, false)
+                }
               } else if ev.kind == "done" || ev.kind == "canceled" {
                 r_in_tool = false
                 if !r_deferred_bg.is_empty() {
@@ -3025,6 +3029,15 @@ fn run_chat_tui(
                 r_after_tool = false
                 r_saw_stream = false
                 scr.set_activity(os.stdio, p2, "", "")
+                let r_end_todos = st.get_todos(cur_sid)
+                if !r_end_todos.is_empty() {
+                  if !has_active_todos(r_end_todos) {
+                    st.set_todos(cur_sid, [])
+                    scr.set_todos(os.stdio, p2, [])
+                  } else {
+                    scr.set_todos_idle(os.stdio, p2, true)
+                  }
+                }
                 if remote_busy.get() {
                   let elapsed = if r_start_ms > 0 { (os.clock.now().unix_millis() - r_start_ms) / 1000 } else { 0 }
                   let done_out = match st.get_session(cur_sid) {
@@ -3135,7 +3148,12 @@ fn run_chat_tui(
                 shared_cursor.set(latest_event_seq(st, loaded.id))
                 rt.set_label("mode", loaded.mode)
                 scr.set_mode(os.stdio, pal, loaded.mode)
-                scr.set_todos(os.stdio, pal, if has_active_todos(loaded.todos) { to_tui_todos(loaded.todos) } else { [] })
+                if has_active_todos(loaded.todos) {
+                  scr.set_todos(os.stdio, pal, to_tui_todos(loaded.todos))
+                  scr.set_todos_idle(os.stdio, pal, true)
+                } else {
+                  scr.set_todos(os.stdio, pal, [])
+                }
                 var resumed_cfg = read_cfg_box(cfg_box)
                 let restored_note = restore_session_provider_model(os.env, rt, Some(cfg_box), resumed_cfg, loaded, true, true)
                 if !loaded.messages.is_empty() {
@@ -3246,6 +3264,9 @@ fn run_chat_tui(
           let p_now = active_cli_palette(rt)
           let ok = ambient.get_bool(cmd_res, "ok", true)
           let out_s = ambient.get_str(cmd_res, "output")
+          if raw_ln.starts_with("/todo") && st.get_todos(cur_sid).is_empty() {
+            scr.set_todos(os.stdio, p_now, [])
+          }
           if ambient.get_bool(cmd_res, "refresh_slash", false) {
             scr.set_slash_commands(collect_slash_commands(rt))
           }
@@ -3299,6 +3320,15 @@ fn run_chat_tui(
         let word = tui.pick_think_word(start_ms)
         let show_tip = (start_ms / 1000) % 4 == 0
         let tip_txt = if show_tip { tui.pick_cli_tip(start_ms / 4000) } else { "" }
+        let start_todos = st.get_todos(eff_sid)
+        if !start_todos.is_empty() {
+          if !has_active_todos(start_todos) {
+            st.set_todos(eff_sid, [])
+            scr.set_todos(os.stdio, pal, [])
+          } else {
+            scr.set_todos_idle(os.stdio, pal, false)
+          }
+        }
         scr.set_activity(os.stdio, pal, tui.format_spinner_line(0, word, "", 0, 0, pal), "")
         var init_seq = 0
         match st.events_after(eff_sid, 0) {
@@ -3527,6 +3557,9 @@ fn run_chat_tui(
                     } else if ev.kind == "todo_update" {
                       let steps = parse_todo_steps_json(ev.message)
                       scr.set_todos(os.stdio, p2, to_tui_todos(steps))
+                      if !steps.is_empty() {
+                        scr.set_todos_idle(os.stdio, p2, false)
+                      }
                     } else if ev.kind == "compacted" || ev.kind == "auto_continue" || ev.kind == "verify_nudge" {
                       flush_assistant_md(os.stdio, scr, p2, md_st, assistant_open)
                       if after_tool {
@@ -3592,8 +3625,13 @@ fn run_chat_tui(
         let p_end = active_cli_palette(rt)
         scr.set_activity(os.stdio, p_end, "", "")
         let end_todos = st.get_todos(eff_sid)
-        if !end_todos.is_empty() && !has_active_todos(end_todos) {
-          scr.set_todos(os.stdio, p_end, [])
+        if !end_todos.is_empty() {
+          if !has_active_todos(end_todos) {
+            st.set_todos(eff_sid, [])
+            scr.set_todos(os.stdio, p_end, [])
+          } else {
+            scr.set_todos_idle(os.stdio, p_end, true)
+          }
         }
         if out.error != "" {
           scr.print_gutter(os.stdio, p_end, "${p_end.err}✕${p_end.reset} ", "  ", 2, 2, "${p_end.err}${out.error}${p_end.reset}")
@@ -4039,6 +4077,9 @@ fn run_chat_tui(
         }
         let kb_sid = read_active_sid(active_sid)
         match k {
+          tui.KeyEvent.CtrlT => {
+            let _ = scr.toggle_todos_collapsed(os.stdio, pal)
+          }
           tui.KeyEvent.CtrlB => {
             match os_bridge {
               Some(bg_br) => {
@@ -4239,6 +4280,9 @@ fn run_chat_tui(
                         let p_now = active_cli_palette(rt)
                         let ok = ambient.get_bool(cmd_res, "ok", true)
                         let out_s = ambient.get_str(cmd_res, "output")
+                        if tr_exp.starts_with("/todo") && st.get_todos(kb_sid).is_empty() {
+                          scr.set_todos(os.stdio, p_now, [])
+                        }
                         if ambient.get_bool(cmd_res, "refresh_slash", false) {
                           scr.set_slash_commands(collect_slash_commands(rt))
                         }
@@ -4641,6 +4685,9 @@ fn run_attached_tui(
                   } else if kind == "todo_update" {
                     let steps = parse_todo_steps_json(msg)
                     scr.set_todos(os.stdio, pal, to_tui_todos(steps))
+                    if !steps.is_empty() {
+                      scr.set_todos_idle(os.stdio, pal, false)
+                    }
                   } else if kind == "policy_hint" || kind == "policy_denied" {
                     // Rendered inline under the matching tool call via `tool_done`.
                   } else if kind == "done" || kind == "canceled" {
@@ -4655,6 +4702,7 @@ fn run_attached_tui(
                     after_tool = false
                     saw_stream = false
                     scr.set_activity(os.stdio, pal, "", "")
+                    scr.set_todos_idle(os.stdio, pal, true)
                     let elapsed = if start_ms > 0 { (os.clock.now().unix_millis() - start_ms) / 1000 } else { 0 }
                     let done_out = RunOutcome{
                       final_text: "",
@@ -4739,6 +4787,9 @@ fn run_attached_tui(
         }
         let kb_sid = read_active_sid(active_sid)
         match k {
+          tui.KeyEvent.CtrlT => {
+            let _ = scr.toggle_todos_collapsed(os.stdio, pal)
+          }
           tui.KeyEvent.CtrlB => {}
           tui.KeyEvent.CtrlC => {
             if busy.get() {

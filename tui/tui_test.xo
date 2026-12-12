@@ -643,4 +643,35 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(q_many.contains("… (+1 earlier queued)")) == true
   expect(q_many.contains("↳ four  (↑ to edit)")) == true
   st.queued = []
+
+  // Ctrl+T key parsing + collapsed/paused todo rendering & cursor math
+  let evs_t = kp.feed(b"\x14")
+  expect(evs_t.len()) == 1
+  let is_ctrl_t = match evs_t[0] {
+    KeyEvent.CtrlT => true
+    _ => false
+  }
+  expect(is_ctrl_t) == true
+  let td_items = [
+    TodoItem{title: "Step one", status: "done"},
+    TodoItem{title: "Run race suite", status: "in_progress"},
+    TodoItem{title: "Push commit", status: "pending"},
+  ]
+  let td_paused = render_todo_lines(td_items, 80, 2, CliPalette{ansi: false}, false, true)
+  expect(td_paused.len()) == 4
+  expect(td_paused[0].contains("paused")) == true
+  expect(td_paused[2].contains("◌ Run race suite")) == true
+  let td_coll = render_todo_lines(td_items, 80, 2, CliPalette{ansi: false}, true, true)
+  expect(td_coll.len()) == 1
+  expect(td_coll[0].contains("▸ 1/3 steps · paused")) == true
+  expect(td_coll[0].contains("Run race suite")) == true
+  expect(td_coll[0].contains("Ctrl+T")) == true
+  st.todos = td_items
+  st.todos_collapsed = true
+  st.todos_paused = true
+  // 1 leading blank + 1 collapsed line + 1 trailing blank + 1 top divider = 4
+  expect(footer_cursor_offset(st)) == 4
+  st.todos = []
+  st.todos_collapsed = false
+  st.todos_paused = false
 }
