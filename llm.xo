@@ -123,6 +123,11 @@ pub fn is_anthropic_api(cfg: HxoConfig) -> Bool {
   cfg.provider == "anthropic" || cfg.llm_url.contains("api.anthropic.com")
 }
 
+/// Whether effort is one of the levels Anthropic's output_config.effort takes.
+pub fn anthropic_effort_ok(effort: Str) -> Bool {
+  effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max"
+}
+
 pub fn build_anthropic_payload(
   cfg: HxoConfig,
   system_prompt: Str,
@@ -167,12 +172,18 @@ pub fn build_anthropic_payload(
     ("messages", ambient.jlist(msg_vals)),
     ("tools", anthropic_tools_json(tools, cfg.prompt_caching)),
     ("max_tokens", ambient.jint(cfg.max_tokens)),
-    ("temperature", json.Value.Num(cfg.temp)),
   ]
   // seed, xo_effort and repeat_breaker are extensions of the local xo server;
   // Anthropic's own API answers 400 "Extra inputs are not permitted" to them.
+  // Its current models also refuse temperature (400 "`temperature` is
+  // deprecated for this model") and take effort as output_config.effort.
   let official = is_anthropic_api(cfg)
-  if !official {
+  if official {
+    if anthropic_effort_ok(cfg.effort) {
+      fields.push(("output_config", ambient.jobj([("effort", ambient.jstr(cfg.effort))])))
+    }
+  } else {
+    fields.push(("temperature", json.Value.Num(cfg.temp)))
     fields.push(("seed", ambient.jint(seed)))
   }
   if stream {

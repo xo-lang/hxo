@@ -75,10 +75,17 @@ test "build_anthropic_payload sends Anthropic's own API no local-server extensio
     expect(ap.contains("\"seed\"")) == false
     expect(ap.contains("\"xo_effort\"")) == false
     expect(ap.contains("\"repeat_breaker\"")) == false
+    expect(ap.contains("\"temperature\"")) == false
+    expect(ap.contains("\"output_config\":{\"effort\":\"high\"}")) == true
     expect(ap.contains("\"model\":\"m1\"")) == true
     expect(ap.contains("\"stream\":true")) == true
   }
   expect(is_anthropic_api(test_cfg("anthropic", true))) == false
+  let local = build_anthropic_payload(test_cfg("anthropic", true), "SYS", "", msgs, [], 7, true)
+  expect(local.contains("\"temperature\"")) == true
+  expect(local.contains("\"output_config\"")) == false
+  let odd = build_anthropic_payload(HxoConfig{provider: "anthropic", api_format: "anthropic", model: "m1", effort: "turbo"}, "SYS", "", msgs, [], 7, true)
+  expect(odd.contains("\"output_config\"")) == false
 }
 
 test "parse_anthropic_response and parse_openai_response extract text, thinking, tool calls, usage, and errors" {
