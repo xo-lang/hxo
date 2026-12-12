@@ -1518,12 +1518,22 @@ test "login/logout config persistence, config models list, and live GET /models 
   let saved_path = save_global_login_config(os.fs, os.proc, fake_home, anth_pr, "sk-ant-secret-9999")?
   let after_login_raw = os.fs.read_text(saved_path)?
   let doc_in = parse_hxo_profile("cfg", after_login_raw)?
-  expect(doc_in.provider) == "anthropic"
-  expect(doc_in.api_key_env) == "ANTHROPIC_API_KEY"
-  expect(doc_in.models.len() >= 3) == true
+  // Existing global default (`subconscious`) is preserved when logging into a second provider!
+  expect(doc_in.provider) == "subconscious"
   expect(doc_in.env.get("ANTHROPIC_API_KEY")) == Some("sk-ant-secret-9999")
   expect(doc_in.env.get("SUBCONSCIOUS_API_KEY")) == Some("sk-sub-keep-1111")
   expect(doc_in.permissions.allow) == ["Bash(git status*)"]
+
+  // First-time login on an empty config DOES set the global default provider.
+  let fresh_home = "/tmp/hxo_login_fresh_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${fresh_home}/.hxo")?
+  defer { let _ = os.fs.remove_all(fresh_home).ignore_err("cleanup fresh home") }
+  let fresh_path = save_global_login_config(os.fs, os.proc, fresh_home, anth_pr, "sk-ant-first-1111")?
+  let fresh_doc = parse_hxo_profile("cfg", os.fs.read_text(fresh_path)?)?
+  expect(fresh_doc.provider) == "anthropic"
+  expect(fresh_doc.api_key_env) == "ANTHROPIC_API_KEY"
+  expect(fresh_doc.models.len() >= 3) == true
+  expect(fresh_doc.env.get("ANTHROPIC_API_KEY")) == Some("sk-ant-first-1111")
 
   let (_, removed) = save_global_logout_config(os.fs, os.proc, fake_home, "ANTHROPIC_API_KEY", true)?
   expect(removed) == true
@@ -1593,7 +1603,7 @@ test "login/logout config persistence, config models list, and live GET /models 
       expect(pp.items.len() >= 4) == true
       expect(pp.items[pp.selected].value) == "openai"
       expect(pp.items[pp.selected].active) == true
-      let mp = build_model_picker(read_cfg_box(cfg_box), rt)
+      let mp = build_model_picker(o.env, read_cfg_box(cfg_box), rt)
       expect(mp.title) == "Select model"
       expect(mp.items[mp.selected].value) == "gpt-4.1-mini"
       expect(mp.items[mp.selected].active) == true
@@ -3268,4 +3278,121 @@ test "compute_context_breakdown includes provider format guidance tokens" uses (
   os.fs.write("${pdir}/gpt.md", big_sb.freeze().bytes())?
   let bd_gpt_custom = compute_context_breakdown(os.fs, rt, sess, gpt_cfg)
   expect(bd_gpt_custom.system_prompt_tokens) > bd_sub.system_prompt_tokens + 500
+}
+
+test "unified /model lists all authenticated providers and resume restores per-session provider and model" uses (clock, env, fs, proc, sync) {
+  let ws = "/tmp/xo_hxo_unified_models_${os.clock.now().unix_millis()}"
+  let state_dir = "${ws}/.state"
+  os.fs.create_dir_all(state_dir)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup unified models test") }
+
+  let rt = ambient.new_ambient({"mode": "edit"})
+  mount_builtin_llm_presets(rt)
+  defer { rt.shutdown() }
+
+  let st = new_session_store(state_dir)
+  let s = st.create_session(os.clock, ws, "edit")
+  var init_env: Map[Str, Str] = {}
+  init_env.put("SUBCONSCIOUS_API_KEY", "sk-sub-multi-111")
+  init_env.put("ANTHROPIC_API_KEY", "sk-ant-multi-222")
+  let cfg_box: Mutex[HxoConfig] = Mutex.new(HxoConfig{
+    provider: "subconscious",
+    llm_url: "https://api.subconscious.dev/v1",
+    api_format: "subconscious",
+    api_key_env: "SUBCONSCIOUS_API_KEY",
+    api_key: "sk-sub-multi-111",
+    model: "subconscious/deepseek-v4.1-flash-marathon",
+    models: ["subconscious/deepseek-v4.1-flash-marathon", "subconscious/tim-gpt"],
+    env: init_env,
+    workspace: ws,
+    state_dir: state_dir,
+  })
+
+  // 1. Unified picker lists BOTH subconscious and anthropic models together!
+  let mp = build_model_picker(os.env, read_cfg_box(cfg_box), rt)
+  var has_sub = false
+  var has_anth = false
+  var anth_val = ""
+  for it in mp.items {
+    if it.label == "subconscious/deepseek-v4.1-flash-marathon" { has_sub = true }
+    if it.label == "claude-sonnet-4-6" {
+      has_anth = true
+      anth_val = it.value
+    }
+  }
+  expect(has_sub) == true
+  expect(has_anth) == true
+  expect(anth_val) == "anthropic claude-sonnet-4-6"
+
+  // 2. Switching by bare model ID auto-routes to Anthropic and resolves ANTHROPIC_API_KEY!
+  let (ok_c, _) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, s.id, "claude-opus-5-5")
+  expect(ok_c) == true
+  let after_c = read_cfg_box(cfg_box)
+  expect(after_c.provider) == "anthropic"
+  expect(after_c.api_format) == "claude"
+  expect(after_c.model) == "claude-opus-5-5"
+  expect(after_c.api_key) == "sk-ant-multi-222"
+
+  // 3. Switching back by bare DeepSeek model ID auto-routes to Subconscious and saves on Session JSON!
+  let (ok_s, _) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, s.id, "subconscious/deepseek-v4.1-flash-marathon")
+  expect(ok_s) == true
+  let after_s = read_cfg_box(cfg_box)
+  expect(after_s.provider) == "subconscious"
+  expect(after_s.api_format) == "subconscious"
+  expect(after_s.api_key) == "sk-sub-multi-111"
+
+  // Reload persisted session from disk: verify provider & model survived!
+  let st2 = new_session_store(state_dir)
+  let loaded = st2.load_session_file(os.fs, s.id)?
+  expect(loaded.provider) == "subconscious"
+  expect(loaded.model) == "subconscious/deepseek-v4.1-flash-marathon"
+
+  // 4. Resume restore: even when global config is on Anthropic, resuming restores Subconscious!
+  var global_anth = HxoConfig{
+    provider: "anthropic",
+    llm_url: "https://api.anthropic.com/v1",
+    api_format: "claude",
+    api_key_env: "ANTHROPIC_API_KEY",
+    api_key: "sk-ant-multi-222",
+    model: "claude-opus-5-5",
+    env: init_env,
+  }
+  let rnote = restore_session_provider_model(os.env, rt, None, global_anth, loaded, true, true)
+  expect(rnote.contains("provider=subconscious")) == true
+  expect(global_anth.provider) == "subconscious"
+  expect(global_anth.api_format) == "subconscious"
+  expect(global_anth.model) == "subconscious/deepseek-v4.1-flash-marathon"
+  expect(global_anth.api_key) == "sk-sub-multi-111"
+
+  // 5. Legacy session JSON (empty `provider`, only `cached_model`) also infers Subconscious on resume!
+  var legacy = loaded
+  legacy.provider = ""
+  legacy.model = ""
+  legacy.cached_model = "subconscious/deepseek-v4.1-flash-marathon"
+  var global_anth2 = HxoConfig{
+    provider: "anthropic",
+    llm_url: "https://api.anthropic.com/v1",
+    api_format: "claude",
+    api_key_env: "ANTHROPIC_API_KEY",
+    api_key: "sk-ant-multi-222",
+    model: "claude-opus-5-5",
+    env: init_env,
+  }
+  let rnote2 = restore_session_provider_model(os.env, rt, None, global_anth2, legacy, true, true)
+  expect(rnote2.contains("provider=subconscious")) == true
+  expect(global_anth2.provider) == "subconscious"
+  expect(global_anth2.model) == "subconscious/deepseek-v4.1-flash-marathon"
+  expect(global_anth2.api_key) == "sk-sub-multi-111"
+
+  // 6. Explicit CLI overrides (`allow_provider = false, allow_model = false`) are respected.
+  var cli_ovr = HxoConfig{
+    provider: "anthropic",
+    api_format: "claude",
+    model: "claude-opus-5-5",
+    env: init_env,
+  }
+  let rnote3 = restore_session_provider_model(os.env, rt, None, cli_ovr, loaded, false, false)
+  expect(rnote3) == ""
+  expect(cli_ovr.provider) == "anthropic"
+  expect(cli_ovr.model) == "claude-opus-5-5"
 }

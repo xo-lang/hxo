@@ -916,8 +916,11 @@ fn write_global_config_obj(fs: Fs, proc: Proc, cfg_path: Str, obj: json.Value) -
   Ok(())
 }
 
-/// Surgically persist a `/login` provider switch + API key into `~/.hxo/config.json` (`chmod 600`),
+/// Surgically persist a `/login` API key into `~/.hxo/config.json` (`chmod 600`),
 /// preserving existing permissions, MCPs, hooks, and other providers' keys in `"env"`.
+/// Top-level default provider/model fields are updated only on first-time setup, when
+/// `set_default` is true, or when logging into the already-active global default provider
+/// — so adding a second provider's credentials never hijacks other sessions.
 pub fn save_global_login_config(
   fs: Fs,
   proc: Proc,
@@ -925,34 +928,40 @@ pub fn save_global_login_config(
   preset: LlmPreset,
   api_key: Str,
   models_override: List[Str] = [],
+  set_default: Bool = false,
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
   var root = read_or_empty_config_obj(fs, cfg_path)
-  root = json_obj_set(root, "provider", ambient.jstr(preset.name))
-  root = json_obj_set(root, "llm_url", ambient.jstr(preset.llm_url))
-  root = json_obj_set(root, "api", ambient.jstr(preset.api_format))
-  if preset.api_key_env != "" {
-    root = json_obj_set(root, "api_key_env", ambient.jstr(preset.api_key_env))
-  } else {
-    root = json_obj_remove(root, "api_key_env")
-  }
-  root = json_obj_set(root, "model", ambient.jstr(preset.model))
-  let msrc = if !models_override.is_empty() { models_override } else { preset.models }
-  if !msrc.is_empty() {
-    var mvals: List[json.Value] = []
-    for m in msrc { mvals.push(ambient.jstr(m)) }
-    root = json_obj_set(root, "models", ambient.jlist(mvals))
-  }
-  if is_responses_protocol(preset.api_format) {
-    root = json_obj_set(root, "responses_stateful", ambient.jbool(preset.responses_stateful))
-  } else {
-    root = json_obj_remove(root, "responses_stateful")
-  }
-  if preset.max_tokens > 0 {
-    root = json_obj_set(root, "max_tokens", ambient.jint(preset.max_tokens))
-  }
-  if preset.compact_budget_tokens > 0 {
-    root = json_obj_set(root, "compact_budget_tokens", ambient.jint(preset.compact_budget_tokens))
+  let existing_prov = ambient.get_str(root, "provider").trim()
+  let existing_url = ambient.get_str(root, "llm_url").trim()
+  let should_set_default = set_default || (existing_prov == "" && existing_url == "") || existing_prov == preset.name
+  if should_set_default {
+    root = json_obj_set(root, "provider", ambient.jstr(preset.name))
+    root = json_obj_set(root, "llm_url", ambient.jstr(preset.llm_url))
+    root = json_obj_set(root, "api", ambient.jstr(preset.api_format))
+    if preset.api_key_env != "" {
+      root = json_obj_set(root, "api_key_env", ambient.jstr(preset.api_key_env))
+    } else {
+      root = json_obj_remove(root, "api_key_env")
+    }
+    root = json_obj_set(root, "model", ambient.jstr(preset.model))
+    let msrc = if !models_override.is_empty() { models_override } else { preset.models }
+    if !msrc.is_empty() {
+      var mvals: List[json.Value] = []
+      for m in msrc { mvals.push(ambient.jstr(m)) }
+      root = json_obj_set(root, "models", ambient.jlist(mvals))
+    }
+    if is_responses_protocol(preset.api_format) {
+      root = json_obj_set(root, "responses_stateful", ambient.jbool(preset.responses_stateful))
+    } else {
+      root = json_obj_remove(root, "responses_stateful")
+    }
+    if preset.max_tokens > 0 {
+      root = json_obj_set(root, "max_tokens", ambient.jint(preset.max_tokens))
+    }
+    if preset.compact_budget_tokens > 0 {
+      root = json_obj_set(root, "compact_budget_tokens", ambient.jint(preset.compact_budget_tokens))
+    }
   }
   // Always remove any legacy top-level `api_key` when saving under `env` so per-provider switching stays clean.
   let clean_k = api_key.trim()

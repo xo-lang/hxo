@@ -42,6 +42,8 @@ pub struct Session {
   pub workspace: Str
   pub mode: Str = "edit"
   pub status: Str = "idle"
+  pub provider: Str = ""
+  pub model: Str = ""
   pub turns: Int = 0
   pub tool_calls: Int = 0
   pub input_tokens: Int = 0
@@ -259,6 +261,8 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
         if saved.cached_git_context == "" && prev.cached_git_context != "" { saved.cached_git_context = prev.cached_git_context }
         if saved.cached_agents_md == "" && prev.cached_agents_md != "" { saved.cached_agents_md = prev.cached_agents_md }
         if saved.cached_memory == "" && prev.cached_memory != "" { saved.cached_memory = prev.cached_memory }
+        if saved.provider == "" && prev.provider != "" { saved.provider = prev.provider }
+        if saved.model == "" && prev.model != "" { saved.model = prev.model }
         if prev.bash_cwd != "" { saved.bash_cwd = prev.bash_cwd }
         for (tk, tv) in prev.session_approved_tools {
           if tv {
@@ -892,8 +896,26 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("cached_agents_md", ambient.jstr(s.cached_agents_md)),
     ("cached_memory", ambient.jstr(s.cached_memory)),
     ("freeze_prefix", ambient.jbool(s.freeze_prefix)),
+    ("provider", ambient.jstr(s.provider)),
+    ("model", ambient.jstr(s.model)),
     ("bash_cwd", ambient.jstr(s.bash_cwd)),
   ])
+}
+
+/// Update the session's active provider and model so `--resume` / `/resume` restores them.
+pub fn (st: SessionStore) set_session_model(sid: Str, provider: Str, model: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.provider = provider
+        s.model = model
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
 }
 
 /// Read the session's persisted Bash working directory (empty if at workspace root).
@@ -1202,6 +1224,8 @@ pub fn decode_session_value(v: json.Value) -> Session {
     cached_agents_md: ambient.get_str(v, "cached_agents_md"),
     cached_memory: ambient.get_str(v, "cached_memory"),
     freeze_prefix: ambient.get_bool(v, "freeze_prefix", false),
+    provider: ambient.get_str(v, "provider"),
+    model: if ambient.get_str(v, "model") != "" { ambient.get_str(v, "model") } else { ambient.get_str(v, "cached_model") },
     bash_cwd: ambient.get_str(v, "bash_cwd"),
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),

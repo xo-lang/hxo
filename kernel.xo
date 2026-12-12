@@ -832,6 +832,8 @@ pub fn run_hxo_turn(
     s.cached_system_prompt = sys_prompt
     s.cached_tools_json = serialize_tools_canonical(send_tools)
     s.cached_model = call_cfg.model
+    s.provider = call_cfg.provider
+    s.model = call_cfg.model
     if !reuse_cached_prefix {
       s.cached_git_context = live_git_body
       s.cached_agents_md = live_agents_body
