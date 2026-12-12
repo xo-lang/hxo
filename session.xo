@@ -67,6 +67,7 @@ pub struct Session {
   pub cached_agents_md: Str = ""
   pub cached_memory: Str = ""
   pub freeze_prefix: Bool = false
+  pub bash_cwd: Str = ""
   pub cancel_flag: Atomic[Bool]
   pub live_stream_chars: Atomic[Int]
   pub soft_interrupt_latch: Atomic[Bool]
@@ -258,6 +259,7 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
         if saved.cached_git_context == "" && prev.cached_git_context != "" { saved.cached_git_context = prev.cached_git_context }
         if saved.cached_agents_md == "" && prev.cached_agents_md != "" { saved.cached_agents_md = prev.cached_agents_md }
         if saved.cached_memory == "" && prev.cached_memory != "" { saved.cached_memory = prev.cached_memory }
+        if prev.bash_cwd != "" { saved.bash_cwd = prev.bash_cwd }
         for (tk, tv) in prev.session_approved_tools {
           if tv {
             saved.session_approved_tools.put(tk, true)
@@ -890,7 +892,33 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("cached_agents_md", ambient.jstr(s.cached_agents_md)),
     ("cached_memory", ambient.jstr(s.cached_memory)),
     ("freeze_prefix", ambient.jbool(s.freeze_prefix)),
+    ("bash_cwd", ambient.jstr(s.bash_cwd)),
   ])
+}
+
+/// Read the session's persisted Bash working directory (empty if at workspace root).
+pub fn (st: SessionStore) get_bash_cwd(sid: Str) -> Str {
+  st.sessions.with(fn(m: Map[Str, Session]) -> Str {
+    match m.get(sid) {
+      Some(s) => s.bash_cwd
+      None => ""
+    }
+  })
+}
+
+/// Persist the session's current Bash working directory so it survives `--resume` / restarts.
+pub fn (st: SessionStore) set_bash_cwd(sid: Str, cwd: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.bash_cwd = cwd
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
 }
 
 /// Toggle whether `run_hxo_turn` reuses the session's cached system prompt & tool
@@ -1174,6 +1202,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     cached_agents_md: ambient.get_str(v, "cached_agents_md"),
     cached_memory: ambient.get_str(v, "cached_memory"),
     freeze_prefix: ambient.get_bool(v, "freeze_prefix", false),
+    bash_cwd: ambient.get_str(v, "bash_cwd"),
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),
     soft_interrupt_latch: Atomic.new(false),
@@ -1416,7 +1445,7 @@ pub fn compute_context_breakdown(
   home_dir: Str = "",
 ) -> ContextBreakdown uses (fs.read, sync) {
   let tools = active_tool_defs(rt)
-  let base_sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, "").len()
+  let base_sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, format_guidance(fs, cfg)).len()
   let (mem_items0, mem_chars0) = collect_memory_file_items(fs, sess.workspace, home_dir)
   var mem_items = mem_items0
   var mem_chars = mem_chars0

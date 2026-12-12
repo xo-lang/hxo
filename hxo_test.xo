@@ -3177,3 +3177,95 @@ test "prefix drift detection, picker ordering, and cached prefix reuse on resume
   }, os)
   expect(rc) == 0
 }
+
+test "bash cwd persists in session JSON across restart and resume" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/xo_hxo_bash_cwd_resume_${o.clock.now().unix_millis()}"
+    let state_dir = "${ws}/.state"
+    let sub = "${ws}/worktree_sub"
+    o.fs.create_dir_all(sub)?
+    o.fs.create_dir_all(state_dir)?
+    defer { let _ = o.fs.remove_all(ws).ignore_err("cleanup bash cwd resume test") }
+
+    let cfg = HxoConfig{
+      workspace: ws,
+      state_dir: state_dir,
+      bash_timeout_s: 15,
+    }
+    let st1 = new_session_store(state_dir)
+    let s1 = st1.create_session(o.clock, ws, "edit")
+    let sid = s1.id
+    let rt1 = ambient.new_ambient({"mode": "edit"})
+    let br1 = new_os_bridge()
+    let _ = rt1.mount(bash_tools_plugin(br1))?
+    scope sc1 {
+      sc1.spawn(fn() { run_os_bridge(o, st1, cfg, br1) })
+      let r1 = rt1.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("cd worktree_sub && pwd"))])),
+      ])) ?? e => fault(e)
+      expect(r1.encode().contains("worktree_sub")) == true
+      // Verify save_session_preserving_live keeps bash_cwd updated by Bash tool
+      let _ = st1.save_session_preserving_live(sid, s1)
+      st1.persist_session_file(o.fs, sid)?
+      br1.stop()
+    }
+    rt1.shutdown()
+
+    // Simulate process restart: fresh SessionStore + fresh OsBridge + loaded session
+    let st2 = new_session_store(state_dir)
+    let loaded = st2.load_session_file(o.fs, sid)?
+    expect(loaded.bash_cwd.ends_with("/worktree_sub")) == true
+    let rt2 = ambient.new_ambient({"mode": "edit"})
+    let br2 = new_os_bridge()
+    let _ = rt2.mount(bash_tools_plugin(br2))?
+    scope sc2 {
+      sc2.spawn(fn() { run_os_bridge(o, st2, cfg, br2) })
+      let r2 = rt2.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("pwd"))])),
+      ])) ?? e => fault(e)
+      expect(r2.encode().contains("worktree_sub")) == true
+      br2.stop()
+    }
+    rt2.shutdown()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "compute_context_breakdown includes provider format guidance tokens" uses (clock, fs, sync) {
+  let ws = "/tmp/xo_hxo_ctx_guidance_${os.clock.now().unix_millis()}"
+  let pdir = "${ws}/prompts"
+  os.fs.create_dir_all(pdir)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup ctx guidance test") }
+
+  let st = new_session_store("${ws}/.state")
+  let sess = st.create_session(os.clock, ws, "edit")
+  let rt = ambient.new_ambient({"mode": "edit"})
+  defer { rt.shutdown() }
+
+  let local_cfg = HxoConfig{workspace: ws, api_format: "anthropic", prompts_dir: pdir}
+  let sub_cfg = HxoConfig{workspace: ws, api_format: "subconscious", prompts_dir: pdir}
+  let gpt_cfg = HxoConfig{workspace: ws, api_format: "gpt", prompts_dir: pdir}
+
+  let bd_local = compute_context_breakdown(os.fs, rt, sess, local_cfg)
+  let bd_sub = compute_context_breakdown(os.fs, rt, sess, sub_cfg)
+  let bd_gpt = compute_context_breakdown(os.fs, rt, sess, gpt_cfg)
+
+  expect(bd_sub.system_prompt_tokens) > bd_local.system_prompt_tokens
+  expect(bd_gpt.system_prompt_tokens) == bd_sub.system_prompt_tokens
+
+  // Custom override file in prompts_dir changes /context count accordingly
+  var big_sb = StrBuilder.new()
+  var i = 0
+  while i < 100 {
+    big_sb.write("Custom guidance line for context breakdown.\n")
+    i = i + 1
+  }
+  os.fs.write("${pdir}/gpt.md", big_sb.freeze().bytes())?
+  let bd_gpt_custom = compute_context_breakdown(os.fs, rt, sess, gpt_cfg)
+  expect(bd_gpt_custom.system_prompt_tokens) > bd_sub.system_prompt_tokens + 500
+}

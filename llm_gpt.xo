@@ -6,7 +6,8 @@
 //     whose levels are minimal, low, medium and high (xhigh and max become
 //     high); other models refuse the reasoning parameter;
 //   - temperature only for models that are not reasoning models, which
-//     refuse it.
+//     refuse it;
+//   - working guidance added to the system prompt (prompt_guidance.xo).
 use github.com/xo-lang/ambient
 use std/json
 

@@ -164,35 +164,52 @@ pub fn (b: OsBridge) rewind_files(workspace: Str, snaps: List[FileSnapshot]) -> 
   rch.recv() ?? Err("os bridge closed")
 }
 
+fn resolve_symlinks_direct(fs: Fs, abs_p: Str) -> Str uses fs.read {
+  if !abs_p.starts_with("/") {
+    return path.clean(abs_p)
+  }
+  var cur = path.clean(abs_p)
+  var hops = 0
+  while hops < 64 {
+    let segs = split_path_segments(cur)
+    var prefix = ""
+    var expanded = false
+    var i = 0
+    while i < segs.len() {
+      prefix = "${prefix}/${segs[i]}"
+      match fs.read_link(prefix) {
+        Ok(Some(target)) => {
+          var next_p = if path.is_abs(target) {
+            path.clean(target)
+          } else {
+            path.clean(path.join(path.dir(prefix), target))
+          }
+          var j = i + 1
+          while j < segs.len() {
+            next_p = path.join(next_p, segs[j])
+            j = j + 1
+          }
+          cur = path.clean(next_p)
+          expanded = true
+          hops = hops + 1
+          break
+        }
+        _ => {}
+      }
+      i = i + 1
+    }
+    if !expanded {
+      return cur
+    }
+  }
+  cur
+}
+
 fn canonicalize_path(fs: Fs, raw: Str) -> Str uses fs.read {
   let abs_p = path.clean(path.abs(fs, raw) ?? _ => path.clean(raw))
   match path.eval_symlinks(fs, abs_p) {
     Ok(rp) => path.clean(rp)
-    Err(_) => {
-      var cur = abs_p
-      var tail: List[Str] = []
-      while true {
-        let parent = path.dir(cur)
-        let base = path.base(cur)
-        if parent == cur {
-          return abs_p
-        }
-        tail.push(base)
-        match path.eval_symlinks(fs, parent) {
-          Ok(rp) => {
-            var res = path.clean(rp)
-            var i = tail.len() - 1
-            while i >= 0 {
-              res = path.join(res, tail[i])
-              i = i - 1
-            }
-            return path.clean(res)
-          }
-          Err(_) => { cur = parent }
-        }
-      }
-      abs_p
-    }
+    Err(_) => resolve_symlinks_direct(fs, abs_p)
   }
 }
 
@@ -802,6 +819,7 @@ fn resolve_session_bash_cwd(
   ws: Str,
   sub: Str,
   session_cwds: Mutex[Map[Str, Str]],
+  st: SessionStore,
   sid: Str,
   allowed_dirs: List[Str],
   disallowed_dirs: List[Str],
@@ -810,7 +828,8 @@ fn resolve_session_bash_cwd(
     return resolve_tool_path(fs, env, ws, sub, allowed_dirs, disallowed_dirs)
   }
   if sid != "" {
-    let saved = session_cwds.with(fn(m: Map[Str, Str]) -> Str { m.get(sid) ?? "" })
+    let saved_mem = session_cwds.with(fn(m: Map[Str, Str]) -> Str { m.get(sid) ?? "" })
+    let saved = if saved_mem != "" { saved_mem } else { st.get_bash_cwd(sid) }
     if saved != "" {
       match resolve_tool_path(fs, env, ws, saved, allowed_dirs, disallowed_dirs) {
         Ok(valid_p) => {
@@ -1160,7 +1179,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                 "error: Bash requires non-empty command"
               } else {
                 let sub = ambient.get_str(args, "workdir").trim()
-                let run_dir_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, sid, eff_allowed, cfg.disallowed_dirs)
+                let run_dir_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)
                 match run_dir_res {
                   Err(e) => "error: ${e}"
                   Ok(run_dir) => {
@@ -1278,7 +1297,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                 if cmd_s == "" {
                   "error: Bash requires non-empty command"
                 } else {
-                  let cwd_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, sid, eff_allowed, cfg.disallowed_dirs)
+                  let cwd_res = resolve_session_bash_cwd(os.fs, os.env, ws, sub, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)
                   match cwd_res {
                     Err(e) => "error: ${e}"
                     Ok(eff_cwd) => {
@@ -1381,6 +1400,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                   Ok(valid_dir) => {
                                     if fs_is_dir(os.fs, valid_dir) {
                                       let _ = session_cwds.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, valid_dir); 0 })
+                                      st.set_bash_cwd(sid, valid_dir)
                                     }
                                   }
                                   Err(_) => {}
@@ -1438,6 +1458,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                     Ok(valid_dir) => {
                                       if fs_is_dir(os.fs, valid_dir) {
                                         let _ = session_cwds.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, valid_dir); 0 })
+                                        st.set_bash_cwd(sid, valid_dir)
                                       }
                                     }
                                     Err(_) => {}

@@ -102,7 +102,7 @@ test "claude_effort_for sends effort only to models that take it, at a level the
   expect(hp.contains("output_config")) == false
 }
 
-test "claude and subconscious add the guidance to the system prompt, replaced by prompts_dir/<target>.md" uses (clock, fs) {
+test "claude, subconscious, and gpt add the guidance to the system prompt, replaced by prompts_dir/<target>.md" uses (clock, fs) {
   let dir = "/tmp/xo_hxo_prompts_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(dir)?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup prompts dir") }
@@ -119,8 +119,14 @@ test "claude and subconscious add the guidance to the system prompt, replaced by
   expect(format_guidance(os.fs, sub)) == AGENT_GUIDANCE
   expect(guidance_target(HxoConfig{api_format: "responses", provider: "deepseek"})) == "subconscious"
   expect(guidance_target(HxoConfig{api_format: "responses", llm_url: "https://api.subconscious.dev/v1"})) == "subconscious"
-  expect(guidance_target(HxoConfig{api_format: "responses", provider: "openai", llm_url: "https://api.openai.com/v1"})) == ""
-  expect(guidance_target(HxoConfig{api_format: "gpt"})) == ""
+  // OpenAI GPT gets it too, by format or api.openai.com URL, with its own file; local responses stays empty
+  let gpt = HxoConfig{api_format: "gpt", prompts_dir: dir}
+  expect(guidance_target(HxoConfig{api_format: "responses", provider: "openai", llm_url: "https://api.openai.com/v1"})) == "gpt"
+  expect(guidance_target(gpt)) == "gpt"
+  expect(guidance_target(HxoConfig{api_format: "responses", llm_url: "http://127.0.0.1:18789/v1"})) == ""
+  expect(format_guidance(os.fs, gpt)) == AGENT_GUIDANCE
+  os.fs.write("${dir}/gpt.md", "GPT rules.\n".bytes())?
+  expect(format_guidance(os.fs, gpt)) == "GPT rules."
   expect(wire_format(HxoConfig{api_format: "responses", provider: "subconscious"})) == "subconscious"
   expect(is_responses_protocol("subconscious")) == true
   expect(is_responses_protocol("claude")) == false
