@@ -471,6 +471,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "commands.git", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.anthropic", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.claude", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.provider.subconscious", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.openai", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.responses", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.subconscious", enabled: true})
@@ -547,6 +548,10 @@ pub fn builtin_plugin_factories(
       facs.put("llm.provider.claude", ambient.PluginFactory{
         name: "llm.provider.claude",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_provider_plugin(lb) },
+      })
+      facs.put("llm.provider.subconscious", ambient.PluginFactory{
+        name: "llm.provider.subconscious",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { subconscious_provider_plugin(lb) },
       })
       facs.put("llm.provider.openai", ambient.PluginFactory{
         name: "llm.provider.openai",
@@ -933,7 +938,7 @@ pub fn save_global_login_config(
     for m in msrc { mvals.push(ambient.jstr(m)) }
     root = json_obj_set(root, "models", ambient.jlist(mvals))
   }
-  if preset.api_format == "responses" {
+  if is_responses_protocol(preset.api_format) {
     root = json_obj_set(root, "responses_stateful", ambient.jbool(preset.responses_stateful))
   } else {
     root = json_obj_remove(root, "responses_stateful")

@@ -1113,7 +1113,7 @@ pub fn call_llm[fx: Effects](
 ) -> LlmReply ! Str uses (net.dial, fx) {
   let base = if cfg.llm_url.ends_with("/") { cfg.llm_url[0..cfg.llm_url.len() - 1] } else { cfg.llm_url }
   let fmt = wire_format(cfg)
-  let is_resp = fmt == "responses"
+  let is_resp = is_responses_protocol(fmt)
   let is_oa = fmt == "openai"
   let url = if is_resp {
     "${base}/responses"

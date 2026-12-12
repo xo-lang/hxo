@@ -5056,7 +5056,7 @@ pub fn build_init_config_json(
   let mode = if mode_ovr == "ask" || mode_ovr == "plan" || mode_ovr == "edit" { mode_ovr } else { "edit" }
   let key_clean = api_key_ovr.trim()
   let key_env_line = if key_env != "" { "\n  \"api_key_env\": \"${key_env}\"," } else { "" }
-  let stateful_line = if api_fmt == "responses" {
+  let stateful_line = if is_responses_protocol(api_fmt) {
     if stateful { "\n  \"responses_stateful\": true," } else { "\n  \"responses_stateful\": false," }
   } else {
     ""

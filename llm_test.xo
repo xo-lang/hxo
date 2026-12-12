@@ -102,17 +102,29 @@ test "claude_effort_for sends effort only to models that take it, at a level the
   expect(hp.contains("output_config")) == false
 }
 
-test "format claude adds its guidance to the system prompt, replaced by prompts_dir/claude.md" uses (clock, fs) {
+test "claude and subconscious add the guidance to the system prompt, replaced by prompts_dir/<target>.md" uses (clock, fs) {
   let dir = "/tmp/xo_hxo_prompts_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(dir)?
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup prompts dir") }
   let claude = HxoConfig{api_format: "claude", prompts_dir: dir}
-  expect(format_guidance(os.fs, claude)) == CLAUDE_GUIDANCE
+  expect(format_guidance(os.fs, claude)) == AGENT_GUIDANCE
   expect(format_guidance(os.fs, HxoConfig{api_format: "anthropic", prompts_dir: dir})) == ""
-  expect(format_guidance(os.fs, HxoConfig{api_format: "anthropic", llm_url: "https://api.anthropic.com/v1"})) == CLAUDE_GUIDANCE
+  expect(format_guidance(os.fs, HxoConfig{api_format: "anthropic", llm_url: "https://api.anthropic.com/v1"})) == AGENT_GUIDANCE
   os.fs.write("${dir}/claude.md", "  \n".bytes())?
-  expect(format_guidance(os.fs, claude)) == CLAUDE_GUIDANCE
+  expect(format_guidance(os.fs, claude)) == AGENT_GUIDANCE
   os.fs.write("${dir}/claude.md", "My own rules.\n".bytes())?
+  expect(format_guidance(os.fs, claude)) == "My own rules."
+  // Subconscious (DeepSeek) gets it too, by provider, alias or URL, with its own file
+  let sub = HxoConfig{api_format: "subconscious", prompts_dir: dir}
+  expect(format_guidance(os.fs, sub)) == AGENT_GUIDANCE
+  expect(guidance_target(HxoConfig{api_format: "responses", provider: "deepseek"})) == "subconscious"
+  expect(guidance_target(HxoConfig{api_format: "responses", llm_url: "https://api.subconscious.dev/v1"})) == "subconscious"
+  expect(guidance_target(HxoConfig{api_format: "responses", provider: "openai", llm_url: "https://api.openai.com/v1"})) == ""
+  expect(wire_format(HxoConfig{api_format: "responses", provider: "subconscious"})) == "subconscious"
+  expect(is_responses_protocol("subconscious")) == true
+  expect(is_responses_protocol("claude")) == false
+  os.fs.write("${dir}/subconscious.md", "DeepSeek rules.\n".bytes())?
+  expect(format_guidance(os.fs, sub)) == "DeepSeek rules."
   expect(format_guidance(os.fs, claude)) == "My own rules."
   expect(with_format_guidance("G", "P")) == "G\n\nP"
   expect(with_format_guidance("", "P")) == "P"
