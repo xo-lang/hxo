@@ -470,6 +470,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "commands.core", enabled: true})
     rows.push(ambient.PluginRow{name: "commands.git", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.anthropic", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.provider.claude", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.openai", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.responses", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.subconscious", enabled: true})
@@ -542,6 +543,10 @@ pub fn builtin_plugin_factories(
       facs.put("llm.provider.anthropic", ambient.PluginFactory{
         name: "llm.provider.anthropic",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { anthropic_provider_plugin(lb) },
+      })
+      facs.put("llm.provider.claude", ambient.PluginFactory{
+        name: "llm.provider.claude",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_provider_plugin(lb) },
       })
       facs.put("llm.provider.openai", ambient.PluginFactory{
         name: "llm.provider.openai",

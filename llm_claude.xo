@@ -1,0 +1,54 @@
+// Wire format "claude": Anthropic's own Messages API (api.anthropic.com).
+// It speaks the same protocol as format "anthropic" (the local xo server) but
+// refuses fields it does not define and has per-model rules, kept here:
+//   - no temperature (current models answer 400 "temperature is deprecated for
+//     this model") and none of the local server's seed, xo_effort or
+//     repeat_breaker (400 "Extra inputs are not permitted");
+//   - reasoning effort as output_config.effort, only for models that take it.
+use github.com/xo-lang/ambient
+
+/// The wire format cfg speaks. A config saved before format "claude" existed
+/// says "anthropic" with an api.anthropic.com URL; that is Anthropic's own API.
+pub fn wire_format(cfg: HxoConfig) -> Str {
+  if cfg.api_format == "anthropic" && cfg.llm_url.contains("api.anthropic.com") {
+    return "claude"
+  }
+  cfg.api_format
+}
+
+/// Whether effort is a level output_config.effort takes.
+pub fn claude_effort_ok(effort: Str) -> Bool {
+  effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max"
+}
+
+/// The output_config.effort to send for model, or "" to send none. Claude 3,
+/// Opus 4 and 4.1, Sonnet 4 and 4.5, and Haiku 4.5 answer 400 "This model does
+/// not support the effort parameter"; Opus 4.5 takes low, medium and high;
+/// Opus and Sonnet 4.6 take every level but xhigh. A level a model lacks
+/// becomes "high".
+pub fn claude_effort_for(model: Str, effort: Str) -> Str {
+  if !claude_effort_ok(effort) { return "" }
+  for p in ["claude-3", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-4-0", "claude-sonnet-4-2", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2"] {
+    if model.starts_with(p) { return "" }
+  }
+  if model.starts_with("claude-opus-4-5") && (effort == "xhigh" || effort == "max") { return "high" }
+  if (model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6")) && effort == "xhigh" { return "high" }
+  effort
+}
+
+/// The Messages payload for Anthropic's own API.
+pub fn build_claude_payload(
+  cfg: HxoConfig,
+  system_prompt: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  stream: Bool,
+) -> Str {
+  var fields = anthropic_messages_fields(cfg, system_prompt, turn_reminder, msgs, tools, stream)
+  let eff = claude_effort_for(cfg.model, cfg.effort)
+  if eff != "" {
+    fields.push(("output_config", ambient.jobj([("effort", ambient.jstr(eff))])))
+  }
+  ambient.jobj(fields).encode()
+}

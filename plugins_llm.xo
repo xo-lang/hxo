@@ -1,6 +1,7 @@
 // Pluggable Ambient LLM provider & vendor preset services:
 //   - Wire-protocol plugins (`llm:provider:<format>`):
-//       `llm.provider.anthropic`  (Anthropic Messages `/v1/messages`)
+//       `llm.provider.anthropic`  (Anthropic Messages `/v1/messages`, local xo server)
+//       `llm.provider.claude`     (Anthropic's own Messages API, llm_claude.xo)
 //       `llm.provider.openai`     (OpenAI Chat Completions `/v1/chat/completions`)
 //       `llm.provider.responses`  (Responses API `/v1/responses`)
 //   - Vendor preset plugins (`llm:preset:<name>`):
@@ -142,7 +143,7 @@ pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
     aliases: ["claude"],
     description: "Claude Sonnet 4.6 via Messages API",
     llm_url: "https://api.anthropic.com/v1",
-    api_format: "anthropic",
+    api_format: "claude",
     model: "claude-sonnet-4-6",
     models: [
       "claude-sonnet-4-6",
@@ -635,10 +636,11 @@ pub fn call_llm_via_ambient(
   seed: Int,
   prev_rid: Str,
 ) -> LlmReply ! Str uses (clock, net.dial, sync) {
-  let svc = "${LLM_PROVIDER_PREFIX}${cfg.api_format}"
+  let fmt = wire_format(cfg)
+  let svc = "${LLM_PROVIDER_PREFIX}${fmt}"
   if rt_has_service(rt, svc) {
     let req_v = encode_llm_req_json(LlmRequestPayload{
-      api_format: cfg.api_format,
+      api_format: fmt,
       sid: sid,
       turn: turn,
       cfg: cfg,
@@ -653,7 +655,7 @@ pub fn call_llm_via_ambient(
     return Ok(decode_llm_reply_json(rep_v))
   }
   if has_any_llm_provider(rt) {
-    return Err("LLM provider '${cfg.api_format}' is not enabled (enable plugin 'llm.provider.${cfg.api_format}')")
+    return Err("LLM provider '${fmt}' is not enabled (enable plugin 'llm.provider.${fmt}')")
   }
   call_llm_cancellable(os, st, sid, turn, cancel_flag, live_stream_chars, cfg, sys_prompt, reminder, messages, tools, seed, prev_rid)
 }
@@ -668,6 +670,22 @@ pub fn anthropic_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
       }, 10)
       let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}anthropic", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.list_models("anthropic", inp)
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+/// Built-in provider plugin for Anthropic's own Messages API (`llm.provider.claude`).
+pub fn claude_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "llm.provider.claude",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}claude", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.exec_provider("claude", inp)
+      }, 10)
+      let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}claude", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.list_models("claude", inp)
       }, 10)
       Ok(())
     },

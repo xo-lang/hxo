@@ -1,4 +1,5 @@
-// Multi-protocol (Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`,
+// Multi-protocol (Anthropic `/v1/messages` for the local xo server and, as
+// format "claude", Anthropic's own API; OpenAI `/v1/chat/completions`,
 // and OpenAI Responses `/v1/responses`) streaming & buffered HTTP LLM client.
 use github.com/xo-lang/ambient
 use std/http
@@ -117,41 +118,17 @@ fn mark_msg_cacheable(msg_v: json.Value) -> json.Value {
   ambient.jobj([("role", ambient.jstr(role)), ("content", marked)])
 }
 
-/// Whether cfg talks to Anthropic's own Messages API (provider "anthropic" or an
-/// api.anthropic.com URL), which refuses fields it does not define.
-pub fn is_anthropic_api(cfg: HxoConfig) -> Bool {
-  cfg.provider == "anthropic" || cfg.llm_url.contains("api.anthropic.com")
-}
-
-/// Whether effort is one of the levels Anthropic's output_config.effort takes.
-pub fn anthropic_effort_ok(effort: Str) -> Bool {
-  effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max"
-}
-
-/// The output_config.effort to send Anthropic for model, or "" to send none.
-/// Claude 3, Opus 4 and 4.1, Sonnet 4 and 4.5, and Haiku 4.5 answer 400 "This
-/// model does not support the effort parameter"; Opus 4.5 takes low, medium and
-/// high; Opus and Sonnet 4.6 take every level but xhigh. A level a model lacks
-/// becomes "high".
-pub fn anthropic_effort_for(model: Str, effort: Str) -> Str {
-  if !anthropic_effort_ok(effort) { return "" }
-  for p in ["claude-3", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-4-0", "claude-sonnet-4-2", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2"] {
-    if model.starts_with(p) { return "" }
-  }
-  if model.starts_with("claude-opus-4-5") && (effort == "xhigh" || effort == "max") { return "high" }
-  if (model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6")) && effort == "xhigh" { return "high" }
-  effort
-}
-
-pub fn build_anthropic_payload(
+/// The Anthropic Messages fields every server takes: model, system, messages,
+/// tools, max_tokens and stream. build_anthropic_payload (the local xo server)
+/// and build_claude_payload (Anthropic's own API, llm_claude.xo) add the rest.
+pub fn anthropic_messages_fields(
   cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
   msgs: List[ChatMsg],
   tools: List[ToolDef],
-  seed: Int,
   stream: Bool,
-) -> Str {
+) -> List[(Str, json.Value)] {
   var last_user = -1
   if turn_reminder.trim() != "" {
     for (i, m) in msgs.indexed() {
@@ -188,27 +165,30 @@ pub fn build_anthropic_payload(
     ("tools", anthropic_tools_json(tools, cfg.prompt_caching)),
     ("max_tokens", ambient.jint(cfg.max_tokens)),
   ]
-  // seed, xo_effort and repeat_breaker are extensions of the local xo server;
-  // Anthropic's own API answers 400 "Extra inputs are not permitted" to them.
-  // Its current models also refuse temperature (400 "`temperature` is
-  // deprecated for this model") and take effort as output_config.effort.
-  let official = is_anthropic_api(cfg)
-  if official {
-    let eff = anthropic_effort_for(cfg.model, cfg.effort)
-    if eff != "" {
-      fields.push(("output_config", ambient.jobj([("effort", ambient.jstr(eff))])))
-    }
-  } else {
-    fields.push(("temperature", json.Value.Num(cfg.temp)))
-    fields.push(("seed", ambient.jint(seed)))
-  }
   if stream {
     fields.push(("stream", ambient.jbool(true)))
   }
-  if cfg.effort != "" && !official {
+  fields
+}
+
+/// The Anthropic Messages payload for the local xo server, which also takes
+/// temperature, seed, and its xo_effort and repeat_breaker extensions.
+pub fn build_anthropic_payload(
+  cfg: HxoConfig,
+  system_prompt: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  seed: Int,
+  stream: Bool,
+) -> Str {
+  var fields = anthropic_messages_fields(cfg, system_prompt, turn_reminder, msgs, tools, stream)
+  fields.push(("temperature", json.Value.Num(cfg.temp)))
+  fields.push(("seed", ambient.jint(seed)))
+  if cfg.effort != "" {
     fields.push(("xo_effort", ambient.jstr(cfg.effort)))
   }
-  if cfg.repeat_breaker && !official {
+  if cfg.repeat_breaker {
     fields.push(("repeat_breaker", ambient.jbool(true)))
   }
   ambient.jobj(fields).encode()
@@ -1132,8 +1112,9 @@ pub fn call_llm[fx: Effects](
   previous_response_id: Str = "",
 ) -> LlmReply ! Str uses (net.dial, fx) {
   let base = if cfg.llm_url.ends_with("/") { cfg.llm_url[0..cfg.llm_url.len() - 1] } else { cfg.llm_url }
-  let is_resp = cfg.api_format == "responses"
-  let is_oa = cfg.api_format == "openai"
+  let fmt = wire_format(cfg)
+  let is_resp = fmt == "responses"
+  let is_oa = fmt == "openai"
   let url = if is_resp {
     "${base}/responses"
   } else if is_oa {
@@ -1145,6 +1126,8 @@ pub fn call_llm[fx: Effects](
     build_responses_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
   } else if is_oa {
     build_openai_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
+  } else if fmt == "claude" {
+    build_claude_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream)
   } else {
     build_anthropic_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
   }
@@ -1395,7 +1378,7 @@ pub fn fetch_provider_models(
     "Accept": "application/json",
     "User-Agent": "hxo/0.2",
   }
-  if api_format == "anthropic" {
+  if api_format == "anthropic" || api_format == "claude" {
     hdrs.put("anthropic-version", "2023-06-01")
     if api_key.trim() != "" {
       hdrs.put("x-api-key", api_key.trim())
