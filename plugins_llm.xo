@@ -3,6 +3,7 @@
 //       `llm.provider.anthropic`  (Anthropic Messages `/v1/messages`, local xo server)
 //       `llm.provider.claude`     (Anthropic's own Messages API, llm_claude.xo)
 //       `llm.provider.subconscious` (Subconscious's DeepSeek models, Responses protocol)
+//       `llm.provider.gpt`        (OpenAI's own Responses API, llm_gpt.xo)
 //       `llm.provider.openai`     (OpenAI Chat Completions `/v1/chat/completions`)
 //       `llm.provider.responses`  (Responses API `/v1/responses`)
 //   - Vendor preset plugins (`llm:preset:<name>`):
@@ -166,7 +167,7 @@ pub fn openai_preset_plugin() -> ambient.PluginSpec {
     aliases: ["gpt"],
     description: "GPT-4.1 via Responses API",
     llm_url: "https://api.openai.com/v1",
-    api_format: "responses",
+    api_format: "gpt",
     model: "gpt-4.1",
     models: [
       "gpt-4.1",
@@ -704,6 +705,22 @@ pub fn subconscious_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
       }, 10)
       let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}subconscious", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.list_models("subconscious", inp)
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+/// Built-in provider plugin for OpenAI's own Responses API (`llm.provider.gpt`).
+pub fn gpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "llm.provider.gpt",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}gpt", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.exec_provider("gpt", inp)
+      }, 10)
+      let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}gpt", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.list_models("gpt", inp)
       }, 10)
       Ok(())
     },

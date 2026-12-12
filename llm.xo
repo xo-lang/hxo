@@ -327,7 +327,11 @@ pub fn build_openai_payload(
   ambient.jobj(fields).encode()
 }
 
-pub fn build_responses_payload(
+/// The Responses fields every server takes (model, input, max_output_tokens,
+/// store, instructions, tools, previous_response_id, prompt_cache_key,
+/// stream). build_responses_payload adds the rest for formats "responses" and
+/// "subconscious"; build_gpt_payload (llm_gpt.xo) for OpenAI's own API.
+pub fn responses_fields(
   cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
@@ -335,7 +339,7 @@ pub fn build_responses_payload(
   tools: List[ToolDef],
   stream: Bool,
   previous_response_id: Str = "",
-) -> Str {
+) -> List[(Str, json.Value)] {
   var last_user = -1
   if turn_reminder.trim() != "" {
     for (i, m) in msgs.indexed() {
@@ -474,11 +478,26 @@ pub fn build_responses_payload(
   if cfg.session_key != "" {
     fields.push(("prompt_cache_key", ambient.jstr(cfg.session_key)))
   }
-  if cfg.temp > 0.0 {
-    fields.push(("temperature", json.Value.Num(cfg.temp)))
-  }
   if stream {
     fields.push(("stream", ambient.jbool(true)))
+  }
+  fields
+}
+
+/// The Responses payload for formats "responses" and "subconscious", which
+/// also take temperature, reasoning effort as given, and repeat_breaker.
+pub fn build_responses_payload(
+  cfg: HxoConfig,
+  system_prompt: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  stream: Bool,
+  previous_response_id: Str = "",
+) -> Str {
+  var fields = responses_fields(cfg, system_prompt, turn_reminder, msgs, tools, stream, previous_response_id)
+  if cfg.temp > 0.0 {
+    fields.push(("temperature", json.Value.Num(cfg.temp)))
   }
   if cfg.effort != "" {
     fields.push(("reasoning", ambient.jobj([("effort", ambient.jstr(cfg.effort))])))
@@ -1122,7 +1141,9 @@ pub fn call_llm[fx: Effects](
   } else {
     "${base}/messages"
   }
-  let body = if is_resp {
+  let body = if fmt == "gpt" {
+    build_gpt_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
+  } else if is_resp {
     build_responses_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
   } else if is_oa {
     build_openai_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)

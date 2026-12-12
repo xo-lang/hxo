@@ -1,0 +1,53 @@
+// Wire format "gpt": OpenAI's own Responses API (api.openai.com). Same
+// protocol as format "responses", with OpenAI's rules kept here:
+//   - no repeat_breaker (an extension of local servers; OpenAI refuses
+//     unknown parameters);
+//   - reasoning.effort only for reasoning models (o-series, gpt-5 and later),
+//     whose levels are minimal, low, medium and high (xhigh and max become
+//     high); other models refuse the reasoning parameter;
+//   - temperature only for models that are not reasoning models, which
+//     refuse it.
+use github.com/xo-lang/ambient
+use std/json
+
+/// Whether model is an OpenAI reasoning model (o1, o3, o4 and the gpt-5
+/// family and later).
+pub fn gpt_reasoning_model(model: Str) -> Bool {
+  let m = if model.starts_with("openai/") { model[7..model.len()] } else { model }
+  if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") { return true }
+  if m.starts_with("gpt-") {
+    let rest = m[4..m.len()]
+    let major = Int.parse(rest.split(".")[0].split("-")[0]) ?? 0
+    return major >= 5
+  }
+  false
+}
+
+/// The reasoning.effort to send OpenAI for model, or "" to send none.
+pub fn gpt_effort_for(model: Str, effort: Str) -> Str {
+  if !gpt_reasoning_model(model) { return "" }
+  if effort == "minimal" || effort == "low" || effort == "medium" || effort == "high" { return effort }
+  if effort == "xhigh" || effort == "max" { return "high" }
+  ""
+}
+
+/// The Responses payload for OpenAI's own API.
+pub fn build_gpt_payload(
+  cfg: HxoConfig,
+  system_prompt: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  stream: Bool,
+  previous_response_id: Str = "",
+) -> Str {
+  var fields = responses_fields(cfg, system_prompt, turn_reminder, msgs, tools, stream, previous_response_id)
+  let eff = gpt_effort_for(cfg.model, cfg.effort)
+  if eff != "" {
+    fields.push(("reasoning", ambient.jobj([("effort", ambient.jstr(eff))])))
+  }
+  if cfg.temp > 0.0 && !gpt_reasoning_model(cfg.model) {
+    fields.push(("temperature", json.Value.Num(cfg.temp)))
+  }
+  ambient.jobj(fields).encode()
+}

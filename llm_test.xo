@@ -120,6 +120,7 @@ test "claude and subconscious add the guidance to the system prompt, replaced by
   expect(guidance_target(HxoConfig{api_format: "responses", provider: "deepseek"})) == "subconscious"
   expect(guidance_target(HxoConfig{api_format: "responses", llm_url: "https://api.subconscious.dev/v1"})) == "subconscious"
   expect(guidance_target(HxoConfig{api_format: "responses", provider: "openai", llm_url: "https://api.openai.com/v1"})) == ""
+  expect(guidance_target(HxoConfig{api_format: "gpt"})) == ""
   expect(wire_format(HxoConfig{api_format: "responses", provider: "subconscious"})) == "subconscious"
   expect(is_responses_protocol("subconscious")) == true
   expect(is_responses_protocol("claude")) == false
@@ -129,6 +130,33 @@ test "claude and subconscious add the guidance to the system prompt, replaced by
   expect(with_format_guidance("G", "P")) == "G\n\nP"
   expect(with_format_guidance("", "P")) == "P"
   expect(with_format_guidance("G", "")) == "G"
+}
+
+test "format gpt sends OpenAI's own API no repeat_breaker, reasoning effort only to reasoning models, temperature only to the others" {
+  let msgs = sample_msgs()
+  let o = HxoConfig{llm_url: "https://api.openai.com/v1", api_format: "gpt", model: "o3", effort: "max", temp: 0.7, repeat_breaker: true}
+  let op = build_gpt_payload(o, "SYS", "", msgs, [], true)
+  expect(op.contains("\"reasoning\":{\"effort\":\"high\"}")) == true
+  expect(op.contains("temperature")) == false
+  expect(op.contains("repeat_breaker")) == false
+  let g = HxoConfig{api_format: "gpt", model: "gpt-4.1", effort: "high", temp: 0.7, repeat_breaker: true}
+  let gp = build_gpt_payload(g, "SYS", "", msgs, [], true)
+  expect(gp.contains("\"reasoning\":{\"effort\"")) == false
+  expect(gp.contains("\"temperature\":0.7")) == true
+  expect(gp.contains("repeat_breaker")) == false
+  expect(gpt_reasoning_model("gpt-5")) == true
+  expect(gpt_reasoning_model("gpt-5.1-codex")) == true
+  expect(gpt_reasoning_model("gpt-4o-mini")) == false
+  expect(gpt_reasoning_model("o4-mini")) == true
+  expect(gpt_effort_for("gpt-5", "minimal")) == "minimal"
+  expect(gpt_effort_for("gpt-5", "turbo")) == ""
+  // format responses keeps every field for local servers
+  let rp = build_responses_payload(HxoConfig{api_format: "responses", model: "x", effort: "max", temp: 0.7, repeat_breaker: true}, "SYS", "", msgs, [], true)
+  for f in ["\"reasoning\":{\"effort\":\"max\"}", "\"temperature\":0.7", "\"repeat_breaker\":true"] {
+    expect(rp.contains(f)) == true
+  }
+  expect(wire_format(HxoConfig{api_format: "responses", llm_url: "https://api.openai.com/v1"})) == "gpt"
+  expect(is_responses_protocol("gpt")) == true
 }
 
 test "parse_anthropic_response and parse_openai_response extract text, thinking, tool calls, usage, and errors" {

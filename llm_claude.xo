@@ -10,11 +10,16 @@ use github.com/xo-lang/ambient
 
 /// The wire format cfg speaks. A config saved before format "claude" existed
 /// says "anthropic" with an api.anthropic.com URL; that is Anthropic's own API.
+/// One saved before format "gpt" existed says "responses" with an
+/// api.openai.com URL; that is OpenAI's own API.
 /// One saved before format "subconscious" existed says "responses" with
 /// provider subconscious (or deepseek) or an api.subconscious.dev URL.
 pub fn wire_format(cfg: HxoConfig) -> Str {
   if cfg.api_format == "anthropic" && cfg.llm_url.contains("api.anthropic.com") {
     return "claude"
+  }
+  if cfg.api_format == "responses" && cfg.llm_url.contains("api.openai.com") {
+    return "gpt"
   }
   if cfg.api_format == "responses" && (cfg.provider == "subconscious" || cfg.provider == "deepseek" || cfg.llm_url.contains("api.subconscious.dev")) {
     return "subconscious"
@@ -22,10 +27,10 @@ pub fn wire_format(cfg: HxoConfig) -> Str {
   cfg.api_format
 }
 
-/// Whether wire format fmt speaks the OpenAI Responses protocol: "responses"
-/// and "subconscious" (Subconscious's DeepSeek models, same protocol).
+/// Whether wire format fmt speaks the OpenAI Responses protocol: "responses",
+/// "gpt" (OpenAI's own API) and "subconscious" (Subconscious's DeepSeek models).
 pub fn is_responses_protocol(fmt: Str) -> Bool {
-  fmt == "responses" || fmt == "subconscious"
+  fmt == "responses" || fmt == "gpt" || fmt == "subconscious"
 }
 
 /// Whether effort is a level output_config.effort takes.
