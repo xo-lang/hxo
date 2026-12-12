@@ -88,6 +88,24 @@ test "build_anthropic_payload sends Anthropic's own API no local-server extensio
   expect(odd.contains("\"output_config\"")) == false
 }
 
+test "anthropic_effort_for sends effort only to models that take it, at a level they take" {
+  expect(anthropic_effort_for("claude-haiku-4-5", "high")) == ""
+  expect(anthropic_effort_for("claude-haiku-4-5-20251001", "low")) == ""
+  expect(anthropic_effort_for("claude-sonnet-4-5", "high")) == ""
+  expect(anthropic_effort_for("claude-sonnet-4-20250514", "high")) == ""
+  expect(anthropic_effort_for("claude-opus-4-1", "high")) == ""
+  expect(anthropic_effort_for("claude-3-7-sonnet-latest", "high")) == ""
+  expect(anthropic_effort_for("claude-opus-4-5", "max")) == "high"
+  expect(anthropic_effort_for("claude-opus-4-5", "medium")) == "medium"
+  expect(anthropic_effort_for("claude-sonnet-4-6", "xhigh")) == "high"
+  expect(anthropic_effort_for("claude-sonnet-4-6", "max")) == "max"
+  expect(anthropic_effort_for("claude-opus-5-5", "xhigh")) == "xhigh"
+  expect(anthropic_effort_for("claude-haiku-5-5", "high")) == "high"
+  expect(anthropic_effort_for("claude-opus-5-5", "turbo")) == ""
+  let ap = build_anthropic_payload(HxoConfig{provider: "anthropic", api_format: "anthropic", model: "claude-haiku-4-5", effort: "high"}, "S", "", sample_msgs(), [], 7, true)
+  expect(ap.contains("output_config")) == false
+}
+
 test "parse_anthropic_response and parse_openai_response extract text, thinking, tool calls, usage, and errors" {
   let ar = parse_anthropic_response("{\"content\":[{\"type\":\"thinking\",\"thinking\":\"t1\"},{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a\"}},{\"type\":\"tool_use\",\"name\":\"NoId\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":3},\"stop_reason\":\"tool_use\"}") ?? e => fault(e)
   expect(ar.thinking) == "t1"

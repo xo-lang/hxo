@@ -128,6 +128,21 @@ pub fn anthropic_effort_ok(effort: Str) -> Bool {
   effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max"
 }
 
+/// The output_config.effort to send Anthropic for model, or "" to send none.
+/// Claude 3, Opus 4 and 4.1, Sonnet 4 and 4.5, and Haiku 4.5 answer 400 "This
+/// model does not support the effort parameter"; Opus 4.5 takes low, medium and
+/// high; Opus and Sonnet 4.6 take every level but xhigh. A level a model lacks
+/// becomes "high".
+pub fn anthropic_effort_for(model: Str, effort: Str) -> Str {
+  if !anthropic_effort_ok(effort) { return "" }
+  for p in ["claude-3", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-4-0", "claude-sonnet-4-2", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2"] {
+    if model.starts_with(p) { return "" }
+  }
+  if model.starts_with("claude-opus-4-5") && (effort == "xhigh" || effort == "max") { return "high" }
+  if (model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6")) && effort == "xhigh" { return "high" }
+  effort
+}
+
 pub fn build_anthropic_payload(
   cfg: HxoConfig,
   system_prompt: Str,
@@ -179,8 +194,9 @@ pub fn build_anthropic_payload(
   // deprecated for this model") and take effort as output_config.effort.
   let official = is_anthropic_api(cfg)
   if official {
-    if anthropic_effort_ok(cfg.effort) {
-      fields.push(("output_config", ambient.jobj([("effort", ambient.jstr(cfg.effort))])))
+    let eff = anthropic_effort_for(cfg.model, cfg.effort)
+    if eff != "" {
+      fields.push(("output_config", ambient.jobj([("effort", ambient.jstr(eff))])))
     }
   } else {
     fields.push(("temperature", json.Value.Num(cfg.temp)))
