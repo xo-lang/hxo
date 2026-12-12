@@ -104,6 +104,7 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 ## Project & Global Configuration (`~/.hxo/config.json`, `.hxo.json`, `.hxo/skills/`, & `AGENTS.md`)
 
 - **User-Global Config (`~/.hxo/config.json`) & `~/.hxo/skills/`**: configure default `provider`, `model`, `models`, `models_strict`, `llm_url`, `api`, `api_key_env`, `env`, `mode`, `permissions`, and global skills once so running bare `hxo` in any directory works out of the box. Project `.hxo.json` and `.hxo/skills/` override global settings.
+- **Claude guidance (`~/.hxo/prompts/claude.md`)**: with the Anthropic provider (wire format `claude`), Hxo adds a short working-guidance section to the system prompt, ahead of `AGENTS.md`. A non-empty `~/.hxo/prompts/claude.md` replaces that section with your own text; it is read at each turn and never leaves your machine except as the prompt.
   ```json
   {
     "provider": "subconscious",

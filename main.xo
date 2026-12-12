@@ -266,6 +266,7 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[amb
   var cfg = HxoConfig{
     workspace: cli.cfg.workspace,
     state_dir: eff_state_dir,
+    prompts_dir: if home_dir.trim() != "" { path.join(path.join(home_dir, ".hxo"), "prompts") } else { "" },
     bus_dir: eff_bus_dir,
     compact_budget_chars: cli.cfg.compact_budget_chars,
     approval_mode: cli.cfg.approval_mode,

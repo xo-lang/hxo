@@ -294,7 +294,7 @@ pub fn inspect_prefix_drift(
   let live_tools = active_tool_defs(rt)
   let live_tools_json = serialize_tools_canonical(live_tools)
   let (live_proj, git_body, agents_body, mem_body) = build_live_proj_instructions(fs, rt, cfg, s)
-  let live_sys = base_system_prompt(s.workspace, s.mode, live_tools, live_proj)
+  let live_sys = base_system_prompt(s.workspace, s.mode, live_tools, with_format_guidance(format_guidance(fs, cfg), live_proj))
 
   var reasons: List[Str] = []
   if s.cached_model != "" && cfg.model != "" && cfg.model != s.cached_model {
@@ -752,7 +752,7 @@ pub fn run_hxo_turn(
       }
       (s.cached_system_prompt, rt_tools)
     } else {
-      (base_system_prompt(s.workspace, s.mode, tools, proj_instructions), tools)
+      (base_system_prompt(s.workspace, s.mode, tools, with_format_guidance(format_guidance(os.fs, call_cfg), proj_instructions)), tools)
     }
     let cur_turn = s.turns
     let use_delta = call_cfg.api_format == "responses" && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()

@@ -102,6 +102,23 @@ test "claude_effort_for sends effort only to models that take it, at a level the
   expect(hp.contains("output_config")) == false
 }
 
+test "format claude adds its guidance to the system prompt, replaced by prompts_dir/claude.md" uses (clock, fs) {
+  let dir = "/tmp/xo_hxo_prompts_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(dir)?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup prompts dir") }
+  let claude = HxoConfig{api_format: "claude", prompts_dir: dir}
+  expect(format_guidance(os.fs, claude)) == CLAUDE_GUIDANCE
+  expect(format_guidance(os.fs, HxoConfig{api_format: "anthropic", prompts_dir: dir})) == ""
+  expect(format_guidance(os.fs, HxoConfig{api_format: "anthropic", llm_url: "https://api.anthropic.com/v1"})) == CLAUDE_GUIDANCE
+  os.fs.write("${dir}/claude.md", "  \n".bytes())?
+  expect(format_guidance(os.fs, claude)) == CLAUDE_GUIDANCE
+  os.fs.write("${dir}/claude.md", "My own rules.\n".bytes())?
+  expect(format_guidance(os.fs, claude)) == "My own rules."
+  expect(with_format_guidance("G", "P")) == "G\n\nP"
+  expect(with_format_guidance("", "P")) == "P"
+  expect(with_format_guidance("G", "")) == "G"
+}
+
 test "parse_anthropic_response and parse_openai_response extract text, thinking, tool calls, usage, and errors" {
   let ar = parse_anthropic_response("{\"content\":[{\"type\":\"thinking\",\"thinking\":\"t1\"},{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a\"}},{\"type\":\"tool_use\",\"name\":\"NoId\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":3},\"stop_reason\":\"tool_use\"}") ?? e => fault(e)
   expect(ar.thinking) == "t1"
