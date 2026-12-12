@@ -64,6 +64,23 @@ test "build_anthropic_payload and build_openai_payload encode prompts, tools, an
   expect(ap3.contains("REM")) == true
 }
 
+test "build_anthropic_payload sends Anthropic's own API no local-server extension fields" {
+  let msgs = sample_msgs()
+  for cfg in [
+    HxoConfig{llm_url: "https://api.anthropic.com/v1", api_format: "anthropic", model: "m1", effort: "high", repeat_breaker: true},
+    HxoConfig{provider: "anthropic", llm_url: "https://proxy.example/v1", api_format: "anthropic", model: "m1", effort: "high", repeat_breaker: true},
+  ] {
+    expect(is_anthropic_api(cfg)) == true
+    let ap = build_anthropic_payload(cfg, "SYS", "", msgs, [], 7, true)
+    expect(ap.contains("\"seed\"")) == false
+    expect(ap.contains("\"xo_effort\"")) == false
+    expect(ap.contains("\"repeat_breaker\"")) == false
+    expect(ap.contains("\"model\":\"m1\"")) == true
+    expect(ap.contains("\"stream\":true")) == true
+  }
+  expect(is_anthropic_api(test_cfg("anthropic", true))) == false
+}
+
 test "parse_anthropic_response and parse_openai_response extract text, thinking, tool calls, usage, and errors" {
   let ar = parse_anthropic_response("{\"content\":[{\"type\":\"thinking\",\"thinking\":\"t1\"},{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a\"}},{\"type\":\"tool_use\",\"name\":\"NoId\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":3},\"stop_reason\":\"tool_use\"}") ?? e => fault(e)
   expect(ar.thinking) == "t1"

@@ -117,6 +117,12 @@ fn mark_msg_cacheable(msg_v: json.Value) -> json.Value {
   ambient.jobj([("role", ambient.jstr(role)), ("content", marked)])
 }
 
+/// Whether cfg talks to Anthropic's own Messages API (provider "anthropic" or an
+/// api.anthropic.com URL), which refuses fields it does not define.
+pub fn is_anthropic_api(cfg: HxoConfig) -> Bool {
+  cfg.provider == "anthropic" || cfg.llm_url.contains("api.anthropic.com")
+}
+
 pub fn build_anthropic_payload(
   cfg: HxoConfig,
   system_prompt: Str,
@@ -162,15 +168,20 @@ pub fn build_anthropic_payload(
     ("tools", anthropic_tools_json(tools, cfg.prompt_caching)),
     ("max_tokens", ambient.jint(cfg.max_tokens)),
     ("temperature", json.Value.Num(cfg.temp)),
-    ("seed", ambient.jint(seed)),
   ]
+  // seed, xo_effort and repeat_breaker are extensions of the local xo server;
+  // Anthropic's own API answers 400 "Extra inputs are not permitted" to them.
+  let official = is_anthropic_api(cfg)
+  if !official {
+    fields.push(("seed", ambient.jint(seed)))
+  }
   if stream {
     fields.push(("stream", ambient.jbool(true)))
   }
-  if cfg.effort != "" {
+  if cfg.effort != "" && !official {
     fields.push(("xo_effort", ambient.jstr(cfg.effort)))
   }
-  if cfg.repeat_breaker {
+  if cfg.repeat_breaker && !official {
     fields.push(("repeat_breaker", ambient.jbool(true)))
   }
   ambient.jobj(fields).encode()
