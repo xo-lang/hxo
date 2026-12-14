@@ -134,7 +134,7 @@ pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
     api_key_env: "SUBCONSCIOUS_API_KEY",
     responses_stateful: false,
     max_tokens: 32768,
-    compact_budget_tokens: 2000000,
+    compact_budget_tokens: 0,
     order: 1,
   })
 }
@@ -297,7 +297,7 @@ pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
   cfg.api_key_env = p.api_key_env
   cfg.responses_stateful = p.responses_stateful
   if p.max_tokens > 0 { cfg.max_tokens = p.max_tokens }
-  if p.compact_budget_tokens > 0 { cfg.compact_budget_chars = p.compact_budget_tokens * 4 }
+  if p.compact_budget_tokens >= 0 { cfg.compact_budget_chars = p.compact_budget_tokens * 4 }
 }
 
 pub struct LlmRequestPayload {

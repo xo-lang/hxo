@@ -3340,6 +3340,7 @@ test "unified /model lists all authenticated providers and resume restores per-s
   expect(after_s.provider) == "subconscious"
   expect(after_s.api_format) == "subconscious"
   expect(after_s.api_key) == "sk-sub-multi-111"
+  expect(after_s.compact_budget_chars) == 0
 
   // Reload persisted session from disk: verify provider & model survived!
   let st2 = new_session_store(state_dir)

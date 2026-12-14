@@ -959,7 +959,7 @@ pub fn save_global_login_config(
     if preset.max_tokens > 0 {
       root = json_obj_set(root, "max_tokens", ambient.jint(preset.max_tokens))
     }
-    if preset.compact_budget_tokens > 0 {
+    if preset.compact_budget_tokens >= 0 {
       root = json_obj_set(root, "compact_budget_tokens", ambient.jint(preset.compact_budget_tokens))
     }
   }
@@ -1051,6 +1051,7 @@ pub fn save_global_models_config(
   if cfg.model.trim() != "" {
     root = json_obj_set(root, "model", ambient.jstr(cfg.model.trim()))
   }
+  root = json_obj_set(root, "compact_budget_tokens", ambient.jint(if cfg.compact_budget_chars > 0 { cfg.compact_budget_chars / 4 } else { 0 }))
   var mvals: List[json.Value] = []
   for m in models_list { mvals.push(ambient.jstr(m)) }
   root = json_obj_set(root, "models", ambient.jlist(mvals))
