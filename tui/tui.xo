@@ -957,7 +957,17 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
                 arg_summary = "${xs.len()} ${w}"
               }
             }
-            _ => {}
+            _ => match v.get("questions") {
+              Some(json.Value.List(qs)) => {
+                if qs.len() == 1 {
+                  let q0 = json_str_field(qs[0], "question")
+                  arg_summary = if q0 != "" { q0 } else { "1 question" }
+                } else {
+                  arg_summary = "${qs.len()} questions"
+                }
+              }
+              _ => {}
+            }
           }
         }
       }

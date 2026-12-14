@@ -105,6 +105,27 @@ test "daemon router serves health, plugins, mode, sessions, messages, cancel, ap
     expect(a5.status) == 200
     expect(a5.body.to_str_lossy().contains("\"allowed\":true")) == true
 
+    // POST /sessions/{id}/answer: missing id, unknown id, cross-session, and valid resolution
+    let (qreq, qch) = st.request_question(sid, [
+      AskQuestion{
+        header: "Auth",
+        question: "Which auth flow?",
+        options: [AskOption{label: "OAuth2 (Recommended)"}, AskOption{label: "API Key"}],
+      },
+    ])
+    let q1 = r.call(http.new_request("POST", "http://x/sessions/${sid}/answer", {}, "{\"answers\":{}}".bytes()))
+    expect(q1.status) == 400
+    let q2 = r.call(http.new_request("POST", "http://x/sessions/${sid}/answer", {}, "{\"id\":\"ask-nope\",\"answers\":{}}".bytes()))
+    expect(q2.status) == 404
+    let q3 = r.call(http.new_request("POST", "http://x/sessions/other/answer", {}, "{\"id\":\"${qreq.id}\",\"answers\":{\"0\":\"API Key\"}}".bytes()))
+    expect(q3.status) == 403
+    let q4 = r.call(http.new_request("POST", "http://x/sessions/${sid}/answer", {}, "{\"id\":\"${qreq.id}\",\"answers\":{\"0\":\"OAuth2 (Recommended)\"}}".bytes()))
+    expect(q4.status) == 200
+    expect(q4.body.to_str_lossy().contains("\"declined\":false")) == true
+    let got_ans = st.wait_question(qreq.id, qch)
+    expect(got_ans.declined) == false
+    expect(got_ans.answers.get("0") ?? "") == "OAuth2 (Recommended)"
+
     // POST /sessions/{id}/rewind: 200 with rewind plugin mounted, 400 on target_turn < 1
     let _ = rt.mount(rewind_plugin(st, bridge)).ignore_err("mount rewind plugin")
     let rw = r.call(http.new_request("POST", "http://x/sessions/${sid}/rewind", {}, "{\"target_turn\":1,\"restore_files\":false}".bytes()))

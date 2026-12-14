@@ -160,6 +160,29 @@ pub struct ApprovalRequest {
   pub allowed: Bool = false
 } derive Json
 
+pub struct AskOption {
+  pub label: Str
+  pub description: Str = ""
+} derive Json
+
+pub struct AskQuestion {
+  pub header: Str = ""
+  pub question: Str
+  pub multi_select: Bool = false
+  pub options: List[AskOption] = []
+} derive Json
+
+pub struct QuestionRequest {
+  pub id: Str
+  pub session_id: Str
+  pub questions: List[AskQuestion]
+} derive Json
+
+pub struct QuestionAnswer {
+  pub declined: Bool = false
+  pub answers: Map[Str, Str] = {}
+} derive Json
+
 pub struct RunOutcome {
   pub final_text: Str
   pub turns: Int

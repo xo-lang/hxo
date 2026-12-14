@@ -3480,3 +3480,142 @@ test "todo plugin emits KV-cache-safe staleness reminder after 4 turns and suppo
   expect(st.get_todos(s.id).is_empty()) == true
   expect(run_bt(20)) == ""
 }
+
+test "AskUserQuestion plugin handles non-interactive fast-fail, interactive Q&A, session cancel, and TUI picker" uses (clock, sync) {
+  let rt = ambient.new_ambient({"mode": "plan"})
+  defer { rt.shutdown() }
+  let st = new_session_store("")
+  let s = st.create_session(os.clock, ".", "plan")
+  let _ = rt.mount(ask_user_plugin(st)) ?? e => fault(e)
+
+  // Verify tool registration: non-read-only so it never runs in parallel batches.
+  let defs = active_tool_defs(rt)
+  var found_ask = false
+  for td in defs {
+    if td.name == "AskUserQuestion" {
+      found_ask = true
+      expect(td.read_only) == false
+    }
+  }
+  expect(found_ask) == true
+
+  let q_args = ambient.jobj([
+    ("questions", ambient.jlist([
+      ambient.jobj([
+        ("header", ambient.jstr("Auth")),
+        ("question", ambient.jstr("Which auth flow?")),
+        ("multi_select", ambient.jbool(false)),
+        ("options", ambient.jlist([
+          ambient.jobj([("label", ambient.jstr("OAuth2 (Recommended)")), ("description", ambient.jstr("Refresh tokens"))]),
+          ambient.jobj([("label", ambient.jstr("API Key")), ("description", ambient.jstr("Static header"))]),
+          ambient.jobj([("label", ambient.jstr("Other")), ("description", ambient.jstr("Should be stripped"))]),
+        ])),
+      ]),
+      ambient.jobj([
+        ("header", ambient.jstr("Targets")),
+        ("question", ambient.jstr("Which platforms?")),
+        ("multiSelect", ambient.jbool(true)),
+        ("options", ambient.jlist([
+          ambient.jobj([("label", ambient.jstr("macOS"))]),
+          ambient.jobj([("label", ambient.jstr("Linux"))]),
+        ])),
+      ]),
+    ])),
+  ])
+
+  // 1. Non-interactive mode fails fast without hanging.
+  let non_int = rt.call_service("tool:AskUserQuestion", ambient.jobj([
+    ("session_id", ambient.jstr(s.id)),
+    ("turn", ambient.jint(1)),
+    ("args", q_args),
+  ])) ?? e => fault(e)
+  expect(non_int.encode().contains("non-interactive")) == true
+
+  // 2. Interactive mode emits `question_required`, blocks on channel, and resolves with answers.
+  st.set_interactive_questions(true)
+  let ans_out = scope sc {
+    let t = sc.spawn(fn() -> Str {
+      let r = rt.call_service("tool:AskUserQuestion", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("turn", ambient.jint(2)),
+        ("args", q_args),
+      ])) ?? e => return "err: ${e}"
+      match r {
+        json.Value.Str(txt) => txt
+        other => other.encode()
+      }
+    })
+    // Wait until `question_required` event is emitted, then inspect picker & resolve.
+    var qid = ""
+    var parsed_req: QuestionRequest? = None
+    for _ in 0..50 {
+      match st.events_after(s.id, 0) {
+        Some((evs, _)) => {
+          for ev in evs {
+            if ev.kind == "question_required" {
+              match parse_question_request_json(ev.message) {
+                Some(qr) => { qid = qr.id; parsed_req = Some(qr) }
+                None => {}
+              }
+            }
+          }
+        }
+        None => {}
+      }
+      if qid != "" { break }
+      os.clock.sleep(10ms)
+    }
+    expect(qid != "") == true
+    match parsed_req {
+      Some(qr) => {
+        // Model-supplied "Other" was stripped; picker auto-appends its own "Other" item.
+        expect(qr.questions.len()) == 2
+        expect(qr.questions[0].options.len()) == 2
+        expect(qr.questions[1].multi_select) == true
+        let qstate = new_ask_question_state(qr)
+        let pm = build_ask_question_picker(qstate, 0)
+        expect(pm.items.len()) == 3
+        expect(pm.items[2].value) == "__other__"
+        expect(pm.title.contains("[1/2 Auth]")) == true
+      }
+      None => fault("expected parsed QuestionRequest")
+    }
+    let res = st.resolve_question(s.id, qid, QuestionAnswer{
+      declined: false,
+      answers: {"0": "OAuth2 (Recommended)", "1": "macOS, Linux"},
+    })
+    expect(res) == "ok"
+    t.await
+  }
+  expect(ans_out.contains("OAuth2 (Recommended)")) == true
+  expect(ans_out.contains("macOS, Linux")) == true
+
+  // 3. Session cancel immediately unblocks a waiting AskUserQuestion with declined result.
+  let cancel_out = scope sc2 {
+    let t2 = sc2.spawn(fn() -> Str {
+      let r = rt.call_service("tool:AskUserQuestion", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("turn", ambient.jint(3)),
+        ("args", q_args),
+      ])) ?? e => return "err: ${e}"
+      match r {
+        json.Value.Str(txt) => txt
+        other => other.encode()
+      }
+    })
+    for _ in 0..50 {
+      match st.events_after(s.id, 0) {
+        Some((evs, _)) => {
+          var qcount = 0
+          for ev in evs { if ev.kind == "question_required" { qcount = qcount + 1 } }
+          if qcount >= 2 { break }
+        }
+        None => {}
+      }
+      os.clock.sleep(10ms)
+    }
+    expect(st.cancel_session(s.id)) == true
+    t2.await
+  }
+  expect(cancel_out.contains("declined")) == true
+}

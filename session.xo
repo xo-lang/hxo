@@ -89,11 +89,19 @@ pub struct SessionSummary {
   pub updated_ms: Int
 } derive Json
 
+struct PendingQuestion {
+  req: QuestionRequest
+  reply: Chan[QuestionAnswer]
+  decided: Bool = false
+}
+
 pub struct SessionStore {
   pub state_dir: Str
   pub bus_dir: Str = ""
   sessions: Mutex[Map[Str, Session]]
   approvals: Mutex[Map[Str, ApprovalRequest]]
+  questions: Mutex[Map[Str, PendingQuestion]]
+  interactive_questions: Atomic[Bool]
   bus_log: Mutex[List[AgentMessage]]
   seq: Atomic[Int]
   snap_seq: Atomic[Int]
@@ -105,10 +113,20 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
     bus_dir: bus_dir,
     sessions: Mutex.new({}),
     approvals: Mutex.new({}),
+    questions: Mutex.new({}),
+    interactive_questions: Atomic.new(false),
     bus_log: Mutex.new([]),
     seq: Atomic.new(0),
     snap_seq: Atomic.new(0),
   }
+}
+
+pub fn (st: SessionStore) set_interactive_questions(enabled: Bool) {
+  st.interactive_questions.set(enabled)
+}
+
+pub fn (st: SessionStore) has_interactive_questions() -> Bool {
+  st.interactive_questions.get()
 }
 
 /// Directory holding live presence (`active/`) and cross-process mailboxes (`mailboxes/`).
@@ -361,7 +379,7 @@ pub fn (st: SessionStore) events_after(sid: Str, after_seq: Int) -> (List[TurnEv
 }
 
 pub fn (st: SessionStore) cancel_session(sid: Str) -> Bool {
-  st.sessions.with(fn(var m: Map[Str, Session]) -> Bool {
+  let ok = st.sessions.with(fn(var m: Map[Str, Session]) -> Bool {
     match m.get(sid) {
       Some(s0) => {
         var s = s0
@@ -373,6 +391,10 @@ pub fn (st: SessionStore) cancel_session(sid: Str) -> Bool {
       None => false
     }
   })
+  if ok {
+    st.cancel_questions_for_session(sid)
+  }
+  ok
 }
 
 /// Queue a mid-run steering message unconditionally (if the session exists).
@@ -843,6 +865,92 @@ pub fn (st: SessionStore) wait_approval(clock: Clock, aid: Str, max_wait_ms: Int
     waited = waited + 80
   }
   false
+}
+
+pub fn (st: SessionStore) request_question(sid: Str, questions: List[AskQuestion]) -> (QuestionRequest, Chan[QuestionAnswer]) {
+  let n = st.seq.add(1)
+  let qid = "ask-${n}"
+  let req = QuestionRequest{id: qid, session_id: sid, questions: questions}
+  let ch: Chan[QuestionAnswer] = Chan.new(1)
+  let _ = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> Int {
+    m.put(qid, PendingQuestion{req: req, reply: ch, decided: false})
+    0
+  })
+  (req, ch)
+}
+
+pub fn (st: SessionStore) is_question_pending(qid: Str) -> Bool {
+  st.questions.with(fn(m: Map[Str, PendingQuestion]) -> Bool {
+    match m.get(qid) {
+      Some(p) => !p.decided
+      None => false
+    }
+  })
+}
+
+pub fn (st: SessionStore) resolve_question(sid: Str, qid: Str, ans: QuestionAnswer) -> Str {
+  let (status, ch_opt) = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> (Str, Chan[QuestionAnswer]?) {
+    match m.get(qid) {
+      Some(p0) => {
+        if sid != "" && p0.req.session_id != sid {
+          return ("forbidden", None)
+        }
+        if p0.decided {
+          return ("ok", None)
+        }
+        var p = p0
+        p.decided = true
+        m.put(qid, p)
+        ("ok", Some(p.reply))
+      }
+      None => ("not_found", None)
+    }
+  })
+  match ch_opt {
+    Some(ch) => { let _ = ch.try_send(ans) }
+    None => {}
+  }
+  status
+}
+
+pub fn (st: SessionStore) cancel_questions_for_session(sid: Str) {
+  let chans = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> List[Chan[QuestionAnswer]] {
+    var out: List[Chan[QuestionAnswer]] = []
+    var keys: List[Str] = []
+    for (k, p) in m {
+      if p.req.session_id == sid && !p.decided {
+        keys.push(k)
+      }
+    }
+    for k in keys {
+      match m.get(k) {
+        Some(p0) => {
+          var p = p0
+          p.decided = true
+          m.put(k, p)
+          out.push(p.reply)
+        }
+        None => {}
+      }
+    }
+    out
+  })
+  for ch in chans {
+    let _ = ch.try_send(QuestionAnswer{declined: true, answers: {}})
+  }
+}
+
+pub fn (st: SessionStore) wait_question(qid: Str, ch: Chan[QuestionAnswer]) -> QuestionAnswer {
+  defer {
+    let _ = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> Int {
+      let _ = m.remove(qid)
+      0
+    })
+  }
+  match ch.recv() {
+    Some(ans) => ans
+    None => QuestionAnswer{declined: true, answers: {}}
+  }
 }
 
 /// Encode a `Session` into its canonical JSON representation (shared by `store.json` and custom store plugins).

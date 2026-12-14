@@ -1,0 +1,210 @@
+// Interactive clarifying-question Ambient plugin (`ask_user`) providing the
+// `AskUserQuestion` tool.
+//
+// Lets the agent pause and present structured single-select or multi-select
+// questions (1-4 questions, 2-4 options each, with an automatic "Other" custom
+// text option) in the CLI TUI, plain CLI, or Web UI. Fails fast in headless /
+// non-interactive runs (`hxo run` without an interactive client) and is not
+// mounted in child subagents.
+use github.com/xo-lang/ambient
+use std/json
+
+fn parse_ask_options_value(v: json.Value) -> List[AskOption] {
+  var out: List[AskOption] = []
+  match v {
+    json.Value.List(items) => {
+      for it in items {
+        if out.len() >= 6 { break }
+        match it {
+          json.Value.Str(s) => {
+            let lbl = s.trim()
+            if lbl != "" && lbl.to_lower() != "other" {
+              out.push(AskOption{label: lbl, description: ""})
+            }
+          }
+          _ => {
+            let lbl = ambient.get_str(it, "label").trim()
+            let desc = ambient.get_str(it, "description").trim()
+            if lbl != "" && lbl.to_lower() != "other" {
+              out.push(AskOption{label: lbl, description: desc})
+            }
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Parse up to 4 structured questions from `AskUserQuestion` tool arguments.
+pub fn parse_ask_questions_value(v: json.Value) -> List[AskQuestion] {
+  var out: List[AskQuestion] = []
+  match v {
+    json.Value.List(items) => {
+      for it in items {
+        if out.len() >= 4 { break }
+        let qtxt = ambient.get_str(it, "question").trim()
+        if qtxt == "" { continue }
+        let hdr = ambient.get_str(it, "header").trim()
+        let ms = ambient.get_bool(it, "multi_select",
+          ambient.get_bool(it, "multiSelect",
+            ambient.get_bool(it, "is_multi_select", false)))
+        let raw_opts = it.get("options") ?? ambient.jlist([])
+        let opts = parse_ask_options_value(raw_opts)
+        if opts.is_empty() { continue }
+        out.push(AskQuestion{
+          header: hdr,
+          question: qtxt,
+          multi_select: ms,
+          options: opts,
+        })
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Parse a `QuestionRequest` from a `question_required` event payload.
+pub fn parse_question_request_json(raw: Str) -> QuestionRequest? {
+  match json.parse_value(raw) {
+    Ok(v) => {
+      let qid = ambient.get_str(v, "id").trim()
+      if qid == "" { return None }
+      let sid = ambient.get_str(v, "session_id").trim()
+      let raw_qs = v.get("questions") ?? ambient.jlist([])
+      let qs = parse_ask_questions_value(raw_qs)
+      if qs.is_empty() { return None }
+      Some(QuestionRequest{id: qid, session_id: sid, questions: qs})
+    }
+    Err(_) => None
+  }
+}
+
+/// Format the user's answers as a clear, concise tool result returned to the model.
+pub fn format_question_answer_result(questions: List[AskQuestion], ans: QuestionAnswer) -> Str {
+  if ans.declined {
+    return "User declined to answer the question(s). Proceed cautiously or ask for clarification in plain text."
+  }
+  var lines: List[Str] = ["User answered:"]
+  for (i, q) in questions.indexed() {
+    let idx_key = "${i}"
+    let chosen = match ans.answers.get(idx_key) {
+      Some(v) => v
+      None => match ans.answers.get(q.question) {
+        Some(v) => v
+        None => "(no answer)"
+      }
+    }
+    let tag = if q.header != "" { "[${q.header}] " } else { "" }
+    lines.push("- ${tag}${q.question} => ${chosen}")
+  }
+  lines.join("\n")
+}
+
+/// Format a compact 1-line summary of answers for the TUI scrollback.
+pub fn format_question_answer_summary(questions: List[AskQuestion], ans: QuestionAnswer) -> Str {
+  if ans.declined {
+    return "declined"
+  }
+  var parts: List[Str] = []
+  for (i, q) in questions.indexed() {
+    let idx_key = "${i}"
+    let chosen = match ans.answers.get(idx_key) {
+      Some(v) => v
+      None => ans.answers.get(q.question) ?? ""
+    }
+    if chosen == "" { continue }
+    if q.header != "" {
+      parts.push("${q.header}=${chosen}")
+    } else if questions.len() > 1 {
+      parts.push("Q${i + 1}=${chosen}")
+    } else {
+      parts.push(chosen)
+    }
+  }
+  if parts.is_empty() { "submitted" } else { parts.join(" · ") }
+}
+
+/// Push a `question_required` event onto `st` without requiring a `Clock` effect.
+fn push_question_event_sync(st: SessionStore, sid: Str, turn: Int, payload: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        let seq = s.events.len() + 1
+        s.events.push(TurnEvent{
+          seq: seq,
+          kind: "question_required",
+          turn: turn,
+          message: payload,
+          ts_ms: s.updated_ms,
+        })
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+/// Ambient plugin (`ask_user`) providing the `AskUserQuestion` interactive tool.
+pub fn ask_user_plugin(st: SessionStore) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "ask_user",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "AskUserQuestion",
+        description: "Ask the user 1-4 concise multiple-choice questions when genuine ambiguity in requirements or design blocks progress. Put the recommended option first with '(Recommended)'. Do not include an 'Other' option (the UI adds one automatically). Do not use for trivial yes/no confirmations or narration.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("questions", ambient.jobj([
+              ("type", ambient.jstr("array")),
+              ("items", ambient.jobj([
+                ("type", ambient.jstr("object")),
+                ("properties", ambient.jobj([
+                  ("header", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Short 1-2 word tab label, e.g. 'Auth'"))])),
+                  ("question", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Clear question text"))])),
+                  ("multi_select", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Allow selecting multiple options"))])),
+                  ("options", ambient.jobj([
+                    ("type", ambient.jstr("array")),
+                    ("items", ambient.jobj([
+                      ("type", ambient.jstr("object")),
+                      ("properties", ambient.jobj([
+                        ("label", ambient.jobj([("type", ambient.jstr("string"))])),
+                        ("description", ambient.jobj([("type", ambient.jstr("string"))])),
+                      ])),
+                      ("required", ambient.jlist([ambient.jstr("label")])),
+                    ])),
+                  ])),
+                ])),
+                ("required", ambient.jlist([ambient.jstr("question"), ambient.jstr("options")])),
+              ])),
+            ])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("questions")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id")
+        let turn = ambient.get_int(inp, "turn", 0)
+        let args = inp.get("args") ?? inp
+        let raw_qs = args.get("questions") ?? ambient.jlist([])
+        let qs = parse_ask_questions_value(raw_qs)
+        if qs.is_empty() {
+          return Ok(ambient.jstr("error: AskUserQuestion requires 1-4 questions, each with a non-empty question and at least 1 option."))
+        }
+        if sid == "" || !st.has_interactive_questions() {
+          return Ok(ambient.jstr("No interactive user is attached in non-interactive mode. Proceed using your best judgment and state your assumptions clearly."))
+        }
+        let (req, ch) = st.request_question(sid, qs)
+        push_question_event_sync(st, sid, turn, json.encode_str(req))
+        let ans = st.wait_question(req.id, ch)
+        Ok(ambient.jstr(format_question_answer_result(qs, ans)))
+      })
+      Ok(())
+    },
+  }
+}

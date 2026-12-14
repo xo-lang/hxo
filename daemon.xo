@@ -583,6 +583,32 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("allowed", ambient.jbool(allow))]).encode()))
   })
 
+  r.handle("POST /sessions/{id}/answer", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let qid = ambient.get_str(v, "id").trim()
+    if qid == "" {
+      return Ok(json_err(400, "missing question 'id'"))
+    }
+    let declined = ambient.get_bool(v, "declined", false)
+    var answers: Map[Str, Str] = {}
+    match v.get("answers") {
+      Some(json.Value.Object(pairs)) => {
+        for (k, val) in pairs {
+          match val {
+            json.Value.Str(s) => answers.put(k, s)
+            other => answers.put(k, other.encode())
+          }
+        }
+      }
+      _ => {}
+    }
+    let res = st.resolve_question(sid, qid, QuestionAnswer{declined: declined, answers: answers})
+    if res == "not_found" { return Ok(json_err(404, "question not found: ${qid}")) }
+    if res == "forbidden" { return Ok(json_err(403, "question does not belong to session ${sid}")) }
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("declined", ambient.jbool(declined))]).encode()))
+  })
+
   r.handle("POST /sessions/{id}/rename", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
     let _ = ensure_session_loaded(os, st, sid)

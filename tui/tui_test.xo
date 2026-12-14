@@ -609,6 +609,10 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   expect(tw.contains("TodoWrite(2 steps)")) == true
   let tw_clr = format_tool_start_block("TodoWrite {\"steps\":[]}", pal, 80)
   expect(tw_clr.contains("TodoWrite(clear)")) == true
+  let aq1 = format_tool_start_block("AskUserQuestion {\"questions\":[{\"question\":\"Which auth?\",\"options\":[{\"label\":\"OAuth\"}]}]}", pal, 80)
+  expect(aq1.contains("AskUserQuestion(Which auth?)")) == true
+  let aq2 = format_tool_start_block("AskUserQuestion {\"questions\":[{\"question\":\"Q1\",\"options\":[]},{\"question\":\"Q2\",\"options\":[]}]}", pal, 80)
+  expect(aq2.contains("AskUserQuestion(2 questions)")) == true
 
   // Indented Tool Hint / Policy Denied formatting inside `format_tool_done_block`
   let th_blk = format_tool_done_block("Bash -> Tool hint: use built-in Grep", CliPalette{ansi: false}, 80)

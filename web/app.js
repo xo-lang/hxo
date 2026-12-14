@@ -1133,6 +1133,35 @@ function renderEvent(ev) {
       `<button class="btn" onclick="decideApproval('${esc(ap.id)}',false,false,'${esc(ap.tool || '')}',this)">Deny</button>` +
       `</div>`;
     chat.appendChild(box);
+  } else if (ev.kind === 'question_required') {
+    hideThinking();
+    let qr = {};
+    try { qr = JSON.parse(ev.message); } catch (_) {}
+    const qs = Array.isArray(qr.questions) ? qr.questions : [];
+    const box = document.createElement('div');
+    box.className = 'approval-card';
+    box.dataset.qid = qr.id || '';
+    let html = `<div><strong>Question${qs.length > 1 ? 's' : ''} from agent</strong></div>`;
+    qs.forEach((q, qi) => {
+      const hdr = q.header ? `<span style="color:var(--accent);margin-right:6px;">[${esc(q.header)}]</span>` : '';
+      const itype = q.multi_select ? 'checkbox' : 'radio';
+      html += `<div style="margin-top:8px;" data-qi="${qi}" data-multi="${q.multi_select ? '1' : '0'}">` +
+        `<div style="font-weight:600;margin-bottom:4px;">${hdr}${esc(q.question || '')}</div>`;
+      (q.options || []).forEach((opt, oi) => {
+        const name = `ask_${esc(qr.id)}_${qi}`;
+        const desc = opt.description ? ` <span style="color:var(--muted)">— ${esc(opt.description)}</span>` : '';
+        html += `<label style="display:block;margin:3px 0;cursor:pointer;">` +
+          `<input type="${itype}" name="${name}" value="${esc(opt.label)}" ${!q.multi_select && oi === 0 ? 'checked' : ''} /> ` +
+          `${esc(opt.label)}${desc}</label>`;
+      });
+      html += `<div style="margin-top:4px;"><input type="text" class="ask-other-input" placeholder="Or type a custom answer..." style="width:100%;padding:4px 6px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:4px;" /></div></div>`;
+    });
+    html += `<div style="display:flex;gap:8px;margin-top:10px;">` +
+      `<button class="btn btn-accent" onclick="submitQuestionCard('${esc(qr.id)}',false,this)">Submit</button>` +
+      `<button class="btn" onclick="submitQuestionCard('${esc(qr.id)}',true,this)">Decline</button>` +
+      `</div>`;
+    box.innerHTML = html;
+    chat.appendChild(box);
   } else if (ev.kind === 'error' || ev.kind === 'policy_denied') {
     hideThinking();
     const d = document.createElement('div');
@@ -1253,6 +1282,33 @@ async function decideApproval(aid, allow, always, tool, btn) {
   if (r.ok && btn && btn.parentNode) {
     btn.parentNode.innerHTML =
       `<span style="color:var(--muted)">${allow ? (always ? 'Allowed for session' : 'Allowed') : 'Denied'}</span>`;
+  }
+}
+
+async function submitQuestionCard(qid, declined, btn) {
+  const card = btn ? btn.closest('.approval-card') : null;
+  const answers = {};
+  if (!declined && card) {
+    card.querySelectorAll('[data-qi]').forEach((block) => {
+      const qi = block.dataset.qi;
+      const otherEl = block.querySelector('.ask-other-input');
+      const otherVal = otherEl ? otherEl.value.trim() : '';
+      if (otherVal) {
+        answers[qi] = otherVal;
+      } else {
+        const checked = Array.from(block.querySelectorAll('input:checked')).map((el) => el.value);
+        if (checked.length > 0) answers[qi] = checked.join(', ');
+      }
+    });
+  }
+  const r = await api(`/sessions/${encodeURIComponent(state.sid)}/answer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: qid, declined, answers }),
+  });
+  if (r.ok && btn && btn.parentNode) {
+    const summary = declined ? 'Declined' : Object.values(answers).join(' · ') || 'Submitted';
+    btn.parentNode.innerHTML = `<span style="color:var(--muted)">${esc(summary)}</span>`;
   }
 }
 
