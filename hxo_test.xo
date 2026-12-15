@@ -1036,6 +1036,22 @@ test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher 
         ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
       ]))?
       expect(bg_stop2.encode().contains("had already finished")) == true
+      // A task whose completion notice went out: TaskOutput does not repeat the output.
+      let _ = rt.call_service("tool:Bash", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("echo quick_done")), ("background", ambient.jbool(true))])),
+      ]))?
+      o.clock.sleep(600ms)
+      let q_out = rt.call_service("tool:TaskOutput", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-2"))])),
+      ]))?
+      expect(q_out.encode().contains("already delivered its output")) == true
+      let q_full = rt.call_service("tool:TaskOutput", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-2")), ("full", ambient.jbool(true))])),
+      ]))?
+      expect(q_full.encode().contains("quick_done")) == true
 
       // 2. Parallel 2x researcher Agent fan-out runs both subagents concurrently!
       let s = st.create_session(o.clock, ws, "edit")
@@ -1104,6 +1120,12 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
         ])),
       ]))?
       expect(send_v.encode().contains("Delivered message to frontend")) == true
+      // Messaging your own session is refused.
+      let self_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([("to", ambient.jstr("backend")), ("message", ambient.jstr("hi me"))])),
+      ]))?
+      expect(self_v.encode().contains("is this session itself")) == true
 
       // Verify daemon job queue received the auto-wake prompt for `frontend`!
       match jobs.recv() {
@@ -2148,7 +2170,8 @@ test "background bash: no default timeout, hides exit while running, auto-notifi
         _ => ""
       }
       expect(end_s.contains("status=done exit=0")) == true
-      expect(end_s.contains("bg-finished-ok")) == true
+      // The notice already carried the output, so the poll does not repeat it.
+      expect(end_s.contains("already delivered its output")) == true
 
       bridge.stop()
     }
@@ -5141,4 +5164,34 @@ test "diff headers, line counts and read_only_dirs" uses (clock, env, fs) {
   expect(rd.contains("of 1)")) == true
   let e = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("a.txt")), ("old_string", ambient.jstr("three")), ("new_string", ambient.jstr("3"))]), [])
   expect(e.contains("@@ -3")) == true
+}
+
+test "Edit diffs show context and near_line picks the closest match" uses (clock, env, fs) {
+  let d = format_unified_diff("/a/b.txt", "1\n2\n3\n4\n5\n6\n7\n", "1\n2\n3\nX\n5\n6\n7\n", 36)
+  expect(d.contains("--- a/a/b.txt")) == true
+  expect(d.contains(" 2\n 3\n-4\n+X\n 5\n 6")) == true
+  expect(nearest_match_index(["3", "10", "40"], 12)) == 2
+  expect(nearest_match_index(["3", "10", "40"], 39)) == 3
+  let ws = "/tmp/hxo_near_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup near ws") }
+  os.fs.write("${ws}/f.txt", "x = 1\na\nb\nx = 1\nc\nx = 1\n".bytes())?
+  let st = new_session_store("")
+  let e = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("f.txt")), ("old_string", ambient.jstr("x = 1")), ("new_string", ambient.jstr("x = 2")), ("near_line", ambient.jint(5))]), [])
+  expect(e.contains("Edited")) == true
+  expect(os.fs.read_text("${ws}/f.txt")?) == "x = 1\na\nb\nx = 2\nc\nx = 1\n"
+  let miss = exec_read_file(os.fs, os.env, ws, ambient.jobj([("file_path", ambient.jstr("nope.txt"))]), 800, 100000, [])
+  expect(miss.starts_with("error: file not found: nope.txt")) == true
+}
+
+test "TodoWrite updates change statuses by step number" {
+  let cur = [TodoStep{title: "a", status: "in_progress"}, TodoStep{title: "b"}]
+  let ups = [ambient.jobj([("step", ambient.jint(1)), ("status", ambient.jstr("done"))]), ambient.jobj([("step", ambient.jint(2)), ("status", ambient.jstr("in_progress"))])]
+  let got = apply_todo_updates(cur, ups) ?? _ => []
+  expect(got.len()) == 2
+  expect(got[0].status) == "done"
+  expect(got[1].status) == "in_progress"
+  expect(got[1].title) == "b"
+  let bad = apply_todo_updates(cur, [ambient.jobj([("step", ambient.jint(3)), ("status", ambient.jstr("done"))])])
+  expect(bad.is_err()) == true
 }

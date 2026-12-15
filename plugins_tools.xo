@@ -26,6 +26,8 @@ pub struct BgTask {
   pub started_ms: Int
   pub finished_ms: Int = 0
   pub active_waiters: Int = 0
+  /// A completion notice carrying the output went to the owner session.
+  pub notice_sent: Bool = false
 }
 
 pub fn single_line_cmd_preview(s: Str, max_chars: Int) -> Str {
@@ -348,6 +350,13 @@ fn read_only_error(fp: Str) -> Str {
   "error: ${fp} is under read_only_dirs: Read, Grep and Glob work there, but Write, Edit and ApplyPatch do not"
 }
 
+fn fs_exists(fs: Fs, p: Str) -> Bool uses fs.read {
+  match fs.stat(p) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
 fn is_path_disallowed(fs: Fs, resolved: Str, disallowed: List[Str]) -> Bool uses fs.read {
   for dd in disallowed {
     if matches_dir_rule(fs, resolved, dd) {
@@ -411,7 +420,13 @@ fn exec_read_file(
 ) -> Str uses (env, fs.read) {
   let fp = ambient.get_str(args, "file_path")
   let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
-  let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
+  let txt = match fs.read_text(abs_p) {
+    Ok(t) => t
+    Err(e) => {
+      if !fs_exists(fs, abs_p) { return "error: file not found: ${fp}${if abs_p != fp { " (resolved to ${abs_p})" } else { "" }}" }
+      return "error: read ${fp}: ${e}"
+    }
+  }
   let lines = text_lines(txt)
   let start0 = ambient.get_int(args, "start_line", 1)
   let start = if start0 < 1 { 1 } else { start0 }
@@ -866,10 +881,13 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
   var out: List[Str] = [
     "--- a/${diff_header_path(fp)}",
     "+++ b/${diff_header_path(fp)}",
-    "@@ -${pre + 1},${o_end - pre} +${pre + 1},${n_end - pre} @@",
+    "@@ -${pre + 1},${o_end - pre} +${pre + 1},${n_end - pre} @@ (2 lines of context each side)",
   ]
-  if pre > 0 {
-    out.push(" ${old_ls[pre - 1]}")
+  let ctx_start = if pre >= 2 { pre - 2 } else { 0 }
+  var ci = ctx_start
+  while ci < pre {
+    out.push(" ${old_ls[ci]}")
+    ci = ci + 1
   }
   var shown = 0
   var oi = pre
@@ -892,8 +910,10 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
     shown = shown + 1
     ni = ni + 1
   }
-  if o_end < old_ls.len() && shown < max_lines {
-    out.push(" ${old_ls[o_end]}")
+  var ce = o_end
+  while ce < old_ls.len() && ce < o_end + 2 && shown < max_lines {
+    out.push(" ${old_ls[ce]}")
+    ce = ce + 1
   }
   out.join("\n")
 }
@@ -939,6 +959,21 @@ fn exec_write_file(
   }
 }
 
+/// The 1-based index of the match whose start line is closest to `near` (ties: the earlier).
+pub fn nearest_match_index(lines: List[Str], near: Int) -> Int {
+  var best = 1
+  var best_d = -1
+  for (i, ls) in lines.indexed() {
+    let ln = Int.parse(ls) ?? 0
+    let d = if ln > near { ln - near } else { near - ln }
+    if best_d < 0 || d < best_d {
+      best_d = d
+      best = i + 1
+    }
+  }
+  best
+}
+
 /// The 1-based line each match starts on, from `text.split(old)` parts.
 pub fn match_line_numbers(parts: List[Str]) -> List[Str] {
   var out: List[Str] = []
@@ -981,12 +1016,13 @@ fn exec_edit_file(
     return "error: old_string not found in ${fp}"
   }
   let n_match = parts.len() - 1
-  let occurrence = ambient.get_int(args, "occurrence", 0)
+  let near = ambient.get_int(args, "near_line", 0)
+  let occurrence = if near > 0 && n_match > 1 { nearest_match_index(match_line_numbers(parts), near) } else { ambient.get_int(args, "occurrence", 0) }
   if occurrence > n_match {
     return "error: occurrence ${occurrence} asked, but old_string matches ${n_match} time(s) in ${fp} (on lines ${match_line_numbers(parts).join(", ")})"
   }
   if !replace_all && occurrence <= 0 && n_match > 1 {
-    return "error: old_string matched ${n_match} times in ${fp} (on lines ${match_line_numbers(parts).join(", ")}); add surrounding context, pass occurrence=N (1 = first) to pick one, or replace_all=true"
+    return "error: old_string matched ${n_match} times in ${fp} (on lines ${match_line_numbers(parts).join(", ")}); add surrounding context, pass near_line=L (the match closest to line L), occurrence=N (1 = first), or replace_all=true"
   }
   snapshot_before_write(fs, st, sid, turn, fp, abs_p)
   let updated = if replace_all {
@@ -1945,7 +1981,13 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   } else {
                     spill_or_truncate(os.fs, cfg.state_dir, sid, "taskoutput", spill_seq.add(1), tailed, cfg.bash_max_bytes)
                   }
-                  let shown = if body.trim() == "" { "(no output yet)" } else { body }
+                  let shown0 = if body.trim() == "" { "(no output yet)" } else { body }
+                  // The completion notice already carried the output: don't repeat it unless asked.
+                  let shown = if tk.status != "running" && tk.notice_sent && !ambient.get_bool(args, "full", false) {
+                    "(this task's completion notice already delivered its output; pass full=true to see it again)"
+                  } else {
+                    shown0
+                  }
                   let hdr = if tk.status == "running" {
                     "task=${tk.id} status=running elapsed=${el}s"
                   } else {
@@ -2077,6 +2119,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                   cur.finished_ms = done_ms
                                 }
                                 cur.output = final_out
+                                if run_now && !waited { cur.notice_sent = true }
                                 tbl.put(tid, cur)
                                 (run_now, waited, bg_task_elapsed_s(cur, done_ms))
                               }
@@ -2186,6 +2229,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                       cur.finished_ms = done_ms
                                     }
                                     cur.output = final_out
+                                    if run_now && !waited { cur.notice_sent = true }
                                     tbl.put(promo_tid, cur)
                                     (run_now, waited, bg_task_elapsed_s(cur, done_ms))
                                   }
@@ -2402,7 +2446,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
 fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Read",
-    description: "Read a file from the workspace with optional start_line/end_line.",
+    description: "Read a text file, optionally a line range (start_line/end_line, 1-based). The first line gives the range and the file's length ('lines 1-25 of 3357'). Each line after it starts with its number and ': ' ('12: let x = 1'); the prefix is not part of the file, so leave it out of Edit's old_string.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
@@ -2467,7 +2511,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Edit",
-    description: "Replace literal text in a file (auto-snapshotted for /rewind). Provide file_path before old_string and new_string. By default old_string must match once; when it matches several times, pass occurrence=N (1 = first, as the error's line list orders them) to replace just that one, or replace_all=true for all.",
+    description: "Replace literal text in a file (auto-snapshotted for /rewind). Provide file_path before old_string and new_string. By default old_string must match once; when it matches several times, pass near_line=L to replace the match closest to line L (stays right when earlier edits shift matches), occurrence=N (1 = first), or replace_all=true for all.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
@@ -2476,6 +2520,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
         ("new_string", ambient.jobj([("type", ambient.jstr("string"))])),
         ("replace_all", ambient.jobj([("type", ambient.jstr("boolean"))])),
         ("occurrence", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("near_line", ambient.jobj([("type", ambient.jstr("integer"))])),
       ])),
       ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("old_string"), ambient.jstr("new_string")])),
     ]),

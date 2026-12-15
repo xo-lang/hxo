@@ -166,6 +166,24 @@ fn compute_todo_stale_turns(m: Mutex[Map[Str, Int]], sid: Str, cur_turn: Int) ->
   })
 }
 
+/// Applies `[{step: N, status}]` (N 1-based) to a copy of `cur`.
+pub fn apply_todo_updates(cur: List[TodoStep], ups: List[json.Value]) -> List[TodoStep] ! Str {
+  var out: List[TodoStep] = []
+  for t in cur { out.push(t) }
+  for u in ups {
+    let n = ambient.get_int(u, "step", 0)
+    let stt = ambient.get_str(u, "status").trim()
+    if n < 1 || n > out.len() { return Err("TodoWrite update step ${n} is outside 1-${out.len()}") }
+    if stt != "pending" && stt != "in_progress" && stt != "done" && stt != "skipped" && stt != "failed" {
+      return Err("TodoWrite update status '${stt}' is not pending, in_progress, done, skipped or failed")
+    }
+    var t = out[n - 1]
+    t.status = stt
+    out[n - 1] = t
+  }
+  Ok(out)
+}
+
 /// Ambient plugin (`todo`) providing the `TodoWrite` live checklist tool,
 /// a KV-cache-safe `before_turn` staleness reminder, and the `/todo` command.
 pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.PluginSpec {
@@ -178,7 +196,7 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
 
       register_tool(ctx, ToolDef{
         name: "TodoWrite",
-        description: "Maintain the live checklist shown to the user for multi-step work (3-12 steps; skip for simple 1-2 step questions or tasks). Always pass the full ordered list, calling TodoWrite in parallel with your next tool call whenever a step finishes or starts (mark the finished step 'done' and the next 'in_progress' in the same call). Before giving your final reply, mark every finished step 'done' or pass [] to clear.",
+        description: "Maintain the live checklist shown to the user for multi-step work (3-12 steps; skip for simple 1-2 step questions or tasks). Pass `steps` (the full ordered list) to set or replace it, or `updates` ([{step: N, status}], N 1-based) to change statuses only. Update it as a step finishes or starts. Before giving your final reply, mark every finished step 'done' or pass steps=[] to clear.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
@@ -203,15 +221,34 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
               ])),
             ])),
           ])),
-          ("required", ambient.jlist([ambient.jstr("steps")])),
+          ("updates", ambient.jobj([
+            ("type", ambient.jstr("array")),
+            ("items", ambient.jobj([
+              ("type", ambient.jstr("object")),
+              ("properties", ambient.jobj([
+                ("step", ambient.jobj([("type", ambient.jstr("integer"))])),
+                ("status", ambient.jobj([("type", ambient.jstr("string"))])),
+              ])),
+              ("required", ambient.jlist([ambient.jstr("step"), ambient.jstr("status")])),
+            ])),
+          ])),
         ]),
         read_only: true,
       }, fn(inp: json.Value) -> json.Value ! Str uses sync {
         let sid = ambient.get_str(inp, "session_id")
         let turn = ambient.get_int(inp, "turn", 0)
         let args = inp.get("args") ?? inp
-        let raw_steps = args.get("steps") ?? ambient.jlist([])
-        let steps = parse_todo_steps_value(raw_steps)
+        let steps = match args.get("steps") {
+          Some(raw_steps) => parse_todo_steps_value(raw_steps)
+          None => match args.get("updates") {
+            Some(json.Value.List(ups)) => {
+              let cur = if sid != "" { st.get_todos(sid) } else { [] }
+              if cur.is_empty() { return Err("TodoWrite updates need an existing list; pass steps first") }
+              apply_todo_updates(cur, ups) ?? e => return Err(e)
+            }
+            _ => return Err("TodoWrite needs steps (the full list) or updates ([{step, status}])")
+          }
+        }
         if sid != "" {
           st.set_todos(sid, steps)
           push_todo_event_sync(st, sid, turn, json.encode_str(steps))

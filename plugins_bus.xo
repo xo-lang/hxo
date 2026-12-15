@@ -157,6 +157,9 @@ pub fn deliver_peer_message(
         }
       }
     }
+    if resolved_id != "" && resolved_id == from_id {
+      return "error: '${tgt_ref}' is this session itself; nothing was sent (ListAgents marks your own row with (you))"
+    }
     if resolved_id == "" {
       match rt {
         Some(art) => {
@@ -303,8 +306,15 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
       Some(BusOp.ListAgents(sender_sid: sid, reply: rch)) => {
         var rows: List[Str] = []
         var seen: Map[Str, Bool] = {}
+        let now_ms = os.clock.now().unix_millis()
+        var hidden_idle = 0
         for ss in st.list_sessions() {
           seen.put(ss.id, true)
+          // An idle session that never ran a turn and is over 10 minutes old is clutter.
+          if ss.id != sid && ss.turns == 0 && ss.status != "running" && now_ms - ss.updated_ms > 600000 {
+            hidden_idle = hidden_idle + 1
+            continue
+          }
           let me = if ss.id == sid { " (you)" } else { "" }
           let nm = if ss.name != "" { "name=\"${ss.name}\" " } else { "" }
           rows.push("- ${nm}id=${ss.id}${me} status=${ss.status} mode=${ss.mode} turns=${ss.turns}")
@@ -359,7 +369,7 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
         let txt = if rows.is_empty() {
           "(no peer sessions registered)"
         } else {
-          "Available agent sessions:\n${rows.join("\n")}"
+          "Available agent sessions:\n${rows.join("\n")}${if hidden_idle > 0 { "\n(${hidden_idle} unused idle sessions not shown)" } else { "" }}"
         }
         rch.send(txt)
       }

@@ -1290,7 +1290,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "Lsp",
-        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Not every server offers every op: an op the server lacks returns an error saying so (xo lsp has no workspace_symbols or call hierarchy; use xo_def and xo_refs).",
+        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Ops by language: xo: diagnostics, definition, type_definition, references, hover, symbols, plus xo_def, xo_refs and xo_doc (by name, no position); it has no workspace_symbols, incoming_calls or outgoing_calls. Other servers: whatever their capabilities declare; an op a server lacks returns an error saying so.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
