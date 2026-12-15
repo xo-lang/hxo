@@ -158,3 +158,35 @@ test "daemon router serves health, plugins, mode, sessions, messages, cancel, ap
   }, os)
   expect(rc) == 0
 }
+// Sessions on one server keep their own model: a switch in one session (which
+// also rewrites the server's shared config) never moves another, and a session
+// made later starts on the model the server started with.
+test "each session on a shared server runs on its own model" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: "/tmp/hxo-daemon-test", model: "qwen4", models: ["qwen4", "qwen4-mini"], effort: "high"}
+    let cfg_box = Mutex.new(cfg)
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(cfg_box))
+    let a = jget(r.call(http.new_request("POST", "http://x/sessions", {}, b"")).body.to_str_lossy(), "id")
+    let b = jget(r.call(http.new_request("POST", "http://x/sessions", {}, b"")).body.to_str_lossy(), "id")
+    // A switches model and effort the way /model and /effort do.
+    let _ = cfg_box.with(fn(var c: HxoConfig) -> Int {
+      c.model = "qwen4-mini"
+      c.effort = "low"
+      0
+    })
+    st.set_session_model(a, "", "qwen4-mini")
+    st.set_session_effort(a, "low")
+    let shared = cfg_box.with(fn(c: HxoConfig) -> HxoConfig { c })
+    expect(session_run_cfg(o.env, rt, st, a, shared).model) == "qwen4-mini"
+    expect(session_run_cfg(o.env, rt, st, a, shared).effort) == "low"
+    expect(session_run_cfg(o.env, rt, st, b, shared).model) == "qwen4"
+    expect(session_run_cfg(o.env, rt, st, b, shared).effort) == "high"
+    let c = jget(r.call(http.new_request("POST", "http://x/sessions", {}, b"")).body.to_str_lossy(), "id")
+    expect(session_run_cfg(o.env, rt, st, c, shared).model) == "qwen4"
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

@@ -143,7 +143,7 @@ pub fn run_cmd_bridge(
     match cb.ch.recv() {
       Some(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch)) => {
         let pal = if ansi { active_cli_palette(rt) } else { tui.CliPalette{} }
-        let cur_cfg = read_cfg_box(cfg_box)
+        let cur_cfg = session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box))
         let res = if name == "ask" || name == "edit" || name == "plan" {
           rt.set_label("mode", name)
           match st.get_session(sid) {

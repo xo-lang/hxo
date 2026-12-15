@@ -369,3 +369,34 @@ test "peer messages are listed unread until the agent reads them" uses (clock, f
   }, os)
   expect(rc) == 0
 }
+
+// The server's background loop deletes presence entries older than the TTL
+// without anyone listing agents.
+test "server reaps stale presence entries on its own" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = create_temp_dir(o.fs, temp_dir(o.env), "hxo-reap") ?? _ => fault("temp dir")
+    let st = new_session_store(dir, dir)
+    let adir = dir + "/active"
+    let _ = o.fs.create_dir_all(adir).ignore_err("test mkdir")
+    let old_ms = o.clock.now().unix_millis() - PRESENCE_TTL_MS - 60000
+    let _ = o.fs.write(adir + "/dead-otter-11.json", "{\"id\":\"dead-otter-11\",\"updated_ms\":${old_ms}}".bytes()).ignore_err("test write stale")
+    let live = st.create_session(o.clock, "/tmp/w", "edit")
+    touch_active_presence(o.fs, o.clock, dir, live)
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let alive = Atomic.new(true)
+    scope wsc {
+      wsc.spawn(fn() { run_daemon_inbox_waker(o, st, jobs, alive) })
+      var tries = 0
+      while tries < 60 && (o.fs.exists(adir + "/dead-otter-11.json") ?? _ => false) {
+        o.clock.sleep(250ms)
+        tries = tries + 1
+      }
+      alive.set(false)
+    }
+    expect(o.fs.exists(adir + "/dead-otter-11.json") ?? _ => true) == false
+    expect(o.fs.exists(adir + "/${live.id}.json") ?? _ => false) == true
+    let _ = o.fs.remove_all(dir).ignore_err("test cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

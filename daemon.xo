@@ -293,10 +293,11 @@ pub fn build_daemon_router(
   // Status-line telemetry (effort, tokens, cost) and queued steering messages.
   r.handle("GET /sessions/{id}/telemetry", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
-    let cur = match cfg_box {
+    let cur0 = match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg
     }
+    let cur = session_run_cfg(os.env, rt, st, sid, cur0)
     let (in_tok, cached_tok, cost, name) = match st.get_session(sid) {
       Some(s) => (s.input_tokens, s.cached_input_tokens, s.cost_usd, s.name)
       None => return Ok(json_err(404, "session not found: ${sid}"))
@@ -625,6 +626,11 @@ pub fn build_daemon_router(
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()
     var s = st.create_session(os.clock, ws, mode, st.new_session_id(os.fs, os.clock))
+    // A new session starts on the model the server started with (its config
+    // files and flags), not on whatever another session last switched to.
+    st.set_session_model(s.id, cfg.provider, cfg.model)
+    if cfg.effort != "" { st.set_session_effort(s.id, cfg.effort) }
+    s = st.get_session(s.id) ?? s
     if init_name != "" {
       match st.rename_session(s.id, init_name) {
         Some(rs) => s = rs
@@ -895,10 +901,11 @@ pub fn build_daemon_router(
     let sid = req.param("id")
     match ensure_session_loaded(os, st, sid) {
       Some(s) => {
-        let cur_cfg = match cfg_box {
+        let cur_cfg0 = match cfg_box {
           Some(cb) => read_cfg_box(cb)
           None => cfg
         }
+        let cur_cfg = session_run_cfg(os.env, rt, st, sid, cur_cfg0)
         let home_d = os.env.get("HOME") ?? ""
         let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg, home_d)
         Ok(json_resp(200, json.encode_str(bd)))

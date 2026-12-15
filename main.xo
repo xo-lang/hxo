@@ -1762,6 +1762,21 @@ pub fn restore_session_provider_model(
   }
 }
 
+/// The config one session runs with: the server's config with the session's own
+/// provider, model and effort on top. Sessions that share a server keep their own
+/// model, so `/model` or attaching in one terminal never moves another session.
+pub fn session_run_cfg(env: Env, rt: ambient.Ambient, st: SessionStore, sid: Str, base: HxoConfig) -> HxoConfig uses (env, sync) {
+  var c = base
+  match st.get_session(sid) {
+    Some(s) => {
+      let _ = restore_session_provider_model(env, rt, None, c, s, true, true)
+      if s.effort.trim() != "" { c.effort = s.effort.trim() }
+    }
+    None => {}
+  }
+  c
+}
+
 fn format_models_overview(env: Env, cur: HxoConfig, rt: ambient.Ambient, refresh_note: Str = "") -> Str uses (env, sync) {
   let all_models = collect_unified_models(env, cur, rt)
   let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
@@ -1810,7 +1825,7 @@ pub fn apply_live_model_switch(
   arg: Str,
 ) -> (Bool, Str) uses (env, fs, proc, sync) {
   let tr = arg.trim()
-  var cur = read_cfg_box(cfg_box)
+  var cur = session_run_cfg(env, rt, st, sid, read_cfg_box(cfg_box))
   if tr == "" {
     let (n_tot, n_prov) = discover_all_authenticated_models(env, rt, cur, false)
     var note = ""
@@ -1982,7 +1997,7 @@ pub fn apply_login_command(
   arg: Str,
 ) -> (Bool, Str) uses (env, fs, proc, sync) {
   let tr = arg.trim()
-  var cur = read_cfg_box(cfg_box)
+  var cur = session_run_cfg(env, rt, st, sid, read_cfg_box(cfg_box))
   if tr == "" {
     return (true, "${format_provider_auth_summary(env, cur, rt)}\nUsage: /login <provider> [api-key]")
   }
@@ -2058,7 +2073,7 @@ pub fn apply_logout_command(
   arg: Str,
 ) -> (Bool, Str) uses (env, fs, proc, sync) {
   let tr = arg.trim()
-  var cur = read_cfg_box(cfg_box)
+  var cur = session_run_cfg(env, rt, st, sid, read_cfg_box(cfg_box))
   var target_name = cur.provider
   var target_env = cur.api_key_env.trim()
   var clear_active = true
@@ -3138,7 +3153,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
                       Some((_, exp)) => exp
                       None => job.prompt
                     }
-                    let _ = run_hxo_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
+                    let _ = run_hxo_turn(os, rt, st, job.sid, ep, session_run_cfg(os.env, rt, st, job.sid, read_cfg_box(cfg_box)), job.image_paths)
                   }
                   None => break
                 }
@@ -3204,7 +3219,7 @@ fn run_chat_plain(
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
     if init_prompt != "" {
       let t0 = os.clock.now().unix_millis()
-      let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, read_cfg_box(cfg_box), interactive_ap)
+      let (out0, str0) = run_turn_live(os, rt, st, sid, init_prompt, session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box)), interactive_ap)
       if out0.error != "" {
         if str0 { os.stdio.println("") }
         os.stdio.eprintln("error: ${out0.error}")
@@ -3277,7 +3292,7 @@ fn run_chat_plain(
         }
         None => raw_ln
       }
-      let (out, streamed) = run_turn_live(os, rt, st, sid, eff_ln, read_cfg_box(cfg_box), interactive_ap)
+      let (out, streamed) = run_turn_live(os, rt, st, sid, eff_ln, session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box)), interactive_ap)
       if out.error != "" {
         if streamed { os.stdio.println("") }
         os.stdio.eprintln("error: ${out.error}")
@@ -3313,9 +3328,17 @@ fn run_daemon_inbox_waker(
   skip_sid_box: Mutex[Str]? = None,
   watch: Atomic[Bool]? = None,
 ) uses (clock, fs, sync) {
+  var tick = 0
   while alive.get() {
     os.clock.sleep(250ms)
     if !alive.get() { break }
+    tick = tick + 1
+    // Every ~10 s: delete presence entries of sessions that stopped heartbeating
+    // (crashed or force-closed), so ~/.hxo/active holds only live sessions even
+    // when nobody lists agents.
+    if tick % 40 == 0 {
+      let _ = list_active_presences(os.fs, os.clock, st.effective_bus_dir())
+    }
     let skip_sid = match skip_sid_box {
       Some(m) => read_active_sid(m)
       None => ""
@@ -3382,7 +3405,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
                   Some((_, exp)) => exp
                   None => job.prompt
                 }
-                let _ = run_hxo_turn(os, rt, st, job.sid, ep, read_cfg_box(cfg_box), job.image_paths)
+                let _ = run_hxo_turn(os, rt, st, job.sid, ep, session_run_cfg(os.env, rt, st, job.sid, read_cfg_box(cfg_box)), job.image_paths)
               }
               None => break
             }
