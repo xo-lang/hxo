@@ -494,16 +494,47 @@ fn wildcard_match_bytes(s: Bytes, p: Bytes) -> Bool {
 }
 
 /// Match a workspace-relative path against a glob pattern (`*.md`, `*_test.xo`, `tui/*.xo`, `**/*.xo`).
+/// Whole-path glob match by segments: `*` and `?` stay inside one segment,
+/// `**` spans any number of them (zero included).
+fn glob_segments_full(p_segs: List[Str], q_segs: List[Str], pi: Int, qi: Int) -> Bool {
+  if qi >= q_segs.len() { return pi >= p_segs.len() }
+  let q = q_segs[qi]
+  if q == "**" {
+    if glob_segments_full(p_segs, q_segs, pi, qi + 1) { return true }
+    if pi < p_segs.len() { return glob_segments_full(p_segs, q_segs, pi + 1, qi) }
+    return false
+  }
+  if pi >= p_segs.len() { return false }
+  if wildcard_match_bytes(p_segs[pi].bytes(), q.bytes()) {
+    return glob_segments_full(p_segs, q_segs, pi + 1, qi + 1)
+  }
+  false
+}
+
+/// The leading directory segments of a glob that hold no wildcard
+/// (`knowledgebase/infrastructure` for `knowledgebase/infrastructure/*.md`), or "".
+pub fn glob_literal_dir(pat_raw: Str) -> Str {
+  let p = pat_raw.trim()
+  if !p.contains("/") { return "" }
+  let segs = split_path_segments(p)
+  var lit: List[Str] = []
+  var i = 0
+  while i + 1 < segs.len() {
+    let sg = segs[i]
+    if sg.contains("*") || sg.contains("?") || sg == ".." { break }
+    lit.push(sg)
+    i = i + 1
+  }
+  lit.join("/")
+}
+
 pub fn matches_file_glob(rel: Str, pat_raw: Str) -> Bool {
-  var p = pat_raw.trim()
-  if p == "" || p == "*" || p == "**/*" {
+  let p = pat_raw.trim()
+  if p == "" || p == "*" || p == "**" || p == "**/*" {
     return true
   }
-  while p.starts_with("**/") {
-    p = p[3..p.len()]
-  }
   if p.contains("/") {
-    return wildcard_match_bytes(rel.bytes(), p.bytes())
+    return glob_segments_full(split_path_segments(rel), split_path_segments(p), 0, 0)
   }
   let base = match rel.rfind("/") {
     Some(idx) => rel[idx + 1..rel.len()]
@@ -533,20 +564,33 @@ fn exec_glob_files(
   }
   let (_, deny_dirs) = read_live_dir_rules(fs, env, ws_root, allowed_dirs, disallowed_dirs)
   var files: List[Str] = []
-  walk_files(fs, base_root, base_root, files, 1000)
+  // Start at the pattern's literal directory, so a narrow pattern in a large
+  // tree walks only that directory.
+  let lit = glob_literal_dir(pat)
+  let start_dir = if lit == "" { base_root } else { path.join(base_root, lit) }
+  if lit != "" && !fs_is_dir(fs, start_dir) {
+    return "(no matching files: ${lit}/ does not exist)"
+  }
+  walk_files(fs, base_root, start_dir, files, WALK_MAX_FILES)
+  let walk_cut = files.len() >= WALK_MAX_FILES
   var matched: List[Str] = []
+  var n_more = 0
   for f in files.sort() {
     if !matches_file_glob(f, pat) { continue }
     if !deny_dirs.is_empty() {
       let abs_f = canonicalize_path(fs, if path.is_abs(f) { f } else { path.join(base_root, f) })
       if is_path_disallowed(fs, abs_f, deny_dirs) { continue }
     }
-    matched.push(f)
+    if matched.len() >= GLOB_MAX_RESULTS { n_more = n_more + 1 } else { matched.push(f) }
   }
+  let cut_note = if walk_cut { "(stopped after scanning ${WALK_MAX_FILES} files, so results may be incomplete; narrow path or pattern)" } else { "" }
   if matched.is_empty() {
-    return "(no matching files)"
+    return if walk_cut { "(no matching files) ${cut_note}" } else { "(no matching files)" }
   }
-  matched.join("\n")
+  var out = matched.join("\n")
+  if n_more > 0 { out = "${out}\n(${n_more} more matching files not shown; narrow path or pattern)" }
+  if walk_cut { out = "${out}\n${cut_note}" }
+  out
 }
 
 fn exec_grep_files(
@@ -610,11 +654,17 @@ fn exec_grep_files(
   let ws_slash = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
   let walk_root = if base_dir == ws_root || base_dir.starts_with(ws_slash) { ws_root } else { base_dir }
   var files: List[Str] = []
+  var walk_cut = false
   match fs.stat(base_dir) {
     Ok(Some(st_info)) => {
       if st_info.is_dir {
-        let cap = if glob_pat != "" { 1500 } else { 500 }
-        walk_files(fs, walk_root, base_dir, files, cap)
+        // A glob's literal directory narrows the walk when it lies under base_dir.
+        let lit = glob_literal_dir(glob_pat)
+        let lit_dir = if lit == "" { "" } else { path.join(walk_root, lit) }
+        let bd_slash = if base_dir.ends_with("/") { base_dir } else { "${base_dir}/" }
+        let start = if lit_dir != "" && (lit_dir == base_dir || lit_dir.starts_with(bd_slash)) && fs_is_dir(fs, lit_dir) { lit_dir } else { base_dir }
+        walk_files(fs, walk_root, start, files, WALK_MAX_FILES)
+        walk_cut = files.len() >= WALK_MAX_FILES
       } else {
         let root_s = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
         let rel = if base_dir.starts_with(root_s) { base_dir[root_s.len()..base_dir.len()] } else { base_dir }
@@ -663,14 +713,15 @@ fn exec_grep_files(
     }
     if more { break }
   }
+  let cut_note = if walk_cut { "(stopped after scanning ${WALK_MAX_FILES} files, so results may be incomplete; narrow path or glob)" } else { "" }
   if hits.is_empty() {
-    return "(no matches for '${pat}')"
+    return if walk_cut { "(no matches for '${pat}') ${cut_note}" } else { "(no matches for '${pat}')" }
   }
   let page = if offset >= hits.len() { [] } else { hits[offset..hits.len()] }
   if page.is_empty() {
     return "(no results past offset ${offset})"
   }
-  let body = page.join("\n")
+  let body = if walk_cut { "${page.join("\n")}\n${cut_note}" } else { page.join("\n") }
   if more {
     "${body}\n(more results: showing ${page.len()} from offset ${offset}; pass offset=${offset + page.len()} for the next page, or narrow path/glob)"
   } else {
@@ -702,6 +753,9 @@ fn sanitize_spill_id(raw: Str) -> Str {
 /// via `Read`/`Grep` without re-running the tool. Falls back to plain `truncate_head_tail`
 /// if `state_dir` is empty or the write fails.
 pub const SPILL_PREVIEW_BYTES: Int = 2048
+/// Files Glob and Grep visit before stopping (and saying so).
+pub const WALK_MAX_FILES: Int = 100000
+pub const GLOB_MAX_RESULTS: Int = 1000
 pub const GREP_DEFAULT_HEAD_LIMIT: Int = 250
 pub const GREP_LINE_MAX_CHARS: Int = 500
 
@@ -2261,11 +2315,12 @@ fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Glob",
-    description: "List workspace files matching a filename pattern (e.g. '*.xo').",
+    description: "List files matching a glob. A pattern without '/' matches file names anywhere ('*.xo'); with '/' it matches the path from the search root ('compiler/lexer/*.xo', '**/infrastructure/*.md'), where '*' stays within one directory and '**' spans any number. Optional path sets the search root. Returns up to 1000 paths and says when it stopped early.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
         ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("path", ambient.jobj([("type", ambient.jstr("string"))])),
       ])),
     ]),
     read_only: true,

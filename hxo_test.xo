@@ -4961,3 +4961,25 @@ test "an oversized result is saved with a 2 KB preview" uses (fs) {
   expect(out.contains("this is the first 2048")) == true
   expect(out.len() < 2600) == true
 }
+
+test "Glob and Grep reach files past the first thousand and say when they stop" uses (clock, env, fs) {
+  let ws = "/tmp/hxo_glob_big_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${ws}/a")?
+  os.fs.create_dir_all("${ws}/kb/infra/deep")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup glob ws") }
+  for i in 0..1600 { os.fs.write("${ws}/a/f${i}.txt", "x".bytes())? }
+  os.fs.write("${ws}/kb/infra/tools.md", "Symptom to first tool\n".bytes())?
+  os.fs.write("${ws}/kb/infra/deep/more.md", "x".bytes())?
+  let g = fn(p: Str) -> Str uses (env, fs.read) { exec_glob_files(os.fs, os.env, ws, ambient.jobj([("pattern", ambient.jstr(p))]), []) }
+  expect(g("kb/infra/*.md")) == "kb/infra/tools.md"
+  expect(g("**/infra/*.md")) == "kb/infra/tools.md"
+  expect(g("kb/**/*.md")) == "kb/infra/deep/more.md\nkb/infra/tools.md"
+  expect(g("tools.md")) == "kb/infra/tools.md"
+  expect(g("*.md")) == "kb/infra/deep/more.md\nkb/infra/tools.md"
+  expect(g("a/*.txt").contains("600 more matching files not shown")) == true
+  expect(g("nope/*.md").contains("does not exist")) == true
+  let gr = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("Symptom to first"))]), 65536, Some(os.env))
+  expect(gr) == "kb/infra/tools.md"
+  expect(matches_file_glob("compiler/lexer/sub/x.xo", "compiler/lexer/*.xo")) == false
+  expect(glob_literal_dir("knowledgebase/infrastructure/*.md")) == "knowledgebase/infrastructure"
+}
