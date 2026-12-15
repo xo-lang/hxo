@@ -9,6 +9,7 @@ use std/json
 
 pub enum SubagentOp {
   Run(parent_sid: Str, workspace: Str, args: json.Value, reply: Chan[Str])
+  Fork(parent_sid: Str, workspace: Str, args: json.Value, reply: Chan[Str])
   Stop
 }
 
@@ -36,6 +37,167 @@ pub fn (sb: SubagentBridge) exec_subagent(inp: json.Value) -> json.Value ! Str u
   }
 }
 
+pub fn (sb: SubagentBridge) exec_subagent_fork(inp: json.Value) -> json.Value ! Str uses sync {
+  let psid = ambient.get_str(inp, "session_id")
+  let ws = ambient.get_str(inp, "workspace")
+  let args = inp.get("args") ?? ambient.jobj([])
+  let rch: Chan[Str] = Chan.new(1)
+  sb.ch.send(SubagentOp.Fork(parent_sid: psid, workspace: ws, args: args, reply: rch))
+  match rch.recv() {
+    Some(txt) => Ok(ambient.jstr(txt))
+    None => Err("subagent fork reply closed")
+  }
+}
+
+fn msg_has_tool_use_blocks(m: ChatMsg) -> Bool {
+  match m.content {
+    json.Value.List(blks) => {
+      for b in blks {
+        if ambient.get_str(b, "type") == "tool_use" { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn clone_clean_parent_history(msgs: List[ChatMsg]) -> List[ChatMsg] {
+  // Trim trailing assistant message if it has unresolved tool_use blocks (from the turn invoking SubagentFork).
+  var end = msgs.len()
+  while end > 0 && msgs[end - 1].role == "assistant" && msg_has_tool_use_blocks(msgs[end - 1]) {
+    end = end - 1
+  }
+  var out: List[ChatMsg] = []
+  var i = 0
+  while i < end {
+    out.push(msgs[i])
+    i = i + 1
+  }
+  out
+}
+
+fn execute_subagent_fork(
+  os: Os,
+  parent_st: SessionStore,
+  os_bridge: OsBridge,
+  base_cfg: HxoConfig,
+  psid: Str,
+  ws: Str,
+  args: json.Value,
+  bus: AgentBus? = None,
+) -> Str uses (clock, fs, net.dial, proc, sync) {
+  let task = ambient.get_str(args, "task").trim()
+  if task == "" {
+    return "error: SubagentFork requires a non-empty 'task'"
+  }
+  let role0 = ambient.get_str(args, "role").trim().to_lower()
+  let role = if role0 == "worker" { "worker" } else { "researcher" }
+  let isolation = ambient.get_str(args, "isolation").trim().to_lower()
+  let child_mode = if role == "worker" { "edit" } else { "plan" }
+  let req_turns = ambient.get_int(args, "max_turns", 12)
+  let max_t = if req_turns < 1 { 1 } else if req_turns > 24 { 24 } else { req_turns }
+
+  let base_ws = if ws != "" { ws } else { base_cfg.workspace }
+  var wt_opt: WorktreeHandle? = None
+  var eff_ws = base_ws
+  if isolation == "worktree" {
+    let hint = ambient.get_str(args, "name").trim()
+    match create_git_worktree(os, base_ws, if hint != "" { hint } else { "fork" }, "hxo-sub") {
+      Ok(wt) => {
+        eff_ws = wt.path
+        wt_opt = Some(wt)
+      }
+      Err(e) => return "error: failed to create isolated worktree: ${e}"
+    }
+  }
+
+  if psid != "" {
+    let iso_tag = if wt_opt.is_some() { ":worktree" } else { "" }
+    parent_st.push_event(os.clock, psid, "subagent_start", 0, "[fork:${role}${iso_tag}] ${truncate_head_tail(task, 160)}")
+  }
+
+  let child_rt = ambient.new_ambient({"mode": child_mode})
+  let child_st = new_session_store("")
+  let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("fork readonly")
+  // Keep full tool catalog mounted so the forked child can reuse the parent's cached tool prefix;
+  // `policy_plugin` blocks mutations when child_mode == "plan"!
+  let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("fork edit")
+  let _ = child_rt.mount(policy_plugin()).ignore_err("fork policy")
+  let _ = child_rt.mount(loop_guard_plugin()).ignore_err("fork loop_guard")
+  let _ = child_rt.mount(compactor_plugin()).ignore_err("fork compactor")
+  let _ = child_rt.mount(auto_continue_plugin()).ignore_err("fork auto_continue")
+  match bus {
+    Some(ab) => { let _ = child_rt.mount(agent_bus_plugin(ab)).ignore_err("fork agent_bus") }
+    None => {}
+  }
+
+  // Lock the exact same model/provider as parent for KV-cache prefix reuse.
+  var child_cfg = base_cfg.clone_config()
+  child_cfg.workspace = eff_ws
+  child_cfg.max_turns = max_t
+  child_cfg.stream = false
+  child_cfg.responses_stateful = false
+
+  let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode)
+  var inherited_n = 0
+  if psid != "" {
+    match parent_st.get_session(psid) {
+      Some(ps) => {
+        let cloned = clone_clean_parent_history(ps.messages)
+        inherited_n = cloned.len()
+        var seeded = child_st.get_session(cs.id) ?? cs
+        seeded.messages = cloned
+        if ps.cached_system_prompt != "" {
+          seeded.cached_system_prompt = ps.cached_system_prompt
+          seeded.cached_tools_json = ps.cached_tools_json
+          seeded.freeze_prefix = true
+        }
+        let _ = child_st.save_session_preserving_live(cs.id, seeded)
+      }
+      None => {}
+    }
+  }
+
+  let wt_note = match wt_opt {
+    Some(wt) => "\nIsolated git worktree: `${wt.path}` on branch `${wt.branch}` (all paths resolve inside this worktree)."
+    None => ""
+  }
+  let prompt_body = if role == "researcher" {
+    "[FORKED SUBAGENT (read-only researcher): You inherited the parent session's full history. Complete this focused investigation using Read/Grep/Glob and return concise findings with exact file paths and line numbers.${wt_note}]\n\nTask:\n${task}"
+  } else {
+    "[FORKED SUBAGENT (worker): You inherited the parent session's full history. Complete this focused subtask cleanly and report exact files changed and verification results.${wt_note}]\n\nTask:\n${task}"
+  }
+  let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
+  child_rt.shutdown()
+
+  var wt_footer = ""
+  match wt_opt {
+    Some(wt) => {
+      let (changed, summary) = worktree_has_changes(os, wt)
+      if changed {
+        wt_footer = "\n\n[Worktree preserved: path=${wt.path}, branch=${wt.branch} (${summary})]"
+      } else {
+        let _ = cleanup_git_worktree(os, wt, true).ignore_err("cleanup clean fork worktree")
+        wt_footer = "\n\n[Worktree cleaned: no changes made on ${wt.branch}]"
+      }
+    }
+    None => {}
+  }
+
+  let header = "[SubagentFork (${role} · forked ${inherited_n} msgs · ${out.turns} turns · ${out.tool_calls} tools · stopped=${out.stopped_by})]"
+  let body = if out.error != "" {
+    "error: ${out.error}"
+  } else if out.final_text.trim() != "" {
+    truncate_head_tail(out.final_text.trim(), 16000)
+  } else {
+    "(no text output)"
+  }
+  if psid != "" {
+    parent_st.push_event(os.clock, psid, "subagent_done", 0, "${header} ${truncate_head_tail(body, 140)}")
+  }
+  "${header}\n${body}${wt_footer}"
+}
+
 fn execute_subagent_once(
   os: Os,
   parent_st: SessionStore,
@@ -52,18 +214,36 @@ fn execute_subagent_once(
   }
   let role0 = ambient.get_str(args, "role").trim().to_lower()
   let role = if role0 == "worker" { "worker" } else { "researcher" }
+  let isolation = ambient.get_str(args, "isolation").trim().to_lower()
   let child_mode = if role == "worker" { "edit" } else { "plan" }
   let req_turns = ambient.get_int(args, "max_turns", 12)
   let max_t = if req_turns < 1 { 1 } else if req_turns > 24 { 24 } else { req_turns }
 
+  let base_ws = if ws != "" { ws } else { base_cfg.workspace }
+  let sub_name = ambient.get_str(args, "name").trim()
+  var wt_opt: WorktreeHandle? = None
+  var eff_ws = base_ws
+  if isolation == "worktree" {
+    match create_git_worktree(os, base_ws, if sub_name != "" { sub_name } else { role }, "hxo-sub") {
+      Ok(wt) => {
+        eff_ws = wt.path
+        wt_opt = Some(wt)
+      }
+      Err(e) => return "error: failed to create isolated worktree: ${e}"
+    }
+  }
+
   if psid != "" {
-    parent_st.push_event(os.clock, psid, "subagent_start", 0, "[${role}] ${truncate_head_tail(task, 160)}")
+    let iso_tag = if wt_opt.is_some() { ":worktree" } else { "" }
+    parent_st.push_event(os.clock, psid, "subagent_start", 0, "[${role}${iso_tag}] ${truncate_head_tail(task, 160)}")
   }
 
   let child_rt = ambient.new_ambient({"mode": child_mode})
   let child_st = new_session_store("")
   let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("child readonly")
-  let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("child edit")
+  if role == "worker" {
+    let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("child edit")
+  }
   let _ = child_rt.mount(policy_plugin()).ignore_err("child policy")
   let _ = child_rt.mount(loop_guard_plugin()).ignore_err("child loop_guard")
   let _ = child_rt.mount(compactor_plugin()).ignore_err("child compactor")
@@ -74,23 +254,40 @@ fn execute_subagent_once(
   }
 
   var child_cfg = base_cfg.clone_config()
-  child_cfg.workspace = if ws != "" { ws } else { base_cfg.workspace }
+  child_cfg.workspace = eff_ws
   child_cfg.max_turns = max_t
   child_cfg.stream = false
   child_cfg.responses_stateful = false
 
   let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode)
-  let sub_name = ambient.get_str(args, "name").trim()
   if sub_name != "" {
     let _ = child_st.rename_session(cs.id, sub_name)
   }
+  let wt_note = match wt_opt {
+    Some(wt) => "\nIsolated git worktree: `${wt.path}` on branch `${wt.branch}` (all paths resolve inside this worktree)."
+    None => ""
+  }
   let prompt_body = if role == "researcher" {
-    "You are a focused read-only research subagent. Investigate the task concisely and return exact file paths, line numbers, and findings.\n\nTask:\n${task}"
+    "You are a focused read-only research subagent. Investigate the task concisely and return exact file paths, line numbers, and findings.${wt_note}\n\nTask:\n${task}"
   } else {
-    "You are a focused worker subagent. Complete the task cleanly and report exact files changed and verification results.\n\nTask:\n${task}"
+    "You are a focused worker subagent. Complete the task cleanly and report exact files changed and verification results.${wt_note}\n\nTask:\n${task}"
   }
   let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
   child_rt.shutdown()
+
+  var wt_footer = ""
+  match wt_opt {
+    Some(wt) => {
+      let (changed, summary) = worktree_has_changes(os, wt)
+      if changed {
+        wt_footer = "\n\n[Worktree preserved: path=${wt.path}, branch=${wt.branch} (${summary})]"
+      } else {
+        let _ = cleanup_git_worktree(os, wt, true).ignore_err("cleanup clean subagent worktree")
+        wt_footer = "\n\n[Worktree cleaned: no changes made on ${wt.branch}]"
+      }
+    }
+    None => {}
+  }
 
   let header = "[Subagent (${role} · ${out.turns} turns · ${out.tool_calls} tools · stopped=${out.stopped_by})]"
   let body = if out.error != "" {
@@ -103,7 +300,7 @@ fn execute_subagent_once(
   if psid != "" {
     parent_st.push_event(os.clock, psid, "subagent_done", 0, "${header} ${truncate_head_tail(body, 140)}")
   }
-  "${header}\n${body}"
+  "${header}\n${body}${wt_footer}"
 }
 
 /// Actor loop owning OS/network effects for child subagent runs.
@@ -126,6 +323,12 @@ pub fn run_subagent_bridge(
             let _ = rch.send(res)
           })
         }
+        Some(SubagentOp.Fork(parent_sid: psid, workspace: ws, args: args, reply: rch)) => {
+          sub_sc.spawn(fn() {
+            let res = execute_subagent_fork(os, parent_st, os_bridge, base_cfg, psid, ws, args, bus)
+            let _ = rch.send(res)
+          })
+        }
         Some(SubagentOp.Stop) | None => break
       }
     }
@@ -139,18 +342,37 @@ pub fn subagent_plugin(sb: SubagentBridge) -> ambient.PluginSpec {
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "Agent",
-        description: "Delegate a focused subtask or codebase exploration to an isolated child subagent (role='researcher' read-only by default, or role='worker' for edits) so heavy searches don't clutter main context.",
+        description: "Delegate a focused subtask or codebase exploration to an isolated child subagent (role='researcher' read-only by default, or role='worker' for edits; set isolation='worktree' for an isolated temporary git worktree).",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
             ("task", ambient.jobj([("type", ambient.jstr("string"))])),
             ("role", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("researcher"), ambient.jstr("worker")]))])),
+            ("isolation", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("none"), ambient.jstr("worktree")])), ("description", ambient.jstr("Set to 'worktree' to run in an isolated git worktree (auto-cleaned if no changes, preserved with branch+path if modified)."))])),
+            ("name", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional short label for the subagent or worktree branch."))])),
             ("max_turns", ambient.jobj([("type", ambient.jstr("integer"))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("task")])),
         ]),
         read_only: false,
       }, fn(inp: json.Value) -> json.Value ! Str uses sync { sb.exec_subagent(inp) })
+
+      register_tool(ctx, ToolDef{
+        name: "SubagentFork",
+        description: "Fork a child subagent that inherits the parent session's exact conversation history and cached prefix on the same model/provider for KV-cache reuse (role='researcher' read-only by default, or role='worker'; optional isolation='worktree').",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("task", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("role", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("researcher"), ambient.jstr("worker")]))])),
+            ("isolation", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("none"), ambient.jstr("worktree")])), ("description", ambient.jstr("Set to 'worktree' to run in an isolated git worktree."))])),
+            ("name", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional short label for the worktree branch."))])),
+            ("max_turns", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("task")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync { sb.exec_subagent_fork(inp) })
       Ok(())
     },
   }

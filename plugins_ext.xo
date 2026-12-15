@@ -8,7 +8,9 @@ use std/json
 use std/path
 
 // ---------------------------------------------------------------------------
-// 1. Project-local Skills (`.hxo/skills/*.md` and `.hxo/skills/<name>/SKILL.md`)
+// 1. Project & Global Skills v2 (`.hxo/skills/`, `.claude/skills/`, `.agents/skills/`)
+//    Supports both user-invoked `/<name> [args]` slash commands and
+//    model-triggered on-demand loading via the `Skill` tool + compact catalog.
 // ---------------------------------------------------------------------------
 
 pub struct SkillDef {
@@ -16,13 +18,45 @@ pub struct SkillDef {
   pub description: Str
   pub body: Str
   pub file_path: Str
+  pub base_dir: Str = ""
+  pub source: Str = ""
+  pub disable_model_invocation: Bool = false
+  pub allowed_tools: List[Str] = []
 }
 
-fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str) -> SkillDef {
+fn strip_yaml_scalar_quotes(s: Str) -> Str {
+  let tr = s.trim()
+  if tr.len() >= 2 && ((tr.starts_with("\"") && tr.ends_with("\"")) || (tr.starts_with("'") && tr.ends_with("'"))) {
+    return tr[1..tr.len() - 1].trim()
+  }
+  tr
+}
+
+fn parse_yaml_bool_val(s: Str) -> Bool {
+  let lo = strip_yaml_scalar_quotes(s).to_lower()
+  lo == "true" || lo == "yes" || lo == "1"
+}
+
+fn parse_yaml_list_inline(s: Str) -> List[Str] {
+  var tr = s.trim()
+  if tr.starts_with("[") && tr.ends_with("]") && tr.len() >= 2 {
+    tr = tr[1..tr.len() - 1]
+  }
+  var out: List[Str] = []
+  for part in tr.split(",") {
+    let clean = strip_yaml_scalar_quotes(part)
+    if clean != "" { out.push(clean) }
+  }
+  out
+}
+
+fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str, source: Str = "") -> SkillDef {
   let text = raw.replace("\r\n", "\n")
   let lines = text.split("\n")
   var name = default_name
   var desc = ""
+  var disable_model = false
+  var allowed_tools: List[Str] = []
   var body_start = 0
 
   if !lines.is_empty() && lines[0].trim() == "---" {
@@ -35,12 +69,21 @@ fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str) -> SkillDef
         j = j + 1
         break
       }
-      if tr.to_lower().starts_with("name:") {
-        let v = tr[5..tr.len()].trim()
+      let lo = tr.to_lower()
+      if lo.starts_with("name:") {
+        let v = strip_yaml_scalar_quotes(tr[5..tr.len()])
         if v != "" { name = v }
-      } else if tr.to_lower().starts_with("description:") {
-        let v = tr[12..tr.len()].trim()
+      } else if lo.starts_with("description:") {
+        let v = strip_yaml_scalar_quotes(tr[12..tr.len()])
         if v != "" { desc = v }
+      } else if lo.starts_with("disable-model-invocation:") {
+        disable_model = parse_yaml_bool_val(tr[25..tr.len()])
+      } else if lo.starts_with("user-invocable-only:") {
+        disable_model = parse_yaml_bool_val(tr[20..tr.len()])
+      } else if lo.starts_with("allowed-tools:") {
+        for t in parse_yaml_list_inline(tr[14..tr.len()]) {
+          allowed_tools.push(t)
+        }
       }
       j = j + 1
     }
@@ -67,23 +110,64 @@ fn parse_skill_markdown(default_name: Str, raw: Str, file_path: Str) -> SkillDef
   }
   if desc == "" { desc = "Run skill /${name}" }
   let body = body_lines.join("\n").trim()
-  SkillDef{name: name, description: desc, body: body, file_path: file_path}
+  let base_dir = path.dir(file_path)
+  SkillDef{
+    name: name,
+    description: desc,
+    body: body,
+    file_path: file_path,
+    base_dir: base_dir,
+    source: source,
+    disable_model_invocation: disable_model,
+    allowed_tools: allowed_tools,
+  }
 }
 
-/// Discover markdown skills from `<workspace>/.hxo/skills/`
-/// and optionally user-global `<home_dir>/.hxo/skills/`.
-/// Supports both `<name>.md` and `<name>/SKILL.md`. Workspace skills take priority over global skills.
-pub fn discover_workspace_skills(fs: Fs, workspace: Str, home_dir: Str = "") -> List[SkillDef] uses fs.read {
+/// Render a skill body with `$ARGUMENTS` substitution and base-dir context.
+pub fn render_skill_body(name: Str, body: Str, base_dir: Str, allowed_tools: List[Str], args: Str) -> Str {
+  let clean_args = args.trim()
+  let expanded = if body.contains("$ARGUMENTS") {
+    body.replace("$ARGUMENTS", clean_args)
+  } else if clean_args != "" {
+    "${body}\n\nUser request / arguments:\n${clean_args}"
+  } else {
+    body
+  }
+  var header_parts: List[Str] = ["[Skill /${name}]"]
+  if base_dir.trim() != "" {
+    header_parts.push("Skill directory: `${base_dir}` (resolve relative scripts/references from here).")
+  }
+  if !allowed_tools.is_empty() {
+    header_parts.push("Preferred/allowed tools for this skill: ${allowed_tools.join(", ")}.")
+  }
+  "${header_parts.join("\n")}\n\n${expanded}"
+}
+
+/// Discover markdown skills across workspace & user-global skill directories:
+/// `.hxo/skills/`, `.claude/skills/`, `.agents/skills/`, and any installed bundle skill dirs.
+/// Supports both `<name>.md` and `<name>/SKILL.md`.
+pub fn discover_workspace_skills(
+  fs: Fs,
+  workspace: Str,
+  home_dir: Str = "",
+  extra_skill_dirs: List[(Str, Str)] = [],
+) -> List[SkillDef] uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
-  var dirs: List[Str] = [
-    path.join(ws, ".hxo/skills"),
+  var dirs: List[(Str, Str)] = [
+    (path.join(ws, ".hxo/skills"), "project:.hxo"),
+    (path.join(ws, ".claude/skills"), "project:.claude"),
+    (path.join(ws, ".agents/skills"), "project:.agents"),
   ]
+  for ed in extra_skill_dirs { dirs.push(ed) }
   if home_dir.trim() != "" {
-    dirs.push(path.join(home_dir.trim(), ".hxo/skills"))
+    let hd = home_dir.trim()
+    dirs.push((path.join(hd, ".hxo/skills"), "global:.hxo"))
+    dirs.push((path.join(hd, ".claude/skills"), "global:.claude"))
+    dirs.push((path.join(hd, ".agents/skills"), "global:.agents"))
   }
   var out: List[SkillDef] = []
   var seen: Map[Str, Bool] = {}
-  for sdir in dirs {
+  for (sdir, src_lbl) in dirs {
     let entries = fs.read_dir(sdir) ?? _ => continue
     var names: List[Str] = []
     var is_dirs: Map[Str, Bool] = {}
@@ -97,7 +181,7 @@ pub fn discover_workspace_skills(fs: Fs, workspace: Str, home_dir: Str = "") -> 
         let smd = path.join(full, "SKILL.md")
         match fs.read_text(smd) {
           Ok(raw) => {
-            let sk = parse_skill_markdown(ename, raw, smd)
+            let sk = parse_skill_markdown(ename, raw, smd, src_lbl)
             if sk.name != "" && !(seen.get(sk.name) ?? false) {
               seen.put(sk.name, true)
               out.push(sk)
@@ -109,7 +193,7 @@ pub fn discover_workspace_skills(fs: Fs, workspace: Str, home_dir: Str = "") -> 
         let stem = ename[0..ename.len() - 3]
         match fs.read_text(full) {
           Ok(raw) => {
-            let sk = parse_skill_markdown(stem, raw, full)
+            let sk = parse_skill_markdown(stem, raw, full, src_lbl)
             if sk.name != "" && !(seen.get(sk.name) ?? false) {
               seen.put(sk.name, true)
               out.push(sk)
@@ -123,12 +207,20 @@ pub fn discover_workspace_skills(fs: Fs, workspace: Str, home_dir: Str = "") -> 
   out
 }
 
-/// Ambient plugin exposing discovered `.hxo/skills/*.md` as `/<name>` slash commands.
+/// Ambient plugin exposing discovered skills as:
+/// - `/<name> [args]` slash commands (`slash:<name>` + `skill_body:<name>`)
+/// - `skills:catalog` metadata service (for `/skills`)
+/// - `prompt:section:skills` compact catalog + read-only `Skill` tool for model-triggered skills
 pub fn skills_plugin(skills: List[SkillDef]) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "skills",
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      var cat_items: List[json.Value] = []
+      var model_lines: List[Str] = []
+      var model_map: Map[Str, SkillDef] = {}
       for sk in skills {
+        var at_vals: List[json.Value] = []
+        for t in sk.allowed_tools { at_vals.push(ambient.jstr(t)) }
         let _ = ctx.provide("slash:${sk.name}", ambient.jobj([
           ("name", ambient.jstr("/${sk.name}")),
           ("description", ambient.jstr("[skill] ${sk.description}")),
@@ -138,7 +230,64 @@ pub fn skills_plugin(skills: List[SkillDef]) -> ambient.PluginSpec {
           ("name", ambient.jstr(sk.name)),
           ("description", ambient.jstr(sk.description)),
           ("body", ambient.jstr(sk.body)),
+          ("file_path", ambient.jstr(sk.file_path)),
+          ("base_dir", ambient.jstr(sk.base_dir)),
+          ("source", ambient.jstr(sk.source)),
+          ("disable_model_invocation", ambient.jbool(sk.disable_model_invocation)),
+          ("allowed_tools", ambient.jlist(at_vals)),
         ]))
+        cat_items.push(ambient.jobj([
+          ("name", ambient.jstr(sk.name)),
+          ("description", ambient.jstr(sk.description)),
+          ("file_path", ambient.jstr(sk.file_path)),
+          ("base_dir", ambient.jstr(sk.base_dir)),
+          ("source", ambient.jstr(sk.source)),
+          ("disable_model_invocation", ambient.jbool(sk.disable_model_invocation)),
+          ("allowed_tools", ambient.jlist(at_vals)),
+        ]))
+        if !sk.disable_model_invocation {
+          model_map.put(sk.name, sk)
+          model_lines.push("- `${sk.name}`: ${sk.description}")
+        }
+      }
+      let _ = ctx.provide("skills:catalog", ambient.jlist(cat_items), 10)
+      if !model_lines.is_empty() {
+        let sec_body = "## Available Skills\nCall the `Skill` tool with `name` when the user's task clearly matches one of these skills to load its full instructions on demand:\n${model_lines.join("\n")}"
+        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}skills", ambient.jobj([
+          ("title", ambient.jstr("Skills")),
+          ("priority", ambient.jint(25)),
+          ("body", ambient.jstr(sec_body)),
+        ]), 10)
+        let mm = model_map
+        register_tool(ctx, ToolDef{
+          name: "Skill",
+          description: "Load the full instructions for an available skill by name (and optional `args`). Call this when a task matches a skill listed under Available Skills.",
+          input_schema: ambient.jobj([
+            ("type", ambient.jstr("object")),
+            ("properties", ambient.jobj([
+              ("name", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Exact skill name from Available Skills (without leading '/')."))])),
+              ("args", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional arguments or context to substitute for $ARGUMENTS in the skill."))])),
+            ])),
+            ("required", ambient.jlist([ambient.jstr("name")])),
+          ]),
+          read_only: true,
+        }, fn(payload: json.Value) -> json.Value ! Str uses sync {
+          let args = payload.get("args") ?? ambient.jobj([])
+          var nm = ambient.get_str(args, "name").trim()
+          if nm.starts_with("/") { nm = nm[1..nm.len()].trim() }
+          let sk_args = ambient.get_str(args, "args").trim()
+          if nm == "" {
+            return Err("Skill requires non-empty `name`")
+          }
+          match mm.get(nm) {
+            Some(sk) => Ok(ambient.jstr(render_skill_body(sk.name, sk.body, sk.base_dir, sk.allowed_tools, sk_args)))
+            None => {
+              var avail: List[Str] = []
+              for (k, _) in mm { avail.push(k) }
+              Err("unknown skill '${nm}' (available: ${avail.sort().join(", ")})")
+            }
+          }
+        }, 10)
       }
       Ok(())
     },
@@ -161,15 +310,61 @@ pub fn expand_skill_command(rt: ambient.Ambient, raw_ln: Str) -> (Str, Str)? use
     Some(v) => {
       let body = ambient.get_str(v, "body")
       if body == "" { return None }
-      let prompt = if rest != "" {
-        "[Skill /${cmd}]\n${body}\n\nUser request:\n${rest}"
-      } else {
-        "[Skill /${cmd}]\n${body}"
+      let base_dir = ambient.get_str(v, "base_dir")
+      var allowed_t: List[Str] = []
+      match v.get("allowed_tools") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            match x {
+              json.Value.Str(s) => if s.trim() != "" { allowed_t.push(s.trim()) }
+              _ => {}
+            }
+          }
+        }
+        _ => {}
       }
+      let prompt = render_skill_body(cmd, body, base_dir, allowed_t, rest)
       Some((cmd, prompt))
     }
     None => None
   }
+}
+
+/// Live reloadable controller for the `skills` Ambient plugin (used by startup and `/skills reload`).
+pub struct SkillsHolder {
+  pub pid: Mutex[Int]
+}
+
+pub fn new_skills_holder() -> SkillsHolder {
+  SkillsHolder{pid: Mutex.new(0)}
+}
+
+pub fn (sh: SkillsHolder) reload(
+  fs: Fs,
+  rt: ambient.Ambient,
+  workspace: Str,
+  home_dir: Str,
+  extra_skill_dirs: List[(Str, Str)] = [],
+) -> Int uses (fs.read, sync) {
+  let old_pid = sh.pid.with(fn(var p: Int) -> Int {
+    let prev = p
+    p = 0
+    prev
+  })
+  if old_pid != 0 {
+    rt.dispose_plugin(old_pid)
+  }
+  let skills = discover_workspace_skills(fs, workspace, home_dir, extra_skill_dirs)
+  if !skills.is_empty() {
+    match rt.mount(skills_plugin(skills)) {
+      Ok(npid) => {
+        // xo:allow XO0804 FS discovery and Ambient mount run intentionally outside the PID lock
+        sh.pid.with(fn(var p: Int) { p = npid })
+      }
+      Err(_) => {}
+    }
+  }
+  skills.len()
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,537 @@
+// Shareable Plugin Bundles (`bundles`) for hxo.
+//
+// A plugin bundle is a portable directory or Git repo packaging any combination of:
+// - `skills/`            (`.md` or `<name>/SKILL.md`)
+// - `rules/`             (unconditional or `paths:`-scoped `.md` rules)
+// - `.mcp.json`/`mcp.json` or manifest `"mcps"` (with `${HXO_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_ROOT}` expansion)
+// - `hooks/hooks.json` or manifest `"hooks"`
+// - manifest `"lsps"` and `"stdio_plugins"`
+// - optional `AGENTS.md` / manifest `"instructions"`
+//
+// Compatible with both Hxo (`.hxo-plugin/manifest.json`, `hxo-plugin.json`) and
+// Claude Code (`.claude-plugin/plugin.json`) bundle manifests.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub struct PluginBundle {
+  pub name: Str
+  pub version: Str = ""
+  pub description: Str = ""
+  pub author: Str = ""
+  pub root: Str
+  pub scope: Str = "" // "project" | "user" | "path"
+  pub source: Str = ""
+  pub enabled: Bool = true
+  pub skills_dir: Str = ""
+  pub rules_dir: Str = ""
+  pub instructions: Str = ""
+  pub mcps: List[McpSpec] = []
+  pub lsps: List[LspServerSpec] = []
+  pub hooks: List[HookRule] = []
+  pub stdio_plugins: List[ambient.StdioPluginConfig] = []
+}
+
+fn expand_bundle_root(raw: Str, root: Str) -> Str {
+  let r1 = r#"${HXO_PLUGIN_ROOT}"#
+  let r2 = r#"${CLAUDE_PLUGIN_ROOT}"#
+  raw.replace(r1, root).replace(r2, root)
+}
+
+fn expand_mcp_bundle_root(sp: McpSpec, root: Str, bundle_name: Str) -> McpSpec {
+  var args: List[Str] = []
+  for a in sp.args { args.push(expand_bundle_root(a, root)) }
+  var env: List[(Str, Str)] = []
+  for (k, v) in sp.env { env.push((k, expand_bundle_root(v, root))) }
+  var hdrs: List[(Str, Str)] = []
+  for (k, v) in sp.headers { hdrs.push((k, expand_bundle_root(v, root))) }
+  McpSpec{
+    name: sp.name,
+    command: expand_bundle_root(sp.command, root),
+    args: args,
+    url: expand_bundle_root(sp.url, root),
+    workdir: if sp.workdir != "" { expand_bundle_root(sp.workdir, root) } else { root },
+    env: env,
+    headers: hdrs,
+    priority: sp.priority,
+    disabled: sp.disabled,
+    defer_tools: sp.defer_tools,
+    scope: "bundle:${bundle_name}",
+  }
+}
+
+fn parse_bundle_hooks_json(raw: Str, root: Str) -> List[HookRule] {
+  var out: List[HookRule] = []
+  let v = json.parse_value(raw) ?? _ => return out
+  let items_opt = match v {
+    json.Value.List(xs) => Some(xs)
+    json.Value.Object(_) => match v.get("hooks") {
+      Some(json.Value.List(xs)) => Some(xs)
+      _ => None
+    }
+    _ => None
+  }
+  match items_opt {
+    Some(items) => {
+      for it in items {
+        let ev = ambient.get_str(it, "event").trim()
+        let cmd_s = expand_bundle_root(ambient.get_str(it, "command").trim(), root)
+        if ev == "" || cmd_s == "" { continue }
+        let tl = ambient.get_str(it, "tool").trim()
+        let ts = ambient.get_int(it, "timeout_s", 15)
+        out.push(HookRule{
+          event: ev,
+          tool: if tl != "" { tl } else { "*" },
+          command: cmd_s,
+          timeout_s: ts,
+        })
+      }
+    }
+    None => {}
+  }
+  out
+}
+
+/// Load a single plugin bundle from directory `bundle_root`.
+pub fn load_plugin_bundle(
+  fs: Fs,
+  bundle_root: Str,
+  workspace: Str,
+  scope: Str = "user",
+) -> PluginBundle ! Str uses fs.read {
+  let root = canonicalize_path(fs, bundle_root)
+  let base_name = path.base(root)
+  var name = base_name
+  var version = ""
+  var description = ""
+  var author = ""
+  var skills_rel = "skills"
+  var rules_rel = "rules"
+  var instr_rel = "AGENTS.md"
+  var manifest_raw = ""
+
+  for cand in [".hxo-plugin/manifest.json", "hxo-plugin.json", ".claude-plugin/plugin.json"] {
+    match fs.read_text(path.join(root, cand)) {
+      Ok(raw) => {
+        manifest_raw = raw
+        break
+      }
+      Err(_) => {}
+    }
+  }
+
+  var mcps: List[McpSpec] = []
+  var lsps: List[LspServerSpec] = []
+  var hooks: List[HookRule] = []
+  var stdio_plugins: List[ambient.StdioPluginConfig] = []
+
+  if manifest_raw.trim() != "" {
+    let mv = json.parse_value(manifest_raw) ?? e => return Err("invalid bundle manifest in ${root}: ${e}")
+    let mn = ambient.get_str(mv, "name").trim()
+    if mn != "" { name = mn }
+    version = ambient.get_str(mv, "version").trim()
+    description = ambient.get_str(mv, "description").trim()
+    author = match mv.get("author") {
+      Some(json.Value.Str(s)) => s.trim()
+      Some(json.Value.Object(ps)) => ambient.get_str(ambient.jobj(ps), "name").trim()
+      _ => ""
+    }
+    let sk_f = ambient.get_str(mv, "skills").trim()
+    if sk_f != "" { skills_rel = sk_f }
+    let rl_f = ambient.get_str(mv, "rules").trim()
+    if rl_f != "" { rules_rel = rl_f }
+    let in_f = ambient.get_str(mv, "instructions").trim()
+    if in_f != "" { instr_rel = in_f }
+
+    // Reuse profile parser for inline `mcps`, `lsps`, `hooks`, `stdio_plugins` inside manifest.
+    match parse_hxo_profile("bundle:${name}", manifest_raw, workspace) {
+      Ok(doc) => {
+        for m in doc.mcps { mcps.push(expand_mcp_bundle_root(m, root, name)) }
+        for l in doc.lsps {
+          var la: List[Str] = []
+          for a in l.args { la.push(expand_bundle_root(a, root)) }
+          lsps.push(LspServerSpec{
+            lang: l.lang,
+            command: expand_bundle_root(l.command, root),
+            fallback_commands: l.fallback_commands,
+            args: la,
+            extensions: l.extensions,
+            language_id: l.language_id,
+            disabled: l.disabled,
+          })
+        }
+        for h in doc.hooks {
+          hooks.push(HookRule{
+            event: h.event,
+            tool: h.tool,
+            command: expand_bundle_root(h.command, root),
+            timeout_s: h.timeout_s,
+          })
+        }
+        for sp in doc.stdio_plugins {
+          var sa: List[Str] = []
+          for a in sp.args { sa.push(expand_bundle_root(a, root)) }
+          stdio_plugins.push(ambient.StdioPluginConfig{
+            name: sp.name,
+            command: expand_bundle_root(sp.command, root),
+            args: sa,
+            workdir: if sp.workdir != "" { expand_bundle_root(sp.workdir, root) } else { root },
+            config: sp.config,
+          })
+        }
+      }
+      Err(_) => {}
+    }
+  }
+
+  // Convention files inside bundle root: `.mcp.json` / `mcp.json` and `hooks/hooks.json`.
+  for mcp_f in [".mcp.json", "mcp.json"] {
+    match fs.read_text(path.join(root, mcp_f)) {
+      Ok(raw) => match parse_mcp_json_doc(raw, workspace, "bundle:${name}") {
+        Ok(xs) => {
+          for m in xs { mcps.push(expand_mcp_bundle_root(m, root, name)) }
+        }
+        Err(_) => {}
+      }
+      Err(_) => {}
+    }
+  }
+  match fs.read_text(path.join(root, "hooks/hooks.json")) {
+    Ok(raw) => {
+      for h in parse_bundle_hooks_json(raw, root) { hooks.push(h) }
+    }
+    Err(_) => {}
+  }
+
+  let sk_abs = path.join(root, skills_rel)
+  let skills_dir = if fs.read_dir(sk_abs).is_ok() { sk_abs } else { "" }
+  let rl_abs = path.join(root, rules_rel)
+  let rules_dir = if fs.read_dir(rl_abs).is_ok() { rl_abs } else { "" }
+  let instructions = match fs.read_text(path.join(root, instr_rel)) {
+    Ok(raw) => truncate_head_tail(raw.trim(), 8192)
+    Err(_) => ""
+  }
+
+  let disabled = match fs.stat(path.join(root, ".hxo-disabled")) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  let source = match fs.read_text(path.join(root, ".hxo-source.json")) {
+    Ok(raw) => match json.parse_value(raw) {
+      Ok(sv) => ambient.get_str(sv, "source").trim()
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+
+  Ok(PluginBundle{
+    name: name,
+    version: version,
+    description: description,
+    author: author,
+    root: root,
+    scope: scope,
+    source: source,
+    enabled: !disabled,
+    skills_dir: skills_dir,
+    rules_dir: rules_dir,
+    instructions: instructions,
+    mcps: mcps,
+    lsps: lsps,
+    hooks: hooks,
+    stdio_plugins: stdio_plugins,
+  })
+}
+
+fn scan_bundles_in_dir(
+  fs: Fs,
+  bdir: Str,
+  ws: Str,
+  scope: Str,
+  var out: List[PluginBundle],
+  var seen: Map[Str, Bool],
+) uses fs.read {
+  let entries = fs.read_dir(bdir) ?? _ => return
+  var names: List[Str] = []
+  var is_dirs: Map[Str, Bool] = {}
+  for ent in entries {
+    names.push(ent.name)
+    is_dirs.put(ent.name, ent.is_dir)
+  }
+  for ename in names.sort() {
+    if ename.starts_with(".") { continue }
+    if !(is_dirs.get(ename) ?? false) { continue }
+    let full = path.join(bdir, ename)
+    match load_plugin_bundle(fs, full, ws, scope) {
+      Ok(b) => {
+        if b.name != "" && !(seen.get(b.name) ?? false) {
+          seen.put(b.name, true)
+          out.push(b)
+        }
+      }
+      Err(_) => {}
+    }
+  }
+}
+
+/// Discover all installed bundles from `<workspace>/.hxo/bundles/`, `~/.hxo/bundles/`,
+/// and any explicit bundle paths configured in `extra_paths`. Project bundles shadow user bundles.
+pub fn discover_plugin_bundles(
+  fs: Fs,
+  workspace: Str,
+  home_dir: Str = "",
+  extra_paths: List[Str] = [],
+) -> List[PluginBundle] uses fs.read {
+  let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var out: List[PluginBundle] = []
+  var seen: Map[Str, Bool] = {}
+
+  scan_bundles_in_dir(fs, path.join(ws, ".hxo/bundles"), ws, "project", out, seen)
+  for ep in extra_paths {
+    let clean = ep.trim()
+    if clean == "" { continue }
+    let full = if path.is_abs(clean) { clean } else { path.join(ws, clean) }
+    match load_plugin_bundle(fs, full, ws, "path") {
+      Ok(b) => {
+        if b.name != "" && !(seen.get(b.name) ?? false) {
+          seen.put(b.name, true)
+          out.push(b)
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  if home_dir.trim() != "" {
+    scan_bundles_in_dir(fs, path.join(home_dir.trim(), ".hxo/bundles"), ws, "user", out, seen)
+  }
+  out
+}
+
+pub fn bundle_skill_dirs(bundles: List[PluginBundle]) -> List[(Str, Str)] {
+  var out: List[(Str, Str)] = []
+  for b in bundles {
+    if b.enabled && b.skills_dir != "" {
+      out.push((b.skills_dir, "bundle:${b.name}"))
+    }
+  }
+  out
+}
+
+pub fn bundle_rule_dirs(bundles: List[PluginBundle]) -> List[(Str, Str)] {
+  var out: List[(Str, Str)] = []
+  for b in bundles {
+    if b.enabled && b.rules_dir != "" {
+      out.push((b.rules_dir, "bundle:${b.name}"))
+    }
+  }
+  out
+}
+
+pub fn bundle_mcps(bundles: List[PluginBundle]) -> List[McpSpec] {
+  var out: List[McpSpec] = []
+  for b in bundles {
+    if !b.enabled { continue }
+    for m in b.mcps { out.push(m) }
+  }
+  out
+}
+
+pub fn bundle_lsps(bundles: List[PluginBundle]) -> List[LspServerSpec] {
+  var out: List[LspServerSpec] = []
+  for b in bundles {
+    if !b.enabled { continue }
+    for l in b.lsps { out.push(l) }
+  }
+  out
+}
+
+pub fn bundle_hooks(bundles: List[PluginBundle]) -> List[HookRule] {
+  var out: List[HookRule] = []
+  for b in bundles {
+    if !b.enabled { continue }
+    for h in b.hooks { out.push(h) }
+  }
+  out
+}
+
+pub fn bundle_stdio_plugins(bundles: List[PluginBundle]) -> List[ambient.StdioPluginConfig] {
+  var out: List[ambient.StdioPluginConfig] = []
+  for b in bundles {
+    if !b.enabled { continue }
+    for sp in b.stdio_plugins { out.push(sp) }
+  }
+  out
+}
+
+/// Ambient plugin (`bundles`) exposing `bundles:catalog` metadata and prompt instruction
+/// sections for enabled shareable plugin bundles.
+pub fn bundles_plugin(bundles: List[PluginBundle]) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "bundles",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      var cat: List[json.Value] = []
+      for b in bundles {
+        cat.push(ambient.jobj([
+          ("name", ambient.jstr(b.name)),
+          ("version", ambient.jstr(b.version)),
+          ("description", ambient.jstr(b.description)),
+          ("author", ambient.jstr(b.author)),
+          ("root", ambient.jstr(b.root)),
+          ("scope", ambient.jstr(b.scope)),
+          ("source", ambient.jstr(b.source)),
+          ("enabled", ambient.jbool(b.enabled)),
+          ("has_skills", ambient.jbool(b.skills_dir != "")),
+          ("has_rules", ambient.jbool(b.rules_dir != "")),
+          ("mcp_count", ambient.jint(b.mcps.len())),
+          ("lsp_count", ambient.jint(b.lsps.len())),
+          ("hook_count", ambient.jint(b.hooks.len())),
+          ("stdio_count", ambient.jint(b.stdio_plugins.len())),
+        ]))
+        if b.enabled && b.instructions != "" {
+          let _ = ctx.provide("${PROMPT_SECTION_PREFIX}bundle_${b.name}", ambient.jobj([
+            ("title", ambient.jstr("Bundle ${b.name}")),
+            ("priority", ambient.jint(22)),
+            ("body", ambient.jstr("## Plugin Bundle: `${b.name}`\n${b.instructions}")),
+          ]), 10)
+        }
+      }
+      let _ = ctx.provide("bundles:catalog", ambient.jlist(cat), 10)
+      Ok(())
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bundle Install / Remove / Enable / Disable
+// ---------------------------------------------------------------------------
+
+pub fn bundles_dir_for_scope(workspace: Str, home_dir: Str, scope: Str) -> Str ! Str {
+  let sc = scope.trim().to_lower()
+  if sc == "project" || sc == "local" {
+    let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+    return Ok(path.join(ws, ".hxo/bundles"))
+  }
+  if home_dir.trim() == "" {
+    return Err("HOME is not set; pass --project or set HOME")
+  }
+  Ok(path.join(home_dir.trim(), ".hxo/bundles"))
+}
+
+fn is_git_bundle_source(src: Str) -> Bool {
+  let s = src.trim()
+  s.starts_with("https://") || s.starts_with("http://") || s.starts_with("git@") || s.starts_with("ssh://") || s.ends_with(".git")
+}
+
+/// Install a shareable plugin bundle from a local directory path or Git repository URL
+/// into `~/.hxo/bundles/<name>` (`user`) or `<workspace>/.hxo/bundles/<name>` (`project`).
+pub fn install_plugin_bundle(
+  os: Os,
+  workspace: Str,
+  home_dir: Str,
+  scope: Str,
+  source_raw: Str,
+  name_override: Str = "",
+) -> PluginBundle ! Str uses (clock, fs, proc) {
+  let src = source_raw.trim()
+  if src == "" {
+    return Err("bundle source path or git URL is required")
+  }
+  let target_root = bundles_dir_for_scope(workspace, home_dir, scope)?
+  os.fs.create_dir_all(target_root) ?? e => return Err("mkdir ${target_root}: ${e}")
+  let ts = os.clock.now().unix_millis()
+  let stage_dir = path.join(target_root, ".staging-${ts}")
+  defer { let _ = os.fs.remove_all(stage_dir).ignore_err("cleanup bundle staging") }
+
+  if is_git_bundle_source(src) {
+    let o = os.proc.cmd("git", ["clone", "--depth", "1", src, stage_dir]).output() ?? e => return Err("git clone ${src}: ${e}")
+    if o.code != 0 {
+      return Err("git clone failed: ${o.stderr.to_str_lossy().trim()}")
+    }
+    let _ = os.fs.remove_all(path.join(stage_dir, ".git")).ignore_err("strip cloned bundle .git")
+  } else {
+    let src_abs = canonicalize_path(os.fs, src)
+    if os.fs.read_dir(src_abs).is_err() {
+      return Err("bundle source directory not found: ${src}")
+    }
+    let o = os.proc.cmd("cp", ["-R", src_abs, stage_dir]).output() ?? e => return Err("copy bundle: ${e}")
+    if o.code != 0 {
+      return Err("copy bundle failed: ${o.stderr.to_str_lossy().trim()}")
+    }
+    let _ = os.fs.remove_all(path.join(stage_dir, ".git")).ignore_err("strip copied bundle .git")
+  }
+
+  let probe = load_plugin_bundle(os.fs, stage_dir, workspace, scope)?
+  let raw_nm = if name_override.trim() != "" {
+    name_override.trim()
+  } else if probe.name != "" && !probe.name.starts_with(".staging-") {
+    probe.name
+  } else {
+    var base = path.base(src)
+    if base.ends_with(".git") && base.len() > 4 { base = base[0..base.len() - 4] }
+    base
+  }
+  let clean_nm = sanitize_worktree_name(raw_nm, ts)
+  let dest_dir = path.join(target_root, clean_nm)
+  let _ = os.fs.remove_all(dest_dir).ignore_err("replace existing bundle")
+  let mv_o = os.proc.cmd("mv", [stage_dir, dest_dir]).output() ?? e => return Err("move bundle: ${e}")
+  if mv_o.code != 0 {
+    return Err("install bundle move failed: ${mv_o.stderr.to_str_lossy().trim()}")
+  }
+  let meta = ambient.jobj([
+    ("source", ambient.jstr(src)),
+    ("installed_at_ms", ambient.jint(ts)),
+  ]).encode() + "\n"
+  let _ = os.fs.write(path.join(dest_dir, ".hxo-source.json"), meta.bytes()).ignore_err("write bundle source meta")
+  let eff_scope = if scope.trim().to_lower() == "project" || scope.trim().to_lower() == "local" { "project" } else { "user" }
+  load_plugin_bundle(os.fs, dest_dir, workspace, eff_scope)
+}
+
+/// Remove an installed plugin bundle by name from the target scope (or project then user).
+pub fn remove_plugin_bundle(
+  fs: Fs,
+  workspace: Str,
+  home_dir: Str,
+  scope: Str,
+  name: Str,
+) -> (Str, Bool) ! Str uses fs {
+  let clean = name.trim()
+  if clean == "" || clean.contains("/") || clean.contains("..") {
+    return Err("invalid bundle name '${name}'")
+  }
+  let scopes = if scope.trim() != "" { [scope.trim().to_lower()] } else { ["project", "user"] }
+  for sc in scopes {
+    let root = match bundles_dir_for_scope(workspace, home_dir, sc) {
+      Ok(d) => d
+      Err(_) => continue
+    }
+    let dir = path.join(root, clean)
+    if fs.read_dir(dir).is_ok() {
+      fs.remove_all(dir) ?? e => return Err("remove ${dir}: ${e}")
+      return Ok((dir, true))
+    }
+  }
+  Ok(("", false))
+}
+
+/// Enable or disable an installed bundle by toggling `<bundle_root>/.hxo-disabled`.
+pub fn set_plugin_bundle_enabled(
+  fs: Fs,
+  workspace: Str,
+  home_dir: Str,
+  name: Str,
+  enabled: Bool,
+) -> (Str, Bool) ! Str uses fs {
+  let clean = name.trim()
+  for b in discover_plugin_bundles(fs, workspace, home_dir) {
+    if b.name == clean {
+      let flag_p = path.join(b.root, ".hxo-disabled")
+      if enabled {
+        let _ = fs.remove(flag_p).ignore_err("enable bundle")
+      } else {
+        fs.write(flag_p, "disabled\n".bytes()) ?? e => return Err("disable bundle: ${e}")
+      }
+      return Ok((b.root, true))
+    }
+  }
+  Ok(("", false))
+}

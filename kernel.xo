@@ -156,13 +156,10 @@ pub fn active_mcp_instructions(rt: ambient.Ambient) -> Str uses sync {
   "## MCP Server Instructions\n" + sections.join("\n")
 }
 
-pub fn base_system_prompt(workspace: Str, mode: Str, tools: List[ToolDef], proj_instructions: Str = "") -> Str {
+pub fn base_system_prompt(workspace: Str, _mode: Str, tools: List[ToolDef], proj_instructions: Str = "") -> Str {
   var names: List[Str] = []
   for t in tools { names.push(t.name) }
-  var header = "You are a general-purpose software engineering agent running inside the Ambient-powered Hxo harness.\nWorkspace root: `${workspace}` (pass paths relative to this workspace root).\nActive mode: `${mode}`.\nActive tools: ${names.join(", ")}.\nBe thorough, make surgical edits, verify changes by running the project's build/test command before finishing, and report exact outcomes.\nBackground tasks: `Bash(background=true)` has no default timeout, stays alive across turns for the lifetime of this `hxo` session, and automatically notifies you when it finishes — do not busy-poll `TaskOutput`; end your turn or do other work and wait for the completion notification. In-session background tasks are stopped only when the `hxo` process itself exits (detach a job only if it must survive an `hxo` restart)."
-  if mode == "plan" {
-    header = header + "\nYou are in read-only `plan` mode: mutating tools are unmounted. Analyze the codebase and propose a concise plan."
-  }
+  var header = "You are a general-purpose software engineering agent running inside the Ambient-powered Hxo harness.\nWorkspace root: `${workspace}` (pass paths relative to this workspace root).\nActive tools: ${names.join(", ")}.\nBe thorough, make surgical edits, verify changes by running the project's build/test command before finishing, and report exact outcomes.\nBackground tasks: `Bash(background=true)` has no default timeout, stays alive across turns for the lifetime of this `hxo` session, and automatically notifies you when it finishes — do not busy-poll `TaskOutput`; end your turn or do other work and wait for the completion notification. In-session background tasks are stopped only when the `hxo` process itself exits (detach a job only if it must survive an `hxo` restart)."
   if proj_instructions.trim() != "" {
     header = header + "\n\n" + proj_instructions.trim()
   }
@@ -220,6 +217,24 @@ pub fn cached_tools_compatible(cached: List[ToolDef], live: List[ToolDef]) -> Bo
     }
   }
   true
+}
+
+/// Preserve cached tool definitions in exact prefix order for KV-cache hits,
+/// while appending any newly activated live tools (e.g. from `ToolSearch` or `/mcp enable`).
+pub fn merge_cached_and_live_tools(cached: List[ToolDef], live: List[ToolDef]) -> List[ToolDef] {
+  var seen: Map[Str, Bool] = {}
+  var out: List[ToolDef] = []
+  for ct in cached {
+    seen.put(ct.name, true)
+    out.push(ct)
+  }
+  for lt in live {
+    if !(seen.get(lt.name) ?? false) {
+      seen.put(lt.name, true)
+      out.push(lt)
+    }
+  }
+  out
 }
 
 fn read_prompt_section_body(rt: ambient.Ambient, key: Str) -> Str uses sync {
@@ -592,6 +607,182 @@ fn sleep_cancelable_ms(os: Os, cancel_flag: Atomic[Bool], total_ms: Int) uses (c
   }
 }
 
+/// Return true when an LLM error indicates prompt/context-window overflow (e.g. HTTP 400
+/// `prompt is too long`, `context_length_exceeded`, `context_window_exceeded`).
+pub fn is_context_overflow_error(err: Str) -> Bool {
+  let lo = err.to_lower()
+  lo.contains("prompt is too long") ||
+    lo.contains("context_length_exceeded") ||
+    lo.contains("context_window_exceeded") ||
+    lo.contains("maximum context length") ||
+    lo.contains("exceeds the context") ||
+    lo.contains("too many tokens") ||
+    lo.contains("input is too long") ||
+    lo.contains("request too large")
+}
+
+fn msg_has_tool_result_blocks(m: ChatMsg) -> Bool {
+  match m.content {
+    json.Value.List(blks) => {
+      for b in blks {
+        if ambient.get_str(b, "type") == "tool_result" { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+/// Choose a clean compaction split index `split_idx` (folding `msgs[0..split_idx]`, keeping `msgs[split_idx..]`)
+/// that never splits between an assistant `tool_use` and its subsequent `tool_result`.
+fn choose_compact_split_idx(msgs: List[ChatMsg], keep_tail: Int) -> Int {
+  if msgs.len() <= keep_tail + 1 { return 0 }
+  var idx = msgs.len() - keep_tail
+  while idx > 1 && msg_has_tool_result_blocks(msgs[idx]) {
+    idx = idx - 1
+  }
+  if idx > 1 && msgs[idx].role == "assistant" && msgs[idx - 1].role == "assistant" {
+    idx = idx - 1
+  }
+  if idx < 2 { 0 } else { idx }
+}
+
+fn format_checkpoint_summary_msg(summary_text: Str) -> ChatMsg {
+  let preamble = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint."
+  let wrapped = "${preamble}\n\n<compacted-summary>\n${summary_text.trim()}\n</compacted-summary>"
+  ChatMsg{role: "user", content: ambient.jstr(wrapped)}
+}
+
+fn apply_checkpoint_fold(msgs: List[ChatMsg], split_idx: Int, summary_text: Str) -> List[ChatMsg] {
+  if split_idx <= 0 || split_idx >= msgs.len() { return msgs }
+  var out: List[ChatMsg] = [format_checkpoint_summary_msg(summary_text)]
+  let first_tail = msgs[split_idx]
+  if first_tail.role == "user" {
+    out.push(ChatMsg{role: "assistant", content: ambient.jstr("Understood. Continuing from the checkpoint.")})
+  }
+  var i = split_idx
+  while i < msgs.len() {
+    out.push(msgs[i])
+    i = i + 1
+  }
+  out
+}
+
+fn fallback_extractive_summary(msgs: List[ChatMsg], split_idx: Int) -> Str {
+  var lines: List[Str] = ["Earlier ${split_idx} messages condensed:"]
+  var i = 0
+  while i < split_idx {
+    let m = msgs[i]
+    let snip = match m.content {
+      json.Value.Str(s) => truncate_head_tail(s.replace("\n", " ").trim(), 160)
+      json.Value.List(blks) => {
+        var ps: List[Str] = []
+        for b in blks {
+          let bt = ambient.get_str(b, "type")
+          if bt == "text" {
+            ps.push(truncate_head_tail(ambient.get_str(b, "text").replace("\n", " ").trim(), 100))
+          } else if bt == "tool_use" {
+            ps.push("tool:${ambient.get_str(b, "name")}")
+          } else if bt == "tool_result" {
+            ps.push("result(${ambient.get_str(b, "content").len()}B)")
+          }
+        }
+        ps.join("; ")
+      }
+      _ => ""
+    }
+    if snip != "" {
+      lines.push("- ${m.role}: ${snip}")
+    }
+    if lines.len() >= 28 {
+      lines.push("... (${split_idx - i - 1} earlier messages omitted)")
+      break
+    }
+    i = i + 1
+  }
+  lines.join("\n")
+}
+
+fn run_stage1_compactor(
+  rt: ambient.Ambient,
+  msgs: List[ChatMsg],
+  budget_chars: Int,
+  aggressive: Bool,
+) -> (List[ChatMsg], Int) uses sync {
+  var msg_json: List[json.Value] = []
+  for m in msgs {
+    msg_json.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+  }
+  match rt.call_service("compactor", ambient.jobj([
+    ("messages", ambient.jlist(msg_json)),
+    ("budget_chars", ambient.jint(budget_chars)),
+    ("aggressive", ambient.jbool(aggressive)),
+  ])) {
+    Ok(res_v) => {
+      match res_v.get("messages") {
+        Some(json.Value.List(new_ms)) => {
+          let n_comp = ambient.get_int(res_v, "compacted", 0)
+          if n_comp > 0 {
+            var replaced: List[ChatMsg] = []
+            for nm in new_ms {
+              replaced.push(ChatMsg{role: ambient.get_str(nm, "role"), content: nm.get("content") ?? ambient.jstr("")})
+            }
+            return (replaced, n_comp)
+          }
+        }
+        _ => {}
+      }
+    }
+    Err(_) => {}
+  }
+  (msgs, 0)
+}
+
+/// Stage-2 cache-reusing LLM checkpoint compaction:
+/// replays the exact same `sys_prompt`, `send_tools`, and `msgs[0..split_idx]` prefix
+/// with a trailing checkpoint instruction user message so the provider reuses the warm KV cache.
+/// Falls back to extractive summary if the LLM summary call fails or overflows.
+fn compact_with_llm_checkpoint(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  cancel_flag: Atomic[Bool],
+  cfg: HxoConfig,
+  sys_prompt: Str,
+  send_tools: List[ToolDef],
+  msgs: List[ChatMsg],
+  keep_tail: Int = 4,
+) -> (List[ChatMsg], Bool) uses (clock, fs.read, net.dial, sync) {
+  let split_idx = choose_compact_split_idx(msgs, keep_tail)
+  if split_idx <= 0 {
+    return (msgs, false)
+  }
+  var sum_msgs: List[ChatMsg] = []
+  var i = 0
+  while i < split_idx {
+    sum_msgs.push(msgs[i])
+    i = i + 1
+  }
+  let instr = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a concise handoff summary for continuing this task.\n\nInclude:\n- Current progress, files modified, and key decisions made\n- Important constraints, user preferences, and verified facts\n- Exact remaining next steps and open issues\n- Any critical file paths, symbols, commands, or error details needed to continue\n\nOutput ONLY the checkpoint summary text — do NOT call any tools.\nIf the conversation already contains a <compacted-summary> block, merge still-valid facts with newer progress instead of duplicating it."
+  sum_msgs.push(ChatMsg{role: "user", content: ambient.jstr(instr)})
+
+  var sum_cfg = cfg.clone_config()
+  sum_cfg.stream = false
+  sum_cfg.responses_stateful = false
+  if sum_cfg.max_tokens > 4096 { sum_cfg.max_tokens = 4096 }
+  let dummy_stream = Atomic.new(0)
+  let sum_text = match call_llm_via_ambient(os, rt, st, sid, turn, cancel_flag, dummy_stream, sum_cfg, sys_prompt, "", sum_msgs, send_tools, cfg.seed + turn, "") {
+    Ok(rep) => {
+      let t = rep.text.trim()
+      if t != "" { t } else { fallback_extractive_summary(msgs, split_idx) }
+    }
+    Err(_) => fallback_extractive_summary(msgs, split_idx)
+  }
+  (apply_checkpoint_fold(msgs, split_idx, sum_text), true)
+}
+
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
 /// tool execution, compaction, policy, loop guards, auto-continue, and finish
 /// nudges to the live `ambient.Ambient` runtime!
@@ -664,43 +855,22 @@ pub fn run_hxo_turn(
     let turn_label = if cfg.max_turns > 0 { "Turn ${s.turns}/${cfg.max_turns}" } else { "Turn ${s.turns}" }
     st.push_event(os.clock, sid, "turn_start", s.turns, turn_label)
 
-    // 1. Compaction service slot (swappable via Ambient `compactor` service!).
-    let cur_chars = messages_char_len(s.messages)
-    if cfg.compact_budget_chars > 0 && cur_chars > cfg.compact_budget_chars {
-      var msg_json: List[json.Value] = []
-      for m in s.messages {
-        msg_json.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
-      }
-      match rt.call_service("compactor", ambient.jobj([
-        ("messages", ambient.jlist(msg_json)),
-        ("budget_chars", ambient.jint(cfg.compact_budget_chars)),
-      ])) {
-        Ok(res_v) => {
-          match res_v.get("messages") {
-            Some(json.Value.List(new_ms)) => {
-              var replaced: List[ChatMsg] = []
-              for nm in new_ms {
-                replaced.push(ChatMsg{role: ambient.get_str(nm, "role"), content: nm.get("content") ?? ambient.jstr("")})
-              }
-              let n_comp = ambient.get_int(res_v, "compacted", 0)
-              if n_comp > 0 {
-                s.messages = replaced
-                s.last_response_id = ""
-                s.synced_msg_count = 0
-                st.push_event(os.clock, sid, "compacted", s.turns, "Compacted ${n_comp} items via Ambient compactor")
-              }
-            }
-            _ => {}
-          }
-        }
-        Err(_) => {}
-      }
-    }
-
-    // 2. Discover active tools from Ambient (reactively reflects /plan, MCP, overrides!).
+    // 1. Discover active tools from Ambient (cache-stable across plan/ask/edit modes!).
     let tools = active_tool_defs(rt)
     var tool_map: Map[Str, ToolDef] = {}
     for td in tools { tool_map.put(td.name, td) }
+
+    // 2. Stage-1 deterministic tool-result pruner (model-free, runs before `before_turn`).
+    let cur_chars = messages_char_len(s.messages)
+    if cfg.compact_budget_chars > 0 && cur_chars > cfg.compact_budget_chars {
+      let (pruned_ms, n_comp) = run_stage1_compactor(rt, s.messages, cfg.compact_budget_chars, false)
+      if n_comp > 0 {
+        s.messages = pruned_ms
+        s.last_response_id = ""
+        s.synced_msg_count = 0
+        st.push_event(os.clock, sid, "compacted", s.turns, "Pruned ${n_comp} oversized tool results via Ambient compactor")
+      }
+    }
 
     // 3. `before_turn` interceptor pipeline (reminders, effort overrides, prompt hooks).
     let bt_in = ambient.jobj([
@@ -717,7 +887,11 @@ pub fn run_hxo_turn(
       ("hook_context", ambient.jstr("")),
     ])
     let bt_out = rt.run_pipeline("before_turn", bt_in) ?? _ => bt_in
-    let reminder = ambient.get_str(bt_out, "reminder")
+    var reminder = ambient.get_str(bt_out, "reminder")
+    if s.mode == "plan" {
+      let plan_note = "[PLAN MODE: Read-only planning active. The tool catalog stays unchanged for prompt-cache stability, while mutating tools (Write, Edit, ApplyPatch, Bash, TaskStop) are blocked by policy. Explore with Read/Grep/Glob and present a concise, decision-complete plan; do not attempt edits until switched out of plan mode.]"
+      reminder = if reminder == "" { plan_note } else { "${plan_note}\n\n${reminder}" }
+    }
     let hook_ctx = ambient.get_str(bt_out, "hook_context").trim()
     if hook_ctx != "" {
       let wrapped_ctx = "<hook-context>\n${hook_ctx}\n</hook-context>"
@@ -747,12 +921,11 @@ pub fn run_hxo_turn(
     let eff_ovr = ambient.get_str(bt_out, "effort")
     if eff_ovr != "" { call_cfg.effort = eff_ovr }
 
-    let mode_matches_cached = s.cached_system_prompt.contains("Active mode: `${s.mode}`")
-    let reuse_cached_prefix = s.freeze_prefix && s.cached_system_prompt != "" && mode_matches_cached
+    let reuse_cached_prefix = s.freeze_prefix && s.cached_system_prompt != ""
     let (sys_prompt, send_tools) = if reuse_cached_prefix {
       let rt_tools = if s.cached_tools_json != "" {
         let parsed_t = parse_cached_tools(s.cached_tools_json)
-        if cached_tools_compatible(parsed_t, tools) { parsed_t } else { tools }
+        if cached_tools_compatible(parsed_t, tools) { merge_cached_and_live_tools(parsed_t, tools) } else { tools }
       } else {
         tools
       }
@@ -760,6 +933,21 @@ pub fn run_hxo_turn(
     } else {
       (base_system_prompt(s.workspace, s.mode, tools, with_format_guidance(format_guidance(os.fs, call_cfg), proj_instructions)), tools)
     }
+
+    // Stage-2 cache-reusing LLM checkpoint compaction if history still exceeds budget after Stage-1 pruning.
+    let post_p1_chars = messages_char_len(s.messages)
+    if cfg.compact_budget_chars > 0 && post_p1_chars > cfg.compact_budget_chars && s.messages.len() >= 6 {
+      let (folded_ms, did_fold) = compact_with_llm_checkpoint(os, rt, st, sid, s.turns, s.cancel_flag, call_cfg, sys_prompt, send_tools, s.messages, 4)
+      if did_fold {
+        let after_c = messages_char_len(folded_ms)
+        s.messages = folded_ms
+        s.last_response_id = ""
+        s.synced_msg_count = 0
+        let _ = st.save_session_preserving_live(sid, s)
+        st.push_event(os.clock, sid, "compacted", s.turns, "Checkpoint compacted (${post_p1_chars} -> ${after_c} chars, ${s.messages.len()} msgs)")
+      }
+    }
+
     let cur_turn = s.turns
     let use_delta = is_responses_protocol(wire_format(call_cfg)) && call_cfg.responses_stateful && s.last_response_id != "" && s.synced_msg_count > 0 && s.synced_msg_count < s.messages.len()
     let send_msgs = if use_delta { s.messages[s.synced_msg_count..s.messages.len()] } else { s.messages }
@@ -770,6 +958,7 @@ pub fn run_hxo_turn(
     var cur_use_delta = use_delta
     let max_llm_retries = 6
     var retry_attempt = 0
+    var overflow_retries = 0
     var call_res2: Result[LlmReply, Str] = Err("LLM call not started")
     while true {
       s.live_stream_chars.set(0)
@@ -794,6 +983,44 @@ pub fn run_hxo_turn(
             cur_send_msgs = s.messages
             cur_prev_rid = ""
             continue
+          }
+          if !s.cancel_flag.get() && overflow_retries < 2 && is_context_overflow_error(e) {
+            overflow_retries = overflow_retries + 1
+            let before_ov = messages_char_len(s.messages)
+            var reduced = false
+            if overflow_retries == 1 {
+              let (aggr_ms, n_ag) = run_stage1_compactor(rt, s.messages, 1024, true)
+              if n_ag > 0 && messages_char_len(aggr_ms) < (before_ov * 85) / 100 {
+                s.messages = aggr_ms
+                reduced = true
+              }
+            }
+            if !reduced {
+              let keep_n = if overflow_retries == 1 { 4 } else { 2 }
+              let (ov_ms, did_ov) = compact_with_llm_checkpoint(os, rt, st, sid, cur_turn, s.cancel_flag, req_cfg, sys_prompt, send_tools, s.messages, keep_n)
+              if did_ov {
+                s.messages = ov_ms
+                reduced = true
+              } else {
+                // Even if too few messages to fold cleanly, aggressively prune any giant tool results.
+                let (aggr2, n_ag2) = run_stage1_compactor(rt, s.messages, 1024, true)
+                if n_ag2 > 0 {
+                  s.messages = aggr2
+                  reduced = true
+                }
+              }
+            }
+            if reduced {
+              let after_ov = messages_char_len(s.messages)
+              s.last_response_id = ""
+              s.synced_msg_count = 0
+              cur_use_delta = false
+              cur_send_msgs = s.messages
+              cur_prev_rid = ""
+              let _ = st.save_session_preserving_live(sid, s)
+              st.push_event(os.clock, sid, "compacted", s.turns, "Auto-compacted after context overflow (${before_ov} -> ${after_ov} chars, retry ${overflow_retries}/2)")
+              continue
+            }
           }
           if !s.cancel_flag.get() && retry_attempt < max_llm_retries && is_retryable_llm_error(e) {
             let delay_ms = compute_llm_retry_delay_ms(e, retry_attempt)
@@ -837,8 +1064,12 @@ pub fn run_hxo_turn(
         break
       }
     }
+    let turn_cost = estimate_tokens_cost_usd(call_cfg.model, call_cfg.llm_url, reply.input_tokens, reply.cached_input_tokens, reply.output_tokens)
     s.input_tokens = s.input_tokens + reply.input_tokens
+    s.cached_input_tokens = s.cached_input_tokens + reply.cached_input_tokens
     s.output_tokens = s.output_tokens + reply.output_tokens
+    s.cost_usd = s.cost_usd + turn_cost
+    s.effort = call_cfg.effort
     let llm_done_ms = os.clock.now().unix_millis()
     s.last_llm_ms = llm_done_ms
     if reply.input_tokens > 0 { s.last_input_tokens = reply.input_tokens }
@@ -862,10 +1093,13 @@ pub fn run_hxo_turn(
       ("turn", ambient.jint(s.turns)),
       ("model", ambient.jstr(call_cfg.model)),
       ("api_format", ambient.jstr(call_cfg.api_format)),
+      ("effort", ambient.jstr(call_cfg.effort)),
       ("latency_ms", ambient.jint(llm_lat_ms)),
       ("input_tokens", ambient.jint(reply.input_tokens)),
       ("cached_input_tokens", ambient.jint(reply.cached_input_tokens)),
+      ("cache_hit_pct", ambient.jint(cache_hit_percent(reply.input_tokens, reply.cached_input_tokens))),
       ("output_tokens", ambient.jint(reply.output_tokens)),
+      ("cost_usd", json.Value.Num(turn_cost)),
       ("stop_reason", ambient.jstr(reply.stop_reason)),
       ("calls_count", ambient.jint(reply.calls.len())),
       ("has_thinking", ambient.jbool(reply.thinking != "")),
@@ -959,7 +1193,12 @@ pub fn run_hxo_turn(
       let bf_out = rt.run_pipeline("before_finish", bf_in) ?? _ => bf_in
       if !ambient.get_bool(bf_out, "allow_finish", true) && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
         let nudge = ambient.get_str(bf_out, "nudge")
-        st.push_event(os.clock, sid, "verify_nudge", s.turns, "Plugin nudged verification before finishing")
+        let nkind = ambient.get_str(bf_out, "nudge_kind")
+        if nkind == "goal_round" {
+          st.push_event(os.clock, sid, "goal_round", s.turns, "Continuing active session goal")
+        } else {
+          st.push_event(os.clock, sid, "verify_nudge", s.turns, "Plugin nudged verification before finishing")
+        }
         s.messages.push(ChatMsg{role: "user", content: ambient.jstr(nudge)})
         continue
       }
@@ -974,7 +1213,7 @@ pub fn run_hxo_turn(
       for c in reply.calls {
         match tool_map.get(c.name) {
           Some(td) => {
-            let par_ok = td.read_only || (td.name == "Agent" && ambient.get_str(c.input, "role").trim().to_lower() != "worker")
+            let par_ok = td.read_only || ((td.name == "Agent" || td.name == "SubagentFork") && ambient.get_str(c.input, "role").trim().to_lower() != "worker")
             if !par_ok { all_ro = false }
           }
           None => all_ro = false
@@ -1039,6 +1278,7 @@ pub fn run_hxo_turn(
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
           let at_in = ambient.jobj([
             ("session_id", ambient.jstr(sid)),
+            ("workspace", ambient.jstr(s.workspace)),
             ("tool", ambient.jstr(c.name)),
             ("input", c.input),
             ("output", ambient.jstr(out_txt)),
@@ -1089,6 +1329,7 @@ pub fn run_hxo_turn(
 
       let bt_tool_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(s.workspace)),
         ("mode", ambient.jstr(s.mode)),
         ("soft_interrupted", ambient.jbool(st.is_soft_interrupted(sid))),
         ("tool", ambient.jstr(c.name)),
@@ -1152,6 +1393,7 @@ pub fn run_hxo_turn(
 
       let at_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(s.workspace)),
         ("tool", ambient.jstr(c.name)),
         ("input", c.input),
         ("output", ambient.jstr(out_txt)),
@@ -1227,7 +1469,10 @@ pub fn run_hxo_turn(
     ("turns", ambient.jint(final_s.turns)),
     ("tool_calls", ambient.jint(final_s.tool_calls)),
     ("input_tokens", ambient.jint(final_s.input_tokens)),
+    ("cached_input_tokens", ambient.jint(final_s.cached_input_tokens)),
     ("output_tokens", ambient.jint(final_s.output_tokens)),
+    ("cost_usd", json.Value.Num(final_s.cost_usd)),
+    ("final_text", ambient.jstr(truncate_head_tail(final_text, 400))),
     ("elapsed_ms", ambient.jint(s.updated_ms - run_t0_ms)),
     ("error", ambient.jstr(run_err)),
   ]))
@@ -1238,6 +1483,8 @@ pub fn run_hxo_turn(
     tool_calls: final_s.tool_calls,
     input_tokens: final_s.input_tokens,
     output_tokens: final_s.output_tokens,
+    cached_input_tokens: final_s.cached_input_tokens,
+    cost_usd: final_s.cost_usd,
     stopped_by: stopped_by,
     error: run_err,
     pending_approval: pending_apr,

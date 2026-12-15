@@ -8,6 +8,9 @@ use std/regexp
 enum OsToolOp {
   Exec(kind: Str, sid: Str, turn: Int, workspace: Str, args: json.Value, reply: Chan[Result[json.Value, Str]])
   RewindFiles(workspace: Str, snaps: List[FileSnapshot], reply: Chan[Result[Int, Str]])
+  StatFile(workspace: Str, raw_path: Str, reply: Chan[(Str, Str)])
+  StatMany(paths: List[Str], reply: Chan[Map[Str, Str]])
+  GitHead(workspace: Str, reply: Chan[Str])
   Shutdown
 }
 
@@ -162,6 +165,36 @@ pub fn (b: OsBridge) rewind_files(workspace: Str, snaps: List[FileSnapshot]) -> 
   let rch: Chan[Result[Int, Str]] = Chan.new(1)
   let _ = b.ch.send(OsToolOp.RewindFiles(workspace: workspace, snaps: snaps, reply: rch))
   rch.recv() ?? Err("os bridge closed")
+}
+
+/// Resolve and fingerprint a single workspace file (`(abs_path, "size:mtime_ns")`, or `("", "")` if missing/dir).
+pub fn (b: OsBridge) drift_stat_file(workspace: Str, raw_path: Str) -> (Str, Str) uses sync {
+  if workspace.trim() == "" || raw_path.trim() == "" {
+    return ("", "")
+  }
+  let rch: Chan[(Str, Str)] = Chan.new(1)
+  let _ = b.ch.send(OsToolOp.StatFile(workspace: workspace, raw_path: raw_path, reply: rch))
+  rch.recv() ?? ("", "")
+}
+
+/// Batch-stat a list of canonical file paths into `path -> "size:mtime_ns"` (`""` if deleted/unavailable).
+pub fn (b: OsBridge) drift_stat_many(paths: List[Str]) -> Map[Str, Str] uses sync {
+  if paths.is_empty() {
+    return {}
+  }
+  let rch: Chan[Map[Str, Str]] = Chan.new(1)
+  let _ = b.ch.send(OsToolOp.StatMany(paths: paths, reply: rch))
+  rch.recv() ?? {}
+}
+
+/// Read current git HEAD summary (`"branch@shortsha"` or `"detached@shortsha"`, or `""`) with zero subprocesses.
+pub fn (b: OsBridge) drift_git_head(workspace: Str) -> Str uses sync {
+  if workspace.trim() == "" {
+    return ""
+  }
+  let rch: Chan[Str] = Chan.new(1)
+  let _ = b.ch.send(OsToolOp.GitHead(workspace: workspace, reply: rch))
+  rch.recv() ?? ""
 }
 
 fn resolve_symlinks_direct(fs: Fs, abs_p: Str) -> Str uses fs.read {
@@ -616,7 +649,65 @@ fn exec_grep_files(
   if hits.is_empty() {
     return "(no matches for '${pat}')"
   }
-  truncate_head_tail(hits.join("\n"), max_bytes)
+  hits.join("\n")
+}
+
+fn sanitize_spill_id(raw: Str) -> Str {
+  let bs = raw.trim().bytes()
+  if bs.is_empty() { return "default" }
+  var out: List[Str] = []
+  var i = 0
+  while i < bs.len() && i < 64 {
+    let b = Int(bs[i])
+    let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+    if ok {
+      out.push(raw[i..i + 1])
+    } else {
+      out.push("_")
+    }
+    i = i + 1
+  }
+  let joined = out.join("")
+  if joined == "" { "default" } else { joined }
+}
+
+/// Bound an oversized tool result inline while spilling the complete text to
+/// `<state_dir>/spills/<sid>/<tool>-<seq>.txt` so the agent can inspect any omitted span
+/// via `Read`/`Grep` without re-running the tool. Falls back to plain `truncate_head_tail`
+/// if `state_dir` is empty or the write fails.
+pub fn spill_or_truncate(
+  fs: Fs,
+  state_dir: Str,
+  sid: Str,
+  tool: Str,
+  seq: Int,
+  text: Str,
+  max_bytes: Int,
+) -> Str uses fs {
+  if max_bytes <= 0 || text.len() <= max_bytes {
+    return text
+  }
+  let sd = state_dir.trim()
+  if sd == "" {
+    return truncate_head_tail(text, max_bytes)
+  }
+  let sess_dir = path.join(path.join(sd, "spills"), sanitize_spill_id(sid))
+  let fname = "${sanitize_spill_id(tool.to_lower())}-${seq}.txt"
+  let spill_path = path.join(sess_dir, fname)
+  let wrote = match fs.create_dir_all(sess_dir) {
+    Ok(_) => match fs.write(spill_path, text.bytes()) {
+      Ok(_) => true
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+  if !wrote {
+    return truncate_head_tail(text, max_bytes)
+  }
+  let preview_cap = if max_bytes > 512 { max_bytes - 280 } else { max_bytes }
+  let preview = truncate_head_tail(text, preview_cap)
+  let omitted = if text.len() > preview_cap { text.len() - preview_cap } else { 0 }
+  "${preview}\n\n(Omitted ~${omitted} bytes of ${text.len()} total bytes. Full output stored at: ${spill_path}. Use Read with start_line/end_line or Grep on that path to inspect.)"
 }
 
 fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str, abs_p: Str) uses fs.read {
@@ -732,8 +823,12 @@ fn exec_edit_file(
   let fp = ambient.get_str(args, "file_path")
   let old_s = ambient.get_str(args, "old_string")
   let new_s = ambient.get_str(args, "new_string")
+  let replace_all = ambient.get_bool(args, "replace_all", false)
   if old_s == "" {
     return "error: Edit requires non-empty old_string"
+  }
+  if old_s == new_s {
+    return "error: Edit old_string and new_string must differ"
   }
   let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
@@ -741,13 +836,337 @@ fn exec_edit_file(
   if parts.len() == 1 {
     return "error: old_string not found in ${fp}"
   }
-  if parts.len() > 2 {
-    return "error: old_string matched ${parts.len() - 1} times in ${fp}; provide more surrounding context"
+  if !replace_all && parts.len() > 2 {
+    return "error: old_string matched ${parts.len() - 1} times in ${fp}; provide more surrounding context or pass replace_all=true"
   }
   snapshot_before_write(fs, st, sid, turn, fp, abs_p)
-  let updated = parts[0] + new_s + parts[1]
+  let updated = if replace_all { parts.join(new_s) } else { parts[0] + new_s + parts[1] }
   fs.write(abs_p, updated.bytes()) ?? e => return "error: write ${fp}: ${e}"
-  "Edited ${fp}\n${format_unified_diff(fp, old_s, new_s, 36)}"
+  if replace_all && parts.len() > 2 {
+    "Edited ${fp} (${parts.len() - 1} occurrences replaced)\n${format_unified_diff(fp, txt, updated, 36)}"
+  } else {
+    "Edited ${fp}\n${format_unified_diff(fp, old_s, new_s, 36)}"
+  }
+}
+
+struct PatchHunk {
+  ctx_header: Str = ""
+  old_lines: List[Str] = []
+  new_lines: List[Str] = []
+  eof: Bool = false
+}
+
+struct PatchOp {
+  kind: Str // "add", "update", "delete"
+  rel_path: Str
+  move_to: Str = ""
+  add_lines: List[Str] = []
+  hunks: List[PatchHunk] = []
+}
+
+fn parse_apply_patch(raw: Str) -> List[PatchOp] ! Str {
+  let ls = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  var i = 0
+  while i < ls.len() && ls[i].trim() == "" { i = i + 1 }
+  if i >= ls.len() || ls[i].trim() != "*** Begin Patch" {
+    return Err("patch must start with '*** Begin Patch'")
+  }
+  i = i + 1
+  var ops: List[PatchOp] = []
+  var saw_end = false
+  while i < ls.len() {
+    let ln = ls[i]
+    let t = ln.trim()
+    if t == "*** End Patch" {
+      saw_end = true
+      break
+    }
+    if t == "" {
+      i = i + 1
+      continue
+    }
+    if t.starts_with("*** Add File:") {
+      let rp = t[13..t.len()].trim()
+      if rp == "" { return Err("Add File missing path") }
+      i = i + 1
+      var add_ls: List[Str] = []
+      while i < ls.len() && !ls[i].starts_with("*** ") {
+        let al = ls[i]
+        if al.starts_with("+") {
+          add_ls.push(al[1..al.len()])
+        } else {
+          return Err("Add File '${rp}' line must start with '+': ${al}")
+        }
+        i = i + 1
+      }
+      ops.push(PatchOp{kind: "add", rel_path: rp, add_lines: add_ls})
+    } else if t.starts_with("*** Delete File:") {
+      let rp = t[16..t.len()].trim()
+      if rp == "" { return Err("Delete File missing path") }
+      ops.push(PatchOp{kind: "delete", rel_path: rp})
+      i = i + 1
+    } else if t.starts_with("*** Update File:") {
+      let rp = t[16..t.len()].trim()
+      if rp == "" { return Err("Update File missing path") }
+      i = i + 1
+      var move_to = ""
+      if i < ls.len() && ls[i].trim().starts_with("*** Move to:") {
+        let mt = ls[i].trim()
+        move_to = mt[12..mt.len()].trim()
+        i = i + 1
+      }
+      var hunks: List[PatchHunk] = []
+      while i < ls.len() && !ls[i].starts_with("*** ") {
+        if ls[i].starts_with("@@") {
+          let hdr = ls[i][2..ls[i].len()].trim()
+          i = i + 1
+          var old_ls: List[Str] = []
+          var new_ls: List[Str] = []
+          var is_eof = false
+          while i < ls.len() && !ls[i].starts_with("@@") {
+            let hl = ls[i]
+            if hl.trim() == "*** End of File" {
+              is_eof = true
+              i = i + 1
+              break
+            }
+            if hl.starts_with("*** ") { break }
+            if hl.starts_with("+") {
+              new_ls.push(hl[1..hl.len()])
+            } else if hl.starts_with("-") {
+              old_ls.push(hl[1..hl.len()])
+            } else if hl.starts_with(" ") {
+              let body = hl[1..hl.len()]
+              old_ls.push(body)
+              new_ls.push(body)
+            } else if hl == "" {
+              old_ls.push("")
+              new_ls.push("")
+            } else {
+              return Err("Update File '${rp}' unexpected hunk line prefix: ${hl}")
+            }
+            i = i + 1
+          }
+          hunks.push(PatchHunk{ctx_header: hdr, old_lines: old_ls, new_lines: new_ls, eof: is_eof})
+        } else if ls[i].trim() == "" {
+          i = i + 1
+        } else {
+          return Err("Update File '${rp}' expected '@@' hunk header, got: ${ls[i]}")
+        }
+      }
+      if hunks.is_empty() && move_to == "" {
+        return Err("Update File '${rp}' has no hunks and no Move to target")
+      }
+      ops.push(PatchOp{kind: "update", rel_path: rp, move_to: move_to, hunks: hunks})
+    } else {
+      return Err("unexpected patch directive: ${t}")
+    }
+  }
+  if !saw_end {
+    return Err("patch missing '*** End Patch'")
+  }
+  if ops.is_empty() {
+    return Err("patch contains no file operations")
+  }
+  Ok(ops)
+}
+
+fn find_hunk_positions(lines: List[Str], pat: List[Str], start_idx: Int, trim_cmp: Bool) -> List[Int] {
+  var hits: List[Int] = []
+  if pat.is_empty() { return hits }
+  var i = if start_idx < 0 { 0 } else { start_idx }
+  let max_i = lines.len() - pat.len()
+  while i <= max_i {
+    var ok = true
+    var j = 0
+    while j < pat.len() {
+      let a = if trim_cmp { lines[i + j].trim() } else { lines[i + j] }
+      let b = if trim_cmp { pat[j].trim() } else { pat[j] }
+      if a != b {
+        ok = false
+        break
+      }
+      j = j + 1
+    }
+    if ok { hits.push(i) }
+    i = i + 1
+  }
+  hits
+}
+
+fn apply_hunks_to_text(rel: Str, orig: Str, hunks: List[PatchHunk]) -> Str ! Str {
+  let has_trail_nl = orig.ends_with("\n")
+  let norm = orig.replace("\r\n", "\n")
+  var lines = if norm == "" {
+    []
+  } else if has_trail_nl {
+    let trimmed = norm[0..norm.len() - 1]
+    trimmed.split("\n")
+  } else {
+    norm.split("\n")
+  }
+  var cursor = 0
+  for (hi, hk) in hunks.indexed() {
+    if hk.old_lines.is_empty() {
+      // Pure insertion hunk (append at cursor or EOF).
+      let ins_at = if hk.eof { lines.len() } else { cursor }
+      var next_ls: List[Str] = []
+      var k = 0
+      while k < ins_at { next_ls.push(lines[k]); k = k + 1 }
+      for nl in hk.new_lines { next_ls.push(nl) }
+      while k < lines.len() { next_ls.push(lines[k]); k = k + 1 }
+      lines = next_ls
+      cursor = ins_at + hk.new_lines.len()
+      continue
+    }
+    var search_from = cursor
+    if hk.ctx_header != "" {
+      var ci = cursor
+      while ci < lines.len() {
+        if lines[ci].trim() == hk.ctx_header || lines[ci].contains(hk.ctx_header) {
+          search_from = ci
+          break
+        }
+        ci = ci + 1
+      }
+    }
+    var pos = -1
+    if hk.eof && lines.len() >= hk.old_lines.len() {
+      let eof_start = lines.len() - hk.old_lines.len()
+      let eof_hits = find_hunk_positions(lines, hk.old_lines, eof_start, false)
+      if eof_hits.len() == 1 {
+        pos = eof_hits[0]
+      }
+    }
+    if pos < 0 {
+      var hits = find_hunk_positions(lines, hk.old_lines, search_from, false)
+      if hits.is_empty() && search_from > 0 {
+        hits = find_hunk_positions(lines, hk.old_lines, 0, false)
+      }
+      if hits.is_empty() {
+        hits = find_hunk_positions(lines, hk.old_lines, search_from, true)
+        if hits.is_empty() && search_from > 0 {
+          hits = find_hunk_positions(lines, hk.old_lines, 0, true)
+        }
+      }
+      if hits.is_empty() {
+        return Err("hunk #${hi + 1} failed to match in ${rel}")
+      }
+      if hits.len() > 1 {
+        return Err("hunk #${hi + 1} matched ${hits.len()} places in ${rel}; include more surrounding context")
+      }
+      pos = hits[0]
+    }
+    var next_ls: List[Str] = []
+    var k = 0
+    while k < pos { next_ls.push(lines[k]); k = k + 1 }
+    for nl in hk.new_lines { next_ls.push(nl) }
+    k = pos + hk.old_lines.len()
+    while k < lines.len() { next_ls.push(lines[k]); k = k + 1 }
+    lines = next_ls
+    cursor = pos + hk.new_lines.len()
+  }
+  let joined = lines.join("\n")
+  if has_trail_nl || (orig == "" && !lines.is_empty()) {
+    "${joined}\n"
+  } else {
+    joined
+  }
+}
+
+struct PlannedPatchCommit {
+  kind: Str
+  rel_path: Str
+  abs_path: Str
+  move_rel: Str = ""
+  move_abs: Str = ""
+  old_text: Str = ""
+  new_text: Str = ""
+}
+
+fn exec_apply_patch(
+  fs: Fs,
+  env: Env,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  ws: Str,
+  args: json.Value,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str] = [],
+) -> Str uses (env, fs) {
+  let raw = ambient.get_str(args, "input")
+  if raw.trim() == "" {
+    return "error: ApplyPatch requires non-empty 'input'"
+  }
+  let ops = parse_apply_patch(raw) ?? e => return "error: ApplyPatch parse failed: ${e}"
+
+  // Phase 1: full preflight check (zero writes until every path & hunk validates).
+  var plan: List[PlannedPatchCommit] = []
+  for op in ops {
+    let abs_p = resolve_tool_path(fs, env, ws, op.rel_path, allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch ${op.rel_path}: ${e}"
+    if op.kind == "add" {
+      if fs.exists(abs_p) ?? _ => false {
+        return "error: ApplyPatch Add File already exists: ${op.rel_path}"
+      }
+      let body = if op.add_lines.is_empty() { "" } else { "${op.add_lines.join("\n")}\n" }
+      plan.push(PlannedPatchCommit{kind: "add", rel_path: op.rel_path, abs_path: abs_p, new_text: body})
+    } else if op.kind == "delete" {
+      let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Delete File read ${op.rel_path}: ${e}"
+      plan.push(PlannedPatchCommit{kind: "delete", rel_path: op.rel_path, abs_path: abs_p, old_text: old_t})
+    } else {
+      let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Update File read ${op.rel_path}: ${e}"
+      let new_t = if op.hunks.is_empty() {
+        old_t
+      } else {
+        apply_hunks_to_text(op.rel_path, old_t, op.hunks) ?? e => return "error: ApplyPatch ${e}"
+      }
+      var m_abs = ""
+      if op.move_to != "" {
+        m_abs = resolve_tool_path(fs, env, ws, op.move_to, allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch Move to ${op.move_to}: ${e}"
+      }
+      plan.push(PlannedPatchCommit{
+        kind: "update",
+        rel_path: op.rel_path,
+        abs_path: abs_p,
+        move_rel: op.move_to,
+        move_abs: m_abs,
+        old_text: old_t,
+        new_text: new_t,
+      })
+    }
+  }
+
+  // Phase 2: snapshot for /rewind and commit in order.
+  var summary: List[Str] = ["Applied patch (${plan.len()} file(s)):"]
+  for item in plan {
+    if item.kind == "add" {
+      snapshot_before_write(fs, st, sid, turn, item.rel_path, item.abs_path)
+      let _ = fs.create_dir_all(path.dir(item.abs_path)).ignore_err("mkdir patch parent")
+      fs.write(item.abs_path, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.rel_path}: ${e}"
+      summary.push("A ${item.rel_path} (${item.new_text.len()} bytes)")
+    } else if item.kind == "delete" {
+      snapshot_before_write(fs, st, sid, turn, item.rel_path, item.abs_path)
+      fs.remove(item.abs_path) ?? e => return "error: ApplyPatch remove ${item.rel_path}: ${e}"
+      summary.push("D ${item.rel_path}")
+    } else {
+      snapshot_before_write(fs, st, sid, turn, item.rel_path, item.abs_path)
+      if item.move_abs != "" && item.move_abs != item.abs_path {
+        snapshot_before_write(fs, st, sid, turn, item.move_rel, item.move_abs)
+        let _ = fs.create_dir_all(path.dir(item.move_abs)).ignore_err("mkdir patch move parent")
+        fs.write(item.move_abs, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.move_rel}: ${e}"
+        fs.remove(item.abs_path) ?? e => return "error: ApplyPatch remove moved ${item.rel_path}: ${e}"
+        summary.push("R ${item.rel_path} -> ${item.move_rel}")
+      } else {
+        fs.write(item.abs_path, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.rel_path}: ${e}"
+        summary.push("M ${item.rel_path}")
+        if plan.len() <= 3 {
+          summary.push(format_unified_diff(item.rel_path, item.old_text, item.new_text, 24))
+        }
+      }
+    }
+  }
+  summary.join("\n")
 }
 
 /// Build per-session environment pairs forwarded to `Bash` subprocesses:
@@ -1055,20 +1474,145 @@ fn bg_task_list_ids(m: Mutex[Map[Str, BgTask]]) -> List[BgTask] {
   })
 }
 
+fn read_packed_git_ref(fs: Fs, commondir: Str, ref_name: Str) -> Str uses fs.read {
+  let raw = fs.read_text(path.join(commondir, "packed-refs")) ?? _ => return ""
+  let suffix = " ${ref_name}"
+  for line in raw.replace("\r\n", "\n").split("\n") {
+    let t = line.trim()
+    if t == "" || t.starts_with("#") || t.starts_with("^") { continue }
+    if t.ends_with(suffix) {
+      let sp = t.find(" ") ?? -1
+      if sp > 0 {
+        return t[0..sp].trim()
+      }
+    }
+  }
+  ""
+}
+
+/// Zero-subprocess git HEAD summary (`"branch@shortsha"`, `"detached@shortsha"`, or `""`).
+/// Walks up parent directories and supports both standard `.git/` repos and worktree `gitdir:` files.
+fn read_git_head_fast(fs: Fs, workspace: Str) -> Str uses fs.read {
+  if workspace.trim() == "" { return "" }
+  var dir = canonicalize_path(fs, workspace)
+  var gitdir = ""
+  var commondir = ""
+  var depth = 0
+  while depth < 12 && dir != "" {
+    let cand = path.join(dir, ".git")
+    match fs.stat(cand) {
+      Ok(Some(info)) => {
+        if info.is_dir {
+          gitdir = cand
+          commondir = cand
+        } else {
+          let txt = (fs.read_text(cand) ?? _ => "").replace("\r\n", "\n")
+          let lines = txt.split("\n")
+          let first = if lines.is_empty() { "" } else { lines[0].trim() }
+          if first.starts_with("gitdir:") {
+            let raw_gd = first[7..first.len()].trim()
+            if raw_gd != "" {
+              gitdir = if path.is_abs(raw_gd) { path.clean(raw_gd) } else { path.clean(path.join(dir, raw_gd)) }
+              let cd_raw = (fs.read_text(path.join(gitdir, "commondir")) ?? _ => "").trim()
+              commondir = if cd_raw == "" {
+                gitdir
+              } else if path.is_abs(cd_raw) {
+                path.clean(cd_raw)
+              } else {
+                path.clean(path.join(gitdir, cd_raw))
+              }
+            }
+          }
+        }
+        break
+      }
+      _ => {}
+    }
+    let parent = path.dir(dir)
+    if parent == dir || parent == "" { break }
+    dir = parent
+    depth = depth + 1
+  }
+  if gitdir == "" { return "" }
+  let head_txt = (fs.read_text(path.join(gitdir, "HEAD")) ?? _ => "").trim()
+  if head_txt == "" { return "" }
+  if head_txt.starts_with("ref:") {
+    let ref_name = head_txt[4..head_txt.len()].trim()
+    if ref_name == "" { return "" }
+    let branch = if ref_name.starts_with("refs/heads/") { ref_name[11..ref_name.len()] } else { ref_name }
+    var sha = (fs.read_text(path.join(gitdir, ref_name)) ?? _ => "").trim()
+    if sha == "" && commondir != gitdir {
+      sha = (fs.read_text(path.join(commondir, ref_name)) ?? _ => "").trim()
+    }
+    if sha == "" {
+      sha = read_packed_git_ref(fs, commondir, ref_name)
+    }
+    let short_sha = if sha.len() > 7 { sha[0..7] } else { sha }
+    if short_sha != "" { "${branch}@${short_sha}" } else { branch }
+  } else {
+    let short_sha = if head_txt.len() > 7 { head_txt[0..7] } else { head_txt }
+    "detached@${short_sha}"
+  }
+}
+
+fn stat_file_fingerprint(
+  fs: Fs,
+  env: Env,
+  workspace: Str,
+  raw_path: Str,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str],
+) -> (Str, Str) uses (env, fs.read) {
+  match resolve_tool_path(fs, env, workspace, raw_path, allowed_dirs, disallowed_dirs) {
+    Ok(abs_p) => {
+      match fs.stat(abs_p) {
+        Ok(Some(info)) => {
+          if info.is_dir {
+            ("", "")
+          } else {
+            (abs_p, "${info.size}:${info.modified.unix_nanos()}")
+          }
+        }
+        _ => ("", "")
+      }
+    }
+    Err(_) => ("", "")
+  }
+}
+
+fn stat_many_fingerprints(fs: Fs, paths: List[Str]) -> Map[Str, Str] uses fs.read {
+  var out: Map[Str, Str] = {}
+  for p in paths {
+    match fs.stat(p) {
+      Ok(Some(info)) => {
+        if info.is_dir {
+          out.put(p, "")
+        } else {
+          out.put(p, "${info.size}:${info.modified.unix_nanos()}")
+        }
+      }
+      _ => out.put(p, "")
+    }
+  }
+  out
+}
+
 /// Actor loop owning OS FS/proc tool execution, background Bash tasks, and `/rewind` file restoration.
 pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses (clock, env, fs, proc, sync) {
   let bg_tasks = b.bg_tasks
   let bg_seq = Atomic.new(0)
   let fg_seq = Atomic.new(0)
+  let spill_seq = Atomic.new(0)
   let session_cwds: Mutex[Map[Str, Str]] = Mutex.new({})
   let fg_children: Mutex[Map[Str, Child]] = Mutex.new({})
   let bg_children: Mutex[Map[Str, Child]] = Mutex.new({})
   let run_nonce = os.clock.now().unix_millis()
-  let keep_cap = if cfg.bash_max_bytes * 4 > 262144 { cfg.bash_max_bytes * 4 } else { 262144 }
+  let keep_cap = if cfg.bash_max_bytes * 4 > 524288 { cfg.bash_max_bytes * 4 } else { 524288 }
   var eff_allowed_mut: List[Str] = []
   for d in cfg.allowed_dirs { eff_allowed_mut.push(d) }
   let mem_dir = project_memory_dir(cfg.state_dir)
   if mem_dir != "" { eff_allowed_mut.push(mem_dir) }
+  if cfg.state_dir.trim() != "" { eff_allowed_mut.push(path.join(cfg.state_dir.trim(), "spills")) }
   let eff_allowed = eff_allowed_mut
   scope bg_sc {
     while true {
@@ -1078,13 +1622,16 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
-            exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), eff_allowed, cfg.disallowed_dirs)
+            let raw_grep = exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), eff_allowed, cfg.disallowed_dirs)
+            spill_or_truncate(os.fs, cfg.state_dir, sid, "grep", spill_seq.add(1), raw_grep, cfg.grep_max_bytes)
           } else if kind == "Glob" {
             exec_glob_files(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Write" {
             exec_write_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Edit" {
             exec_edit_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
+          } else if kind == "ApplyPatch" {
+            exec_apply_patch(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "TaskOutput" {
             let tid = ambient.get_str(args, "task_id").trim()
             if tid == "" {
@@ -1125,7 +1672,12 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                 Some(tk) => {
                   let now_ms = os.clock.now().unix_millis()
                   let el = bg_task_elapsed_s(tk, now_ms)
-                  let body = truncate_head_tail(tail_lines_text(tk.output, if tail_n > 0 { tail_n } else { 80 }), cfg.bash_max_bytes)
+                  let tailed = tail_lines_text(tk.output, if tail_n > 0 { tail_n } else { 80 })
+                  let body = if tk.output.len() > cfg.bash_max_bytes && tailed.len() > cfg.bash_max_bytes {
+                    spill_or_truncate(os.fs, cfg.state_dir, sid, "taskoutput", spill_seq.add(1), tk.output, cfg.bash_max_bytes)
+                  } else {
+                    spill_or_truncate(os.fs, cfg.state_dir, sid, "taskoutput", spill_seq.add(1), tailed, cfg.bash_max_bytes)
+                  }
                   let shown = if body.trim() == "" { "(no output yet)" } else { body }
                   let hdr = if tk.status == "running" {
                     "task=${tk.id} status=running elapsed=${el}s"
@@ -1406,7 +1958,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                   Err(_) => {}
                                 }
                               }
-                              let body = truncate_head_tail(out_done, cfg.bash_max_bytes)
+                              let body = spill_or_truncate(os.fs, cfg.state_dir, sid, "bash", spill_seq.add(1), out_done, cfg.bash_max_bytes)
                               result_str = if rc_done != 0 {
                                 "exit ${rc_done}\n${body}"
                               } else if body.trim() == "" {
@@ -1464,7 +2016,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                     Err(_) => {}
                                   }
                                 }
-                                let body2 = truncate_head_tail(out_done2, cfg.bash_max_bytes)
+                                let body2 = spill_or_truncate(os.fs, cfg.state_dir, sid, "bash", spill_seq.add(1), out_done2, cfg.bash_max_bytes)
                                 result_str = if rc_done2 != 0 {
                                   "exit ${rc_done2}\n${body2}"
                                 } else if body2.trim() == "" {
@@ -1535,6 +2087,18 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             i = i - 1
           }
           let _ = rch.send(Ok(restored))
+        }
+        Some(OsToolOp.StatFile(workspace: ws, raw_path: rp, reply: rch)) => {
+          let res = stat_file_fingerprint(os.fs, os.env, ws, rp, eff_allowed, cfg.disallowed_dirs)
+          let _ = rch.send(res)
+        }
+        Some(OsToolOp.StatMany(paths: ps, reply: rch)) => {
+          let res = stat_many_fingerprints(os.fs, ps)
+          let _ = rch.send(res)
+        }
+        Some(OsToolOp.GitHead(workspace: ws, reply: rch)) => {
+          let res = read_git_head_fast(os.fs, ws)
+          let _ = rch.send(res)
         }
         Some(OsToolOp.Shutdown) | None => {
           let active_fgs = fg_children.with(fn(m: Map[Str, Child]) -> List[Child] {
@@ -1625,18 +2189,35 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Edit",
-    description: "Replace one unique occurrence of old_string with new_string in a file (auto-snapshotted).",
+    description: "Replace literal text in a file (auto-snapshotted for /rewind). Provide file_path before old_string and new_string. By default old_string must match once; pass replace_all=true to replace all occurrences.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
         ("file_path", ambient.jobj([("type", ambient.jstr("string"))])),
         ("old_string", ambient.jobj([("type", ambient.jstr("string"))])),
         ("new_string", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("replace_all", ambient.jobj([("type", ambient.jstr("boolean"))])),
       ])),
       ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("old_string"), ambient.jstr("new_string")])),
     ]),
     read_only: false,
   }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("Edit", inp) })
+
+  register_tool(ctx, ToolDef{
+    name: "ApplyPatch",
+    description: "Create, update, move, or delete one or more workspace files in a single preflight-validated patch (auto-snapshotted for /rewind). Prefer ApplyPatch over multiple Edit calls for multi-file or multi-hunk changes.",
+    input_schema: ambient.jobj([
+      ("type", ambient.jstr("object")),
+      ("properties", ambient.jobj([
+        ("input", ambient.jobj([
+          ("type", ambient.jstr("string")),
+          ("description", ambient.jstr("Patch text delimited by '*** Begin Patch' and '*** End Patch'. Use '*** Add File: path' (+ lines), '*** Update File: path' (optional '*** Move to: path', '@@' hunks with ' '/'-'/'+' lines, optional '*** End of File'), and '*** Delete File: path'.")),
+        ])),
+      ])),
+      ("required", ambient.jlist([ambient.jstr("input")])),
+    ]),
+    read_only: false,
+  }, fn(inp: json.Value) -> json.Value ! Str uses sync { b.exec_tool("ApplyPatch", inp) })
 }
 
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
@@ -1695,12 +2276,11 @@ pub fn fs_read_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   }
 }
 
-/// Granular file-editing tools plugin (`tools.fs.edit`: `Write`, `Edit`).
-/// Automatically unmounts in `plan` mode via spatial coeffect.
+/// Granular file-editing tools plugin (`tools.fs.edit`: `Write`, `Edit`, `ApplyPatch`).
+/// Kept mounted across `plan`/`ask`/`edit` modes for KV-cache stability; `policy` gates mutations in `plan` mode.
 pub fn fs_edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "tools.fs.edit",
-    coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_fs_edit_tools(ctx, b)
       Ok(())
@@ -1710,10 +2290,10 @@ pub fn fs_edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
 
 /// Granular shell & background task tools plugin (`tools.bash`: `Bash`, `TaskOutput`, `TaskStop`).
 /// Can be disabled independently of `tools.fs.edit` via `/profile disable tools.bash`.
+/// Kept mounted across `plan`/`ask`/`edit` modes for KV-cache stability; `policy` gates mutations in `plan` mode.
 pub fn bash_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "tools.bash",
-    coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_bash_tools(ctx, b)
       Ok(())
@@ -1732,11 +2312,11 @@ pub fn readonly_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   }
 }
 
-/// Backwards-compatible alias providing `Write`, `Edit`, `Bash`, `TaskOutput`, `TaskStop`.
+/// Backwards-compatible alias providing `Write`, `Edit`, `ApplyPatch`, `Bash`, `TaskOutput`, `TaskStop`.
+/// Kept mounted across `plan`/`ask`/`edit` modes for KV-cache stability; `policy` gates mutations in `plan` mode.
 pub fn edit_tools_plugin(b: OsBridge) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "tools.edit",
-    coeffects: ambient.CoeffectSpec{forbidden_labels: {"mode": "plan"}},
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_fs_edit_tools(ctx, b)
       register_bash_tools(ctx, b)

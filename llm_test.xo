@@ -115,9 +115,9 @@ test "claude, subconscious, and gpt add the guidance to the system prompt, repla
   expect(format_guidance(os.fs, claude)) == AGENT_GUIDANCE
   os.fs.write("${dir}/claude.md", "My own rules.\n".bytes())?
   expect(format_guidance(os.fs, claude)) == "My own rules."
-  // Subconscious (DeepSeek) gets it too, by provider, alias or URL, with its own file
+  // Subconscious (DeepSeek) gets its own tightened DeepSeek default, overridable via subconscious.md
   let sub = HxoConfig{api_format: "subconscious", prompts_dir: dir}
-  expect(format_guidance(os.fs, sub)) == AGENT_GUIDANCE
+  expect(format_guidance(os.fs, sub)) == SUBCONSCIOUS_GUIDANCE
   expect(guidance_target(HxoConfig{api_format: "responses", provider: "deepseek"})) == "subconscious"
   expect(guidance_target(HxoConfig{api_format: "responses", llm_url: "https://api.subconscious.dev/v1"})) == "subconscious"
   // OpenAI GPT gets it too, by format or api.openai.com URL, with its own file; local responses stays empty

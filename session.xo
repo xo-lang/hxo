@@ -44,10 +44,14 @@ pub struct Session {
   pub status: Str = "idle"
   pub provider: Str = ""
   pub model: Str = ""
+  pub effort: Str = ""
+  pub auto_named: Bool = false
   pub turns: Int = 0
   pub tool_calls: Int = 0
   pub input_tokens: Int = 0
+  pub cached_input_tokens: Int = 0
   pub output_tokens: Int = 0
+  pub cost_usd: Float = 0.0
   pub created_ms: Int = 0
   pub updated_ms: Int = 0
   pub messages: List[ChatMsg] = []
@@ -282,6 +286,7 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
       Some(prev) => {
         if saved.name == "" && prev.name != "" {
           saved.name = prev.name
+          saved.auto_named = prev.auto_named
         }
         saved.events = prev.events
         saved.snapshots = prev.snapshots
@@ -290,6 +295,9 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
         saved.inbox = prev.inbox
         if saved.last_llm_ms == 0 && prev.last_llm_ms > 0 { saved.last_llm_ms = prev.last_llm_ms }
         if saved.last_input_tokens == 0 && prev.last_input_tokens > 0 { saved.last_input_tokens = prev.last_input_tokens }
+        if saved.cached_input_tokens == 0 && prev.cached_input_tokens > 0 { saved.cached_input_tokens = prev.cached_input_tokens }
+        if saved.cost_usd == 0.0 && prev.cost_usd > 0.0 { saved.cost_usd = prev.cost_usd }
+        if saved.effort == "" && prev.effort != "" { saved.effort = prev.effort }
         if saved.cached_system_prompt == "" && prev.cached_system_prompt != "" { saved.cached_system_prompt = prev.cached_system_prompt }
         if saved.cached_tools_json == "" && prev.cached_tools_json != "" { saved.cached_tools_json = prev.cached_tools_json }
         if saved.cached_model == "" && prev.cached_model != "" { saved.cached_model = prev.cached_model }
@@ -528,11 +536,48 @@ pub fn (st: SessionStore) rename_session(sid: Str, new_name: Str) -> Session? {
       Some(s0) => {
         var s = s0
         s.name = clean
+        s.auto_named = false
         m.put(sid, s)
         Some(s)
       }
       None => None
     }
+  })
+}
+
+/// Set an automatically summarized thread title ONLY if the session has not been manually named.
+pub fn (st: SessionStore) set_auto_session_name(sid: Str, title: Str, allow_refine_auto: Bool = true) -> Session? {
+  let clean = title.trim()
+  if clean == "" { return None }
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        if s0.name != "" && !(allow_refine_auto && s0.auto_named) {
+          return None
+        }
+        var s = s0
+        s.name = clean
+        s.auto_named = true
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
+    }
+  })
+}
+
+/// Update the session's active reasoning effort level.
+pub fn (st: SessionStore) set_session_effort(sid: Str, effort: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.effort = effort.trim()
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
   })
 }
 
@@ -1003,7 +1048,11 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("turns", ambient.jint(s.turns)),
     ("tool_calls", ambient.jint(s.tool_calls)),
     ("input_tokens", ambient.jint(s.input_tokens)),
+    ("cached_input_tokens", ambient.jint(s.cached_input_tokens)),
     ("output_tokens", ambient.jint(s.output_tokens)),
+    ("cost_usd", json.Value.Num(s.cost_usd)),
+    ("effort", ambient.jstr(s.effort)),
+    ("auto_named", ambient.jbool(s.auto_named)),
     ("created_ms", ambient.jint(s.created_ms)),
     ("updated_ms", ambient.jint(s.updated_ms)),
     ("messages", ambient.jlist(msg_vals)),
@@ -1330,7 +1379,14 @@ pub fn decode_session_value(v: json.Value) -> Session {
     turns: ambient.get_int(v, "turns", 0),
     tool_calls: ambient.get_int(v, "tool_calls", 0),
     input_tokens: ambient.get_int(v, "input_tokens", 0),
+    cached_input_tokens: ambient.get_int(v, "cached_input_tokens", 0),
     output_tokens: ambient.get_int(v, "output_tokens", 0),
+    cost_usd: match v.get("cost_usd") {
+      Some(json.Value.Num(f)) => f
+      _ => 0.0
+    },
+    effort: ambient.get_str(v, "effort"),
+    auto_named: ambient.get_bool(v, "auto_named", false),
     created_ms: ambient.get_int(v, "created_ms", 0),
     updated_ms: upd_ms,
     messages: msgs,

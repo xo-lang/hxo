@@ -193,6 +193,8 @@ pub struct RunOutcome {
   pub tool_calls: Int
   pub input_tokens: Int
   pub output_tokens: Int
+  pub cached_input_tokens: Int = 0
+  pub cost_usd: Float = 0.0
   pub stopped_by: Str = "model"
   pub error: Str = ""
   pub pending_approval: ApprovalRequest? = None

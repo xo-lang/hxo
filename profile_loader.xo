@@ -57,6 +57,8 @@ pub struct HxoProfileDoc {
   pub allowed_dirs: List[Str] = []
   pub disallowed_dirs: List[Str] = []
   pub mcps: List[McpSpec] = []
+  pub lsps: List[LspServerSpec] = []
+  pub bundles: List[Str] = []
   pub stdio_plugins: List[ambient.StdioPluginConfig] = []
   pub hooks: List[HookRule] = []
   pub permissions: PermissionRules = PermissionRules{}
@@ -218,6 +220,13 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
       _ => {}
     }
   }
+  let mcp_scope = if label.contains(".hxo/config.json") && !label.starts_with(".") {
+    if label.contains(workdir) && workdir != "" && workdir != "." { "project" } else { "user" }
+  } else if label.ends_with(".hxo.json") || label.contains(".hxo/config") {
+    "project"
+  } else {
+    "profile"
+  }
   match v.get("mcps") {
     Some(json.Value.List(items)) => {
       for it in items {
@@ -225,8 +234,43 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
         let cmd_str = ambient.get_str(it, "command").trim()
         let url_str = ambient.get_str(it, "url").trim()
         if name == "" { continue }
+        let disabled = ambient.get_bool(it, "disabled", false)
+        let defer_t = ambient.get_bool(it, "defer_tools", false)
+        var env_pairs: List[(Str, Str)] = []
+        match it.get("env") {
+          Some(json.Value.Object(ep)) => {
+            for (ek, ev) in ep {
+              match ev {
+                json.Value.Str(s) => env_pairs.push((ek, s))
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+        var hdr_pairs: List[(Str, Str)] = []
+        match it.get("headers") {
+          Some(json.Value.Object(hp)) => {
+            for (hk, hv) in hp {
+              match hv {
+                json.Value.Str(s) => hdr_pairs.push((hk, s))
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
         if url_str != "" {
-          doc.mcps.push(McpSpec{name: name, url: url_str, workdir: workdir})
+          doc.mcps.push(McpSpec{
+            name: name,
+            url: url_str,
+            workdir: workdir,
+            env: env_pairs,
+            headers: hdr_pairs,
+            disabled: disabled,
+            defer_tools: defer_t,
+            scope: mcp_scope,
+          })
         } else if cmd_str != "" {
           let toks = split_cmd_tokens(cmd_str)
           if !toks.is_empty() {
@@ -242,12 +286,54 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
               }
               _ => {}
             }
-            doc.mcps.push(McpSpec{name: name, command: toks[0], args: extra_args, workdir: workdir})
+            doc.mcps.push(McpSpec{
+              name: name,
+              command: toks[0],
+              args: extra_args,
+              workdir: workdir,
+              env: env_pairs,
+              headers: hdr_pairs,
+              disabled: disabled,
+              defer_tools: defer_t,
+              scope: mcp_scope,
+            })
           }
         }
       }
     }
     _ => {}
+  }
+  // Also support Claude-style `"mcpServers": { "<name>": { ... } }` inside config files.
+  match parse_mcp_json_doc(raw_json, workdir, mcp_scope) {
+    Ok(extra_mcps) => {
+      for em in extra_mcps { doc.mcps.push(em) }
+    }
+    Err(_) => {}
+  }
+  match v.get("lsps") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let lang = ambient.get_str(it, "lang").trim()
+        if lang == "" { continue }
+        let cmd_str = ambient.get_str(it, "command").trim()
+        let lang_id = ambient.get_str(it, "language_id").trim()
+        let disabled = ambient.get_bool(it, "disabled", false)
+        let args = list_str_field(it, "args")
+        let exts = list_str_field(it, "extensions")
+        doc.lsps.push(LspServerSpec{
+          lang: lang,
+          command: cmd_str,
+          args: args,
+          extensions: exts,
+          language_id: lang_id,
+          disabled: disabled,
+        })
+      }
+    }
+    _ => {}
+  }
+  for bpath in list_str_field(v, "bundles") {
+    doc.bundles.push(bpath)
   }
   match v.get("stdio_plugins") {
     Some(json.Value.List(items)) => {
@@ -390,6 +476,38 @@ pub fn load_profile_docs(
       Ok(raw) => docs.push(parse_hxo_profile(global_path, raw, workspace)?)
       Err(_) => {}
     }
+    let user_mcp_path = path.join(path.join(home_dir.trim(), ".hxo"), "mcp.json")
+    match fs.read_text(user_mcp_path) {
+      Ok(raw) => {
+        match parse_mcp_json_doc(raw, workspace, "user:mcp.json") {
+          Ok(ms) => if !ms.is_empty() {
+            docs.push(HxoProfileDoc{
+              label: user_mcp_path,
+              mcps: ms,
+              layer: ambient.ProfileLayer{label: "user:mcp.json", rows: []},
+            })
+          }
+          Err(_) => {}
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  let proj_mcp_path = path.join(workspace, ".mcp.json")
+  match fs.read_text(proj_mcp_path) {
+    Ok(raw) => {
+      match parse_mcp_json_doc(raw, workspace, "project:.mcp.json") {
+        Ok(ms) => if !ms.is_empty() {
+          docs.push(HxoProfileDoc{
+            label: proj_mcp_path,
+            mcps: ms,
+            layer: ambient.ProfileLayer{label: "project:.mcp.json", rows: []},
+          })
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
   }
   for fname in [".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] {
     let proj_path = path.join(workspace, fname)
@@ -438,6 +556,11 @@ pub struct RuntimeBridges {
   pub store: StoreBridge? = None
   pub llm: LlmBridge? = None
   pub cmd: CmdBridge? = None
+  pub lsp: LspBridge? = None
+  pub schedule: ScheduleBridge? = None
+  pub title: TitleBridge? = None
+  pub cfg_box: Mutex[HxoConfig]? = None
+  pub workspace: Str = "."
   pub agents_md: Str = ""
   pub git_context: Str = ""
   pub memory_dir: Str = ""
@@ -456,6 +579,8 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     ambient.PluginRow{name: "auto_continue", enabled: true},
     ambient.PluginRow{name: "verify_nudge", enabled: true},
     ambient.PluginRow{name: "turn_meter", enabled: true},
+    ambient.PluginRow{name: "drift_nudge", enabled: true},
+    ambient.PluginRow{name: "fs_guard", enabled: false},
     ambient.PluginRow{name: "rewind", enabled: true},
     ambient.PluginRow{name: "ui.web", enabled: true},
     ambient.PluginRow{name: "ui.theme.claude", enabled: true},
@@ -474,7 +599,11 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "prompt.agents_md", enabled: true})
     rows.push(ambient.PluginRow{name: "memory", enabled: true})
     rows.push(ambient.PluginRow{name: "todo", enabled: true})
+    rows.push(ambient.PluginRow{name: "goal", enabled: true})
     rows.push(ambient.PluginRow{name: "ask_user", enabled: true})
+    rows.push(ambient.PluginRow{name: "lsp", enabled: true})
+    rows.push(ambient.PluginRow{name: "schedule", enabled: true})
+    rows.push(ambient.PluginRow{name: "auto_title", enabled: true})
     rows.push(ambient.PluginRow{name: "prompt.git_context", enabled: true})
     rows.push(ambient.PluginRow{name: "commands.core", enabled: true})
     rows.push(ambient.PluginRow{name: "commands.git", enabled: true})
@@ -591,6 +720,34 @@ pub fn builtin_plugin_factories(
     }
     None => {}
   }
+  let lsp_ws = bridges.workspace
+  match bridges.lsp {
+    Some(lspb) => {
+      facs.put("lsp", ambient.PluginFactory{
+        name: "lsp",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { lsp_plugin(lspb, lsp_ws) },
+      })
+    }
+    None => {}
+  }
+  match bridges.schedule {
+    Some(schb) => {
+      facs.put("schedule", ambient.PluginFactory{
+        name: "schedule",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { schedule_plugin(schb) },
+      })
+    }
+    None => {}
+  }
+  match (bridges.title, bridges.cfg_box) {
+    (Some(tb), Some(cbx)) => {
+      facs.put("auto_title", ambient.PluginFactory{
+        name: "auto_title",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { auto_title_plugin(st, cbx, tb) },
+      })
+    }
+    _ => {}
+  }
   facs.put("llm.preset.subconscious", ambient.PluginFactory{
     name: "llm.preset.subconscious",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { subconscious_preset_plugin() },
@@ -658,7 +815,7 @@ pub fn builtin_plugin_factories(
   })
   facs.put("loop_guard", ambient.PluginFactory{
     name: "loop_guard",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { loop_guard_plugin(ambient.get_int(cfg, "max_dups", 5)) },
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { loop_guard_plugin(ambient.get_int(cfg, "max_dups", 8)) },
   })
   facs.put("compactor", ambient.PluginFactory{
     name: "compactor",
@@ -675,6 +832,18 @@ pub fn builtin_plugin_factories(
   facs.put("turn_meter", ambient.PluginFactory{
     name: "turn_meter",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { turn_meter_plugin() },
+  })
+  facs.put("drift_nudge", ambient.PluginFactory{
+    name: "drift_nudge",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { drift_nudge_plugin(b) },
+  })
+  facs.put("fs_guard", ambient.PluginFactory{
+    name: "fs_guard",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { fs_guard_plugin(b) },
+  })
+  facs.put("goal", ambient.PluginFactory{
+    name: "goal",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { goal_plugin(ambient.get_int(cfg, "max_rounds", 12)) },
   })
   facs.put("rewind", ambient.PluginFactory{
     name: "rewind",
@@ -1077,6 +1246,20 @@ pub fn save_global_models_config(
   Ok(cfg_path)
 }
 
+/// Surgically save default reasoning `effort` level to `~/.hxo/config.json`.
+pub fn save_global_effort_config(
+  fs: Fs,
+  proc: Proc,
+  home_dir: Str,
+  effort: Str,
+) -> Str ! Str uses (fs, proc) {
+  let cfg_path = global_config_path(home_dir)?
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  root = json_obj_set(root, "effort", ambient.jstr(effort.trim()))
+  write_global_config_obj(fs, proc, cfg_path, root)?
+  Ok(cfg_path)
+}
+
 fn expand_user_dir(home: Str, ws: Str, raw: Str) -> Str {
   let tr = raw.trim()
   if tr == "" { return "" }
@@ -1180,4 +1363,123 @@ pub fn read_live_allowed_dirs(
 ) -> List[Str] uses (env, fs.read) {
   let (allowed, _) = read_live_dir_rules(fs, env, workspace, static_dirs, [])
   allowed
+}
+
+/// Resolve the config file path for saving an MCP server (`"user"` -> `~/.hxo/config.json`, `"project"` -> `<workspace>/.hxo.json`).
+pub fn mcp_config_path_for_scope(workspace: Str, home_dir: Str, scope: Str) -> Str ! Str {
+  let sc = scope.trim().to_lower()
+  if sc == "project" || sc == "local" {
+    let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+    return Ok(path.join(ws, ".hxo.json"))
+  }
+  global_config_path(home_dir)
+}
+
+/// Surgically upsert an MCP server entry inside `~/.hxo/config.json` (user scope)
+/// or `<workspace>/.hxo.json` (project scope), preserving all other settings.
+pub fn save_mcp_config(
+  fs: Fs,
+  proc: Proc,
+  workspace: Str,
+  home_dir: Str,
+  scope: Str,
+  spec: McpSpec,
+) -> Str ! Str uses (fs, proc) {
+  let cfg_path = mcp_config_path_for_scope(workspace, home_dir, scope)?
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  var next_list: List[json.Value] = []
+  var replaced = false
+  match root.get("mcps") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        if ambient.get_str(it, "name").trim() == spec.name {
+          next_list.push(encode_mcp_spec_json(spec))
+          replaced = true
+        } else {
+          next_list.push(it)
+        }
+      }
+    }
+    _ => {}
+  }
+  if !replaced {
+    next_list.push(encode_mcp_spec_json(spec))
+  }
+  root = json_obj_set(root, "mcps", ambient.jlist(next_list))
+  let sc = scope.trim().to_lower()
+  if sc == "project" || sc == "local" {
+    let text = "${pretty_json_val(root, 0)}\n"
+    fs.write(cfg_path, text.bytes()) ?? e => return Err("write ${cfg_path}: ${e}")
+  } else {
+    write_global_config_obj(fs, proc, cfg_path, root)?
+  }
+  Ok(cfg_path)
+}
+
+/// Surgically remove an MCP server entry by `name` from the target scope config
+/// (or search project `.hxo.json` then user `~/.hxo/config.json` when `scope == ""`).
+pub fn remove_mcp_config(
+  fs: Fs,
+  proc: Proc,
+  workspace: Str,
+  home_dir: Str,
+  scope: Str,
+  name: Str,
+) -> (Str, Bool) ! Str uses (fs, proc) {
+  let scopes = if scope.trim() != "" {
+    [scope.trim().to_lower()]
+  } else {
+    ["project", "user"]
+  }
+  for sc in scopes {
+    let cfg_path = match mcp_config_path_for_scope(workspace, home_dir, sc) {
+      Ok(p) => p
+      Err(_) => continue
+    }
+    let raw = match fs.read_text(cfg_path) {
+      Ok(r) => r
+      Err(_) => continue
+    }
+    var root = match json.parse_value(raw) {
+      Ok(json.Value.Object(ps)) => ambient.jobj(ps)
+      _ => continue
+    }
+    var found = false
+    match root.get("mcps") {
+      Some(json.Value.List(items)) => {
+        var next_list: List[json.Value] = []
+        for it in items {
+          if ambient.get_str(it, "name").trim() == name {
+            found = true
+          } else {
+            next_list.push(it)
+          }
+        }
+        if found {
+          root = json_obj_set(root, "mcps", ambient.jlist(next_list))
+        }
+      }
+      _ => {}
+    }
+    match root.get("mcpServers") {
+      Some(json.Value.Object(ps)) => {
+        let obj = ambient.jobj(ps)
+        if obj.get(name).is_some() {
+          root = json_obj_set(root, "mcpServers", json_obj_remove(obj, name))
+          found = true
+        }
+      }
+      _ => {}
+    }
+    if found {
+      if sc == "project" || sc == "local" {
+        let text = "${pretty_json_val(root, 0)}\n"
+        fs.write(cfg_path, text.bytes()) ?? e => return Err("write ${cfg_path}: ${e}")
+      } else {
+        write_global_config_obj(fs, proc, cfg_path, root)?
+      }
+      return Ok((cfg_path, true))
+    }
+  }
+  Ok(("", false))
 }

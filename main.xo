@@ -15,10 +15,12 @@ use std/time
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
-  os.stdio.println("  hxo run [--workspace DIR] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo init [--provider NAME] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
+  os.stdio.println("  hxo mcp <list|get|add|remove> [--scope user|project] [--env K=V] [--header \"K: V\"] [--defer] [args...]")
+  os.stdio.println("  hxo plugin <list|info|install|remove|enable|disable> [--scope user|project] [args...]")
   os.stdio.println("  hxo trace [ID|NAME] [--workspace DIR] [--jsonl] [--export FILE.jsonl]")
   os.stdio.println("  hxo plugins [--workspace DIR] [--profile FILE] [--mode ask|edit|plan] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo sessions [--workspace DIR]")
@@ -85,6 +87,8 @@ struct CliParsed {
   set_addr: Bool = false
   attach_url: Str = ""
   standalone: Bool = false
+  use_worktree: Bool = false
+  worktree_name: Str = ""
   no_tui: Bool = false
   json_out: Bool = false
   watch_inbox: Bool = true
@@ -134,6 +138,17 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       i = i + 2
     } else if a == "--standalone" {
       p.standalone = true
+      i = i + 1
+    } else if a == "--worktree" || a == "-w" {
+      p.use_worktree = true
+      i = i + 1
+    } else if a.starts_with("--worktree=") {
+      p.use_worktree = true
+      p.worktree_name = a[11..a.len()].trim()
+      i = i + 1
+    } else if a.starts_with("-w=") {
+      p.use_worktree = true
+      p.worktree_name = a[3..a.len()].trim()
       i = i + 1
     } else if a == "--mode" {
       p.mode = flag_val(args, i)
@@ -240,6 +255,32 @@ fn resolve_profile_hooks(fs: Fs, workspace: Str, explicit_paths: List[Str], home
     Err(_) => {}
   }
   hooks
+}
+
+fn resolve_profile_lsps(fs: Fs, workspace: Str, explicit_paths: List[Str], home_dir: Str = "") -> List[LspServerSpec] uses fs.read {
+  var lsps: List[LspServerSpec] = []
+  match load_profile_docs(fs, workspace, explicit_paths, home_dir) {
+    Ok(docs) => {
+      for doc in docs {
+        for l in doc.lsps { lsps.push(l) }
+      }
+    }
+    Err(_) => {}
+  }
+  lsps
+}
+
+fn resolve_profile_bundle_paths(fs: Fs, workspace: Str, explicit_paths: List[Str], home_dir: Str = "") -> List[Str] uses fs.read {
+  var out: List[Str] = []
+  match load_profile_docs(fs, workspace, explicit_paths, home_dir) {
+    Ok(docs) => {
+      for doc in docs {
+        for b in doc.bundles { out.push(b) }
+      }
+    }
+    Err(_) => {}
+  }
+  out
 }
 
 /// Merge `~/.hxo/config.json` + `<workspace>/.hxo.json` + explicit `--profile` files
@@ -367,13 +408,30 @@ fn local_clock_time_str(os: Os) -> Str uses (clock, env) {
 }
 
 fn format_turn_done(word: Str, elapsed_secs: Int, out: RunOutcome, pal: tui.CliPalette, running_bg: Int = 0, done_at: Str = "") -> Str {
-  let base = tui.format_done_line(word, elapsed_secs, out.turns, out.tool_calls, out.input_tokens, out.output_tokens, out.stopped_by, pal, done_at)
+  let cost_s = if out.cost_usd > 0.0 { format_usd(out.cost_usd) } else { "" }
+  let base = tui.format_done_line(word, elapsed_secs, out.turns, out.tool_calls, out.input_tokens, out.output_tokens, out.stopped_by, pal, done_at, out.cached_input_tokens, cost_s)
   if running_bg > 0 {
     let sh = if running_bg == 1 { "shell" } else { "shells" }
     "${base}${pal.muted} · ${running_bg} ${sh} still running${pal.reset}"
   } else {
     base
   }
+}
+
+fn sync_tui_telemetry_hint(
+  io: Stdio,
+  scr: tui.TuiScreen,
+  pal: tui.CliPalette,
+  st: SessionStore,
+  sid: Str,
+  cfg_box: Mutex[HxoConfig],
+) uses (stdio, sync) {
+  let cfg = read_cfg_box(cfg_box)
+  let (in_tok, cached_tok, cost) = match st.get_session(sid) {
+    Some(s) => (s.input_tokens, s.cached_input_tokens, s.cost_usd)
+    None => (0, 0, 0.0)
+  }
+  scr.set_status_hint(io, pal, format_live_telemetry_hint(cfg.effort, in_tok, cached_tok, cost))
 }
 
 fn flush_cli_md(os: Os, pal: tui.CliPalette, var md_buf: Str, var in_code: Bool) uses stdio {
@@ -561,7 +619,28 @@ fn run_with_runtime(
   let store_bridge = new_store_bridge()
   let llm_bridge = new_llm_bridge()
   let cmd_bridge = new_cmd_bridge()
+  let lsp_bridge = new_lsp_bridge()
+  let mcp_mgr = new_mcp_manager()
+  let skills_holder = new_skills_holder()
+  let rules_holder = new_rules_holder()
+  let sched_bridge = new_schedule_bridge()
+  let title_bridge = new_title_bridge()
   let home_dir = os.env.get("HOME") ?? ""
+  let extra_bundle_paths = resolve_profile_bundle_paths(os.fs, cfg.workspace, [], home_dir)
+  let installed_bundles = discover_plugin_bundles(os.fs, cfg.workspace, home_dir, extra_bundle_paths)
+  let b_lsps = bundle_lsps(installed_bundles)
+  var prof_lsps = resolve_profile_lsps(os.fs, cfg.workspace, [], home_dir)
+  for bl in b_lsps { prof_lsps.push(bl) }
+  let eff_lsps = merge_lsp_specs(default_lsp_specs(home_dir), prof_lsps)
+  var eff_mcps: List[McpSpec] = []
+  for bm in bundle_mcps(installed_bundles) { eff_mcps.push(bm) }
+  for mc in ext_mcps { eff_mcps.push(mc) }
+  var eff_hooks: List[HookRule] = []
+  for bh in bundle_hooks(installed_bundles) { eff_hooks.push(bh) }
+  for hk in ext_hooks { eff_hooks.push(hk) }
+  var eff_ext_plugins: List[ambient.StdioPluginConfig] = []
+  for bp in bundle_stdio_plugins(installed_bundles) { eff_ext_plugins.push(bp) }
+  for ep in ext_plugins { eff_ext_plugins.push(ep) }
   let agents_md = load_workspace_instructions(os.fs, cfg.workspace, 16384, home_dir)
   let git_ctx = detect_git_context(os, cfg.workspace)
   let mem_dir = project_memory_dir(cfg.state_dir)
@@ -574,6 +653,11 @@ fn run_with_runtime(
     store: Some(store_bridge),
     llm: Some(llm_bridge),
     cmd: Some(cmd_bridge),
+    lsp: Some(lsp_bridge),
+    schedule: Some(sched_bridge),
+    title: Some(title_bridge),
+    cfg_box: Some(cfg_box),
+    workspace: cfg.workspace,
     agents_md: agents_md,
     git_context: git_ctx,
     memory_dir: mem_dir,
@@ -605,18 +689,28 @@ fn run_with_runtime(
       run_llm_bridge(os, st, llm_bridge)
     })
     sc.spawn(fn() {
-      run_cmd_bridge(os, rt, st, ctrl, cfg_box, wake_jobs, cmd_bridge)
+      run_lsp_bridge(os, cfg.workspace, eff_lsps, lsp_bridge)
+    })
+    sc.spawn(fn() {
+      run_schedule_bridge(os, rt, st, wake_jobs, cfg.state_dir, sched_bridge)
+    })
+    sc.spawn(fn() {
+      run_title_bridge(os, rt, st, title_bridge)
+    })
+    sc.spawn(fn() {
+      run_cmd_bridge(os, rt, st, ctrl, cfg_box, wake_jobs, cmd_bridge, Some(mcp_mgr), Some(lsp_bridge), Some(skills_holder), Some(rules_holder), Some(sched_bridge), Some(title_bridge))
     })
     match ctrl.reconcile_current(rt) {
       Ok(_) => {
-        let ws_skills = discover_workspace_skills(os.fs, cfg.workspace, home_dir)
-        if !ws_skills.is_empty() {
-          let _ = rt.mount(skills_plugin(ws_skills)).ignore_err("mount workspace skills")
+        if !installed_bundles.is_empty() {
+          let _ = rt.mount(bundles_plugin(installed_bundles)).ignore_err("mount plugin bundles")
         }
-        if !ext_hooks.is_empty() {
-          let _ = rt.mount(hooks_plugin(ext_bridge, ext_hooks, cfg.workspace)).ignore_err("mount declarative hooks")
+        let _ = skills_holder.reload(os.fs, rt, cfg.workspace, home_dir, bundle_skill_dirs(installed_bundles))
+        let _ = rules_holder.reload(os.fs, rt, cfg.workspace, home_dir, bundle_rule_dirs(installed_bundles))
+        if !eff_hooks.is_empty() {
+          let _ = rt.mount(hooks_plugin(ext_bridge, eff_hooks, cfg.workspace)).ignore_err("mount declarative hooks")
         }
-        for ep0 in ext_plugins {
+        for ep0 in eff_ext_plugins {
           var ep = ep0
           if ep.command.contains("/") && !ep.command.starts_with("/") {
             ep.command = canonicalize_path(os.fs, ep.command)
@@ -635,35 +729,14 @@ fn run_with_runtime(
             Err(e) => os.stdio.eprintln("[plugin] failed to start '${ep.name}': ${e}")
           }
         }
-        for mc in ext_mcps {
-          if mc.url != "" {
-            match start_mcp_http(os.net, mc) {
-              Ok((tools, req_ch)) => {
-                let murl = mc.url
-                sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch) })
-                match mount_mcp_bridge(rt, mc, tools, req_ch) {
-                  Ok(pid) => os.stdio.eprintln("[mcp] mounted '${mc.name}' (http, #${pid}, ${tools.len()} tools)")
-                  Err(e) => os.stdio.eprintln("[mcp] failed to mount '${mc.name}': ${e}")
-                }
-              }
-              Err(e) => os.stdio.eprintln("[mcp] '${mc.name}' FAILED: ${e}")
-            }
-          } else {
-            match start_mcp_stdio(os.proc, os.clock, mc) {
-              Ok((child, tools, req_ch)) => {
-                sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch) })
-                match mount_mcp_bridge(rt, mc, tools, req_ch) {
-                  Ok(pid) => os.stdio.eprintln("[mcp] mounted '${mc.name}' (stdio, #${pid}, ${tools.len()} tools)")
-                  Err(e) => os.stdio.eprintln("[mcp] failed to mount '${mc.name}': ${e}")
-                }
-              }
-              Err(e) => os.stdio.eprintln("[mcp] '${mc.name}' FAILED: ${e}")
-            }
-          }
-        }
+        let mcp_ready: Chan[Bool] = Chan.new(1)
+        sc.spawn(fn() {
+          run_mcp_manager_actor(os, rt, cfg.env, eff_mcps, mcp_mgr, mcp_ready, true)
+        })
+        let _ = mcp_ready.recv()
         // If an external stdio plugin provided a matching `llm:preset:<provider>` (or shadowed one),
         // apply it onto `cfg_box` when the active provider wasn't already resolved from built-ins.
-        if !ext_plugins.is_empty() && cfg.provider.trim() != "" {
+        if !eff_ext_plugins.is_empty() && cfg.provider.trim() != "" {
           match find_llm_preset(rt, cfg.provider) {
             Some(pr) => {
               var cur = read_cfg_box(cfg_box)
@@ -685,7 +758,11 @@ fn run_with_runtime(
         rc = 1
       }
     }
+    mcp_mgr.stop()
     rt.shutdown()
+    sched_bridge.stop()
+    title_bridge.stop()
+    lsp_bridge.stop()
     cmd_bridge.stop()
     llm_bridge.stop()
     store_bridge.stop()
@@ -741,12 +818,42 @@ pub fn resolve_api_key(env: Env, cfg: HxoConfig, rt_opt: ambient.Ambient? = None
   out
 }
 
+fn finish_session_worktree(os: Os, wt_opt: WorktreeHandle?) uses (proc, stdio) {
+  match wt_opt {
+    None => {}
+    Some(wt) => {
+      let (changed, summary) = worktree_has_changes(os, wt)
+      if changed {
+        os.stdio.eprintln("[worktree] preserved ${wt.path} on branch '${wt.branch}' (${summary})")
+      } else {
+        match cleanup_git_worktree(os, wt, true) {
+          Ok(_) => os.stdio.eprintln("[worktree] cleaned up unchanged worktree '${wt.branch}'")
+          Err(e) => os.stdio.eprintln("[worktree] cleanup warning: ${e}")
+        }
+      }
+    }
+  }
+}
+
 fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let cli = parse_cli_flags(args)
-  let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
+  let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
+  var cfg = cfg0.clone_config()
+  var wt_opt: WorktreeHandle? = None
+  if cli.use_worktree {
+    match create_git_worktree(os, cfg.workspace, cli.worktree_name, "hxo") {
+      Ok(wt) => {
+        cfg.workspace = wt.path
+        wt_opt = Some(wt)
+        os.stdio.eprintln("[worktree] isolated workspace: ${wt.path} (branch ${wt.branch})")
+      }
+      Err(e) => { os.stdio.eprintln("error: --worktree failed: ${e}"); return 2 }
+    }
+  }
+  defer { finish_session_worktree(os, wt_opt) }
   let req_sid = cli.session_id
   let prompt = cli.rest.join(" ").trim()
   if prompt == "" {
@@ -3686,6 +3793,7 @@ fn run_chat_tui(
           if raw_ln.starts_with("/todo") && st.get_todos(cur_sid).is_empty() {
             scr.set_todos(os.stdio, p_now, [])
           }
+          sync_tui_telemetry_hint(os.stdio, scr, p_now, st, cur_sid, cfg_box)
           if ambient.get_bool(cmd_res, "refresh_slash", false) {
             scr.set_slash_commands(collect_slash_commands(rt))
           }
@@ -4068,6 +4176,7 @@ fn run_chat_tui(
           None => 0
         }
         scr.set_bg_shell_count(os.stdio, p_end, bg_running)
+        sync_tui_telemetry_hint(os.stdio, scr, p_end, st, eff_sid, cfg_box)
         scr.println(os.stdio, p_end, "")
         scr.println(os.stdio, p_end, format_turn_done(word, elapsed_total, out, p_end, bg_running, local_clock_time_str(os)))
         scr.println(os.stdio, p_end, "")
@@ -5471,6 +5580,21 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   let req_sid = cli.session_id
   let rest = cli.rest
   var cfg = cfg0.clone_config()
+  var wt_opt: WorktreeHandle? = None
+  var force_standalone = cli.standalone
+  if cli.use_worktree {
+    match create_git_worktree(os, cfg.workspace, cli.worktree_name, "hxo") {
+      Ok(wt) => {
+        cfg.workspace = wt.path
+        cfg.state_dir = default_project_state_dir(os.fs, os.env, wt.path)
+        wt_opt = Some(wt)
+        force_standalone = true
+        os.stdio.eprintln("[worktree] isolated workspace: ${wt.path} (branch ${wt.branch})")
+      }
+      Err(e) => { os.stdio.eprintln("error: --worktree failed: ${e}"); return 2 }
+    }
+  }
+  defer { finish_session_worktree(os, wt_opt) }
   if cfg.approval_mode == "wait" {
     cfg.approval_mode = "interactive"
   }
@@ -5492,7 +5616,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         return 1
       }
     }
-  } else if !cli.standalone && tty_ok {
+  } else if !force_standalone && tty_ok {
     match discover_live_daemon(os.net, os.fs, cfg.state_dir) {
       Some((durl, hv)) => {
         return run_attached_tui(os, durl, hv, cfg, req_sid, cli.session_name, init_prompt)
@@ -6140,6 +6264,379 @@ fn cmd_trace(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
   0
 }
 
+fn cmd_mcp(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
+  let home_dir = os.env.get("HOME") ?? ""
+  if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+    os.stdio.println("Usage:")
+    os.stdio.println("  hxo mcp list [--workspace DIR] [--json]")
+    os.stdio.println("  hxo mcp get <name> [--workspace DIR]")
+    os.stdio.println("  hxo mcp add [--scope user|project] [--transport stdio|http] [--env K=V] [--header \"K: V\"] [--defer] [--disabled] [--workspace DIR] <name> <command-or-url> [args...]")
+    os.stdio.println("  hxo mcp remove [--scope user|project] [--workspace DIR] <name>")
+    return 0
+  }
+  let sub = args[0].trim().to_lower()
+  let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+  var workspace = "."
+  var scope = ""
+  var transport = ""
+  var defer_t = false
+  var disabled = false
+  var as_json = false
+  var env_pairs: List[(Str, Str)] = []
+  var hdr_pairs: List[(Str, Str)] = []
+  var pos: List[Str] = []
+  var i = 0
+  while i < rest.len() {
+    let a = rest[i]
+    if a == "--" {
+      var j = i + 1
+      while j < rest.len() { pos.push(rest[j]); j = j + 1 }
+      break
+    } else if a == "--workspace" {
+      workspace = flag_val(rest, i)
+      i = i + 2
+    } else if a == "--scope" {
+      scope = flag_val(rest, i)
+      i = i + 2
+    } else if a == "--project" {
+      scope = "project"
+      i = i + 1
+    } else if a == "--user" || a == "--global" {
+      scope = "user"
+      i = i + 1
+    } else if a == "--transport" {
+      transport = flag_val(rest, i).trim().to_lower()
+      i = i + 2
+    } else if a == "--defer" {
+      defer_t = true
+      i = i + 1
+    } else if a == "--disabled" {
+      disabled = true
+      i = i + 1
+    } else if a == "--json" {
+      as_json = true
+      i = i + 1
+    } else if a == "--env" || a == "-e" {
+      let kv = flag_val(rest, i)
+      match kv.find("=") {
+        Some(eq) => env_pairs.push((kv[0..eq].trim(), kv[eq + 1..kv.len()]))
+        None => {}
+      }
+      i = i + 2
+    } else if a == "--header" || a == "-H" {
+      let kv = flag_val(rest, i)
+      match kv.find(":") {
+        Some(col) => hdr_pairs.push((kv[0..col].trim(), kv[col + 1..kv.len()].trim()))
+        None => {}
+      }
+      i = i + 2
+    } else {
+      pos.push(a)
+      i = i + 1
+    }
+  }
+
+  let load_all = fn() -> List[McpSpec] uses fs.read {
+    var out: List[McpSpec] = []
+    match load_profile_docs(os.fs, workspace, [], home_dir) {
+      Ok(docs) => {
+        var dummy_cfg = HxoConfig{}
+        var dummy_mode = "edit"
+        var dummy_pl: List[ambient.StdioPluginConfig] = []
+        for doc in docs {
+          apply_profile_doc_defaults(doc, dummy_cfg, dummy_mode, out, dummy_pl)
+        }
+      }
+      Err(_) => {}
+    }
+    out
+  }
+
+  if sub == "list" || sub == "ls" {
+    let mcps = load_all()
+    if as_json {
+      var arr: List[json.Value] = []
+      for m in mcps { arr.push(encode_mcp_spec_json(m)) }
+      os.stdio.println(pretty_json_val(ambient.jlist(arr), 0))
+      return 0
+    }
+    if mcps.is_empty() {
+      os.stdio.println("No MCP servers configured (checked ~/.hxo/config.json, ~/.hxo/mcp.json, .mcp.json, and .hxo.json).")
+      return 0
+    }
+    os.stdio.println("Configured MCP servers (${mcps.len()}):")
+    for m in mcps {
+      let tr = if m.url != "" { "http" } else { "stdio" }
+      let tgt = if m.url != "" { m.url } else if m.args.is_empty() { m.command } else { "${m.command} ${m.args.join(" ")}" }
+      let sc = if m.scope != "" { m.scope } else { "config" }
+      let flags = if m.disabled { " [disabled]" } else if m.defer_tools { " [deferred]" } else { "" }
+      os.stdio.println("  ${m.name} (${tr}, ${sc})${flags}: ${tgt}")
+    }
+    return 0
+  }
+
+  if sub == "get" {
+    if pos.is_empty() {
+      os.stdio.eprintln("usage: hxo mcp get <name>")
+      return 2
+    }
+    let tgt = pos[0]
+    for m in load_all() {
+      if m.name == tgt {
+        os.stdio.println(pretty_json_val(encode_mcp_spec_json(m), 0))
+        return 0
+      }
+    }
+    os.stdio.eprintln("MCP server '${tgt}' not found.")
+    return 1
+  }
+
+  if sub == "add" {
+    if pos.len() < 2 {
+      os.stdio.eprintln("usage: hxo mcp add [--scope user|project] [--env K=V] [--header \"K: V\"] [--defer] <name> <command-or-url> [args...]")
+      return 2
+    }
+    let nm = pos[0]
+    let target = pos[1]
+    let extra_args = if pos.len() > 2 { pos[2..pos.len()] } else { [] }
+    let eff_scope = if scope != "" { scope } else { "user" }
+    let is_http = transport == "http" || transport == "sse" || target.starts_with("http://") || target.starts_with("https://")
+    let spec = if is_http {
+      McpSpec{
+        name: nm,
+        url: target,
+        workdir: workspace,
+        env: env_pairs,
+        headers: hdr_pairs,
+        disabled: disabled,
+        defer_tools: defer_t,
+        scope: eff_scope,
+      }
+    } else {
+      McpSpec{
+        name: nm,
+        command: target,
+        args: extra_args,
+        workdir: workspace,
+        env: env_pairs,
+        headers: hdr_pairs,
+        disabled: disabled,
+        defer_tools: defer_t,
+        scope: eff_scope,
+      }
+    }
+    match save_mcp_config(os.fs, os.proc, workspace, home_dir, eff_scope, spec) {
+      Ok(p) => {
+        os.stdio.println("Saved MCP server '${nm}' (${eff_scope}) -> ${p}")
+        return 0
+      }
+      Err(e) => {
+        os.stdio.eprintln("error: ${e}")
+        return 1
+      }
+    }
+  }
+
+  if sub == "remove" || sub == "rm" {
+    if pos.is_empty() {
+      os.stdio.eprintln("usage: hxo mcp remove [--scope user|project] <name>")
+      return 2
+    }
+    let nm = pos[0]
+    match remove_mcp_config(os.fs, os.proc, workspace, home_dir, scope, nm) {
+      Ok((p, true)) => {
+        os.stdio.println("Removed MCP server '${nm}' from ${p}")
+        return 0
+      }
+      Ok((_, false)) => {
+        os.stdio.eprintln("MCP server '${nm}' not found in config.")
+        return 1
+      }
+      Err(e) => {
+        os.stdio.eprintln("error: ${e}")
+        return 1
+      }
+    }
+  }
+
+  os.stdio.eprintln("unknown mcp subcommand '${sub}' (use list, get, add, remove)")
+  2
+}
+
+fn cmd_plugin(os: Os, args: List[Str]) -> Int uses (clock, env, fs, proc, stdio) {
+  let home_dir = os.env.get("HOME") ?? ""
+  if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+    os.stdio.println("Usage:")
+    os.stdio.println("  hxo plugin list [--workspace DIR] [--json]")
+    os.stdio.println("  hxo plugin info <name> [--workspace DIR]")
+    os.stdio.println("  hxo plugin install [--scope user|project] [--name NAME] [--workspace DIR] <local-path-or-git-url>")
+    os.stdio.println("  hxo plugin remove [--scope user|project] [--workspace DIR] <name>")
+    os.stdio.println("  hxo plugin enable <name> [--workspace DIR]")
+    os.stdio.println("  hxo plugin disable <name> [--workspace DIR]")
+    return 0
+  }
+  let sub = args[0].trim().to_lower()
+  let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+  var workspace = "."
+  var scope = ""
+  var name_ovr = ""
+  var as_json = false
+  var pos: List[Str] = []
+  var i = 0
+  while i < rest.len() {
+    let a = rest[i]
+    if a == "--workspace" {
+      workspace = flag_val(rest, i)
+      i = i + 2
+    } else if a == "--scope" {
+      scope = flag_val(rest, i)
+      i = i + 2
+    } else if a == "--project" {
+      scope = "project"
+      i = i + 1
+    } else if a == "--user" || a == "--global" {
+      scope = "user"
+      i = i + 1
+    } else if a == "--name" {
+      name_ovr = flag_val(rest, i)
+      i = i + 2
+    } else if a == "--json" {
+      as_json = true
+      i = i + 1
+    } else {
+      pos.push(a)
+      i = i + 1
+    }
+  }
+
+  let extra_paths = resolve_profile_bundle_paths(os.fs, workspace, [], home_dir)
+
+  if sub == "list" || sub == "ls" {
+    let bs = discover_plugin_bundles(os.fs, workspace, home_dir, extra_paths)
+    if as_json {
+      var arr: List[json.Value] = []
+      for b in bs {
+        arr.push(ambient.jobj([
+          ("name", ambient.jstr(b.name)),
+          ("version", ambient.jstr(b.version)),
+          ("description", ambient.jstr(b.description)),
+          ("scope", ambient.jstr(b.scope)),
+          ("root", ambient.jstr(b.root)),
+          ("enabled", ambient.jbool(b.enabled)),
+        ]))
+      }
+      os.stdio.println(pretty_json_val(ambient.jlist(arr), 0))
+      return 0
+    }
+    if bs.is_empty() {
+      os.stdio.println("No plugin bundles installed (checked <workspace>/.hxo/bundles and ~/.hxo/bundles).")
+      return 0
+    }
+    os.stdio.println("Installed plugin bundles (${bs.len()}):")
+    for b in bs {
+      let st = if b.enabled { "enabled" } else { "disabled" }
+      let ver = if b.version != "" { " v${b.version}" } else { "" }
+      var caps: List[Str] = []
+      if b.skills_dir != "" { caps.push("skills") }
+      if b.rules_dir != "" { caps.push("rules") }
+      if !b.mcps.is_empty() { caps.push("${b.mcps.len()} mcp") }
+      if !b.lsps.is_empty() { caps.push("${b.lsps.len()} lsp") }
+      if !b.hooks.is_empty() { caps.push("${b.hooks.len()} hook") }
+      if b.instructions != "" { caps.push("AGENTS.md") }
+      os.stdio.println("  ${b.name}${ver} [${st}] (${b.scope} · ${if caps.is_empty() { "empty" } else { caps.join(", ") }}): ${b.root}")
+    }
+    return 0
+  }
+
+  if sub == "info" {
+    if pos.is_empty() {
+      os.stdio.eprintln("usage: hxo plugin info <name>")
+      return 2
+    }
+    let tgt = pos[0]
+    for b in discover_plugin_bundles(os.fs, workspace, home_dir, extra_paths) {
+      if b.name == tgt {
+        os.stdio.println("${b.name} (${b.scope}, ${if b.enabled { "enabled" } else { "disabled" }})")
+        os.stdio.println("  root:         ${b.root}")
+        if b.version != "" { os.stdio.println("  version:      ${b.version}") }
+        if b.author != "" { os.stdio.println("  author:       ${b.author}") }
+        if b.description != "" { os.stdio.println("  description:  ${b.description}") }
+        if b.source != "" { os.stdio.println("  source:       ${b.source}") }
+        if b.skills_dir != "" { os.stdio.println("  skills_dir:   ${b.skills_dir}") }
+        if b.rules_dir != "" { os.stdio.println("  rules_dir:    ${b.rules_dir}") }
+        os.stdio.println("  components:   mcps=${b.mcps.len()} lsps=${b.lsps.len()} hooks=${b.hooks.len()} stdio=${b.stdio_plugins.len()}")
+        return 0
+      }
+    }
+    os.stdio.eprintln("Plugin bundle '${tgt}' not found.")
+    return 1
+  }
+
+  if sub == "install" || sub == "add" {
+    if pos.is_empty() {
+      os.stdio.eprintln("usage: hxo plugin install [--scope user|project] [--name NAME] <local-path-or-git-url>")
+      return 2
+    }
+    let eff_scope = if scope != "" { scope } else { "user" }
+    match install_plugin_bundle(os, workspace, home_dir, eff_scope, pos[0], name_ovr) {
+      Ok(b) => {
+        os.stdio.println("Installed plugin bundle '${b.name}' (${b.scope}) -> ${b.root}")
+        return 0
+      }
+      Err(e) => {
+        os.stdio.eprintln("error: ${e}")
+        return 1
+      }
+    }
+  }
+
+  if sub == "remove" || sub == "rm" || sub == "uninstall" {
+    if pos.is_empty() {
+      os.stdio.eprintln("usage: hxo plugin remove [--scope user|project] <name>")
+      return 2
+    }
+    match remove_plugin_bundle(os.fs, workspace, home_dir, scope, pos[0]) {
+      Ok((p, true)) => {
+        os.stdio.println("Removed plugin bundle '${pos[0]}' from ${p}")
+        return 0
+      }
+      Ok((_, false)) => {
+        os.stdio.eprintln("Plugin bundle '${pos[0]}' not found.")
+        return 1
+      }
+      Err(e) => {
+        os.stdio.eprintln("error: ${e}")
+        return 1
+      }
+    }
+  }
+
+  if sub == "enable" || sub == "disable" {
+    if pos.is_empty() {
+      os.stdio.eprintln("usage: hxo plugin ${sub} <name>")
+      return 2
+    }
+    let en = sub == "enable"
+    match set_plugin_bundle_enabled(os.fs, workspace, home_dir, pos[0], en) {
+      Ok((p, true)) => {
+        os.stdio.println("${if en { "Enabled" } else { "Disabled" }} plugin bundle '${pos[0]}' (${p})")
+        return 0
+      }
+      Ok((_, false)) => {
+        os.stdio.eprintln("Plugin bundle '${pos[0]}' not found.")
+        return 1
+      }
+      Err(e) => {
+        os.stdio.eprintln("error: ${e}")
+        return 1
+      }
+    }
+  }
+
+  os.stdio.eprintln("unknown plugin subcommand '${sub}' (use list, info, install, remove, enable, disable)")
+  2
+}
+
 pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let args = os.env.args()
   if args.is_empty() {
@@ -6162,6 +6659,10 @@ pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, std
     cmd_daemon(os, rest)
   } else if sub == "init" {
     cmd_init(os, rest)
+  } else if sub == "mcp" {
+    cmd_mcp(os, rest)
+  } else if sub == "plugin" {
+    cmd_plugin(os, rest)
   } else if sub == "trace" {
     cmd_trace(os, rest)
   } else if sub == "plugins" {

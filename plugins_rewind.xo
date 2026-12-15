@@ -75,6 +75,7 @@ pub fn mount_default_plugins(
   let _ = rt.mount(auto_continue_plugin())?
   let _ = rt.mount(verify_nudge_plugin())?
   let _ = rt.mount(turn_meter_plugin())?
+  let _ = rt.mount(drift_nudge_plugin(b))?
   let _ = rt.mount(rewind_plugin(st, b))?
   Ok(())
 }

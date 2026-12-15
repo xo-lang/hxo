@@ -1,0 +1,228 @@
+// Git worktree isolation for `hxo --worktree`, `Agent(isolation="worktree")`,
+// `SubagentFork(isolation="worktree")`, and `/worktree`.
+//
+// Creates lightweight isolated working trees under `<repo_root>/.hxo/worktrees/<name>`
+// on dedicated branches (`hxo/<name>`) while keeping `<repo_root>/.git/info/exclude`
+// aware of `.hxo/worktrees/` so the main repo stays clean.
+use std/path
+
+pub struct WorktreeHandle {
+  pub repo_root: Str
+  pub path: Str
+  pub branch: Str
+  pub name: Str
+  pub base_commit: Str
+}
+
+pub struct WorktreeEntry {
+  pub path: Str
+  pub head: Str
+  pub branch: Str
+}
+
+pub fn sanitize_worktree_name(raw: Str, fallback_ts: Int = 0) -> Str {
+  let lo = raw.trim().to_lower()
+  var clean = ""
+  var prev_dash = false
+  for r in lo.runes() {
+    let s = "${r}"
+    let ok = (s >= "a" && s <= "z") || (s >= "0" && s <= "9") || s == "-" || s == "_"
+    if ok {
+      clean = clean + s
+      prev_dash = false
+    } else if !prev_dash && clean != "" {
+      clean = clean + "-"
+      prev_dash = true
+    }
+  }
+  while clean.starts_with("-") { clean = clean[1..clean.len()] }
+  while clean.ends_with("-") { clean = clean[0..clean.len() - 1] }
+  if clean.len() > 40 { clean = clean[0..40] }
+  if clean == "" {
+    if fallback_ts > 0 { "wt-${fallback_ts}" } else { "wt" }
+  } else {
+    clean
+  }
+}
+
+pub fn git_repo_root(os: Os, workspace: Str) -> Str ! Str uses (fs.read, proc) {
+  let dir = canonicalize_path(os.fs, workspace)
+  let o = os.proc.cmd("git", ["rev-parse", "--show-toplevel"]).dir(dir).output() ?? e => return Err("git rev-parse: ${e}")
+  if o.code != 0 {
+    return Err("not a git repository: ${o.stderr.to_str_lossy().trim()}")
+  }
+  let root = o.stdout.to_str_lossy().trim()
+  if root == "" {
+    return Err("empty git repository root")
+  }
+  Ok(canonicalize_path(os.fs, root))
+}
+
+fn ensure_worktree_git_exclude(os: Os, repo_root: Str) uses (fs, proc) {
+  let o = os.proc.cmd("git", ["rev-parse", "--git-common-dir"]).dir(repo_root).output() ?? _ => return
+  if o.code != 0 { return }
+  let gdir0 = o.stdout.to_str_lossy().trim()
+  if gdir0 == "" { return }
+  let gdir = if path.is_abs(gdir0) { gdir0 } else { path.join(repo_root, gdir0) }
+  let info_dir = path.join(gdir, "info")
+  let excl = path.join(info_dir, "exclude")
+  let cur = os.fs.read_text(excl) ?? _ => ""
+  if cur.contains(".hxo/worktrees/") { return }
+  let _ = os.fs.create_dir_all(info_dir).ignore_err("mkdir git info")
+  let sep = if cur == "" || cur.ends_with("\n") { "" } else { "\n" }
+  let next = "${cur}${sep}.hxo/worktrees/\n"
+  let _ = os.fs.write(excl, next.bytes()).ignore_err("append git exclude")
+}
+
+/// Create an isolated git worktree under `<repo_root>/.hxo/worktrees/<name>`
+/// on a new branch `hxo/<name>` starting from current `HEAD`.
+pub fn create_git_worktree(
+  os: Os,
+  workspace: Str,
+  name_hint: Str = "",
+  prefix: Str = "hxo",
+) -> WorktreeHandle ! Str uses (clock, fs, proc) {
+  let repo_root = git_repo_root(os, workspace)?
+  let head_out = os.proc.cmd("git", ["rev-parse", "HEAD"]).dir(repo_root).output() ?? e => return Err("git rev-parse HEAD: ${e}")
+  if head_out.code != 0 {
+    return Err("cannot create worktree (no HEAD commit?): ${head_out.stderr.to_str_lossy().trim()}")
+  }
+  let base_commit = head_out.stdout.to_str_lossy().trim()
+  let ts = os.clock.now().unix_millis()
+  let base_nm = sanitize_worktree_name(name_hint, ts)
+  let wt_root = path.join(path.join(repo_root, ".hxo"), "worktrees")
+  os.fs.create_dir_all(wt_root) ?? e => return Err("mkdir ${wt_root}: ${e}")
+  ensure_worktree_git_exclude(os, repo_root)
+
+  var nm = base_nm
+  var wt_path = path.join(wt_root, nm)
+  let wt_exists = match os.fs.stat(wt_path) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  if wt_exists {
+    nm = "${base_nm}-${ts % 100000}"
+    wt_path = path.join(wt_root, nm)
+  }
+  let pfx = if prefix.trim() != "" { sanitize_worktree_name(prefix) } else { "hxo" }
+  var branch = "${pfx}/${nm}"
+  let br_check = os.proc.cmd("git", ["show-ref", "--verify", "--quiet", "refs/heads/${branch}"]).dir(repo_root).output()
+  match br_check {
+    Ok(bo) => if bo.code == 0 {
+      nm = "${nm}-${ts % 100000}"
+      wt_path = path.join(wt_root, nm)
+      branch = "${pfx}/${nm}"
+    }
+    Err(_) => {}
+  }
+
+  let add_o = os.proc.cmd("git", ["worktree", "add", "-b", branch, wt_path, "HEAD"]).dir(repo_root).output() ?? e => return Err("git worktree add: ${e}")
+  if add_o.code != 0 {
+    return Err("git worktree add failed: ${add_o.stderr.to_str_lossy().trim()}")
+  }
+  Ok(WorktreeHandle{
+    repo_root: repo_root,
+    path: canonicalize_path(os.fs, wt_path),
+    branch: branch,
+    name: nm,
+    base_commit: base_commit,
+  })
+}
+
+/// Check whether `wt` has uncommitted changes or new commits beyond `wt.base_commit`.
+pub fn worktree_has_changes(os: Os, wt: WorktreeHandle) -> (Bool, Str) uses proc {
+  var dirty_count = 0
+  match os.proc.cmd("git", ["status", "--porcelain"]).dir(wt.path).output() {
+    Ok(o) => {
+      if o.code == 0 {
+        let s = o.stdout.to_str_lossy().trim()
+        if s != "" {
+          dirty_count = s.split("\n").len()
+        }
+      }
+    }
+    Err(_) => {}
+  }
+  var commit_count = 0
+  if wt.base_commit != "" {
+    match os.proc.cmd("git", ["rev-list", "--count", "${wt.base_commit}..HEAD"]).dir(wt.path).output() {
+      Ok(o) => {
+        if o.code == 0 {
+          commit_count = Int.parse(o.stdout.to_str_lossy().trim()) ?? 0
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  if dirty_count == 0 && commit_count == 0 {
+    return (false, "clean")
+  }
+  var parts: List[Str] = []
+  if commit_count > 0 { parts.push("${commit_count} commit(s)") }
+  if dirty_count > 0 { parts.push("${dirty_count} modified/untracked file(s)") }
+  (true, parts.join(", "))
+}
+
+/// Remove a git worktree and optionally delete its branch.
+pub fn cleanup_git_worktree(os: Os, wt: WorktreeHandle, force: Bool = false) -> () ! Str uses proc {
+  let rm_args = if force { ["worktree", "remove", "--force", wt.path] } else { ["worktree", "remove", wt.path] }
+  let o = os.proc.cmd("git", rm_args).dir(wt.repo_root).output() ?? e => return Err("git worktree remove: ${e}")
+  if o.code != 0 {
+    return Err("git worktree remove failed: ${o.stderr.to_str_lossy().trim()}")
+  }
+  if wt.branch != "" {
+    let del_flag = if force { "-D" } else { "-d" }
+    let _ = os.proc.cmd("git", ["branch", del_flag, wt.branch]).dir(wt.repo_root).output().ignore_err("delete worktree branch")
+  }
+  Ok(())
+}
+
+/// Parse `git worktree list --porcelain` into structured entries.
+pub fn parse_worktree_porcelain(raw: Str) -> List[WorktreeEntry] {
+  var out: List[WorktreeEntry] = []
+  var cur_path = ""
+  var cur_head = ""
+  var cur_branch = ""
+  for ln in raw.replace("\r\n", "\n").split("\n") {
+    let tr = ln.trim()
+    if tr == "" {
+      if cur_path != "" {
+        out.push(WorktreeEntry{path: cur_path, head: cur_head, branch: cur_branch})
+        cur_path = ""
+        cur_head = ""
+        cur_branch = ""
+      }
+      continue
+    }
+    if tr.starts_with("worktree ") {
+      if cur_path != "" {
+        out.push(WorktreeEntry{path: cur_path, head: cur_head, branch: cur_branch})
+        cur_head = ""
+        cur_branch = ""
+      }
+      cur_path = tr[9..tr.len()].trim()
+    } else if tr.starts_with("HEAD ") {
+      let h = tr[5..tr.len()].trim()
+      cur_head = if h.len() > 8 { h[0..8] } else { h }
+    } else if tr.starts_with("branch ") {
+      var br = tr[7..tr.len()].trim()
+      if br.starts_with("refs/heads/") { br = br[11..br.len()] }
+      cur_branch = br
+    } else if tr == "detached" {
+      cur_branch = "(detached)"
+    }
+  }
+  if cur_path != "" {
+    out.push(WorktreeEntry{path: cur_path, head: cur_head, branch: cur_branch})
+  }
+  out
+}
+
+pub fn list_git_worktrees(os: Os, workspace: Str) -> List[WorktreeEntry] ! Str uses (fs.read, proc) {
+  let root = git_repo_root(os, workspace)?
+  let o = os.proc.cmd("git", ["worktree", "list", "--porcelain"]).dir(root).output() ?? e => return Err("git worktree list: ${e}")
+  if o.code != 0 {
+    return Err("git worktree list failed: ${o.stderr.to_str_lossy().trim()}")
+  }
+  Ok(parse_worktree_porcelain(o.stdout.to_str_lossy()))
+}

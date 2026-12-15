@@ -264,7 +264,7 @@ pub fn build_anthropic_payload(
   var fields = anthropic_messages_fields(cfg, system_prompt, turn_reminder, msgs, tools, stream)
   fields.push(("temperature", json.Value.Num(cfg.temp)))
   fields.push(("seed", ambient.jint(seed)))
-  if cfg.effort != "" {
+  if is_effort_enabled(cfg.effort) {
     fields.push(("xo_effort", ambient.jstr(cfg.effort)))
   }
   if cfg.repeat_breaker {
@@ -397,7 +397,7 @@ pub fn build_openai_payload(
     fields.push(("stream", ambient.jbool(true)))
     fields.push(("stream_options", ambient.jobj([("include_usage", ambient.jbool(true))])))
   }
-  if cfg.effort != "" {
+  if is_effort_enabled(cfg.effort) {
     fields.push(("reasoning_effort", ambient.jstr(cfg.effort)))
   }
   if cfg.repeat_breaker {
@@ -578,7 +578,7 @@ pub fn build_responses_payload(
   if cfg.temp > 0.0 {
     fields.push(("temperature", json.Value.Num(cfg.temp)))
   }
-  if cfg.effort != "" {
+  if is_effort_enabled(cfg.effort) {
     fields.push(("reasoning", ambient.jobj([("effort", ambient.jstr(cfg.effort))])))
   }
   if cfg.repeat_breaker {

@@ -1,0 +1,231 @@
+// Reasoning effort normalization & live KV-cache / USD cost telemetry for hxo.
+use github.com/xo-lang/hxo/tui
+
+pub struct ModelPricing {
+  pub input_per_1m: Float = 0.0
+  pub cached_per_1m: Float = 0.0
+  pub output_per_1m: Float = 0.0
+  pub known: Bool = false
+  pub label: Str = ""
+}
+
+/// Normalize a user-supplied reasoning effort string to a canonical level:
+/// `"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`, or `None` if invalid.
+pub fn normalize_effort_level(raw: Str) -> Str? {
+  let lo = raw.trim().to_lower()
+  if lo == "off" || lo == "none" || lo == "0" || lo == "disabled" {
+    return Some("off")
+  }
+  if lo == "minimal" || lo == "min" {
+    return Some("minimal")
+  }
+  if lo == "low" || lo == "l" {
+    return Some("low")
+  }
+  if lo == "medium" || lo == "med" || lo == "m" || lo == "default" || lo == "auto" {
+    return Some("medium")
+  }
+  if lo == "high" || lo == "h" {
+    return Some("high")
+  }
+  if lo == "xhigh" || lo == "xh" {
+    return Some("xhigh")
+  }
+  if lo == "max" || lo == "maximum" {
+    return Some("max")
+  }
+  None
+}
+
+/// True when `effort` requests active reasoning effort (not empty / `"off"` / `"none"`).
+pub fn is_effort_enabled(effort: Str) -> Bool {
+  let lo = effort.trim().to_lower()
+  lo != "" && lo != "off" && lo != "none"
+}
+
+/// Human-readable description of what reasoning parameter is sent on the wire for `cfg`.
+pub fn effort_wire_summary(cfg: HxoConfig) -> Str {
+  let fmt = wire_format(cfg)
+  if !is_effort_enabled(cfg.effort) {
+    return "disabled (no reasoning parameter sent)"
+  }
+  if fmt == "claude" {
+    let eff = claude_effort_for(cfg.model, cfg.effort)
+    if eff == "" { return "omitted (model '${cfg.model}' does not accept output_config.effort)" }
+    return "output_config.effort=\"${eff}\""
+  }
+  if fmt == "gpt" {
+    let eff = gpt_effort_for(cfg.model, cfg.effort)
+    if eff == "" { return "omitted (model '${cfg.model}' is not an OpenAI reasoning model)" }
+    return "reasoning.effort=\"${eff}\""
+  }
+  if is_responses_protocol(fmt) {
+    return "reasoning.effort=\"${cfg.effort}\""
+  }
+  if fmt == "openai" {
+    return "reasoning_effort=\"${cfg.effort}\""
+  }
+  "xo_effort=\"${cfg.effort}\""
+}
+
+/// Lookup published USD per-1M-token pricing `(input, cached_input, output)` for `model`.
+/// Returns `known: false` ($0) for local/localhost servers or unknown custom models.
+pub fn model_pricing_per_1m(model_raw: Str, llm_url: Str = "") -> ModelPricing {
+  let u = llm_url.trim().to_lower()
+  if u.contains("127.0.0.1") || u.contains("localhost") {
+    return ModelPricing{known: false, label: "local ($0)"}
+  }
+  var m = model_raw.trim().to_lower()
+  match m.rfind("/") {
+    Some(idx) => { m = m[idx + 1..m.len()] }
+    None => {}
+  }
+  // Anthropic Claude family
+  if m.starts_with("claude-opus-4-6") || m.starts_with("claude-opus-4-5") || m.starts_with("claude-opus-4.6") || m.starts_with("claude-opus-4.5") {
+    return ModelPricing{input_per_1m: 5.0, cached_per_1m: 0.50, output_per_1m: 25.0, known: true, label: "Claude Opus 4.5/4.6"}
+  }
+  if m.starts_with("claude-opus-4") || m.starts_with("claude-3-opus") {
+    return ModelPricing{input_per_1m: 15.0, cached_per_1m: 1.50, output_per_1m: 75.0, known: true, label: "Claude Opus 4"}
+  }
+  if m.starts_with("claude-sonnet") || m.starts_with("claude-3-7-sonnet") || m.starts_with("claude-3-5-sonnet") {
+    return ModelPricing{input_per_1m: 3.0, cached_per_1m: 0.30, output_per_1m: 15.0, known: true, label: "Claude Sonnet"}
+  }
+  if m.starts_with("claude-haiku-4-5") || m.starts_with("claude-haiku-4.5") {
+    return ModelPricing{input_per_1m: 1.0, cached_per_1m: 0.10, output_per_1m: 5.0, known: true, label: "Claude Haiku 4.5"}
+  }
+  if m.starts_with("claude-3-5-haiku") || m.starts_with("claude-haiku") {
+    return ModelPricing{input_per_1m: 0.80, cached_per_1m: 0.08, output_per_1m: 4.0, known: true, label: "Claude Haiku"}
+  }
+  // OpenAI GPT / o-series family
+  if m.starts_with("gpt-5-nano") {
+    return ModelPricing{input_per_1m: 0.05, cached_per_1m: 0.005, output_per_1m: 0.40, known: true, label: "GPT-5 Nano"}
+  }
+  if m.starts_with("gpt-5-mini") {
+    return ModelPricing{input_per_1m: 0.25, cached_per_1m: 0.025, output_per_1m: 2.0, known: true, label: "GPT-5 Mini"}
+  }
+  if m.starts_with("gpt-5") {
+    return ModelPricing{input_per_1m: 1.25, cached_per_1m: 0.125, output_per_1m: 10.0, known: true, label: "GPT-5"}
+  }
+  if m.starts_with("gpt-4.1-mini") {
+    return ModelPricing{input_per_1m: 0.40, cached_per_1m: 0.10, output_per_1m: 1.60, known: true, label: "GPT-4.1 Mini"}
+  }
+  if m.starts_with("gpt-4.1") {
+    return ModelPricing{input_per_1m: 2.0, cached_per_1m: 0.50, output_per_1m: 8.0, known: true, label: "GPT-4.1"}
+  }
+  if m.starts_with("o4-mini") || m.starts_with("o3-mini") {
+    return ModelPricing{input_per_1m: 1.10, cached_per_1m: 0.275, output_per_1m: 4.40, known: true, label: "OpenAI o-mini"}
+  }
+  if m.starts_with("o3") {
+    return ModelPricing{input_per_1m: 2.0, cached_per_1m: 0.50, output_per_1m: 8.0, known: true, label: "OpenAI o3"}
+  }
+  // DeepSeek / Subconscious / GLM family
+  if m.starts_with("deepseek") {
+    return ModelPricing{input_per_1m: 0.28, cached_per_1m: 0.028, output_per_1m: 0.42, known: true, label: "DeepSeek"}
+  }
+  if m.starts_with("glm-") {
+    return ModelPricing{input_per_1m: 0.50, cached_per_1m: 0.10, output_per_1m: 2.0, known: true, label: "GLM"}
+  }
+  if m.starts_with("tim-") {
+    return ModelPricing{input_per_1m: 0.50, cached_per_1m: 0.05, output_per_1m: 1.50, known: true, label: "Subconscious TIM"}
+  }
+  ModelPricing{known: false, label: "unpriced"}
+}
+
+/// Estimate USD cost for a turn given total `input_tokens`, `cached_input_tokens`
+/// (the subset of `input_tokens` served from KV cache), and `output_tokens`.
+pub fn estimate_tokens_cost_usd(
+  model: Str,
+  llm_url: Str,
+  input_tokens: Int,
+  cached_input_tokens: Int,
+  output_tokens: Int,
+) -> Float {
+  let pr = model_pricing_per_1m(model, llm_url)
+  if !pr.known { return 0.0 }
+  let cached = if cached_input_tokens < 0 {
+    0
+  } else if cached_input_tokens > input_tokens {
+    input_tokens
+  } else {
+    cached_input_tokens
+  }
+  let uncached = if input_tokens > cached { input_tokens - cached } else { 0 }
+  let out_t = if output_tokens > 0 { output_tokens } else { 0 }
+  (Float(uncached) * pr.input_per_1m + Float(cached) * pr.cached_per_1m + Float(out_t) * pr.output_per_1m) / 1000000.0
+}
+
+/// Integer cache hit percentage `0..100` (0 when `input_tokens <= 0`).
+pub fn cache_hit_percent(input_tokens: Int, cached_input_tokens: Int) -> Int {
+  if input_tokens <= 0 || cached_input_tokens <= 0 { return 0 }
+  let pct = (cached_input_tokens * 100) / input_tokens
+  if pct > 100 { 100 } else { pct }
+}
+
+/// Format a USD amount cleanly without float noise (e.g. `$0.0042`, `$0.18`, `$2.40`).
+pub fn format_usd(amount: Float) -> Str {
+  if amount <= 0.0 { return "$0.00" }
+  if amount < 0.01 {
+    let tenths_mill = Int(amount * 10000.0 + 0.5)
+    let whole = tenths_mill / 10000
+    let frac = tenths_mill % 10000
+    let f_str = if frac < 10 {
+      "000${frac}"
+    } else if frac < 100 {
+      "00${frac}"
+    } else if frac < 1000 {
+      "0${frac}"
+    } else {
+      "${frac}"
+    }
+    return "$${whole}.${f_str}"
+  }
+  let cents = Int(amount * 100.0 + 0.5)
+  let dollars = cents / 100
+  let rem = cents % 100
+  let rem_s = if rem < 10 { "0${rem}" } else { "${rem}" }
+  "$${dollars}.${rem_s}"
+}
+
+/// Compact live telemetry hint for the TUI footer (effort + cache hit % + session cost).
+pub fn format_live_telemetry_hint(effort: Str, input_tokens: Int, cached_input_tokens: Int, cost_usd: Float) -> Str {
+  var parts: List[Str] = []
+  let eff = if effort.trim() != "" { effort.trim() } else { "off" }
+  parts.push("effort:${eff}")
+  if input_tokens > 0 {
+    let pct = cache_hit_percent(input_tokens, cached_input_tokens)
+    parts.push("cache ${pct}%")
+  }
+  if cost_usd > 0.0 {
+    parts.push(format_usd(cost_usd))
+  }
+  parts.push("Shift+Tab mode")
+  parts.join(" · ")
+}
+
+/// Detailed `/cost` report showing token totals, KV-cache hit rate, savings, and active effort.
+pub fn format_cost_report(s: Session, cfg: HxoConfig, pal: tui.CliPalette) -> Str {
+  let pr = model_pricing_per_1m(cfg.model, cfg.llm_url)
+  let pct = cache_hit_percent(s.input_tokens, s.cached_input_tokens)
+  let uncached = if s.input_tokens > s.cached_input_tokens { s.input_tokens - s.cached_input_tokens } else { 0 }
+  let saved_usd = if pr.known && s.cached_input_tokens > 0 {
+    Float(s.cached_input_tokens) * (pr.input_per_1m - pr.cached_per_1m) / 1000000.0
+  } else {
+    0.0
+  }
+  var lns: List[Str] = [
+    "${pal.bold}Session Telemetry & Cost${pal.reset}",
+    "  ${pal.muted}Model:${pal.reset}        ${cfg.model} ${pal.muted}(${pr.label})${pal.reset}",
+    "  ${pal.muted}Effort:${pal.reset}       ${if cfg.effort != "" { cfg.effort } else { "off" }} ${pal.muted}(${effort_wire_summary(cfg)})${pal.reset}",
+    "  ${pal.muted}Turns / Tools:${pal.reset} ${s.turns} turns · ${s.tool_calls} tool calls",
+    "  ${pal.muted}Input tokens:${pal.reset} ${s.input_tokens} total (${uncached} uncached · ${s.cached_input_tokens} cached · ${pal.ok}${pct}% cache hit${pal.reset})",
+    "  ${pal.muted}Output tokens:${pal.reset} ${s.output_tokens}",
+  ]
+  if pr.known {
+    let save_s = if saved_usd > 0.0 { " ${pal.ok}(saved ~${format_usd(saved_usd)} via KV cache)${pal.reset}" } else { "" }
+    lns.push("  ${pal.muted}Est. cost:${pal.reset}    ${pal.bold}${format_usd(s.cost_usd)}${pal.reset}${save_s}")
+    lns.push("  ${pal.muted}Rates (/1M):${pal.reset}  in=${format_usd(pr.input_per_1m)} · cached=${format_usd(pr.cached_per_1m)} · out=${format_usd(pr.output_per_1m)}")
+  } else {
+    lns.push("  ${pal.muted}Est. cost:${pal.reset}    local / unpriced model")
+  }
+  lns.join("\n")
+}

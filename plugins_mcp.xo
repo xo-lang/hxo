@@ -1,14 +1,20 @@
-// Ambient MCP bridge plugin for hxo.
+// Ambient MCP bridge & lifecycle manager plugin for hxo.
 //
 // Connects external Model Context Protocol (MCP) servers over stdio (such as
-// `xo mcp`) or HTTP and mounts every discovered tool as a first-class Ambient
-// `tool_schema:<name>` + `tool:<name>` service. Disposing the plugin cleanly
-// terminates the stdio child process and removes all its tools from Ambient!
+// `xo mcp`) or Streamable HTTP/SSE and mounts discovered tools as first-class
+// Ambient services (`tool_schema:<name>` + `tool:<name>`, or deferred behind
+// `ToolSearch` when tool count exceeds threshold or `defer_tools: true`).
+// Supports live `/mcp` enable/disable/restart/add/remove, `.mcp.json` discovery,
+// `${VAR}` env expansion, custom HTTP headers + `Mcp-Session-Id`, and automatic
+// stdio reconnect on transient pipe crashes.
 use github.com/xo-lang/ambient
 use std/http
 use std/json
+use std/path
 
 pub const MCP_PROTO_VERSION: Str = "2025-06-18"
+pub const TOOL_DEFERRED_PREFIX: Str = "tool_deferred:"
+pub const MCP_AUTO_DEFER_THRESHOLD: Int = 12
 
 pub struct McpSpec {
   pub name: Str
@@ -17,7 +23,11 @@ pub struct McpSpec {
   pub url: Str = ""
   pub workdir: Str = ""
   pub env: List[(Str, Str)] = []
+  pub headers: List[(Str, Str)] = []
   pub priority: Int = 0
+  pub disabled: Bool = false
+  pub defer_tools: Bool = false
+  pub scope: Str = ""
 }
 
 pub struct McpDiscoveredTool {
@@ -29,9 +39,232 @@ pub struct McpDiscoveredTool {
   pub server_instructions: Str = ""
 }
 
-enum McpReq {
+pub struct McpServerStatus {
+  pub name: Str
+  pub transport: Str = "stdio"
+  pub target: Str = ""
+  pub scope: Str = ""
+  pub status: Str = "disconnected" // "connected" | "disabled" | "failed" | "disconnected"
+  pub error: Str = ""
+  pub tool_count: Int = 0
+  pub deferred: Bool = false
+  pub tools: List[Str] = []
+}
+
+pub enum McpReq {
   CallTool(raw_name: Str, args: json.Value, reply: Chan[Result[Str, Str]])
+  ListResources(reply: Chan[Result[json.Value, Str]])
+  ReadResource(uri: Str, reply: Chan[Result[Str, Str]])
+  ListPrompts(reply: Chan[Result[json.Value, Str]])
   Shutdown
+}
+
+/// Expand `${VAR}` and `${VAR:-default}` references using process env + config env.
+pub fn expand_mcp_env_str(raw: Str, env: Env, cfg_env: Map[Str, Str]) -> Str uses env {
+  let open_tok = r#"${"#
+  if !raw.contains(open_tok) {
+    return raw
+  }
+  var out = ""
+  var cur = raw
+  while true {
+    match cur.find(open_tok) {
+      None => {
+        out = out + cur
+        break
+      }
+      Some(s_idx) => {
+        out = out + cur[0..s_idx]
+        let rest = cur[s_idx + 2..cur.len()]
+        match rest.find("}") {
+          None => {
+            out = out + open_tok + rest
+            break
+          }
+          Some(e_idx) => {
+            let expr = rest[0..e_idx]
+            let (var_name, def_val) = match expr.find(":-") {
+              Some(d_idx) => (expr[0..d_idx].trim(), expr[d_idx + 2..expr.len()])
+              None => (expr.trim(), "")
+            }
+            let from_proc = (env.get(var_name) ?? "").trim()
+            let val = if from_proc != "" {
+              from_proc
+            } else {
+              let from_cfg = (cfg_env.get(var_name) ?? "").trim()
+              if from_cfg != "" { from_cfg } else { def_val }
+            }
+            out = out + val
+            cur = rest[e_idx + 1..rest.len()]
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Resolve `${VAR}` placeholders across an `McpSpec`.
+pub fn resolve_mcp_spec_env(spec: McpSpec, env: Env, cfg_env: Map[Str, Str]) -> McpSpec uses env {
+  var r_args: List[Str] = []
+  for a in spec.args { r_args.push(expand_mcp_env_str(a, env, cfg_env)) }
+  var r_env: List[(Str, Str)] = []
+  for (k, v) in spec.env { r_env.push((k, expand_mcp_env_str(v, env, cfg_env))) }
+  var r_hdrs: List[(Str, Str)] = []
+  for (k, v) in spec.headers { r_hdrs.push((k, expand_mcp_env_str(v, env, cfg_env))) }
+  McpSpec{
+    name: spec.name,
+    command: expand_mcp_env_str(spec.command, env, cfg_env),
+    args: r_args,
+    url: expand_mcp_env_str(spec.url, env, cfg_env),
+    workdir: spec.workdir,
+    env: r_env,
+    headers: r_hdrs,
+    priority: spec.priority,
+    disabled: spec.disabled,
+    defer_tools: spec.defer_tools,
+    scope: spec.scope,
+  }
+}
+
+/// Parse a standard Claude/Cursor `.mcp.json` file (`{"mcpServers": { ... }}`).
+pub fn parse_mcp_json_doc(raw: Str, workdir: Str = "", scope: Str = "mcp.json") -> List[McpSpec] ! Str {
+  let v = json.parse_value(raw) ?? e => return Err("parse .mcp.json: ${e}")
+  let srv_obj = match v.get("mcpServers") {
+    Some(json.Value.Object(pairs)) => pairs
+    _ => return Ok([])
+  }
+  var out: List[McpSpec] = []
+  for (name, it) in srv_obj {
+    let nm = name.trim()
+    if nm == "" { continue }
+    let url_str = ambient.get_str(it, "url").trim()
+    let cmd_str = ambient.get_str(it, "command").trim()
+    let disabled = ambient.get_bool(it, "disabled", false)
+    let defer_t = ambient.get_bool(it, "defer_tools", false)
+    var env_pairs: List[(Str, Str)] = []
+    match it.get("env") {
+      Some(json.Value.Object(ep)) => {
+        for (ek, ev) in ep {
+          match ev {
+            json.Value.Str(s) => env_pairs.push((ek, s))
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    var hdr_pairs: List[(Str, Str)] = []
+    match it.get("headers") {
+      Some(json.Value.Object(hp)) => {
+        for (hk, hv) in hp {
+          match hv {
+            json.Value.Str(s) => hdr_pairs.push((hk, s))
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    if url_str != "" {
+      out.push(McpSpec{
+        name: nm,
+        url: url_str,
+        workdir: workdir,
+        env: env_pairs,
+        headers: hdr_pairs,
+        disabled: disabled,
+        defer_tools: defer_t,
+        scope: scope,
+      })
+    } else if cmd_str != "" {
+      var extra_args: List[Str] = []
+      match it.get("args") {
+        Some(json.Value.List(alist)) => {
+          for a in alist {
+            match a {
+              json.Value.Str(s) => extra_args.push(s)
+              _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+      out.push(McpSpec{
+        name: nm,
+        command: cmd_str,
+        args: extra_args,
+        workdir: workdir,
+        env: env_pairs,
+        headers: hdr_pairs,
+        disabled: disabled,
+        defer_tools: defer_t,
+        scope: scope,
+      })
+    }
+  }
+  Ok(out)
+}
+
+/// Discover standard `.mcp.json` servers from `~/.hxo/mcp.json` and `<workspace>/.mcp.json`.
+pub fn discover_mcp_json_specs(fs: Fs, workspace: Str, home_dir: Str = "") -> List[McpSpec] uses fs.read {
+  var out: List[McpSpec] = []
+  if home_dir.trim() != "" {
+    let user_mcp = path.join(path.join(home_dir.trim(), ".hxo"), "mcp.json")
+    match fs.read_text(user_mcp) {
+      Ok(raw) => match parse_mcp_json_doc(raw, workspace, "user:mcp.json") {
+        Ok(xs) => {
+          for x in xs { out.push(x) }
+        }
+        Err(_) => {}
+      }
+      Err(_) => {}
+    }
+  }
+  let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  let proj_mcp = path.join(ws, ".mcp.json")
+  match fs.read_text(proj_mcp) {
+    Ok(raw) => match parse_mcp_json_doc(raw, ws, "project:.mcp.json") {
+      Ok(xs) => {
+        for x in xs { out.push(x) }
+      }
+      Err(_) => {}
+    }
+    Err(_) => {}
+  }
+  out
+}
+
+/// Encode an `McpSpec` to JSON for saving inside `~/.hxo/config.json` or `.hxo.json`.
+pub fn encode_mcp_spec_json(spec: McpSpec) -> json.Value {
+  var pairs: List[(Str, json.Value)] = [("name", ambient.jstr(spec.name))]
+  if spec.url != "" {
+    pairs.push(("url", ambient.jstr(spec.url)))
+  } else {
+    pairs.push(("command", ambient.jstr(spec.command)))
+    if !spec.args.is_empty() {
+      var av: List[json.Value] = []
+      for a in spec.args { av.push(ambient.jstr(a)) }
+      pairs.push(("args", ambient.jlist(av)))
+    }
+  }
+  if !spec.env.is_empty() {
+    var ep: List[(Str, json.Value)] = []
+    for (k, v) in spec.env { ep.push((k, ambient.jstr(v))) }
+    pairs.push(("env", ambient.jobj(ep)))
+  }
+  if !spec.headers.is_empty() {
+    var hp: List[(Str, json.Value)] = []
+    for (k, v) in spec.headers { hp.push((k, ambient.jstr(v))) }
+    pairs.push(("headers", ambient.jobj(hp)))
+  }
+  if spec.disabled {
+    pairs.push(("disabled", ambient.jbool(true)))
+  }
+  if spec.defer_tools {
+    pairs.push(("defer_tools", ambient.jbool(true)))
+  }
+  ambient.jobj(pairs)
 }
 
 fn mcp_rpc_line(id: Int, method: Str, params: json.Value) -> Str {
@@ -62,7 +295,7 @@ fn mcp_stdio_exchange(
   child.write(line.bytes()) ?? e => return Err("mcp write (${method}): ${e}")
   let wait_d = if method == "tools/call" { 60s } else { 20s }
   child.set_read_deadline(clock, Some(clock.now() + wait_d))
-  for _ in 0..32 {
+  for _ in 0..64 {
     let maybe_ln = child.read_line() ?? e => return Err("mcp read (${method}): ${e}")
     let resp_ln = match maybe_ln {
       Some(s) => s.trim()
@@ -85,20 +318,106 @@ fn mcp_stdio_exchange(
   Err("mcp timeout waiting for ${method}")
 }
 
-fn mcp_http_exchange(net: Net, url: Str, id: Int, method: Str, params: json.Value) -> json.Value ! Str uses net.dial {
+/// Parse an HTTP MCP response body that may be either plain JSON or Streamable HTTP SSE (`data: ...`).
+pub fn parse_mcp_http_body(raw: Str, expected_id: Int) -> json.Value ! Str {
+  let tr = raw.trim()
+  if tr == "" {
+    return Ok(ambient.jobj([]))
+  }
+  if tr.starts_with("{") || tr.starts_with("[") {
+    let v = json.parse_value(tr) ?? e => return Err("mcp invalid JSON: ${e}")
+    return match v.get("error") {
+      Some(err_v) => Err("mcp error: ${err_v.encode()}")
+      None => Ok(v.get("result") ?? ambient.jobj([]))
+    }
+  }
+  // Streamable HTTP SSE format (`event: message\ndata: {...}\n\n`).
+  var last_res: json.Value? = None
+  for ln in tr.replace("\r\n", "\n").split("\n") {
+    let lt = ln.trim()
+    if !lt.starts_with("data:") { continue }
+    let payload = lt[5..lt.len()].trim()
+    if payload == "" || payload == "[DONE]" { continue }
+    let v = json.parse_value(payload) ?? _ => continue
+    match v.get("id") {
+      Some(json.Value.Int(rid)) => {
+        if rid == expected_id {
+          return match v.get("error") {
+            Some(err_v) => Err("mcp error: ${err_v.encode()}")
+            None => Ok(v.get("result") ?? ambient.jobj([]))
+          }
+        }
+      }
+      _ => {}
+    }
+    if v.get("result").is_some() || v.get("error").is_some() {
+      last_res = Some(v)
+    }
+  }
+  match last_res {
+    Some(v) => match v.get("error") {
+      Some(err_v) => Err("mcp error: ${err_v.encode()}")
+      None => Ok(v.get("result") ?? ambient.jobj([]))
+    }
+    None => Err("mcp invalid HTTP/SSE response: ${truncate_head_tail(tr, 240)}")
+  }
+}
+
+fn mcp_http_exchange(
+  net: Net,
+  url: Str,
+  extra_headers: List[(Str, Str)],
+  session_id: Str,
+  id: Int,
+  method: Str,
+  params: json.Value,
+) -> (json.Value, Str) ! Str uses net.dial {
   let body = mcp_rpc_line(id, method, params)
-  let req = http.new_request("POST", url, {"Content-Type": "application/json", "Accept": "application/json"}, body.bytes())
+  var hdrs: Map[Str, Str] = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+  }
+  for (k, v) in extra_headers {
+    if k.trim() != "" { hdrs.put(k.trim(), v) }
+  }
+  if session_id.trim() != "" {
+    hdrs.put("Mcp-Session-Id", session_id.trim())
+  }
+  let req = http.new_request("POST", url, hdrs, body.bytes())
   let cli = http.client(net, 60s)
   let resp = cli.send(req) ?? e => return Err("mcp http ${url}: ${e}")
   let raw = resp.body.to_str_lossy()
   if resp.status < 200 || resp.status >= 300 {
     return Err("mcp http ${resp.status}: ${truncate_head_tail(raw, 300)}")
   }
-  let v = json.parse_value(raw) ?? e => return Err("mcp invalid JSON: ${e}")
-  match v.get("error") {
-    Some(err_v) => return Err("mcp error: ${err_v.encode()}")
-    None => Ok(v.get("result") ?? ambient.jobj([]))
+  let new_sid = header_ci(resp.headers, "mcp-session-id").trim()
+  let eff_sid = if new_sid != "" { new_sid } else { session_id }
+  let res = parse_mcp_http_body(raw, id)?
+  Ok((res, eff_sid))
+}
+
+fn mcp_http_notify(
+  net: Net,
+  url: Str,
+  extra_headers: List[(Str, Str)],
+  session_id: Str,
+  method: Str,
+  params: json.Value,
+) uses net.dial {
+  let body = mcp_notify_line(method, params)
+  var hdrs: Map[Str, Str] = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
   }
+  for (k, v) in extra_headers {
+    if k.trim() != "" { hdrs.put(k.trim(), v) }
+  }
+  if session_id.trim() != "" {
+    hdrs.put("Mcp-Session-Id", session_id.trim())
+  }
+  let req = http.new_request("POST", url, hdrs, body.bytes())
+  let cli = http.client(net, 10s)
+  let _ = cli.send(req).ignore_err("mcp http notify")
 }
 
 /// Format an MCP `tools/call` JSON result into compact text for the model.
@@ -158,7 +477,7 @@ pub fn parse_cli_mcp_spec(spec: Str, workdir: Str = "") -> McpSpec? {
       let rhs = tr[eq + 1..tr.len()].trim()
       if name == "" || rhs == "" { return None }
       if rhs.starts_with("http://") || rhs.starts_with("https://") {
-        return Some(McpSpec{name: name, url: rhs, workdir: workdir})
+        return Some(McpSpec{name: name, url: rhs, workdir: workdir, scope: "cli"})
       }
       var toks: List[Str] = []
       for p in rhs.split(" ") {
@@ -168,19 +487,17 @@ pub fn parse_cli_mcp_spec(spec: Str, workdir: Str = "") -> McpSpec? {
       if toks.is_empty() { return None }
       let cmd = toks[0]
       let cargs = if toks.len() > 1 { toks[1..toks.len()] } else { [] }
-      Some(McpSpec{name: name, command: cmd, args: cargs, workdir: workdir})
+      Some(McpSpec{name: name, command: cmd, args: cargs, workdir: workdir, scope: "cli"})
     }
     None => None
   }
 }
 
-/// Spawn a stdio MCP server, run `initialize` + `tools/list`, and return
-/// `(child, tools, req_ch)` for `run_mcp_stdio_actor` + `mount_mcp_bridge`.
-pub fn start_mcp_stdio(
+fn spawn_and_init_mcp_stdio(
   proc: Proc,
   clock: Clock,
   spec: McpSpec,
-) -> (Child, List[McpDiscoveredTool], Chan[McpReq]) ! Str uses (clock, proc) {
+) -> (Child, Str) ! Str uses (clock, proc) {
   if spec.command.trim() == "" {
     return Err("mcp '${spec.name}' missing command")
   }
@@ -207,6 +524,17 @@ pub fn start_mcp_stdio(
   }
   let srv_instr = ambient.get_str(init_res, "instructions").trim()
   let _ = child.write(mcp_notify_line("notifications/initialized", ambient.jobj([])).bytes()).ignore_err("mcp initialized")
+  Ok((child, srv_instr))
+}
+
+/// Spawn a stdio MCP server, run `initialize` + `tools/list`, and return
+/// `(child, tools, req_ch)` for `run_mcp_stdio_actor` + `mount_mcp_bridge`.
+pub fn start_mcp_stdio(
+  proc: Proc,
+  clock: Clock,
+  spec: McpSpec,
+) -> (Child, List[McpDiscoveredTool], Chan[McpReq]) ! Str uses (clock, proc) {
+  let (child, srv_instr) = spawn_and_init_mcp_stdio(proc, clock, spec)?
   let tlist = match mcp_stdio_exchange(child, clock, 2, "tools/list", ambient.jobj([])) {
     Ok(v) => v
     Err(e) => {
@@ -221,7 +549,15 @@ pub fn start_mcp_stdio(
 }
 
 /// Actor loop owning the stdio MCP child process until `Shutdown`.
-pub fn run_mcp_stdio_actor(child: Child, clock: Clock, req_ch: Chan[McpReq]) uses (clock, proc) {
+/// When `restart_spec` is provided with `proc_opt`, automatically respawns once on pipe EOF/crash.
+pub fn run_mcp_stdio_actor(
+  init_child: Child,
+  clock: Clock,
+  req_ch: Chan[McpReq],
+  proc_opt: Proc? = None,
+  restart_spec: McpSpec? = None,
+) uses (clock, proc) {
+  var child = init_child
   var rpc_id = 10
   defer {
     child.kill()
@@ -234,40 +570,121 @@ pub fn run_mcp_stdio_actor(child: Child, clock: Clock, req_ch: Chan[McpReq]) use
         let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
         let res = match mcp_stdio_exchange(child, clock, rpc_id, "tools/call", params) {
           Ok(v) => Ok(format_mcp_result(v))
+          Err(e) => {
+            let can_retry = e.contains("EOF") || e.contains("mcp write") || e.contains("mcp read")
+            if can_retry {
+              match (proc_opt, restart_spec) {
+                (Some(pr), Some(sp)) => {
+                  child.kill()
+                  let _ = child.wait().ignore_err("wait crashed mcp child")
+                  match spawn_and_init_mcp_stdio(pr, clock, sp) {
+                    Ok((new_c, _)) => {
+                      child = new_c
+                      rpc_id = rpc_id + 1
+                      match mcp_stdio_exchange(child, clock, rpc_id, "tools/call", params) {
+                        Ok(v2) => Ok(format_mcp_result(v2))
+                        Err(e2) => Err(e2)
+                      }
+                    }
+                    Err(re) => Err("${e} (auto-restart failed: ${re})")
+                  }
+                }
+                _ => Err(e)
+              }
+            } else {
+              Err(e)
+            }
+          }
+        }
+        let _ = rch.send(res)
+      }
+      Some(McpReq.ListResources(reply: rch)) => {
+        rpc_id = rpc_id + 1
+        let _ = rch.send(mcp_stdio_exchange(child, clock, rpc_id, "resources/list", ambient.jobj([])))
+      }
+      Some(McpReq.ReadResource(uri: u, reply: rch)) => {
+        rpc_id = rpc_id + 1
+        let res = match mcp_stdio_exchange(child, clock, rpc_id, "resources/read", ambient.jobj([("uri", ambient.jstr(u))])) {
+          Ok(v) => Ok(v.encode())
           Err(e) => Err(e)
         }
         let _ = rch.send(res)
+      }
+      Some(McpReq.ListPrompts(reply: rch)) => {
+        rpc_id = rpc_id + 1
+        let _ = rch.send(mcp_stdio_exchange(child, clock, rpc_id, "prompts/list", ambient.jobj([])))
       }
       Some(McpReq.Shutdown) | None => break
     }
   }
 }
 
-/// Connect an HTTP MCP server, run `initialize` + `tools/list`, and return
-/// `(tools, req_ch)` for `run_mcp_http_actor` + `mount_mcp_bridge`.
-pub fn start_mcp_http(net: Net, spec: McpSpec) -> (List[McpDiscoveredTool], Chan[McpReq]) ! Str uses net.dial {
+/// Connect an HTTP/Streamable-HTTP MCP server, run `initialize` + `tools/list`, and return
+/// `(tools, req_ch, session_id)` for `run_mcp_http_actor` + `mount_mcp_bridge`.
+pub fn start_mcp_http_session(net: Net, spec: McpSpec) -> (List[McpDiscoveredTool], Chan[McpReq], Str) ! Str uses net.dial {
   let init_params = ambient.jobj([
     ("protocolVersion", ambient.jstr(MCP_PROTO_VERSION)),
     ("capabilities", ambient.jobj([])),
     ("clientInfo", ambient.jobj([("name", ambient.jstr("hxo")), ("version", ambient.jstr("0.1.0"))])),
   ])
-  let init_res = mcp_http_exchange(net, spec.url, 1, "initialize", init_params)?
+  let (init_res, sid1) = mcp_http_exchange(net, spec.url, spec.headers, "", 1, "initialize", init_params)?
   let srv_instr = ambient.get_str(init_res, "instructions").trim()
-  let tlist = mcp_http_exchange(net, spec.url, 2, "tools/list", ambient.jobj([]))?
+  mcp_http_notify(net, spec.url, spec.headers, sid1, "notifications/initialized", ambient.jobj([]))
+  let (tlist, sid2) = mcp_http_exchange(net, spec.url, spec.headers, sid1, 2, "tools/list", ambient.jobj([]))?
   let tools = parse_mcp_tools(spec.name, tlist, srv_instr)
   let req_ch: Chan[McpReq] = Chan.new(32)
+  Ok((tools, req_ch, sid2))
+}
+
+/// Backward-compatible wrapper around `start_mcp_http_session`.
+pub fn start_mcp_http(net: Net, spec: McpSpec) -> (List[McpDiscoveredTool], Chan[McpReq]) ! Str uses net.dial {
+  let (tools, req_ch, _) = start_mcp_http_session(net, spec)?
   Ok((tools, req_ch))
 }
 
-pub fn run_mcp_http_actor(net: Net, url: Str, req_ch: Chan[McpReq]) uses net.dial {
+pub fn run_mcp_http_actor(
+  net: Net,
+  url: Str,
+  req_ch: Chan[McpReq],
+  headers: List[(Str, Str)] = [],
+  init_session_id: Str = "",
+) uses net.dial {
   var rpc_id = 10
+  var sess_id = init_session_id
   while true {
     match req_ch.recv() {
       Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch)) => {
         rpc_id = rpc_id + 1
         let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
-        let res = match mcp_http_exchange(net, url, rpc_id, "tools/call", params) {
-          Ok(v) => Ok(format_mcp_result(v))
+        let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "tools/call", params) {
+          Ok((v, nsid)) => {
+            sess_id = nsid
+            Ok(format_mcp_result(v))
+          }
+          Err(e) => Err(e)
+        }
+        let _ = rch.send(res)
+      }
+      Some(McpReq.ListResources(reply: rch)) => {
+        rpc_id = rpc_id + 1
+        let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "resources/list", ambient.jobj([])) {
+          Ok((v, nsid)) => { sess_id = nsid; Ok(v) }
+          Err(e) => Err(e)
+        }
+        let _ = rch.send(res)
+      }
+      Some(McpReq.ReadResource(uri: u, reply: rch)) => {
+        rpc_id = rpc_id + 1
+        let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "resources/read", ambient.jobj([("uri", ambient.jstr(u))])) {
+          Ok((v, nsid)) => { sess_id = nsid; Ok(v.encode()) }
+          Err(e) => Err(e)
+        }
+        let _ = rch.send(res)
+      }
+      Some(McpReq.ListPrompts(reply: rch)) => {
+        rpc_id = rpc_id + 1
+        let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "prompts/list", ambient.jobj([])) {
+          Ok((v, nsid)) => { sess_id = nsid; Ok(v) }
           Err(e) => Err(e)
         }
         let _ = rch.send(res)
@@ -278,12 +695,15 @@ pub fn run_mcp_http_actor(net: Net, url: Str, req_ch: Chan[McpReq]) uses net.dia
 }
 
 /// Mount all discovered MCP tools onto `rt` as an Ambient plugin (`mcp.<name>`).
+/// When `deferred` is true, registers `tool:<name>` (callable) and `tool_deferred:<name>`
+/// (searchable via `ToolSearch`) without bloating the upfront `tool_schema:*` catalog.
 /// Disposing the plugin cleanly shuts down the MCP actor/process and unregisters all tools.
 pub fn mount_mcp_bridge(
   rt: ambient.Ambient,
   spec: McpSpec,
   tools: List[McpDiscoveredTool],
   req_ch: Chan[McpReq],
+  deferred: Bool = false,
 ) -> Int ! Str uses sync {
   let shut = Atomic.new(false)
   rt.mount(ambient.PluginSpec{
@@ -306,12 +726,13 @@ pub fn mount_mcp_bridge(
       }
       for t in tools {
         let raw_name = t.raw_name
-        register_tool(ctx, ToolDef{
+        let def = ToolDef{
           name: t.full_name,
           description: t.description,
           input_schema: t.input_schema,
           read_only: false,
-        }, fn(payload: json.Value) -> json.Value ! Str uses sync {
+        }
+        let exec_fn = fn(payload: json.Value) -> json.Value ! Str uses sync {
           let rch: Chan[Result[Str, Str]] = Chan.new(1)
           let args = payload.get("args") ?? ambient.jobj([])
           let _ = req_ch.send(McpReq.CallTool(raw_name: raw_name, args: args, reply: rch))
@@ -319,9 +740,551 @@ pub fn mount_mcp_bridge(
             Ok(txt) => Ok(ambient.jstr(txt))
             Err(e) => Err(e)
           }
-        }, spec.priority)
+        }
+        if deferred {
+          let _ = ctx.provide("${TOOL_DEFERRED_PREFIX}${def.name}", encode_tool_def(def), spec.priority)
+          let _ = ctx.provide_fn("${TOOL_EXEC_PREFIX}${def.name}", exec_fn, spec.priority)
+        } else {
+          register_tool(ctx, def, exec_fn, spec.priority)
+        }
       }
       Ok(())
     },
   })
+}
+
+/// Discover all currently deferred tools from Ambient (`tool_deferred:*`), sorted by name.
+pub fn deferred_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
+  var names: List[Str] = []
+  for svc in rt.active_services() {
+    if svc.starts_with(TOOL_DEFERRED_PREFIX) {
+      names.push(svc[TOOL_DEFERRED_PREFIX.len()..svc.len()])
+    }
+  }
+  var out: List[ToolDef] = []
+  for name in names.sort() {
+    match rt.get_service("${TOOL_DEFERRED_PREFIX}${name}") {
+      Some(v) => match parse_tool_def(v) {
+        Some(td) => out.push(td)
+        None => {}
+      }
+      None => {}
+    }
+  }
+  out
+}
+
+fn score_deferred_tool(td: ToolDef, terms: List[Str]) -> Int {
+  if terms.is_empty() { return 1 }
+  let nm = td.name.to_lower()
+  let ds = td.description.to_lower()
+  var score = 0
+  for term in terms {
+    if term == "" { continue }
+    if nm == term {
+      score = score + 20
+    } else if nm.contains(term) {
+      score = score + 10
+    } else if ds.contains(term) {
+      score = score + 4
+    }
+  }
+  score
+}
+
+/// Ambient plugin (`mcp.tool_search`) providing the read-only `ToolSearch` tool
+/// that searches and dynamically activates deferred MCP tool schemas (`tool_deferred:*`)
+/// onto `rt` without bloating the initial prompt prefix.
+pub fn mcp_tool_search_plugin(rt: ambient.Ambient) -> ambient.PluginSpec {
+  let activated_pids: Mutex[Map[Str, Int]] = Mutex.new({})
+  ambient.PluginSpec{
+    name: "mcp.tool_search",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.effect("mcp_tool_search_cleanup", fn() {
+        let pids = activated_pids.with(fn(var m: Map[Str, Int]) -> List[Int] {
+          var out: List[Int] = []
+          for (_, pid) in m { out.push(pid) }
+          m = {}
+          out
+        })
+        for pid in pids {
+          rt.dispose_plugin(pid)
+        }
+      })
+      let _ = ctx.provide_fn("${PROMPT_SECTION_PREFIX}mcp_deferred", fn(_inp: json.Value) -> json.Value ! Str uses sync {
+        let defs = deferred_tool_defs(rt)
+        if defs.is_empty() {
+          return Ok(ambient.jobj([("body", ambient.jstr("")), ("priority", ambient.jint(32))]))
+        }
+        var names: List[Str] = []
+        for d in defs { names.push(d.name) }
+        let preview = if names.len() > 24 {
+          names[0..24].join(", ") + " (+${names.len() - 24} more)"
+        } else {
+          names.join(", ")
+        }
+        let body = "## Deferred MCP Tools (${defs.len()})\nAdditional MCP tools are available on demand via `ToolSearch`: ${preview}\nCall `ToolSearch(query=...)` or `ToolSearch(select=\"mcp__...\")` to inspect and activate their schemas before calling them."
+        Ok(ambient.jobj([
+          ("title", ambient.jstr("Deferred MCP Tools")),
+          ("priority", ambient.jint(32)),
+          ("body", ambient.jstr(body)),
+        ]))
+      }, 10)
+      register_tool(ctx, ToolDef{
+        name: "ToolSearch",
+        description: "Search and activate deferred MCP tools by keyword (`query`) or exact comma-separated names (`select`). Activated tools immediately become callable with full schemas on the next turn.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Keywords to search deferred tool names and descriptions (e.g. 'github issue', 'sql query')."))])),
+            ("select", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Exact deferred tool name or comma-separated tool names to activate immediately (e.g. 'mcp__xo__check')."))])),
+            ("limit", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Maximum tools to return and activate (default 8, max 20)."))])),
+          ])),
+        ]),
+        read_only: true,
+      }, fn(payload: json.Value) -> json.Value ! Str uses sync {
+        let args = payload.get("args") ?? ambient.jobj([])
+        let query = ambient.get_str(args, "query").trim()
+        let select_raw = ambient.get_str(args, "select").trim()
+        let lim0 = ambient.get_int(args, "limit", 8)
+        let lim = if lim0 < 1 { 1 } else if lim0 > 20 { 20 } else { lim0 }
+        let all_def = deferred_tool_defs(rt)
+        if all_def.is_empty() {
+          return Ok(ambient.jstr("No deferred MCP tools are currently registered."))
+        }
+        var picked: List[ToolDef] = []
+        var picked_set: Map[Str, Bool] = {}
+        if select_raw != "" {
+          for raw_nm in select_raw.split(",") {
+            let nm = raw_nm.trim()
+            if nm == "" { continue }
+            for td in all_def {
+              if td.name == nm && !(picked_set.get(td.name) ?? false) {
+                picked_set.put(td.name, true)
+                picked.push(td)
+              }
+            }
+          }
+        }
+        if query != "" || picked.is_empty() {
+          var terms: List[Str] = []
+          for p in query.to_lower().replace("_", " ").replace("-", " ").split(" ") {
+            let pt = p.trim()
+            if pt != "" { terms.push(pt) }
+          }
+          var scored: List[(Int, ToolDef)] = []
+          for td in all_def {
+            if picked_set.get(td.name) ?? false { continue }
+            let sc = score_deferred_tool(td, terms)
+            if sc > 0 {
+              scored.push((sc, td))
+            }
+          }
+          // Selection sort descending by score, ascending by name.
+          var i = 0
+          while i < scored.len() {
+            var best = i
+            var j = i + 1
+            while j < scored.len() {
+              let (sj, tj) = scored[j]
+              let (sb, tb) = scored[best]
+              if sj > sb || (sj == sb && tj.name < tb.name) { best = j }
+              j = j + 1
+            }
+            if best != i {
+              let tmp = scored[i]
+              scored[i] = scored[best]
+              scored[best] = tmp
+            }
+            i = i + 1
+          }
+          for (_, td) in scored {
+            if picked.len() >= lim { break }
+            picked.push(td)
+          }
+        }
+        if picked.is_empty() {
+          return Ok(ambient.jstr("No deferred MCP tools matched '${query}'. Available count: ${all_def.len()}."))
+        }
+        var lines: List[Str] = ["Activated ${picked.len()} deferred MCP tool(s):"]
+        for td in picked {
+          let already = activated_pids.with(fn(m: Map[Str, Int]) -> Bool { m.contains(td.name) })
+          if !already {
+            let td_cap = td
+            match rt.mount(ambient.PluginSpec{
+              name: "mcp.active.${td.name}",
+              apply: fn(actx: ambient.Context) -> () ! Str uses sync {
+                let _ = actx.provide("${TOOL_SCHEMA_PREFIX}${td_cap.name}", encode_tool_def(td_cap), 5)
+                Ok(())
+              },
+            }) {
+              Ok(pid) => {
+                // xo:allow XO0804 Ambient mount intentionally runs outside activated_pids mutex
+                activated_pids.with(fn(var m: Map[Str, Int]) { m.put(td_cap.name, pid) })
+              }
+              Err(_) => {}
+            }
+          }
+          lines.push("- `${td.name}`: ${td.description}")
+        }
+        Ok(ambient.jstr(lines.join("\n")))
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live MCP Manager Actor (supports startup + `/mcp` hot enable/disable/restart/add/remove)
+// ---------------------------------------------------------------------------
+
+struct McpLiveEntry {
+  spec: McpSpec
+  status: Str = "disconnected"
+  error: Str = ""
+  plugin_id: Int = 0
+  deferred: Bool = false
+  tools: List[McpDiscoveredTool] = []
+}
+
+pub enum McpMgrOp {
+  List(reply: Chan[List[McpServerStatus]])
+  Enable(name: Str, reply: Chan[Result[Str, Str]])
+  Disable(name: Str, reply: Chan[Result[Str, Str]])
+  Restart(name: Str, reply: Chan[Result[Str, Str]])
+  Add(spec: McpSpec, reply: Chan[Result[Str, Str]])
+  Remove(name: Str, reply: Chan[Result[Str, Str]])
+  Stop
+}
+
+pub struct McpManager {
+  pub ch: Chan[McpMgrOp]
+}
+
+pub fn new_mcp_manager() -> McpManager {
+  McpManager{ch: Chan.new(32)}
+}
+
+pub fn (m: McpManager) stop() uses sync {
+  m.ch.send(McpMgrOp.Stop)
+}
+
+pub fn (m: McpManager) list() -> List[McpServerStatus] uses sync {
+  let rch: Chan[List[McpServerStatus]] = Chan.new(1)
+  m.ch.send(McpMgrOp.List(reply: rch))
+  rch.recv() ?? []
+}
+
+pub fn (m: McpManager) enable(name: Str) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  m.ch.send(McpMgrOp.Enable(name: name, reply: rch))
+  rch.recv() ?? Err("mcp manager closed")
+}
+
+pub fn (m: McpManager) disable(name: Str) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  m.ch.send(McpMgrOp.Disable(name: name, reply: rch))
+  rch.recv() ?? Err("mcp manager closed")
+}
+
+pub fn (m: McpManager) restart(name: Str) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  m.ch.send(McpMgrOp.Restart(name: name, reply: rch))
+  rch.recv() ?? Err("mcp manager closed")
+}
+
+pub fn (m: McpManager) add_live(spec: McpSpec) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  m.ch.send(McpMgrOp.Add(spec: spec, reply: rch))
+  rch.recv() ?? Err("mcp manager closed")
+}
+
+pub fn (m: McpManager) remove_live(name: Str) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  m.ch.send(McpMgrOp.Remove(name: name, reply: rch))
+  rch.recv() ?? Err("mcp manager closed")
+}
+
+fn entry_to_status(e: McpLiveEntry) -> McpServerStatus {
+  let transport = if e.spec.url != "" { "http" } else { "stdio" }
+  let target = if e.spec.url != "" {
+    e.spec.url
+  } else if e.spec.args.is_empty() {
+    e.spec.command
+  } else {
+    "${e.spec.command} ${e.spec.args.join(" ")}"
+  }
+  var tnames: List[Str] = []
+  for t in e.tools { tnames.push(t.full_name) }
+  McpServerStatus{
+    name: e.spec.name,
+    transport: transport,
+    target: target,
+    scope: e.spec.scope,
+    status: e.status,
+    error: e.error,
+    tool_count: e.tools.len(),
+    deferred: e.deferred,
+    tools: tnames,
+  }
+}
+
+fn find_mcp_entry_idx(entries: List[McpLiveEntry], name: Str) -> Int? {
+  for (i, e) in entries.indexed() {
+    if e.spec.name == name { return Some(i) }
+  }
+  None
+}
+
+/// Long-lived MCP manager actor managing startup, auto-defer, and live `/mcp` operations.
+/// Signals `ready_ch` once all initial servers have been attempted.
+pub fn run_mcp_manager_actor(
+  os: Os,
+  rt: ambient.Ambient,
+  cfg_env: Map[Str, Str],
+  init_specs: List[McpSpec],
+  mgr: McpManager,
+  ready_ch: Chan[Bool],
+  log_stderr: Bool = true,
+) uses (clock, env, net.dial, proc, stdio, sync) {
+  var entries: List[McpLiveEntry] = []
+  var tool_search_pid = 0
+
+  scope mcp_sc {
+    let ensure_tool_search = fn(cur_entries: List[McpLiveEntry], var ts_pid: Int) uses sync {
+      var any_def = false
+      for e in cur_entries {
+        if e.status == "connected" && e.deferred && !e.tools.is_empty() {
+          any_def = true
+          break
+        }
+      }
+      if any_def && ts_pid == 0 {
+        match rt.mount(mcp_tool_search_plugin(rt)) {
+          Ok(pid) => ts_pid = pid
+          Err(_) => {}
+        }
+      } else if !any_def && ts_pid != 0 {
+        rt.dispose_plugin(ts_pid)
+        ts_pid = 0
+      }
+    }
+
+    let connect_one = fn(spec0: McpSpec, cur_total_tools: Int) -> McpLiveEntry uses (clock, env, net.dial, proc, stdio, sync) {
+      let spec = resolve_mcp_spec_env(spec0, os.env, cfg_env)
+      if spec.disabled {
+        return McpLiveEntry{spec: spec0, status: "disabled"}
+      }
+      if spec.url != "" {
+        match start_mcp_http_session(os.net, spec) {
+          Ok((tools, req_ch, sess_id)) => {
+            let murl = spec.url
+            let mhdrs = spec.headers
+            mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id) })
+            let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
+            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer) {
+              Ok(pid) => {
+                if log_stderr {
+                  let dtag = if use_defer { ", deferred" } else { "" }
+                  os.stdio.eprintln("[mcp] mounted '${spec.name}' (http, #${pid}, ${tools.len()} tools${dtag})")
+                }
+                McpLiveEntry{spec: spec0, status: "connected", plugin_id: pid, deferred: use_defer, tools: tools}
+              }
+              Err(e) => {
+                let _ = req_ch.send(McpReq.Shutdown)
+                if log_stderr { os.stdio.eprintln("[mcp] failed to mount '${spec.name}': ${e}") }
+                McpLiveEntry{spec: spec0, status: "failed", error: e}
+              }
+            }
+          }
+          Err(e) => {
+            if log_stderr { os.stdio.eprintln("[mcp] '${spec.name}' FAILED: ${e}") }
+            McpLiveEntry{spec: spec0, status: "failed", error: e}
+          }
+        }
+      } else {
+        match start_mcp_stdio(os.proc, os.clock, spec) {
+          Ok((child, tools, req_ch)) => {
+            let sp_cap = spec
+            mcp_sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(sp_cap)) })
+            let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
+            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer) {
+              Ok(pid) => {
+                if log_stderr {
+                  let dtag = if use_defer { ", deferred" } else { "" }
+                  os.stdio.eprintln("[mcp] mounted '${spec.name}' (stdio, #${pid}, ${tools.len()} tools${dtag})")
+                }
+                McpLiveEntry{spec: spec0, status: "connected", plugin_id: pid, deferred: use_defer, tools: tools}
+              }
+              Err(e) => {
+                let _ = req_ch.send(McpReq.Shutdown)
+                if log_stderr { os.stdio.eprintln("[mcp] failed to mount '${spec.name}': ${e}") }
+                McpLiveEntry{spec: spec0, status: "failed", error: e}
+              }
+            }
+          }
+          Err(e) => {
+            if log_stderr { os.stdio.eprintln("[mcp] '${spec.name}' FAILED: ${e}") }
+            McpLiveEntry{spec: spec0, status: "failed", error: e}
+          }
+        }
+      }
+    }
+
+    // Mount initial configured servers.
+    var total_eager_tools = 0
+    for sp in init_specs {
+      let ent = connect_one(sp, total_eager_tools)
+      if ent.status == "connected" && !ent.deferred {
+        total_eager_tools = total_eager_tools + ent.tools.len()
+      }
+      entries.push(ent)
+    }
+    ensure_tool_search(entries, tool_search_pid)
+    let _ = ready_ch.send(true)
+
+    // Serve live `/mcp` management requests until `Stop`.
+    while true {
+      match mgr.ch.recv() {
+        Some(McpMgrOp.List(reply: rch)) => {
+          var out: List[McpServerStatus] = []
+          for e in entries { out.push(entry_to_status(e)) }
+          let _ = rch.send(out)
+        }
+        Some(McpMgrOp.Disable(name: nm, reply: rch)) => {
+          match find_mcp_entry_idx(entries, nm) {
+            None => { let _ = rch.send(Err("MCP server '${nm}' not found")) }
+            Some(idx) => {
+              var e = entries[idx]
+              if e.plugin_id != 0 {
+                rt.dispose_plugin(e.plugin_id)
+              }
+              e.spec.disabled = true
+              e.status = "disabled"
+              e.error = ""
+              e.plugin_id = 0
+              e.tools = []
+              entries[idx] = e
+              ensure_tool_search(entries, tool_search_pid)
+              let _ = rch.send(Ok("Disabled MCP server '${nm}'"))
+            }
+          }
+        }
+        Some(McpMgrOp.Enable(name: nm, reply: rch)) => {
+          match find_mcp_entry_idx(entries, nm) {
+            None => { let _ = rch.send(Err("MCP server '${nm}' not found")) }
+            Some(idx) => {
+              let old_pid = entries[idx].plugin_id
+              if old_pid != 0 {
+                rt.dispose_plugin(old_pid)
+              }
+              var sp = entries[idx].spec
+              sp.disabled = false
+              var cur_tools = 0
+              for (j, e) in entries.indexed() {
+                if j != idx && e.status == "connected" && !e.deferred { cur_tools = cur_tools + e.tools.len() }
+              }
+              let fresh = connect_one(sp, cur_tools)
+              entries[idx] = fresh
+              ensure_tool_search(entries, tool_search_pid)
+              if fresh.status == "connected" {
+                let dtag = if fresh.deferred { " (deferred via ToolSearch)" } else { "" }
+                let _ = rch.send(Ok("Enabled MCP server '${nm}' (${fresh.tools.len()} tools${dtag})"))
+              } else {
+                let _ = rch.send(Err("Failed to enable '${nm}': ${fresh.error}"))
+              }
+            }
+          }
+        }
+        Some(McpMgrOp.Restart(name: nm, reply: rch)) => {
+          match find_mcp_entry_idx(entries, nm) {
+            None => { let _ = rch.send(Err("MCP server '${nm}' not found")) }
+            Some(idx) => {
+              let old_pid = entries[idx].plugin_id
+              if old_pid != 0 {
+                rt.dispose_plugin(old_pid)
+              }
+              var sp = entries[idx].spec
+              sp.disabled = false
+              var cur_tools = 0
+              for (j, e) in entries.indexed() {
+                if j != idx && e.status == "connected" && !e.deferred { cur_tools = cur_tools + e.tools.len() }
+              }
+              let fresh = connect_one(sp, cur_tools)
+              entries[idx] = fresh
+              ensure_tool_search(entries, tool_search_pid)
+              if fresh.status == "connected" {
+                let dtag = if fresh.deferred { " (deferred via ToolSearch)" } else { "" }
+                let _ = rch.send(Ok("Restarted MCP server '${nm}' (${fresh.tools.len()} tools${dtag})"))
+              } else {
+                let _ = rch.send(Err("Failed to restart '${nm}': ${fresh.error}"))
+              }
+            }
+          }
+        }
+        Some(McpMgrOp.Add(spec: sp, reply: rch)) => {
+          var cur_tools = 0
+          for e in entries {
+            if e.spec.name != sp.name && e.status == "connected" && !e.deferred { cur_tools = cur_tools + e.tools.len() }
+          }
+          match find_mcp_entry_idx(entries, sp.name) {
+            Some(idx) => {
+              if entries[idx].plugin_id != 0 {
+                rt.dispose_plugin(entries[idx].plugin_id)
+              }
+              let fresh = connect_one(sp, cur_tools)
+              entries[idx] = fresh
+              ensure_tool_search(entries, tool_search_pid)
+              if fresh.status == "connected" {
+                let _ = rch.send(Ok("Connected MCP server '${sp.name}' (${fresh.tools.len()} tools)"))
+              } else if fresh.status == "disabled" {
+                let _ = rch.send(Ok("Added disabled MCP server '${sp.name}'"))
+              } else {
+                let _ = rch.send(Err("Added '${sp.name}' but failed to connect: ${fresh.error}"))
+              }
+            }
+            None => {
+              let fresh = connect_one(sp, cur_tools)
+              entries.push(fresh)
+              ensure_tool_search(entries, tool_search_pid)
+              if fresh.status == "connected" {
+                let _ = rch.send(Ok("Connected MCP server '${sp.name}' (${fresh.tools.len()} tools)"))
+              } else if fresh.status == "disabled" {
+                let _ = rch.send(Ok("Added disabled MCP server '${sp.name}'"))
+              } else {
+                let _ = rch.send(Err("Added '${sp.name}' but failed to connect: ${fresh.error}"))
+              }
+            }
+          }
+        }
+        Some(McpMgrOp.Remove(name: nm, reply: rch)) => {
+          match find_mcp_entry_idx(entries, nm) {
+            None => { let _ = rch.send(Err("MCP server '${nm}' not found")) }
+            Some(idx) => {
+              if entries[idx].plugin_id != 0 {
+                rt.dispose_plugin(entries[idx].plugin_id)
+              }
+              var next: List[McpLiveEntry] = []
+              for (j, e) in entries.indexed() {
+                if j != idx { next.push(e) }
+              }
+              entries = next
+              ensure_tool_search(entries, tool_search_pid)
+              let _ = rch.send(Ok("Removed MCP server '${nm}'"))
+            }
+          }
+        }
+        Some(McpMgrOp.Stop) | None => break
+      }
+    }
+    // Dispose any remaining mounted MCP plugins so all child actors exit cleanly before leaving `mcp_sc`.
+    if tool_search_pid != 0 {
+      rt.dispose_plugin(tool_search_pid)
+    }
+    for e in entries {
+      if e.plugin_id != 0 {
+        rt.dispose_plugin(e.plugin_id)
+      }
+    }
+  }
 }

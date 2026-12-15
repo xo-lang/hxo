@@ -1126,7 +1126,6 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/logout", description: "Remove saved API key for the active or named provider (/logout [provider])"},
     SlashCommand{name: "/memory", description: "Inspect or clear persistent project memory files (/memory [show [file]|clear])"},
     SlashCommand{name: "/model", description: "List or switch models/providers live (/model [#|id|provider|refresh|save])"},
-    SlashCommand{name: "/models", description: "Auto-discover live models from the active provider's /models endpoint"},
     SlashCommand{name: "/msg", description: "Send a message to another agent session (/msg <name|id|*> <text>)", needs_arg: true},
     SlashCommand{name: "/plan", description: "Switch to read-only plan mode (blocks edits and writes)"},
     SlashCommand{name: "/plugins", description: "List active Ambient plugins, tools, and coeffects"},
@@ -1642,18 +1641,36 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
     if sel >= n { sel = n - 1 }
     let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
     let win_end = if win_start + max_rows < n { win_start + max_rows } else { n }
-    // Compute label column width across visible items (capped to keep room for descriptions).
-    let max_lbl_cap = if st.cols > 64 { 34 } else if st.cols > 44 { 22 } else { 16 }
-    var lbl_col = 12
+    // Compute label column width dynamically from terminal width and visible
+    // items so long model names (e.g. `subconscious/deepseek-v4.1-flash-128k`)
+    // are never truncated unnecessarily when the terminal has room.
+    let num_w = if n >= 10 { 4 } else { 3 } // "1. " or "10. "
+    var max_lbl = 12
+    var max_desc = 0
     var vi = win_start
     while vi < win_end {
       let extra = if pm.items[vi].active { 2 } else { 0 }
-      let w = utf8_col_len(pm.items[vi].label) + extra
-      if w > lbl_col { lbl_col = w }
+      let lw = utf8_col_len(pm.items[vi].label) + extra
+      if lw > max_lbl { max_lbl = lw }
+      let dw = utf8_col_len(pm.items[vi].description)
+      if dw > max_desc { max_desc = dw }
       vi = vi + 1
     }
+    let avail = if max_desc > 0 {
+      if st.cols > 4 + num_w + 3 { st.cols - (4 + num_w + 3) } else { 16 }
+    } else {
+      if st.cols > 4 + num_w + 1 { st.cols - (4 + num_w + 1) } else { 16 }
+    }
+    let max_lbl_cap = if max_desc == 0 {
+      avail
+    } else if max_lbl + max_desc <= avail {
+      max_lbl
+    } else {
+      let desc_reserve = if max_desc < 20 { max_desc } else { 20 }
+      if avail > desc_reserve + 16 { avail - desc_reserve } else if avail > 16 { 16 } else { avail }
+    }
+    var lbl_col = max_lbl
     if lbl_col > max_lbl_cap { lbl_col = max_lbl_cap }
-    let num_w = if n >= 10 { 4 } else { 3 } // "1. " or "10. "
     let desc_budget = if st.cols > 4 + num_w + lbl_col + 3 { st.cols - (4 + num_w + lbl_col + 3) } else { 0 }
 
     if win_start > 0 {
@@ -1666,7 +1683,15 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
       let num_raw = "${idx + 1}."
       let num_pad = pad_right_cols(num_raw, num_w)
       let lbl_raw = if it.active { "${it.label} ✓" } else { it.label }
-      let lbl_clip = utf8_clip_cols(lbl_raw, lbl_col)
+      let lbl_clip = if utf8_col_len(lbl_raw) <= lbl_col {
+        lbl_raw
+      } else if it.active && lbl_col > 3 {
+        "${utf8_clip_cols(it.label, lbl_col - 3)}… ✓"
+      } else if lbl_col > 1 {
+        "${utf8_clip_cols(lbl_raw, lbl_col - 1)}…"
+      } else {
+        utf8_clip_cols(lbl_raw, lbl_col)
+      }
       let lbl_pad = pad_right_cols(lbl_clip, lbl_col)
       let desc_vis = if desc_budget > 0 && it.description != "" {
         "  ${pal.muted}${utf8_clip_cols(it.description, desc_budget)}${pal.reset}"
@@ -2255,6 +2280,22 @@ pub fn (tui: TuiScreen) set_status_line2(io: Stdio, pal: CliPalette, line2: Str)
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     write_tui_frame_locked(io, out, true, "tui line2")
+    0
+  })
+}
+
+/// Update the live status hint beside the mode badge (`effort:high · cache 84% · $0.01 · Shift+Tab mode`).
+pub fn (tui: TuiScreen) set_status_hint(io: Stdio, pal: CliPalette, hint: Str) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.status_hint == hint { return 0 }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.status_hint = hint
+    if !st.active { return 0 }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui hint")
     0
   })
 }

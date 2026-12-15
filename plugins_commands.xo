@@ -131,6 +131,12 @@ pub fn run_cmd_bridge(
   cfg_box: Mutex[HxoConfig],
   wake_jobs: Chan[WorkJob]?,
   cb: CmdBridge,
+  mcp_mgr: McpManager? = None,
+  lsp_bridge: LspBridge? = None,
+  skills_holder: SkillsHolder? = None,
+  rules_holder: RulesHolder? = None,
+  sched_bridge: ScheduleBridge? = None,
+  title_bridge: TitleBridge? = None,
 ) uses (clock, env, fs, proc, sync) {
   let msg_seq = Atomic.new(0)
   while true {
@@ -228,9 +234,8 @@ pub fn run_cmd_bridge(
           }
         } else if name == "diff" {
           cmd_ok(format_workspace_diff(os, cur_cfg.workspace, pal))
-        } else if name == "model" || name == "models" {
-          let eff_arg = if name == "models" && arg == "" { "refresh" } else { arg }
-          let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, sid, eff_arg)
+        } else if name == "model" {
+          let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[model] ${msg}") }
         } else if name == "login" {
           let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
@@ -281,12 +286,740 @@ pub fn run_cmd_bridge(
           } else {
             cmd_err("[profile] usage: /profile | /profile enable <name> | /profile disable <name>")
           }
+        } else if name == "goal" {
+          if arg == "" || arg == "status" {
+            match rt.call_service("goal.get", ambient.jobj([("session_id", ambient.jstr(sid))])) {
+              Ok(gv) => {
+                let gst = ambient.get_str(gv, "status")
+                if gst == "none" || gst == "" {
+                  cmd_ok("[goal] No active goal. Usage: /goal [--rounds N] <objective> | /goal clear")
+                } else {
+                  let obj = ambient.get_str(gv, "objective")
+                  let rnd = ambient.get_int(gv, "round", 0)
+                  let max_r = ambient.get_int(gv, "max_rounds", 12)
+                  let ev = ambient.get_str(gv, "evidence")
+                  let ev_ln = if ev != "" { "\nEvidence: ${ev}" } else { "" }
+                  cmd_ok("[goal] [${gst}] round ${rnd}/${max_r}: ${obj}${ev_ln}")
+                }
+              }
+              Err(e) => cmd_err("[goal] ${e}")
+            }
+          } else if arg == "clear" || arg == "stop" {
+            match rt.call_service("goal.clear", ambient.jobj([("session_id", ambient.jstr(sid))])) {
+              Ok(_) => cmd_ok("[goal] Cleared active session goal.")
+              Err(e) => cmd_err("[goal] ${e}")
+            }
+          } else {
+            var max_r = 12
+            var obj_txt = arg
+            if obj_txt.starts_with("--rounds ") {
+              let rest = obj_txt[9..obj_txt.len()].trim()
+              let sp = rest.find(" ") ?? -1
+              if sp > 0 {
+                max_r = Int.parse(rest[0..sp].trim()) ?? 12
+                obj_txt = rest[sp + 1..rest.len()].trim()
+              }
+            }
+            if obj_txt == "" {
+              cmd_err("[goal] usage: /goal [--rounds N] <objective> | /goal clear")
+            } else {
+              match rt.call_service("goal.set", ambient.jobj([
+                ("session_id", ambient.jstr(sid)),
+                ("objective", ambient.jstr(obj_txt)),
+                ("max_rounds", ambient.jint(max_r)),
+              ])) {
+                Ok(_) => cmd_ok("[goal] Active goal set (max ${max_r} rounds): ${obj_txt}")
+                Err(e) => cmd_err("[goal] ${e}")
+              }
+            }
+          }
+        } else if name == "mcp" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          let home_d = os.env.get("HOME") ?? ""
+          if sub == "" || sub_lo == "list" {
+            match mcp_mgr {
+              None => cmd_ok("No MCP manager active in this runtime.")
+              Some(mm) => {
+                let items = mm.list()
+                if items.is_empty() {
+                  cmd_ok("${pal.bold}MCP servers${pal.reset}\n  ${pal.muted}No MCP servers configured. Add one with: /mcp add <name> <command-or-url> or `hxo mcp add`.${pal.reset}")
+                } else {
+                  var lns: List[Str] = ["${pal.bold}MCP servers (${items.len()})${pal.reset}"]
+                  for it in items {
+                    let st_lbl = if it.status == "connected" {
+                      "${pal.ok}connected${pal.reset}"
+                    } else if it.status == "disabled" {
+                      "${pal.warn}disabled${pal.reset}"
+                    } else {
+                      "${pal.err}${it.status}${pal.reset}"
+                    }
+                    let sc_s = if it.scope != "" { " · ${it.scope}" } else { "" }
+                    let def_s = if it.deferred { " · deferred" } else { "" }
+                    let tools_s = if it.status == "connected" { " · ${it.tool_count} tools${def_s}" } else { "" }
+                    lns.push("  ${pal.bold}${it.name}${pal.reset} [${st_lbl}] ${pal.muted}(${it.transport}${sc_s}${tools_s})${pal.reset}")
+                    if it.target != "" {
+                      lns.push("    ${pal.muted}${it.target}${pal.reset}")
+                    }
+                    if it.error != "" {
+                      lns.push("    ${pal.err}error: ${it.error}${pal.reset}")
+                    }
+                  }
+                  lns.push("  ${pal.muted}Usage: /mcp [list|tools [name]|enable <name>|disable <name>|restart <name>|add [--project|--user] [--defer] <name> <cmd-or-url>|remove <name>]${pal.reset}")
+                  cmd_ok(lns.join("\n"))
+                }
+              }
+            }
+          } else if sub_lo == "tools" || sub_lo.starts_with("tools ") {
+            let filter = if sub_lo == "tools" { "" } else { sub[6..sub.len()].trim() }
+            let eager = active_tool_defs(rt)
+            let defd = deferred_tool_defs(rt)
+            var lns: List[Str] = ["${pal.bold}MCP tools${pal.reset}"]
+            var count = 0
+            for t in eager {
+              if !t.name.starts_with("mcp__") { continue }
+              if filter != "" && !t.name.starts_with("mcp__${filter}__") { continue }
+              lns.push("  ${pal.ok}●${pal.reset} ${t.name} ${pal.muted}(active)${pal.reset}")
+              count = count + 1
+            }
+            for t in defd {
+              if !t.name.starts_with("mcp__") { continue }
+              if filter != "" && !t.name.starts_with("mcp__${filter}__") { continue }
+              lns.push("  ${pal.warn}○${pal.reset} ${t.name} ${pal.muted}(deferred -> ToolSearch)${pal.reset}")
+              count = count + 1
+            }
+            if count == 0 {
+              cmd_ok("No MCP tools found${if filter != "" { " for '${filter}'" } else { "" }}.")
+            } else {
+              cmd_ok(lns.join("\n"))
+            }
+          } else if sub_lo.starts_with("enable ") {
+            let tgt = sub[7..sub.len()].trim()
+            match mcp_mgr {
+              None => cmd_err("[mcp] MCP manager unavailable")
+              Some(mm) => match mm.enable(tgt) {
+                Ok(m) => cmd_ok("[mcp] ${m}", "", true)
+                Err(e) => cmd_err("[mcp] ${e}")
+              }
+            }
+          } else if sub_lo.starts_with("disable ") {
+            let tgt = sub[8..sub.len()].trim()
+            match mcp_mgr {
+              None => cmd_err("[mcp] MCP manager unavailable")
+              Some(mm) => match mm.disable(tgt) {
+                Ok(m) => cmd_ok("[mcp] ${m}", "", true)
+                Err(e) => cmd_err("[mcp] ${e}")
+              }
+            }
+          } else if sub_lo.starts_with("restart ") {
+            let tgt = sub[8..sub.len()].trim()
+            match mcp_mgr {
+              None => cmd_err("[mcp] MCP manager unavailable")
+              Some(mm) => match mm.restart(tgt) {
+                Ok(m) => cmd_ok("[mcp] ${m}", "", true)
+                Err(e) => cmd_err("[mcp] ${e}")
+              }
+            }
+          } else if sub_lo.starts_with("remove ") || sub_lo.starts_with("rm ") {
+            let rest0 = if sub_lo.starts_with("remove ") { sub[7..sub.len()].trim() } else { sub[3..sub.len()].trim() }
+            var scope = ""
+            var tgt = rest0
+            if tgt.starts_with("--project ") {
+              scope = "project"
+              tgt = tgt[10..tgt.len()].trim()
+            } else if tgt.starts_with("--user ") {
+              scope = "user"
+              tgt = tgt[7..tgt.len()].trim()
+            }
+            if tgt == "" {
+              cmd_err("[mcp] usage: /mcp remove [--project|--user] <name>")
+            } else {
+              var notes: List[Str] = []
+              match mcp_mgr {
+                Some(mm) => match mm.remove_live(tgt) {
+                  Ok(m) => notes.push(m)
+                  Err(_) => {}
+                }
+                None => {}
+              }
+              match remove_mcp_config(os.fs, os.proc, cur_cfg.workspace, home_d, scope, tgt) {
+                Ok((p, true)) => notes.push("removed from ${p}")
+                Ok((_, false)) => {}
+                Err(e) => notes.push("config remove error: ${e}")
+              }
+              if notes.is_empty() {
+                cmd_err("[mcp] server '${tgt}' not found")
+              } else {
+                cmd_ok("[mcp] ${notes.join("; ")}", "", true)
+              }
+            }
+          } else if sub_lo.starts_with("add ") {
+            let toks = split_cmd_tokens(sub[4..sub.len()])
+            var scope = "project"
+            var defer_t = false
+            var pos: List[Str] = []
+            for tk in toks {
+              if tk == "--user" {
+                scope = "user"
+              } else if tk == "--project" {
+                scope = "project"
+              } else if tk == "--defer" {
+                defer_t = true
+              } else {
+                pos.push(tk)
+              }
+            }
+            if pos.len() < 2 {
+              cmd_err("[mcp] usage: /mcp add [--project|--user] [--defer] <name> <url-or-command> [args...]")
+            } else {
+              let nm = pos[0]
+              let target = pos[1]
+              let extra_args = if pos.len() > 2 { pos[2..pos.len()] } else { [] }
+              let spec = if target.starts_with("http://") || target.starts_with("https://") {
+                McpSpec{name: nm, url: target, workdir: cur_cfg.workspace, defer_tools: defer_t, scope: scope}
+              } else {
+                McpSpec{name: nm, command: target, args: extra_args, workdir: cur_cfg.workspace, defer_tools: defer_t, scope: scope}
+              }
+              let saved_note = match save_mcp_config(os.fs, os.proc, cur_cfg.workspace, home_d, scope, spec) {
+                Ok(p) => "saved to ${p}"
+                Err(e) => "save warning: ${e}"
+              }
+              match mcp_mgr {
+                Some(mm) => match mm.add_live(spec) {
+                  Ok(m) => cmd_ok("[mcp] ${m} (${saved_note})", "", true)
+                  Err(e) => cmd_err("[mcp] ${e} (${saved_note})")
+                }
+                None => cmd_ok("[mcp] ${saved_note}")
+              }
+            }
+          } else {
+            cmd_err("[mcp] usage: /mcp [list|tools [name]|enable <name>|disable <name>|restart <name>|add [--project|--user] [--defer] <name> <cmd-or-url>|remove <name>]")
+          }
+        } else if name == "skills" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          let home_d = os.env.get("HOME") ?? ""
+          if sub_lo == "reload" {
+            match skills_holder {
+              None => cmd_err("[skills] reload unavailable in this runtime")
+              Some(sh) => {
+                let bundles = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
+                let n = sh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_skill_dirs(bundles))
+                cmd_ok("[skills] Reloaded ${n} skill(s) from .hxo/skills, .claude/skills, .agents/skills, and bundles", "", true)
+              }
+            }
+          } else if sub_lo.starts_with("show ") {
+            var nm = sub[5..sub.len()].trim()
+            if nm.starts_with("/") { nm = nm[1..nm.len()].trim() }
+            match rt.get_service("skill_body:${nm}") {
+              None => cmd_err("[skills] skill '${nm}' not found")
+              Some(v) => {
+                let fp = ambient.get_str(v, "file_path")
+                let src = ambient.get_str(v, "source")
+                let dmi = ambient.get_bool(v, "disable_model_invocation", false)
+                let body = ambient.get_str(v, "body")
+                let mode_tag = if dmi { "slash-only" } else { "model + slash" }
+                cmd_ok("${pal.bold}/${nm}${pal.reset} ${pal.muted}(${src} · ${mode_tag} · ${fp})${pal.reset}\n${body}")
+              }
+            }
+          } else {
+            match rt.get_service("skills:catalog") {
+              Some(json.Value.List(items)) => {
+                if items.is_empty() {
+                  cmd_ok("No skills discovered. Drop `<name>.md` or `<name>/SKILL.md` in `.hxo/skills/`, `.claude/skills/`, or `.agents/skills/`.")
+                } else {
+                  var lns: List[Str] = ["${pal.bold}Skills (${items.len()})${pal.reset}"]
+                  for it in items {
+                    let nm = ambient.get_str(it, "name")
+                    let desc = ambient.get_str(it, "description")
+                    let src = ambient.get_str(it, "source")
+                    let dmi = ambient.get_bool(it, "disable_model_invocation", false)
+                    let badge = if dmi { "${pal.warn}slash-only${pal.reset}" } else { "${pal.ok}auto+slash${pal.reset}" }
+                    lns.push("  ${pal.accent}/${nm}${pal.reset} [${badge}] ${pal.muted}(${src})${pal.reset} — ${desc}")
+                  }
+                  lns.push("  ${pal.muted}Usage: /skills [list|show <name>|reload] · invoke directly via /<name> [args]${pal.reset}")
+                  cmd_ok(lns.join("\n"))
+                }
+              }
+              _ => cmd_ok("No skills discovered. Drop `<name>.md` or `<name>/SKILL.md` in `.hxo/skills/`, `.claude/skills/`, or `.agents/skills/`.")
+            }
+          }
+        } else if name == "lsp" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          match lsp_bridge {
+            None => cmd_err("[lsp] LSP plugin bridge unavailable in this runtime")
+            Some(lb) => {
+              if sub == "" || sub_lo == "status" || sub_lo == "list" {
+                let items = lb.status()
+                var lns: List[Str] = ["${pal.bold}LSP language servers (${items.len()})${pal.reset}"]
+                for it in items {
+                  let st_lbl = if it.status == "running" {
+                    "${pal.ok}running${pal.reset}"
+                  } else if it.status == "idle" {
+                    "${pal.muted}idle (lazy)${pal.reset}"
+                  } else if it.status == "unavailable" {
+                    "${pal.muted}not installed${pal.reset}"
+                  } else if it.status == "disabled" {
+                    "${pal.warn}disabled${pal.reset}"
+                  } else {
+                    "${pal.err}${it.status}${pal.reset}"
+                  }
+                  let docs_s = if it.status == "running" { " · ${it.open_docs} open" } else { "" }
+                  lns.push("  ${pal.bold}${it.lang}${pal.reset} [${st_lbl}] ${pal.muted}${it.command} (${it.extensions.join(", ")})${docs_s}${pal.reset}")
+                  if it.status == "failed" && it.error != "" {
+                    lns.push("    ${pal.err}error: ${it.error}${pal.reset}")
+                  }
+                }
+                lns.push("  ${pal.muted}Usage: /lsp [status|restart [lang]|stop [lang]|diagnostics <file>] · toggle with /profile enable|disable lsp${pal.reset}")
+                cmd_ok(lns.join("\n"))
+              } else if sub_lo == "restart" || sub_lo.starts_with("restart ") {
+                let lang = if sub_lo == "restart" { "" } else { sub[8..sub.len()].trim() }
+                cmd_ok("[lsp] ${lb.restart(lang)}")
+              } else if sub_lo == "stop" || sub_lo.starts_with("stop ") {
+                let lang = if sub_lo == "stop" { "" } else { sub[5..sub.len()].trim() }
+                cmd_ok("[lsp] ${lb.stop_server(lang)}")
+              } else if sub_lo.starts_with("diagnostics ") || sub_lo.starts_with("diag ") {
+                let fp = if sub_lo.starts_with("diagnostics ") { sub[12..sub.len()].trim() } else { sub[5..sub.len()].trim() }
+                match lb.exec_query(ambient.jobj([("op", ambient.jstr("diagnostics")), ("file_path", ambient.jstr(fp))]), cur_cfg.workspace) {
+                  Ok(out) => cmd_ok(out)
+                  Err(e) => cmd_err("[lsp] ${e}")
+                }
+              } else {
+                cmd_err("[lsp] usage: /lsp [status|restart [lang]|stop [lang]|diagnostics <file>]")
+              }
+            }
+          }
+        } else if name == "rules" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          let home_d = os.env.get("HOME") ?? ""
+          if sub_lo == "reload" {
+            match rules_holder {
+              None => cmd_err("[rules] reload unavailable in this runtime")
+              Some(rh) => {
+                let bundles = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
+                let (nr, nn) = rh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_rule_dirs(bundles))
+                cmd_ok("[rules] Reloaded ${nr} rule(s) and ${nn} nested AGENTS.md/CLAUDE.md file(s)")
+              }
+            }
+          } else {
+            match rt.get_service("rules:catalog") {
+              Some(cv) => {
+                var lns: List[Str] = ["${pal.bold}Scoped rules & nested instructions${pal.reset}"]
+                var total = 0
+                match cv.get("rules") {
+                  Some(json.Value.List(rs)) => {
+                    for it in rs {
+                      let nm = ambient.get_str(it, "name")
+                      let src = ambient.get_str(it, "source")
+                      let ps = list_str_field(it, "paths")
+                      let scope_lbl = if ps.is_empty() { "${pal.ok}always${pal.reset}" } else { "${pal.accent}paths: ${ps.join(", ")}${pal.reset}" }
+                      lns.push("  ${pal.bold}${nm}${pal.reset} [${scope_lbl}] ${pal.muted}(${src})${pal.reset}")
+                      total = total + 1
+                    }
+                  }
+                  _ => {}
+                }
+                match cv.get("nested_agents") {
+                  Some(json.Value.List(ns)) => {
+                    for it in ns {
+                      let rdir = ambient.get_str(it, "rel_dir")
+                      let fnm = ambient.get_str(it, "file_name")
+                      lns.push("  ${pal.bold}${rdir}/${fnm}${pal.reset} [${pal.warn}lazy subdir${pal.reset}]")
+                      total = total + 1
+                    }
+                  }
+                  _ => {}
+                }
+                if total == 0 {
+                  cmd_ok("No scoped rules or nested AGENTS.md files discovered. Add `.md` files to `.hxo/rules/` or `.claude/rules/` (with optional `paths:` frontmatter).")
+                } else {
+                  lns.push("  ${pal.muted}Usage: /rules [list|reload]${pal.reset}")
+                  cmd_ok(lns.join("\n"))
+                }
+              }
+              None => cmd_ok("No scoped rules or nested AGENTS.md files discovered. Add `.md` files to `.hxo/rules/` or `.claude/rules/` (with optional `paths:` frontmatter).")
+            }
+          }
+        } else if name == "worktree" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          if sub == "" || sub_lo == "list" || sub_lo == "ls" {
+            match list_git_worktrees(os, cur_cfg.workspace) {
+              Ok(wts) => {
+                var lns: List[Str] = ["${pal.bold}Git worktrees (${wts.len()})${pal.reset}"]
+                for w in wts {
+                  let br = if w.branch != "" { w.branch } else { "(bare)" }
+                  lns.push("  ${pal.accent}${br}${pal.reset} ${pal.muted}(${w.head})${pal.reset} — ${w.path}")
+                }
+                lns.push("  ${pal.muted}Usage: /worktree [list|create [name]|remove <path-or-name> [--force]] · launch isolated with `hxo --worktree` or `Agent(isolation=\"worktree\")`${pal.reset}")
+                cmd_ok(lns.join("\n"))
+              }
+              Err(e) => cmd_err("[worktree] ${e}")
+            }
+          } else if sub_lo == "create" || sub_lo.starts_with("create ") {
+            let hint = if sub_lo == "create" { "" } else { sub[7..sub.len()].trim() }
+            match create_git_worktree(os, cur_cfg.workspace, hint, "hxo") {
+              Ok(wt) => cmd_ok("[worktree] Created isolated worktree:\n  path:   ${wt.path}\n  branch: ${wt.branch}\n  Run `hxo --workspace \"${wt.path}\"` or pass paths to inspect it.")
+              Err(e) => cmd_err("[worktree] ${e}")
+            }
+          } else if sub_lo.starts_with("remove ") || sub_lo.starts_with("rm ") {
+            let rest0 = if sub_lo.starts_with("remove ") { sub[7..sub.len()].trim() } else { sub[3..sub.len()].trim() }
+            let toks = split_cmd_tokens(rest0)
+            var force = false
+            var tgt = ""
+            for tk in toks {
+              if tk == "--force" || tk == "-f" { force = true } else if tgt == "" { tgt = tk }
+            }
+            if tgt == "" {
+              cmd_err("[worktree] usage: /worktree remove <name-or-path> [--force]")
+            } else {
+              match git_repo_root(os, cur_cfg.workspace) {
+                Ok(root) => {
+                  let wt_path = if path.is_abs(tgt) || tgt.contains("/") {
+                    tgt
+                  } else {
+                    path.join(path.join(path.join(root, ".hxo"), "worktrees"), tgt)
+                  }
+                  let wt = WorktreeHandle{repo_root: root, path: wt_path, branch: "", name: tgt, base_commit: ""}
+                  match cleanup_git_worktree(os, wt, force) {
+                    Ok(_) => cmd_ok("[worktree] Removed ${wt_path}")
+                    Err(e) => cmd_err("[worktree] ${e}")
+                  }
+                }
+                Err(e) => cmd_err("[worktree] ${e}")
+              }
+            }
+          } else {
+            cmd_err("[worktree] usage: /worktree [list|create [name]|remove <name-or-path> [--force]]")
+          }
+        } else if name == "plugin" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          let home_d = os.env.get("HOME") ?? ""
+          if sub == "" || sub_lo == "list" || sub_lo == "ls" {
+            let bs = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
+            if bs.is_empty() {
+              cmd_ok("${pal.bold}Plugin bundles${pal.reset}\n  ${pal.muted}No plugin bundles installed. Install one with: /plugin install [--project|--user] <path-or-git-url> or `hxo plugin install`.${pal.reset}")
+            } else {
+              var lns: List[Str] = ["${pal.bold}Plugin bundles (${bs.len()})${pal.reset}"]
+              for b in bs {
+                let st_lbl = if b.enabled { "${pal.ok}enabled${pal.reset}" } else { "${pal.warn}disabled${pal.reset}" }
+                let ver_s = if b.version != "" { " v${b.version}" } else { "" }
+                var parts: List[Str] = []
+                if b.skills_dir != "" { parts.push("skills") }
+                if b.rules_dir != "" { parts.push("rules") }
+                if !b.mcps.is_empty() { parts.push("${b.mcps.len()} mcp") }
+                if !b.lsps.is_empty() { parts.push("${b.lsps.len()} lsp") }
+                if !b.hooks.is_empty() { parts.push("${b.hooks.len()} hook") }
+                if b.instructions != "" { parts.push("AGENTS.md") }
+                let cap_s = if parts.is_empty() { "empty" } else { parts.join(", ") }
+                lns.push("  ${pal.bold}${b.name}${pal.reset}${ver_s} [${st_lbl}] ${pal.muted}(${b.scope} · ${cap_s})${pal.reset}")
+                if b.description != "" {
+                  lns.push("    ${pal.muted}${b.description}${pal.reset}")
+                }
+              }
+              lns.push("  ${pal.muted}Usage: /plugin [list|info <name>|install [--project|--user] <path-or-url>|remove <name>|enable <name>|disable <name>]${pal.reset}")
+              cmd_ok(lns.join("\n"))
+            }
+          } else if sub_lo.starts_with("info ") {
+            let nm = sub[5..sub.len()].trim()
+            var found: PluginBundle? = None
+            for b in discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d) {
+              if b.name == nm { found = Some(b); break }
+            }
+            match found {
+              None => cmd_err("[plugin] bundle '${nm}' not found")
+              Some(b) => {
+                var lns: List[Str] = [
+                  "${pal.bold}${b.name}${pal.reset} ${pal.muted}(${b.scope} · ${if b.enabled { "enabled" } else { "disabled" }})${pal.reset}",
+                  "  Root: ${b.root}",
+                ]
+                if b.version != "" { lns.push("  Version: ${b.version}") }
+                if b.author != "" { lns.push("  Author: ${b.author}") }
+                if b.description != "" { lns.push("  Description: ${b.description}") }
+                if b.source != "" { lns.push("  Source: ${b.source}") }
+                if b.skills_dir != "" { lns.push("  Skills: ${b.skills_dir}") }
+                if b.rules_dir != "" { lns.push("  Rules: ${b.rules_dir}") }
+                lns.push("  MCPs: ${b.mcps.len()} · LSPs: ${b.lsps.len()} · Hooks: ${b.hooks.len()} · Stdio: ${b.stdio_plugins.len()}")
+                cmd_ok(lns.join("\n"))
+              }
+            }
+          } else if sub_lo.starts_with("install ") {
+            let toks = split_cmd_tokens(sub[8..sub.len()])
+            var scope = "user"
+            var src = ""
+            for tk in toks {
+              if tk == "--project" {
+                scope = "project"
+              } else if tk == "--user" {
+                scope = "user"
+              } else if src == "" {
+                src = tk
+              }
+            }
+            if src == "" {
+              cmd_err("[plugin] usage: /plugin install [--project|--user] <path-or-git-url>")
+            } else {
+              match install_plugin_bundle(os, cur_cfg.workspace, home_d, scope, src) {
+                Ok(b) => {
+                  let all_b = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
+                  match skills_holder {
+                    Some(sh) => { let _ = sh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_skill_dirs(all_b)) }
+                    None => {}
+                  }
+                  match rules_holder {
+                    Some(rh) => { let _ = rh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_rule_dirs(all_b)) }
+                    None => {}
+                  }
+                  match mcp_mgr {
+                    Some(mm) => {
+                      for m in b.mcps { let _ = mm.add_live(m).ignore_err("mount bundle mcp") }
+                    }
+                    None => {}
+                  }
+                  cmd_ok("[plugin] Installed bundle '${b.name}' (${b.scope}) -> ${b.root} (skills & rules reloaded live)", "", true)
+                }
+                Err(e) => cmd_err("[plugin] ${e}")
+              }
+            }
+          } else if sub_lo.starts_with("remove ") || sub_lo.starts_with("rm ") {
+            let rest0 = if sub_lo.starts_with("remove ") { sub[7..sub.len()].trim() } else { sub[3..sub.len()].trim() }
+            let toks = split_cmd_tokens(rest0)
+            var scope = ""
+            var nm = ""
+            for tk in toks {
+              if tk == "--project" { scope = "project" } else if tk == "--user" { scope = "user" } else if nm == "" { nm = tk }
+            }
+            if nm == "" {
+              cmd_err("[plugin] usage: /plugin remove [--project|--user] <name>")
+            } else {
+              match remove_plugin_bundle(os.fs, cur_cfg.workspace, home_d, scope, nm) {
+                Ok((p, true)) => {
+                  let all_b = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
+                  match skills_holder {
+                    Some(sh) => { let _ = sh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_skill_dirs(all_b)) }
+                    None => {}
+                  }
+                  match rules_holder {
+                    Some(rh) => { let _ = rh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_rule_dirs(all_b)) }
+                    None => {}
+                  }
+                  cmd_ok("[plugin] Removed bundle '${nm}' from ${p}", "", true)
+                }
+                Ok((_, false)) => cmd_err("[plugin] bundle '${nm}' not found")
+                Err(e) => cmd_err("[plugin] ${e}")
+              }
+            }
+          } else if sub_lo.starts_with("enable ") || sub_lo.starts_with("disable ") {
+            let en = sub_lo.starts_with("enable ")
+            let nm = sub[(if en { 7 } else { 8 })..sub.len()].trim()
+            match set_plugin_bundle_enabled(os.fs, cur_cfg.workspace, home_d, nm, en) {
+              Ok((_, true)) => {
+                let all_b = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
+                match skills_holder {
+                  Some(sh) => { let _ = sh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_skill_dirs(all_b)) }
+                  None => {}
+                }
+                match rules_holder {
+                  Some(rh) => { let _ = rh.reload(os.fs, rt, cur_cfg.workspace, home_d, bundle_rule_dirs(all_b)) }
+                  None => {}
+                }
+                cmd_ok("[plugin] ${if en { "Enabled" } else { "Disabled" }} bundle '${nm}'", "", true)
+              }
+              Ok((_, false)) => cmd_err("[plugin] bundle '${nm}' not found")
+              Err(e) => cmd_err("[plugin] ${e}")
+            }
+          } else {
+            cmd_err("[plugin] usage: /plugin [list|info <name>|install [--project|--user] <path-or-url>|remove <name>|enable <name>|disable <name>]")
+          }
+        } else if name == "effort" {
+          let sub = arg.trim()
+          let home_d = os.env.get("HOME") ?? ""
+          if sub == "" {
+            let eff_lbl = if cur_cfg.effort != "" { cur_cfg.effort } else { "off" }
+            cmd_ok("${pal.bold}Reasoning effort:${pal.reset} ${pal.accent}${eff_lbl}${pal.reset}\n  ${pal.muted}Wire mapping:${pal.reset} ${effort_wire_summary(cur_cfg)}\n  ${pal.muted}Usage: /effort <off|minimal|low|medium|high|xhigh|max> [save]${pal.reset}")
+          } else {
+            let toks = split_cmd_tokens(sub)
+            let lvl_raw = if !toks.is_empty() { toks[0] } else { "" }
+            let want_save = toks.len() > 1 && (toks[1].to_lower() == "save" || toks[1].to_lower() == "--save")
+            match normalize_effort_level(lvl_raw) {
+              None => cmd_err("[effort] invalid level '${lvl_raw}' (use: off, minimal, low, medium, high, xhigh, max)")
+              Some(norm) => {
+                var next_cfg = read_cfg_box(cfg_box)
+                next_cfg.effort = norm
+                write_cfg_box(cfg_box, next_cfg)
+                st.set_session_effort(sid, norm)
+                let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist effort")
+                var save_note = ""
+                if want_save {
+                  match save_global_effort_config(os.fs, os.proc, home_d, norm) {
+                    Ok(p) => { save_note = " · saved default to ${p}" }
+                    Err(e) => { save_note = " · save warning: ${e}" }
+                  }
+                }
+                cmd_ok("Reasoning effort set to ${pal.accent}${norm}${pal.reset} ${pal.muted}(${effort_wire_summary(next_cfg)})${pal.reset}${save_note}")
+              }
+            }
+          }
+        } else if name == "cost" {
+          match st.get_session(sid) {
+            Some(s) => cmd_ok(format_cost_report(s, cur_cfg, pal))
+            None => cmd_err("[cost] session not found")
+          }
+        } else if name == "title" {
+          let sub = arg.trim()
+          if sub == "" {
+            match st.get_session(sid) {
+              Some(s) => {
+                let cur_t = if s.name != "" { s.name } else { "(untitled)" }
+                let tag = if s.auto_named { "auto" } else if s.name != "" { "manual" } else { "none" }
+                cmd_ok("${pal.bold}Thread title:${pal.reset} ${cur_t} ${pal.muted}(${tag}) · usage: /title <new title> | /title auto${pal.reset}")
+              }
+              None => cmd_err("[title] session not found")
+            }
+          } else if sub.to_lower() == "auto" {
+            match (st.get_session(sid), title_bridge) {
+              (Some(s), Some(tb)) => {
+                let up = first_user_prompt_text(s.messages)
+                if up == "" {
+                  cmd_err("[title] no messages in session yet to summarize")
+                } else {
+                  match tb.summarize_now(sid, cur_cfg, up, "") {
+                    Ok(t) => cmd_ok("Summarized thread title -> ${pal.accent}${t}${pal.reset}")
+                    Err(e) => cmd_err("[title] ${e}")
+                  }
+                }
+              }
+              _ => cmd_err("[title] auto-summarizer unavailable")
+            }
+          } else {
+            match st.rename_session(sid, sub) {
+              Some(s) => {
+                let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist title")
+                touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), s)
+                cmd_ok("Updated thread title -> ${pal.accent}${s.name}${pal.reset}")
+              }
+              None => cmd_err("[title] session not found")
+            }
+          }
+        } else if name == "schedule" {
+          let sub = arg.trim()
+          let sub_lo = sub.to_lower()
+          match sched_bridge {
+            None => cmd_err("[schedule] scheduler unavailable in this runtime")
+            Some(sb) => {
+              if sub == "" || sub_lo == "list" || sub_lo == "ls" {
+                let xs = sb.list(sid)
+                if xs.is_empty() {
+                  cmd_ok("${pal.bold}Scheduled tasks${pal.reset}\n  ${pal.muted}No active schedules.\n  Usage:\n    /schedule in <duration> <prompt>       (e.g. /schedule in 5m check build)\n    /schedule every <duration> <prompt>    (e.g. /schedule every 10m run tests)\n    /schedule cron \"<5-field>\" <prompt>    (e.g. /schedule cron \"*/5 * * * *\" check CI)\n    /schedule cancel <id> | /schedule clear${pal.reset}")
+                } else {
+                  let now_ms = os.clock.now().unix_millis()
+                  var lns: List[Str] = ["${pal.bold}Scheduled tasks (${xs.len()})${pal.reset}"]
+                  for it in xs {
+                    let cd = format_schedule_countdown(it.next_fire_ms, now_ms)
+                    let lim = if it.max_runs > 0 { "${it.runs}/${it.max_runs}" } else { "${it.runs}/∞" }
+                    let ptag = if it.persistent { " · persistent" } else { "" }
+                    lns.push("  ${pal.accent}${it.id}${pal.reset} [${it.kind}: ${it.spec}${ptag}] ${pal.ok}${cd}${pal.reset} ${pal.muted}(runs ${lim})${pal.reset} — ${truncate_head_tail(it.prompt, 72)}")
+                  }
+                  lns.push("  ${pal.muted}Cancel with: /schedule cancel <id> or /schedule clear${pal.reset}")
+                  cmd_ok(lns.join("\n"))
+                }
+              } else if sub_lo == "clear" {
+                match sb.cancel(sid, "all") {
+                  Ok(n) => cmd_ok("[schedule] Canceled ${n} scheduled task(s).")
+                  Err(e) => cmd_err("[schedule] ${e}")
+                }
+              } else if sub_lo.starts_with("cancel ") || sub_lo.starts_with("rm ") || sub_lo.starts_with("delete ") {
+                let sp = sub.find(" ") ?? 0
+                let tgt = sub[sp + 1..sub.len()].trim()
+                match sb.cancel(sid, tgt) {
+                  Ok(n) => if n > 0 { cmd_ok("[schedule] Canceled ${tgt} (${n} removed).") } else { cmd_err("[schedule] schedule '${tgt}' not found") }
+                  Err(e) => cmd_err("[schedule] ${e}")
+                }
+              } else if sub_lo.starts_with("in ") || sub_lo.starts_with("every ") {
+                let is_once = sub_lo.starts_with("in ")
+                let rest = sub[(if is_once { 3 } else { 6 })..sub.len()].trim()
+                match rest.find(" ") {
+                  None => cmd_err("[schedule] usage: /schedule ${if is_once { "in" } else { "every" }} <duration> <prompt>")
+                  Some(sp) => {
+                    let dur_s = rest[0..sp].trim()
+                    let prm = rest[sp + 1..rest.len()].trim()
+                    match parse_duration_seconds(dur_s) {
+                      None => cmd_err("[schedule] invalid duration '${dur_s}' (use e.g. 30s, 5m, 2h, 1d)")
+                      Some(secs) => {
+                        let kind = if is_once { "once" } else { "interval" }
+                        let spec = "${if is_once { "in" } else { "every" }} ${dur_s}"
+                        let max_r = if is_once { 1 } else { 0 }
+                        match sb.create(sid, prm, kind, spec, secs, max_r, !is_once, "") {
+                          Ok(ent) => cmd_ok("[schedule] Created ${pal.accent}${ent.id}${pal.reset} (${ent.spec}): ${truncate_head_tail(ent.prompt, 80)}")
+                          Err(e) => cmd_err("[schedule] ${e}")
+                        }
+                      }
+                    }
+                  }
+                }
+              } else if sub_lo.starts_with("cron ") {
+                let rest = sub[5..sub.len()].trim()
+                var cron_expr = ""
+                var prm = ""
+                if rest.starts_with("\"") {
+                  let after_q = rest[1..rest.len()]
+                  match after_q.find("\"") {
+                    Some(q2) => {
+                      cron_expr = after_q[0..q2].trim()
+                      prm = after_q[q2 + 1..after_q.len()].trim()
+                    }
+                    None => {}
+                  }
+                } else if rest.starts_with("'") {
+                  let after_q = rest[1..rest.len()]
+                  match after_q.find("'") {
+                    Some(q2) => {
+                      cron_expr = after_q[0..q2].trim()
+                      prm = after_q[q2 + 1..after_q.len()].trim()
+                    }
+                    None => {}
+                  }
+                } else if rest.starts_with("@") {
+                  match rest.find(" ") {
+                    Some(sp) => {
+                      cron_expr = rest[0..sp].trim()
+                      prm = rest[sp + 1..rest.len()].trim()
+                    }
+                    None => {}
+                  }
+                } else {
+                  let toks = split_cmd_tokens(rest)
+                  if toks.len() >= 6 {
+                    cron_expr = toks[0..5].join(" ")
+                    prm = toks[5..toks.len()].join(" ")
+                  }
+                }
+                if cron_expr == "" || prm == "" {
+                  cmd_err("[schedule] usage: /schedule cron \"*/5 * * * *\" <prompt> (or /schedule cron @hourly <prompt>)")
+                } else {
+                  match sb.create(sid, prm, "cron", cron_expr, 0, 0, true, "") {
+                    Ok(ent) => cmd_ok("[schedule] Created ${pal.accent}${ent.id}${pal.reset} (cron `${ent.spec}`): ${truncate_head_tail(ent.prompt, 80)}")
+                    Err(e) => cmd_err("[schedule] ${e}")
+                  }
+                }
+              } else {
+                cmd_err("[schedule] usage: /schedule [list|in <dur> <prompt>|every <dur> <prompt>|cron \"<5-field>\" <prompt>|cancel <id>|clear]")
+              }
+            }
+          }
         } else if name == "status" {
           match st.get_session(sid) {
             Some(s) => {
-              let nm = if s.name != "" { " name=${s.name}" } else { "" }
+              let nm = if s.name != "" { " title=\"${s.name}\"" } else { "" }
               let pfx = if s.freeze_prefix { " prefix=cached" } else { "" }
-              cmd_ok("session=${s.id}${nm} model=${cur_cfg.model} mode=${s.mode}${pfx} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}")
+              let eff = if cur_cfg.effort != "" { cur_cfg.effort } else { "off" }
+              let cpct = cache_hit_percent(s.input_tokens, s.cached_input_tokens)
+              let cache_s = if s.input_tokens > 0 { " cache=${cpct}%" } else { "" }
+              let cost_s = if s.cost_usd > 0.0 { " cost=${format_usd(s.cost_usd)}" } else { "" }
+              cmd_ok("session=${s.id}${nm} model=${cur_cfg.model} effort=${eff} mode=${s.mode}${pfx} turns=${s.turns} msgs=${s.messages.len()} snaps=${s.snapshots.len()} tools=${s.tool_calls}${cache_s}${cost_s}")
             }
             None => cmd_err("[status] session not found")
           }
@@ -313,20 +1046,30 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("new", "Alias for /clear — start a new session with empty context", false),
         ("compact", "Compact conversation context now (/compact [focus instructions])", false),
         ("context", "Show visual context window usage breakdown vs budget", false),
+        ("cost", "Show live KV-cache hit rate, token totals, cache savings, and estimated USD cost", false),
         ("edit", "Switch to edit mode (allows file edits and shell commands)", false),
+        ("effort", "View or change reasoning effort live (/effort <off|minimal|low|medium|high|xhigh|max> [save])", false),
+        ("goal", "Set, inspect, or clear a same-session goal (/goal [--rounds N] <objective>|clear)", false),
         ("help", "Show available slash commands and keyboard shortcuts", false),
         ("login", "Pick a provider and save its API key to ~/.hxo/config.json (/login [provider] [key])", false),
         ("logout", "Remove saved API key for the active or named provider (/logout [provider])", false),
+        ("lsp", "Inspect, restart, stop, or query LSP language servers (/lsp [status|restart|stop|diagnostics <file>])", false),
+        ("mcp", "Manage MCP servers live (/mcp [list|tools|enable|disable|restart|add|remove])", false),
         ("memory", "Inspect or clear persistent project memory files (/memory [show [file]|clear])", false),
         ("model", "List or switch models/providers live (/model [#|id|provider|refresh|save])", false),
-        ("models", "Auto-discover live models from the active provider's /models endpoint", false),
         ("msg", "Send a message to another agent session (/msg <name|id|*> <text>)", true),
         ("plan", "Switch to read-only plan mode (blocks edits and writes)", false),
+        ("plugin", "Manage shareable plugin bundles (/plugin [list|info|install|remove|enable|disable])", false),
         ("plugins", "List active Ambient plugins, tools, and coeffects", false),
         ("profile", "Inspect or toggle Ambient plugins (/profile enable|disable <name>)", false),
         ("rename", "Rename this session for /resume and peer agent messaging (/rename <name>)", true),
         ("rewind", "Restore conversation and files to an earlier turn (/rewind <turn>)", true),
-        ("status", "Show session ID, name, mode, turns, snapshots, and tool calls", false),
+        ("rules", "List or reload scoped rules and nested AGENTS.md files (/rules [list|reload])", false),
+        ("schedule", "Create, list, or cancel timers and cron jobs (/schedule [in|every|cron|list|cancel|clear])", false),
+        ("skills", "List, inspect, or reload discovered skills (/skills [list|show <name>|reload])", false),
+        ("status", "Show session ID, title, model, effort, cache %, cost, mode, and counts", false),
+        ("title", "View, set, or auto-summarize the current thread title (/title [<text>|auto])", false),
+        ("worktree", "List, create, or remove isolated git worktrees (/worktree [list|create|remove])", false),
       ]
       for (cname, cdesc, needs_a) in entries {
         let nm = cname

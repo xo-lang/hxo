@@ -1,0 +1,354 @@
+// Automatic thread title summarization for hxo sessions.
+//
+// Provides two-tier auto-naming for unnamed sessions without touching the
+// session's KV-cache prefix or adding latency to the user's turn:
+// 1. Instant deterministic heuristic title (`heuristic_thread_title`) applied immediately.
+// 2. Non-blocking background LLM refinement (`TitleBridge`) using a tiny, tool-free
+//    1-shot call (`max_tokens: 48`, `effort: "off"`, `stream: false`), which updates
+//    the title ONLY if the user has not manually renamed the session (`/rename`).
+use github.com/xo-lang/ambient
+use std/json
+
+/// Clean and bound a raw model- or heuristic-produced thread title.
+pub fn clean_thread_title(raw: Str, max_len: Int = 54) -> Str {
+  let norm = raw.replace("\r\n", "\n")
+  var line = ""
+  for ln in norm.split("\n") {
+    let tr = ln.trim()
+    if tr != "" {
+      line = tr
+      break
+    }
+  }
+  if line == "" { return "" }
+  // Strip surrounding quotes/backticks/bold markers first (before leading bullet/heading cleanup).
+  while line.len() >= 2 {
+    let is_q = (line.starts_with("\"") && line.ends_with("\"")) || (line.starts_with("'") && line.ends_with("'")) || (line.starts_with("`") && line.ends_with("`"))
+    let is_b = line.starts_with("**") && line.ends_with("**") && line.len() >= 4
+    if is_b {
+      line = line[2..line.len() - 2].trim()
+    } else if is_q {
+      line = line[1..line.len() - 1].trim()
+    } else {
+      break
+    }
+  }
+  // Strip markdown heading/bullet prefixes and common "Title:" labels.
+  while line.starts_with("#") || line.starts_with("-") || line.starts_with("*") || line.starts_with(">") {
+    line = line[1..line.len()].trim()
+  }
+  let lo = line.to_lower()
+  if lo.starts_with("title:") {
+    line = line[6..line.len()].trim()
+  } else if lo.starts_with("thread title:") {
+    line = line[13..line.len()].trim()
+  }
+  // Strip any remaining surrounding quotes/backticks/bold after "Title:" removal.
+  while line.len() >= 2 {
+    let is_q = (line.starts_with("\"") && line.ends_with("\"")) || (line.starts_with("'") && line.ends_with("'")) || (line.starts_with("`") && line.ends_with("`"))
+    let is_b = line.starts_with("**") && line.ends_with("**") && line.len() >= 4
+    if is_b {
+      line = line[2..line.len() - 2].trim()
+    } else if is_q {
+      line = line[1..line.len() - 1].trim()
+    } else {
+      break
+    }
+  }
+  // Collapse whitespace.
+  var words: List[Str] = []
+  for w in line.replace("\t", " ").split(" ") {
+    let wt = w.trim()
+    if wt != "" { words.push(wt) }
+  }
+  var joined = words.join(" ")
+  while joined.ends_with(".") || joined.ends_with(":") || joined.ends_with(";") || joined.ends_with("?") || joined.ends_with("!") {
+    joined = joined[0..joined.len() - 1].trim()
+  }
+  if joined.len() <= max_len {
+    return joined
+  }
+  // Trim cleanly at a word boundary.
+  let clipped = joined[0..max_len]
+  match clipped.rfind(" ") {
+    Some(sp) => if sp >= 12 { clipped[0..sp].trim() } else { clipped.trim() }
+    None => clipped.trim()
+  }
+}
+
+fn strip_leading_filler(s: Str) -> Str {
+  var cur = s.trim()
+  let prefixes = [
+    "hey ", "hi ", "hello ", "please ", "can you ", "could you ", "would you ",
+    "help me ", "i want to ", "i need to ", "i'd like to ", "let's ", "lets ",
+  ]
+  var changed = true
+  while changed {
+    changed = false
+    let lo = cur.to_lower()
+    for p in prefixes {
+      if lo.starts_with(p) && cur.len() > p.len() + 2 {
+        cur = cur[p.len()..cur.len()].trim()
+        changed = true
+        break
+      }
+    }
+  }
+  cur
+}
+
+fn capitalize_first_ascii(s: Str) -> Str {
+  if s == "" { return "" }
+  let bs = s.bytes()
+  if Int(bs[0]) >= 128 { return s }
+  let first = s[0..1].to_upper()
+  if s.len() == 1 { first } else { first + s[1..s.len()] }
+}
+
+/// Produce a crisp, deterministic 3-7 word thread title from the first user prompt.
+pub fn heuristic_thread_title(user_prompt: Str) -> Str {
+  var src = user_prompt.replace("\r\n", "\n")
+  // Drop fenced code blocks so code dumps don't pollute the title.
+  match src.find("```") {
+    Some(idx) => {
+      let before = src[0..idx].trim()
+      if before != "" { src = before }
+    }
+    None => {}
+  }
+  var first_line = ""
+  for ln in src.split("\n") {
+    let tr = ln.trim()
+    if tr == "" || tr.starts_with("[Image #") || tr.starts_with("[Skill /") { continue }
+    first_line = tr
+    break
+  }
+  if first_line == "" { return "" }
+  // Stop at first sentence break if there's enough content before it.
+  for sep in [". ", "? ", "! "] {
+    match first_line.find(sep) {
+      Some(idx) => if idx >= 12 { first_line = first_line[0..idx] }
+      None => {}
+    }
+  }
+  first_line = strip_leading_filler(first_line)
+  var words: List[Str] = []
+  for w in first_line.replace("\t", " ").split(" ") {
+    let wt = w.trim()
+    if wt == "" || wt.starts_with("[Image") { continue }
+    words.push(wt)
+    if words.len() >= 7 { break }
+  }
+  if words.is_empty() { return "" }
+  capitalize_first_ascii(clean_thread_title(words.join(" "), 48))
+}
+
+/// Extract the first user text prompt from a session's message history.
+pub fn first_user_prompt_text(msgs: List[ChatMsg]) -> Str {
+  for m in msgs {
+    if m.role != "user" { continue }
+    match m.content {
+      json.Value.Str(s) => {
+        let tr = s.trim()
+        if tr != "" { return tr }
+      }
+      json.Value.List(blks) => {
+        for b in blks {
+          if ambient.get_str(b, "type") == "text" {
+            let t = ambient.get_str(b, "text").trim()
+            if t != "" { return t }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  ""
+}
+
+/// Call the active LLM with a tiny, tool-free 1-shot prompt to generate a 3-6 word thread title.
+pub fn summarize_thread_title_via_llm(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  base_cfg: HxoConfig,
+  user_prompt: Str,
+  assistant_text: Str = "",
+) -> Str ! Str uses (clock, net.dial, sync) {
+  let u_clip = truncate_head_tail(user_prompt.trim(), 600)
+  if u_clip == "" {
+    return Err("empty user prompt for title summary")
+  }
+  var title_cfg = base_cfg.clone_config()
+  title_cfg.stream = false
+  title_cfg.max_tokens = 48
+  title_cfg.effort = "off"
+  title_cfg.responses_stateful = false
+  title_cfg.llm_timeout_s = 15
+  title_cfg.session_key = ""
+
+  let a_clip = truncate_head_tail(assistant_text.trim(), 400)
+  let body = if a_clip != "" {
+    "User: ${u_clip}\n\nAssistant: ${a_clip}\n\nRespond with ONLY a concise 3-6 word title for this thread."
+  } else {
+    "User: ${u_clip}\n\nRespond with ONLY a concise 3-6 word title for this thread."
+  }
+  let sys = "Generate a concise 3-6 word title for a software engineering chat thread. Plain text only: no quotes, no markdown, no prefix, no trailing punctuation."
+  let msgs = [ChatMsg{role: "user", content: ambient.jstr(body)}]
+  let cancel = Atomic.new(false)
+  let stream_c = Atomic.new(0)
+  let reply = call_llm_via_ambient(os, rt, st, "", 0, cancel, stream_c, title_cfg, sys, "", msgs, [], 42, "")?
+  let cleaned = clean_thread_title(reply.text, 54)
+  if cleaned == "" {
+    return Err("empty title returned by model")
+  }
+  Ok(cleaned)
+}
+
+pub enum TitleOp {
+  Refine(sid: Str, cfg: HxoConfig, user_prompt: Str, assistant_text: Str)
+  SummarizeNow(sid: Str, cfg: HxoConfig, user_prompt: Str, assistant_text: Str, reply: Chan[Result[Str, Str]])
+  Stop
+}
+
+pub struct TitleBridge {
+  pub ch: Chan[TitleOp]
+}
+
+pub fn new_title_bridge() -> TitleBridge {
+  TitleBridge{ch: Chan.new(16)}
+}
+
+pub fn (tb: TitleBridge) stop() uses sync {
+  let _ = tb.ch.send(TitleOp.Stop)
+}
+
+/// Immediately set a heuristic title on an unnamed session and enqueue non-blocking LLM refinement.
+pub fn (tb: TitleBridge) auto_title_session(
+  st: SessionStore,
+  sid: Str,
+  cfg: HxoConfig,
+  user_prompt: Str,
+  assistant_text: Str,
+) -> Str uses sync {
+  let s_opt = st.get_session(sid)
+  match s_opt {
+    None => return ""
+    Some(s) => {
+      // Only auto-title unnamed sessions (never overwrite manual `--name` or `/rename`).
+      if s.name.trim() != "" { return "" }
+    }
+  }
+  let heur = heuristic_thread_title(user_prompt)
+  if heur != "" {
+    let _ = st.set_auto_session_name(sid, heur, false)
+  }
+  // Fire-and-forget LLM refinement on the background actor.
+  let _ = tb.ch.send(TitleOp.Refine(
+    sid: sid,
+    cfg: cfg.clone_config(),
+    user_prompt: user_prompt,
+    assistant_text: assistant_text,
+  ))
+  heur
+}
+
+pub fn (tb: TitleBridge) summarize_now(
+  sid: Str,
+  cfg: HxoConfig,
+  user_prompt: Str,
+  assistant_text: Str,
+) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  tb.ch.send(TitleOp.SummarizeNow(
+    sid: sid,
+    cfg: cfg.clone_config(),
+    user_prompt: user_prompt,
+    assistant_text: assistant_text,
+    reply: rch,
+  ))
+  rch.recv() ?? Err("title bridge closed")
+}
+
+/// Background actor performing non-blocking LLM thread title summarization.
+pub fn run_title_bridge(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  tb: TitleBridge,
+) uses (clock, fs, net.dial, sync) {
+  while true {
+    match tb.ch.recv() {
+      Some(TitleOp.Refine(sid: sid, cfg: cfg, user_prompt: up, assistant_text: at)) => {
+        match summarize_thread_title_via_llm(os, rt, st, cfg, up, at) {
+          Ok(title) => {
+            match st.set_auto_session_name(sid, title, true) {
+              Some(updated) => {
+                let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist auto title")
+                touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), updated)
+              }
+              None => {}
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      Some(TitleOp.SummarizeNow(sid: sid, cfg: cfg, user_prompt: up, assistant_text: at, reply: rch)) => {
+        let title_res = match summarize_thread_title_via_llm(os, rt, st, cfg, up, at) {
+          Ok(t) => Ok(t)
+          Err(_) => {
+            let h = heuristic_thread_title(up)
+            if h != "" { Ok(h) } else { Err("unable to summarize thread title") }
+          }
+        }
+        match title_res {
+          Ok(t) => {
+            match st.rename_session(sid, t) {
+              Some(updated) => {
+                let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist manual auto title")
+                touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), updated)
+              }
+              None => {}
+            }
+            let _ = rch.send(Ok(t))
+          }
+          Err(e) => { let _ = rch.send(Err(e)) }
+        }
+      }
+      Some(TitleOp.Stop) | None => break
+    }
+  }
+}
+
+/// Ambient plugin (`auto_title`) subscribing to `turn_finished` to automatically
+/// summarize a concise thread title for unnamed sessions after their first turn.
+/// Toggle live via `/profile disable auto_title` or `/profile enable auto_title`.
+pub fn auto_title_plugin(
+  st: SessionStore,
+  cfg_box: Mutex[HxoConfig],
+  tb: TitleBridge,
+) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "auto_title",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.on("turn_finished", fn(ev: json.Value) uses sync {
+        let sid = ambient.get_str(ev, "session_id").trim()
+        let sname = ambient.get_str(ev, "session_name").trim()
+        if sid == "" || sname != "" { return }
+        if ambient.get_str(ev, "error").trim() != "" { return }
+        match st.get_session(sid) {
+          None => {}
+          Some(s) => {
+            if s.name.trim() != "" { return }
+            let up = first_user_prompt_text(s.messages)
+            if up == "" { return }
+            let ft = ambient.get_str(ev, "final_text")
+            let cur_cfg = read_cfg_box(cfg_box)
+            let _ = tb.auto_title_session(st, sid, cur_cfg, up, ft)
+          }
+        }
+      })
+      Ok(())
+    },
+  }
+}

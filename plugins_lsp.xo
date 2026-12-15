@@ -1,0 +1,1280 @@
+// Ambient LSP (Language Server Protocol 3.17) plugin (`lsp`) for hxo.
+//
+// Features:
+// - First-class support for `xo lsp` plus Go (`gopls`), Rust (`rust-analyzer`),
+//   TypeScript/JS (`typescript-language-server`), Python (`basedpyright`/`pyright`),
+//   C/C++ (`clangd`), Swift (`sourcekit-lsp`), and custom `"lsps"` overrides.
+// - Lazy per-language startup: servers spawn only when a matching file is edited
+//   or queried via the unified read-only `Lsp` tool. Missing binaries degrade
+//   silently to `unavailable`.
+// - Automatic post-edit diagnostics (`after_tool` priority 14 on `Edit`/`Write`/`ApplyPatch`):
+//   pushes `didOpen`/`didChange` + `didSave` and appends only new errors/warnings
+//   directly to the tool result (0 tokens added on clean edits!).
+// - Clean shutdown on plugin dispose / session exit + `/lsp` status/restart/stop/diagnostics.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub struct LspServerSpec {
+  pub lang: Str
+  pub command: Str
+  pub fallback_commands: List[Str] = []
+  pub args: List[Str] = []
+  pub extensions: List[Str] = []
+  pub language_id: Str = ""
+  pub disabled: Bool = false
+}
+
+pub struct LspStatusItem {
+  pub lang: Str
+  pub command: Str
+  pub extensions: List[Str] = []
+  pub status: Str = "idle" // "running" | "idle" | "unavailable" | "disabled" | "failed"
+  pub open_docs: Int = 0
+  pub error: Str = ""
+}
+
+struct LspDiag {
+  line: Int
+  col: Int
+  severity: Int // 1=error, 2=warning, 3=info, 4=hint
+  code: Str
+  source: Str
+  message: Str
+}
+
+struct LspInstance {
+  spec: LspServerSpec
+  resolved_cmd: Str = ""
+  child: Child? = None
+  buf: Bytes = b""
+  next_id: Int = 1
+  open_docs: Map[Str, Int] = {}
+  doc_texts: Map[Str, Str] = {}
+  diagnostics: Map[Str, List[LspDiag]] = {}
+  status: Str = "idle"
+  last_error: Str = ""
+}
+
+pub enum LspOp {
+  Query(args: json.Value, workspace: Str, reply: Chan[Result[Str, Str]])
+  NotifyChanged(files: List[Str], workspace: Str, reply: Chan[Str])
+  Status(reply: Chan[List[LspStatusItem]])
+  Restart(lang: Str, reply: Chan[Str])
+  StopServer(lang: Str, reply: Chan[Str])
+  Stop
+}
+
+pub struct LspBridge {
+  pub ch: Chan[LspOp]
+}
+
+pub fn new_lsp_bridge() -> LspBridge {
+  LspBridge{ch: Chan.new(32)}
+}
+
+pub fn (lb: LspBridge) stop() uses sync {
+  lb.ch.send(LspOp.Stop)
+}
+
+pub fn (lb: LspBridge) exec_query(args: json.Value, workspace: Str) -> Str ! Str uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  lb.ch.send(LspOp.Query(args: args, workspace: workspace, reply: rch))
+  rch.recv() ?? Err("lsp bridge closed")
+}
+
+pub fn (lb: LspBridge) notify_changed(files: List[Str], workspace: Str) -> Str uses sync {
+  if files.is_empty() { return "" }
+  let rch: Chan[Str] = Chan.new(1)
+  lb.ch.send(LspOp.NotifyChanged(files: files, workspace: workspace, reply: rch))
+  rch.recv() ?? ""
+}
+
+pub fn (lb: LspBridge) status() -> List[LspStatusItem] uses sync {
+  let rch: Chan[List[LspStatusItem]] = Chan.new(1)
+  lb.ch.send(LspOp.Status(reply: rch))
+  rch.recv() ?? []
+}
+
+pub fn (lb: LspBridge) restart(lang: Str) -> Str uses sync {
+  let rch: Chan[Str] = Chan.new(1)
+  lb.ch.send(LspOp.Restart(lang: lang, reply: rch))
+  rch.recv() ?? "lsp bridge closed"
+}
+
+pub fn (lb: LspBridge) stop_server(lang: Str) -> Str uses sync {
+  let rch: Chan[Str] = Chan.new(1)
+  lb.ch.send(LspOp.StopServer(lang: lang, reply: rch))
+  rch.recv() ?? "lsp bridge closed"
+}
+
+/// Built-in default LSP registry (Xo first-class + major languages).
+pub fn default_lsp_specs(home_dir: Str = "") -> List[LspServerSpec] {
+  var xo_fb: List[Str] = []
+  if home_dir.trim() != "" {
+    xo_fb.push(path.join(path.join(home_dir.trim(), "xo/bin"), "xo"))
+  }
+  [
+    LspServerSpec{
+      lang: "xo",
+      command: "xo",
+      fallback_commands: xo_fb,
+      args: ["lsp"],
+      extensions: [".xo"],
+      language_id: "xo",
+    },
+    LspServerSpec{
+      lang: "go",
+      command: "gopls",
+      args: [],
+      extensions: [".go"],
+      language_id: "go",
+    },
+    LspServerSpec{
+      lang: "rust",
+      command: "rust-analyzer",
+      args: [],
+      extensions: [".rs"],
+      language_id: "rust",
+    },
+    LspServerSpec{
+      lang: "typescript",
+      command: "typescript-language-server",
+      fallback_commands: ["vtsls"],
+      args: ["--stdio"],
+      extensions: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+      language_id: "typescript",
+    },
+    LspServerSpec{
+      lang: "python",
+      command: "basedpyright-langserver",
+      fallback_commands: ["pyright-langserver"],
+      args: ["--stdio"],
+      extensions: [".py", ".pyi"],
+      language_id: "python",
+    },
+    LspServerSpec{
+      lang: "c",
+      command: "clangd",
+      args: ["--background-index=false"],
+      extensions: [".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".m", ".mm"],
+      language_id: "cpp",
+    },
+    LspServerSpec{
+      lang: "swift",
+      command: "sourcekit-lsp",
+      args: [],
+      extensions: [".swift"],
+      language_id: "swift",
+    },
+  ]
+}
+
+/// Merge user/project `"lsps"` overrides onto the default LSP registry.
+pub fn merge_lsp_specs(base: List[LspServerSpec], overrides: List[LspServerSpec]) -> List[LspServerSpec] {
+  var out: List[LspServerSpec] = []
+  for b in base { out.push(b) }
+  for ov in overrides {
+    var replaced = false
+    var i = 0
+    while i < out.len() {
+      if out[i].lang == ov.lang {
+        var merged = out[i]
+        if ov.command != "" { merged.command = ov.command }
+        if !ov.args.is_empty() { merged.args = ov.args }
+        if !ov.extensions.is_empty() { merged.extensions = ov.extensions }
+        if ov.language_id != "" { merged.language_id = ov.language_id }
+        merged.disabled = ov.disabled
+        out[i] = merged
+        replaced = true
+        break
+      }
+      i = i + 1
+    }
+    if !replaced {
+      out.push(ov)
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Path / URI & Language Helpers
+// ---------------------------------------------------------------------------
+
+pub fn lsp_path_to_uri(abs_path: Str) -> Str {
+  let clean = path.clean(abs_path)
+  let esc = clean.replace("%", "%25").replace(" ", "%20")
+  if esc.starts_with("/") {
+    "file://${esc}"
+  } else {
+    "file:///${esc}"
+  }
+}
+
+pub fn lsp_uri_to_path(uri: Str) -> Str {
+  var p = uri.trim()
+  if p.starts_with("file://") {
+    p = p[7..p.len()]
+  }
+  p.replace("%20", " ").replace("%25", "%")
+}
+
+fn lsp_rel_path(abs_or_uri: Str, workspace: Str) -> Str {
+  let p = if abs_or_uri.starts_with("file://") { lsp_uri_to_path(abs_or_uri) } else { abs_or_uri }
+  let ws = path.clean(workspace)
+  let pfx = if ws.ends_with("/") { ws } else { "${ws}/" }
+  if ws != "" && p.starts_with(pfx) {
+    return p[pfx.len()..p.len()]
+  }
+  p
+}
+
+fn lsp_resolve_abs(fs: Fs, workspace: Str, file_path: Str) -> Str uses fs.read {
+  let fp = file_path.trim()
+  if fp == "" { return "" }
+  let raw = if path.is_abs(fp) { fp } else { path.join(workspace, fp) }
+  canonicalize_path(fs, raw)
+}
+
+fn lsp_file_ext(file_path: Str) -> Str {
+  let lo = file_path.trim().to_lower()
+  match lo.rfind(".") {
+    Some(idx) => lo[idx..lo.len()]
+    None => ""
+  }
+}
+
+fn lsp_language_id_for_file(spec: LspServerSpec, file_path: Str) -> Str {
+  let ext = lsp_file_ext(file_path)
+  if ext == ".tsx" { return "typescriptreact" }
+  if ext == ".jsx" { return "javascriptreact" }
+  if ext == ".js" || ext == ".mjs" || ext == ".cjs" { return "javascript" }
+  if ext == ".c" || ext == ".h" { return "c" }
+  if ext == ".m" || ext == ".mm" { return "objective-c" }
+  if spec.language_id != "" { spec.language_id } else { spec.lang }
+}
+
+fn find_lsp_idx_for_file(insts: List[LspInstance], file_path: Str) -> Int? {
+  let ext = lsp_file_ext(file_path)
+  if ext == "" { return None }
+  for (i, inst) in insts.indexed() {
+    for e in inst.spec.extensions {
+      if e.to_lower() == ext {
+        return Some(i)
+      }
+    }
+  }
+  None
+}
+
+fn find_lsp_idx_by_lang(insts: List[LspInstance], lang: Str) -> Int? {
+  let lo = lang.trim().to_lower()
+  for (i, inst) in insts.indexed() {
+    if inst.spec.lang.to_lower() == lo { return Some(i) }
+  }
+  None
+}
+
+/// Extract modified file paths from an `Edit`, `Write`, or `ApplyPatch` tool call.
+pub fn extract_modified_files_from_tool(tool_name: Str, args: json.Value) -> List[Str] {
+  var out: List[Str] = []
+  if tool_name == "Edit" || tool_name == "Write" {
+    let fp = ambient.get_str(args, "file_path").trim()
+    if fp != "" { out.push(fp) }
+    return out
+  }
+  if tool_name == "ApplyPatch" {
+    let patch = ambient.get_str(args, "patch")
+    var seen: Map[Str, Bool] = {}
+    for ln in patch.replace("\r\n", "\n").split("\n") {
+      var fp = ""
+      if ln.starts_with("*** Update File: ") {
+        fp = ln[17..ln.len()].trim()
+      } else if ln.starts_with("*** Add File: ") {
+        fp = ln[14..ln.len()].trim()
+      } else if ln.starts_with("*** Move to: ") {
+        fp = ln[13..ln.len()].trim()
+      }
+      if fp != "" && !(seen.get(fp) ?? false) {
+        seen.put(fp, true)
+        out.push(fp)
+      }
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// LSP 3.17 Content-Length Framing & JSON-RPC Transport
+// ---------------------------------------------------------------------------
+
+fn lsp_append_bytes(a: Bytes, b: Bytes) -> Bytes {
+  if a.is_empty() { return b }
+  if b.is_empty() { return a }
+  var bb = BytesBuilder.with_capacity(a.len() + b.len())
+  bb.write(a)
+  bb.write(b)
+  bb.freeze()
+}
+
+pub fn lsp_encode_frame(msg: json.Value) -> Bytes {
+  let payload = msg.encode().bytes()
+  let hdr = "Content-Length: ${payload.len()}\r\n\r\n".bytes()
+  lsp_append_bytes(hdr, payload)
+}
+
+fn lsp_parse_content_length(hdr_str: Str) -> Int? {
+  for ln in hdr_str.split("\r\n") {
+    let lo = ln.to_lower()
+    if lo.starts_with("content-length:") {
+      let rest = ln[15..ln.len()].trim()
+      return Int.parse(rest)
+    }
+  }
+  None
+}
+
+fn lsp_write_msg(child: Child, msg: json.Value) -> () ! Str uses proc {
+  let frame = lsp_encode_frame(msg)
+  child.write(frame) ?? e => return Err("lsp write: ${e}")
+  Ok(())
+}
+
+/// Read one complete Content-Length framed JSON-RPC message from `child`.
+/// Returns `Ok(None)` if the read deadline expires cleanly before a frame finishes.
+/// Returns `Err(...)` on EOF or framing error.
+fn lsp_read_msg(
+  child: Child,
+  clock: Clock,
+  var buf: Bytes,
+  timeout: Duration,
+) -> json.Value? ! Str uses (clock, proc) {
+  let deadline = clock.now() + timeout
+  while true {
+    // Check if buffer already contains header + complete body.
+    match buf.find(b"\r\n\r\n") {
+      Some(hdr_end) => {
+        let hdr_str = buf[0..hdr_end].to_str_lossy()
+        let content_len = match lsp_parse_content_length(hdr_str) {
+          Some(n) => n
+          None => return Err("lsp missing Content-Length header")
+        }
+        let body_start = hdr_end + 4
+        let frame_end = body_start + content_len
+        if buf.len() >= frame_end {
+          let body_str = buf[body_start..frame_end].to_str_lossy()
+          buf = if frame_end < buf.len() { buf[frame_end..buf.len()].clone() } else { b"" }
+          let v = json.parse_value(body_str) ?? e => return Err("lsp invalid JSON: ${e}")
+          return Ok(Some(v))
+        }
+      }
+      None => {}
+    }
+    if clock.now() >= deadline {
+      return Ok(None)
+    }
+    child.set_read_deadline(clock, Some(deadline))
+    match child.read(8192) {
+      Ok(Some(chunk)) => {
+        if !chunk.is_empty() {
+          buf = lsp_append_bytes(buf, chunk)
+        }
+      }
+      Ok(None) => return Err("lsp EOF")
+      Err(ProcErr.Timeout) => return Ok(None)
+      Err(e) => {
+        let es = "${e}".to_lower()
+        if es.contains("timeout") || es.contains("deadline") || es.contains("timed out") {
+          return Ok(None)
+        }
+        return Err("lsp read: ${e}")
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn parse_published_diagnostics(params: json.Value) -> (Str, List[LspDiag]) {
+  let uri = ambient.get_str(params, "uri").trim()
+  var out: List[LspDiag] = []
+  match params.get("diagnostics") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let msg = ambient.get_str(it, "message").trim()
+        if msg == "" { continue }
+        let sev = ambient.get_int(it, "severity", 1)
+        let src = ambient.get_str(it, "source").trim()
+        let code = match it.get("code") {
+          Some(json.Value.Str(s)) => s
+          Some(json.Value.Int(n)) => "${n}"
+          _ => ""
+        }
+        let (ln, col) = match it.get("range") {
+          Some(rng) => match rng.get("start") {
+            Some(st) => (ambient.get_int(st, "line", 0) + 1, ambient.get_int(st, "character", 0) + 1)
+            None => (1, 1)
+          }
+          None => (1, 1)
+        }
+        out.push(LspDiag{line: ln, col: col, severity: sev, code: code, source: src, message: msg})
+      }
+    }
+    _ => {}
+  }
+  (uri, out)
+}
+
+fn handle_lsp_server_msg(child: Child, var inst: LspInstance, msg: json.Value) -> Str uses proc {
+  let method = ambient.get_str(msg, "method").trim()
+  if method == "" { return "" }
+  // Server-initiated request (has both `method` and `id`): reply with null so server never blocks.
+  match msg.get("id") {
+    Some(rid) => {
+      let resp = ambient.jobj([
+        ("jsonrpc", ambient.jstr("2.0")),
+        ("id", rid),
+        ("result", json.Value.Null),
+      ])
+      let _ = lsp_write_msg(child, resp).ignore_err("lsp reply server req")
+      return ""
+    }
+    None => {}
+  }
+  if method == "textDocument/publishDiagnostics" {
+    match msg.get("params") {
+      Some(p) => {
+        let (uri, diags) = parse_published_diagnostics(p)
+        if uri != "" {
+          inst.diagnostics.put(uri, diags)
+          return uri
+        }
+      }
+      None => {}
+    }
+  }
+  ""
+}
+
+fn lsp_request(
+  var inst: LspInstance,
+  clock: Clock,
+  method: Str,
+  params: json.Value,
+  timeout: Duration = 10s,
+) -> json.Value ! Str uses (clock, proc) {
+  let child = match inst.child {
+    Some(c) => c
+    None => return Err("lsp '${inst.spec.lang}' is not running")
+  }
+  let req_id = inst.next_id
+  inst.next_id = inst.next_id + 1
+  let msg = ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("id", ambient.jint(req_id)),
+    ("method", ambient.jstr(method)),
+    ("params", params),
+  ])
+  lsp_write_msg(child, msg)?
+  let deadline = clock.now() + timeout
+  while clock.now() < deadline {
+    let rem = deadline - clock.now()
+    let wait_t = if rem < 100ms { 100ms } else { rem }
+    match lsp_read_msg(child, clock, inst.buf, wait_t)? {
+      None => return Err("lsp timeout waiting for ${method}")
+      Some(v) => {
+        let has_method = ambient.get_str(v, "method").trim() != ""
+        if has_method {
+          let _ = handle_lsp_server_msg(child, inst, v)
+          continue
+        }
+        match v.get("id") {
+          Some(json.Value.Int(rid)) => {
+            if rid == req_id {
+              match v.get("error") {
+                Some(ev) => return Err("lsp error (${method}): ${ev.encode()}")
+                None => return Ok(v.get("result") ?? json.Value.Null)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  Err("lsp timeout waiting for ${method}")
+}
+
+fn lsp_notify(inst: LspInstance, method: Str, params: json.Value) -> () ! Str uses proc {
+  let child = match inst.child {
+    Some(c) => c
+    None => return Err("lsp '${inst.spec.lang}' is not running")
+  }
+  let msg = ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("method", ambient.jstr(method)),
+    ("params", params),
+  ])
+  lsp_write_msg(child, msg)
+}
+
+fn lsp_stop_instance(var inst: LspInstance) uses proc {
+  match inst.child {
+    Some(c) => {
+      c.kill()
+      let _ = c.wait().ignore_err("wait lsp child")
+    }
+    None => {}
+  }
+  inst.child = None
+  inst.buf = b""
+  inst.open_docs = {}
+  inst.doc_texts = {}
+  inst.diagnostics = {}
+  if inst.status == "running" {
+    inst.status = "idle"
+  }
+}
+
+fn resolve_lsp_binary(os: Os, spec: LspServerSpec) -> Str uses (fs.read, proc) {
+  var cands: List[Str] = [spec.command]
+  for fb in spec.fallback_commands { cands.push(fb) }
+  for cand in cands {
+    let c = cand.trim()
+    if c == "" { continue }
+    if c.contains("/") {
+      match os.fs.stat(c) {
+        Ok(Some(_)) => return c
+        _ => continue
+      }
+    }
+    match os.proc.cmd("which", [c]).output() {
+      Ok(o) => {
+        if o.code == 0 {
+          let found = o.stdout.to_str_lossy().trim()
+          if found != "" { return found }
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  ""
+}
+
+fn ensure_lsp_started(os: Os, workspace: Str, var inst: LspInstance) -> Bool uses (clock, fs.read, proc) {
+  if inst.spec.disabled {
+    inst.status = "disabled"
+    return false
+  }
+  if inst.child.is_some() && inst.status == "running" {
+    return true
+  }
+  if inst.status == "unavailable" {
+    return false
+  }
+  let bin = if inst.resolved_cmd != "" { inst.resolved_cmd } else { resolve_lsp_binary(os, inst.spec) }
+  if bin == "" {
+    inst.status = "unavailable"
+    inst.last_error = "binary '${inst.spec.command}' not found on PATH"
+    return false
+  }
+  inst.resolved_cmd = bin
+  let ws_abs = canonicalize_path(os.fs, workspace)
+  var cmd = os.proc.cmd(bin, inst.spec.args)
+  if ws_abs != "" {
+    cmd = cmd.dir(ws_abs)
+  }
+  let child = match cmd.spawn() {
+    Ok(c) => c
+    Err(e) => {
+      inst.status = "failed"
+      inst.last_error = "spawn ${bin}: ${e}"
+      return false
+    }
+  }
+  inst.child = Some(child)
+  inst.buf = b""
+  inst.open_docs = {}
+  inst.doc_texts = {}
+  inst.diagnostics = {}
+  inst.next_id = 1
+  inst.status = "running"
+  inst.last_error = ""
+  let root_uri = lsp_path_to_uri(ws_abs)
+  let init_params = ambient.jobj([
+    ("processId", json.Value.Null),
+    ("rootUri", ambient.jstr(root_uri)),
+    ("workspaceFolders", ambient.jlist([
+      ambient.jobj([("uri", ambient.jstr(root_uri)), ("name", ambient.jstr(path.base(ws_abs)))]),
+    ])),
+    ("capabilities", ambient.jobj([
+      ("textDocument", ambient.jobj([
+        ("synchronization", ambient.jobj([
+          ("didSave", ambient.jbool(true)),
+          ("willSave", ambient.jbool(false)),
+        ])),
+        ("publishDiagnostics", ambient.jobj([
+          ("relatedInformation", ambient.jbool(false)),
+        ])),
+        ("hover", ambient.jobj([
+          ("contentFormat", ambient.jlist([ambient.jstr("markdown"), ambient.jstr("plaintext")])),
+        ])),
+        ("documentSymbol", ambient.jobj([
+          ("hierarchicalDocumentSymbolSupport", ambient.jbool(true)),
+        ])),
+      ])),
+    ])),
+  ])
+  match lsp_request(inst, os.clock, "initialize", init_params, 15s) {
+    Ok(_) => {
+      let _ = lsp_notify(inst, "initialized", ambient.jobj([])).ignore_err("lsp initialized")
+      true
+    }
+    Err(e) => {
+      lsp_stop_instance(inst)
+      inst.status = "failed"
+      inst.last_error = e
+      false
+    }
+  }
+}
+
+fn drain_pending_lsp_msgs(var inst: LspInstance, clock: Clock, max_wait: Duration = 25ms) uses (clock, proc) {
+  let child = match inst.child {
+    Some(c) => c
+    None => return
+  }
+  let deadline = clock.now() + max_wait
+  while clock.now() < deadline {
+    let rem = deadline - clock.now()
+    let step = if rem < 10ms { 10ms } else { rem }
+    match lsp_read_msg(child, clock, inst.buf, step) {
+      Ok(Some(v)) => { let _ = handle_lsp_server_msg(child, inst, v) }
+      Ok(None) => break
+      Err(_) => break
+    }
+  }
+}
+
+fn sync_lsp_document(fs: Fs, var inst: LspInstance, abs_path: Str, send_save: Bool = false) -> (Str, Bool) ! Str uses (fs.read, proc) {
+  let text = fs.read_text(abs_path) ?? e => return Err("read ${abs_path}: ${e}")
+  let uri = lsp_path_to_uri(abs_path)
+  var changed = false
+  match inst.open_docs.get(uri) {
+    None => {
+      let lang_id = lsp_language_id_for_file(inst.spec, abs_path)
+      lsp_notify(inst, "textDocument/didOpen", ambient.jobj([
+        ("textDocument", ambient.jobj([
+          ("uri", ambient.jstr(uri)),
+          ("languageId", ambient.jstr(lang_id)),
+          ("version", ambient.jint(1)),
+          ("text", ambient.jstr(text)),
+        ])),
+      ]))?
+      inst.open_docs.put(uri, 1)
+      inst.doc_texts.put(uri, text)
+      changed = true
+    }
+    Some(ver) => {
+      let prev_txt = inst.doc_texts.get(uri) ?? ""
+      if prev_txt != text {
+        let next_v = ver + 1
+        lsp_notify(inst, "textDocument/didChange", ambient.jobj([
+          ("textDocument", ambient.jobj([
+            ("uri", ambient.jstr(uri)),
+            ("version", ambient.jint(next_v)),
+          ])),
+          ("contentChanges", ambient.jlist([
+            ambient.jobj([("text", ambient.jstr(text))]),
+          ])),
+        ]))?
+        inst.open_docs.put(uri, next_v)
+        inst.doc_texts.put(uri, text)
+        changed = true
+      }
+    }
+  }
+  if send_save && changed {
+    let _ = lsp_notify(inst, "textDocument/didSave", ambient.jobj([
+      ("textDocument", ambient.jobj([("uri", ambient.jstr(uri))])),
+    ])).ignore_err("lsp didSave")
+  }
+  Ok((uri, changed))
+}
+
+fn wait_for_lsp_diagnostics(var inst: LspInstance, clock: Clock, target_uri: Str, max_wait: Duration = 1800ms) -> List[LspDiag] uses (clock, proc) {
+  let child = match inst.child {
+    Some(c) => c
+    None => return []
+  }
+  let started = clock.now()
+  let deadline = started + max_wait
+  var got_target = false
+  while clock.now() < deadline {
+    let rem = deadline - clock.now()
+    let step = if got_target {
+      if rem < 900ms { rem } else { 900ms }
+    } else {
+      rem
+    }
+    match lsp_read_msg(child, clock, inst.buf, step) {
+      Ok(Some(v)) => {
+        let pub_uri = handle_lsp_server_msg(child, inst, v)
+        if pub_uri == target_uri {
+          let cur = inst.diagnostics.get(target_uri) ?? []
+          // If non-empty diagnostics arrived, we have fresh results immediately!
+          // If empty arrived very early (<300ms), allow one settle pass in case an
+          // in-flight check for the previous version just finished ahead of the new version.
+          if !cur.is_empty() || (clock.now() - started) >= 300ms {
+            break
+          }
+          got_target = true
+        }
+      }
+      Ok(None) => break
+      Err(e) => {
+        lsp_stop_instance(inst)
+        inst.status = "failed"
+        inst.last_error = e
+        break
+      }
+    }
+  }
+  inst.diagnostics.get(target_uri) ?? []
+}
+
+// ---------------------------------------------------------------------------
+// Formatting LSP Results for the Model
+// ---------------------------------------------------------------------------
+
+fn diag_severity_str(sev: Int) -> Str {
+  if sev == 1 { "error" } else if sev == 2 { "warning" } else if sev == 3 { "info" } else { "hint" }
+}
+
+fn format_lsp_diagnostics(rel_path: Str, diags: List[LspDiag], include_hints: Bool = false, max_items: Int = 15) -> Str {
+  var filtered: List[LspDiag] = []
+  // Errors first, then warnings, then info/hints if requested.
+  for sev_lvl in [1, 2, 3, 4] {
+    if sev_lvl >= 3 && !include_hints { continue }
+    for d in diags {
+      if d.severity == sev_lvl { filtered.push(d) }
+    }
+  }
+  if filtered.is_empty() { return "" }
+  var lines: List[Str] = ["[LSP diagnostics: ${rel_path}]"]
+  let shown = if filtered.len() > max_items { max_items } else { filtered.len() }
+  var i = 0
+  while i < shown {
+    let d = filtered[i]
+    let code_s = if d.code != "" { " [${d.code}]" } else { "" }
+    let msg_1l = d.message.replace("\r\n", "\n").replace("\n", " | ")
+    lines.push("  ${diag_severity_str(d.severity)}${code_s} ${rel_path}:${d.line}:${d.col}: ${msg_1l}")
+    i = i + 1
+  }
+  if filtered.len() > shown {
+    lines.push("  ... (+${filtered.len() - shown} more diagnostic(s))")
+  }
+  lines.join("\n")
+}
+
+fn format_lsp_locations(val: json.Value, workspace: Str, max_items: Int = 40) -> Str {
+  var locs: List[json.Value] = []
+  match val {
+    json.Value.Null => return "No locations found."
+    json.Value.Object(_) => locs.push(val)
+    json.Value.List(xs) => {
+      for x in xs { locs.push(x) }
+    }
+    _ => return val.encode()
+  }
+  if locs.is_empty() { return "No locations found." }
+  var lines: List[Str] = []
+  var i = 0
+  while i < locs.len() && i < max_items {
+    let it = locs[i]
+    let uri = {
+      let u1 = ambient.get_str(it, "uri").trim()
+      if u1 != "" { u1 } else { ambient.get_str(it, "targetUri").trim() }
+    }
+    let rng = it.get("range") ?? it.get("targetSelectionRange") ?? it.get("targetRange")
+    let (ln, col) = match rng {
+      Some(r) => match r.get("start") {
+        Some(st) => (ambient.get_int(st, "line", 0) + 1, ambient.get_int(st, "character", 0) + 1)
+        None => (1, 1)
+      }
+      None => (1, 1)
+    }
+    if uri != "" {
+      lines.push("${lsp_rel_path(uri, workspace)}:${ln}:${col}")
+    }
+    i = i + 1
+  }
+  if locs.len() > max_items {
+    lines.push("... (+${locs.len() - max_items} more locations)")
+  }
+  lines.join("\n")
+}
+
+fn format_lsp_hover(val: json.Value) -> Str {
+  match val {
+    json.Value.Null => return "No hover information at this position."
+    _ => {}
+  }
+  match val.get("contents") {
+    None => return "No hover information at this position."
+    Some(json.Value.Str(s)) => return s.trim()
+    Some(json.Value.Object(ps)) => {
+      let obj = ambient.jobj(ps)
+      let v = ambient.get_str(obj, "value").trim()
+      if v != "" { return v }
+      return obj.encode()
+    }
+    Some(json.Value.List(items)) => {
+      var parts: List[Str] = []
+      for it in items {
+        match it {
+          json.Value.Str(s) => if s.trim() != "" { parts.push(s.trim()) }
+          json.Value.Object(_) => {
+            let v = ambient.get_str(it, "value").trim()
+            if v != "" { parts.push(v) }
+          }
+          _ => {}
+        }
+      }
+      if parts.is_empty() { "No hover information at this position." } else { parts.join("\n\n") }
+    }
+    Some(other) => other.encode()
+  }
+}
+
+fn symbol_kind_name(k: Int) -> Str {
+  match k {
+    1 => "file"
+    2 => "module"
+    3 => "namespace"
+    4 => "package"
+    5 => "class"
+    6 => "method"
+    7 => "property"
+    8 => "field"
+    9 => "constructor"
+    10 => "enum"
+    11 => "interface"
+    12 => "fn"
+    13 => "var"
+    14 => "const"
+    22 => "enum_member"
+    23 => "struct"
+    25 => "operator"
+    26 => "type_param"
+    _ => "sym"
+  }
+}
+
+fn collect_doc_symbols(items: List[json.Value], indent: Str, workspace: Str, var out: List[Str], max_items: Int) {
+  for it in items {
+    if out.len() >= max_items { return }
+    let nm = ambient.get_str(it, "name").trim()
+    if nm == "" { continue }
+    let kind = symbol_kind_name(ambient.get_int(it, "kind", 0))
+    let detail = ambient.get_str(it, "detail").trim()
+    let det_s = if detail != "" { " — ${detail}" } else { "" }
+    match it.get("location") {
+      Some(loc) => {
+        let uri = ambient.get_str(loc, "uri")
+        let ln = match loc.get("range") {
+          Some(r) => match r.get("start") {
+            Some(st) => ambient.get_int(st, "line", 0) + 1
+            None => 1
+          }
+          None => 1
+        }
+        out.push("${indent}${kind} ${nm} (${lsp_rel_path(uri, workspace)}:${ln})${det_s}")
+      }
+      None => {
+        let ln = match it.get("selectionRange") ?? it.get("range") {
+          Some(r) => match r.get("start") {
+            Some(st) => ambient.get_int(st, "line", 0) + 1
+            None => 1
+          }
+          None => 1
+        }
+        out.push("${indent}${kind} ${nm} (line ${ln})${det_s}")
+      }
+    }
+    match it.get("children") {
+      Some(json.Value.List(ch)) => {
+        if !ch.is_empty() {
+          collect_doc_symbols(ch, indent + "  ", workspace, out, max_items)
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn format_lsp_symbols(val: json.Value, workspace: Str, max_items: Int = 80) -> Str {
+  match val {
+    json.Value.List(items) => {
+      if items.is_empty() { return "No symbols found." }
+      var out: List[Str] = []
+      collect_doc_symbols(items, "", workspace, out, max_items)
+      if out.is_empty() { return "No symbols found." }
+      out.join("\n")
+    }
+    _ => "No symbols found."
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LSP Manager Actor & Ambient Plugin
+// ---------------------------------------------------------------------------
+
+fn exec_lsp_query_on_inst(
+  os: Os,
+  workspace: Str,
+  var inst: LspInstance,
+  op: Str,
+  abs_path: Str,
+  line_1: Int,
+  col_1: Int,
+  query_str: Str,
+) -> Str ! Str uses (clock, fs.read, proc) {
+  if !ensure_lsp_started(os, workspace, inst) {
+    return Err("LSP '${inst.spec.lang}' unavailable: ${inst.last_error}")
+  }
+  let line0 = if line_1 > 0 { line_1 - 1 } else { 0 }
+  let col0 = if col_1 > 0 { col_1 - 1 } else { 0 }
+
+  if op == "workspace_symbols" {
+    let res = lsp_request(inst, os.clock, "workspace/symbol", ambient.jobj([("query", ambient.jstr(query_str))]), 10s)?
+    return Ok(format_lsp_symbols(res, workspace))
+  }
+
+  let is_diag = op == "diagnostics"
+  if is_diag {
+    drain_pending_lsp_msgs(inst, os.clock, 20ms)
+  }
+  let (uri, did_change) = sync_lsp_document(os.fs, inst, abs_path, is_diag)?
+  let rel = lsp_rel_path(abs_path, workspace)
+
+  if is_diag {
+    let diags = if did_change || (inst.diagnostics.get(uri) ?? []).is_empty() {
+      wait_for_lsp_diagnostics(inst, os.clock, uri, 2000ms)
+    } else {
+      wait_for_lsp_diagnostics(inst, os.clock, uri, 300ms)
+    }
+    let fmt = format_lsp_diagnostics(rel, diags, true, 40)
+    return Ok(if fmt == "" { "No diagnostics for ${rel}." } else { fmt })
+  }
+
+  let pos_params = ambient.jobj([
+    ("textDocument", ambient.jobj([("uri", ambient.jstr(uri))])),
+    ("position", ambient.jobj([("line", ambient.jint(line0)), ("character", ambient.jint(col0))])),
+  ])
+
+  if op == "hover" {
+    let res = lsp_request(inst, os.clock, "textDocument/hover", pos_params, 10s)?
+    return Ok(format_lsp_hover(res))
+  }
+  if op == "definition" {
+    let res = lsp_request(inst, os.clock, "textDocument/definition", pos_params, 10s)?
+    return Ok(format_lsp_locations(res, workspace))
+  }
+  if op == "type_definition" {
+    let res = lsp_request(inst, os.clock, "textDocument/typeDefinition", pos_params, 10s)?
+    return Ok(format_lsp_locations(res, workspace))
+  }
+  if op == "references" {
+    let ref_params = ambient.jobj([
+      ("textDocument", ambient.jobj([("uri", ambient.jstr(uri))])),
+      ("position", ambient.jobj([("line", ambient.jint(line0)), ("character", ambient.jint(col0))])),
+      ("context", ambient.jobj([("includeDeclaration", ambient.jbool(true))])),
+    ])
+    let res = lsp_request(inst, os.clock, "textDocument/references", ref_params, 10s)?
+    return Ok(format_lsp_locations(res, workspace))
+  }
+  if op == "symbols" {
+    let sym_params = ambient.jobj([
+      ("textDocument", ambient.jobj([("uri", ambient.jstr(uri))])),
+    ])
+    let res = lsp_request(inst, os.clock, "textDocument/documentSymbol", sym_params, 10s)?
+    return Ok(format_lsp_symbols(res, workspace))
+  }
+  if op == "incoming_calls" || op == "outgoing_calls" {
+    let prep = lsp_request(inst, os.clock, "textDocument/prepareCallHierarchy", pos_params, 10s)?
+    let first_item = match prep {
+      json.Value.List(xs) => if !xs.is_empty() { xs[0] } else { return Ok("No call hierarchy item at ${rel}:${line_1}:${col_1}.") }
+      _ => return Ok("No call hierarchy item at ${rel}:${line_1}:${col_1}.")
+    }
+    let ch_method = if op == "incoming_calls" { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" }
+    let res = lsp_request(inst, os.clock, ch_method, ambient.jobj([("item", first_item)]), 10s)?
+    match res {
+      json.Value.List(calls) => {
+        if calls.is_empty() { return Ok("No ${op} found.") }
+        var lines: List[Str] = []
+        let field = if op == "incoming_calls" { "from" } else { "to" }
+        for c in calls {
+          match c.get(field) {
+            Some(tgt) => {
+              let nm = ambient.get_str(tgt, "name")
+              let u = ambient.get_str(tgt, "uri")
+              let ln = match tgt.get("selectionRange") ?? tgt.get("range") {
+                Some(r) => match r.get("start") {
+                  Some(st) => ambient.get_int(st, "line", 0) + 1
+                  None => 1
+                }
+                None => 1
+              }
+              lines.push("${nm} (${lsp_rel_path(u, workspace)}:${ln})")
+            }
+            None => {}
+          }
+        }
+        return Ok(if lines.is_empty() { "No ${op} found." } else { lines.join("\n") })
+      }
+      _ => return Ok("No ${op} found.")
+    }
+  }
+  Err("unsupported Lsp op '${op}' (use diagnostics, definition, type_definition, references, hover, symbols, workspace_symbols, incoming_calls, outgoing_calls)")
+}
+
+/// Long-lived LSP manager actor lazily starting per-language servers on demand
+/// and cleanly killing all child processes when `Stop` is received.
+pub fn run_lsp_bridge(
+  os: Os,
+  workspace: Str,
+  specs: List[LspServerSpec],
+  lb: LspBridge,
+) uses (clock, fs.read, proc, sync) {
+  var insts: List[LspInstance] = []
+  for sp in specs {
+    insts.push(LspInstance{
+      spec: sp,
+      status: if sp.disabled { "disabled" } else { "idle" },
+    })
+  }
+  defer {
+    var i = 0
+    while i < insts.len() {
+      var ins = insts[i]
+      lsp_stop_instance(ins)
+      insts[i] = ins
+      i = i + 1
+    }
+  }
+  while true {
+    match lb.ch.recv() {
+      Some(LspOp.Query(args: args, workspace: ws_arg, reply: rch)) => {
+        let eff_ws = canonicalize_path(os.fs, if ws_arg.trim() != "" { ws_arg.trim() } else { workspace })
+        let op = ambient.get_str(args, "op").trim().to_lower()
+        let fp = ambient.get_str(args, "file_path").trim()
+        let lang_arg = ambient.get_str(args, "language").trim()
+        let line_1 = ambient.get_int(args, "line", 1)
+        let col_1 = ambient.get_int(args, "character", 1)
+        let query_s = ambient.get_str(args, "query").trim()
+        let idx_opt = if fp != "" {
+          find_lsp_idx_for_file(insts, fp)
+        } else if lang_arg != "" {
+          find_lsp_idx_by_lang(insts, lang_arg)
+        } else {
+          // Pick first running server for workspace_symbols if no file_path/language given.
+          var found: Int? = None
+          for (i, ins) in insts.indexed() {
+            if ins.status == "running" { found = Some(i); break }
+          }
+          found
+        }
+        let res = match idx_opt {
+          None => Err("No LSP configured for '${if fp != "" { fp } else { lang_arg }}' (provide `file_path` or `language`).")
+          Some(idx) => {
+            var ins = insts[idx]
+            let abs_p = if fp != "" { lsp_resolve_abs(os.fs, eff_ws, fp) } else { "" }
+            let r = exec_lsp_query_on_inst(os, eff_ws, ins, op, abs_p, line_1, col_1, query_s)
+            insts[idx] = ins
+            r
+          }
+        }
+        let _ = rch.send(res)
+      }
+      Some(LspOp.NotifyChanged(files: files, workspace: ws_arg, reply: rch)) => {
+        let eff_ws = canonicalize_path(os.fs, if ws_arg.trim() != "" { ws_arg.trim() } else { workspace })
+        var blocks: List[Str] = []
+        for fp in files {
+          match find_lsp_idx_for_file(insts, fp) {
+            None => {}
+            Some(idx) => {
+              var ins = insts[idx]
+              if ensure_lsp_started(os, eff_ws, ins) {
+                drain_pending_lsp_msgs(ins, os.clock, 20ms)
+                let abs_p = lsp_resolve_abs(os.fs, eff_ws, fp)
+                match sync_lsp_document(os.fs, ins, abs_p, true) {
+                  Ok((uri, _)) => {
+                    let diags = wait_for_lsp_diagnostics(ins, os.clock, uri, 1800ms)
+                    let fmt = format_lsp_diagnostics(lsp_rel_path(abs_p, eff_ws), diags, false, 15)
+                    if fmt != "" { blocks.push(fmt) }
+                  }
+                  Err(_) => {}
+                }
+              }
+              insts[idx] = ins
+            }
+          }
+        }
+        let _ = rch.send(blocks.join("\n"))
+      }
+      Some(LspOp.Status(reply: rch)) => {
+        var out: List[LspStatusItem] = []
+        for ins in insts {
+          out.push(LspStatusItem{
+            lang: ins.spec.lang,
+            command: if ins.resolved_cmd != "" { ins.resolved_cmd } else { ins.spec.command },
+            extensions: ins.spec.extensions,
+            status: ins.status,
+            open_docs: ins.open_docs.len(),
+            error: ins.last_error,
+          })
+        }
+        let _ = rch.send(out)
+      }
+      Some(LspOp.Restart(lang: lang, reply: rch)) => {
+        let tgt = lang.trim().to_lower()
+        var restarted: List[Str] = []
+        var i = 0
+        while i < insts.len() {
+          var ins = insts[i]
+          let matches = if tgt != "" { ins.spec.lang.to_lower() == tgt } else { ins.status == "running" || ins.status == "failed" }
+          if matches {
+            lsp_stop_instance(ins)
+            ins.status = if ins.spec.disabled { "disabled" } else { "idle" }
+            ins.last_error = ""
+            if tgt != "" && ensure_lsp_started(os, workspace, ins) {
+              restarted.push("${ins.spec.lang} (running)")
+            } else {
+              restarted.push("${ins.spec.lang} (${ins.status})")
+            }
+            insts[i] = ins
+          }
+          i = i + 1
+        }
+        let msg = if restarted.is_empty() {
+          if tgt != "" { "No LSP server named '${lang}'." } else { "No running LSP servers to restart." }
+        } else {
+          "Restarted LSP: ${restarted.join(", ")}"
+        }
+        let _ = rch.send(msg)
+      }
+      Some(LspOp.StopServer(lang: lang, reply: rch)) => {
+        let tgt = lang.trim().to_lower()
+        var stopped: List[Str] = []
+        var i = 0
+        while i < insts.len() {
+          var ins = insts[i]
+          let matches = if tgt != "" { ins.spec.lang.to_lower() == tgt } else { ins.status == "running" }
+          if matches {
+            lsp_stop_instance(ins)
+            stopped.push(ins.spec.lang)
+            insts[i] = ins
+          }
+          i = i + 1
+        }
+        let msg = if stopped.is_empty() {
+          if tgt != "" { "LSP '${lang}' is not running." } else { "No running LSP servers." }
+        } else {
+          "Stopped LSP: ${stopped.join(", ")}"
+        }
+        let _ = rch.send(msg)
+      }
+      Some(LspOp.Stop) | None => break
+    }
+  }
+}
+
+/// Ambient plugin (`lsp`) providing:
+/// 1. Unified read-only `Lsp` tool (`diagnostics`, `definition`, `type_definition`, `references`, `hover`, `symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`)
+/// 2. Automatic post-edit diagnostics (`after_tool` priority 14 on `Edit`, `Write`, `ApplyPatch`)
+pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "lsp",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "Lsp",
+        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("op", ambient.jobj([
+              ("type", ambient.jstr("string")),
+              ("enum", ambient.jlist([
+                ambient.jstr("diagnostics"),
+                ambient.jstr("definition"),
+                ambient.jstr("type_definition"),
+                ambient.jstr("references"),
+                ambient.jstr("hover"),
+                ambient.jstr("symbols"),
+                ambient.jstr("workspace_symbols"),
+                ambient.jstr("incoming_calls"),
+                ambient.jstr("outgoing_calls"),
+              ])),
+              ("description", ambient.jstr("LSP operation to execute.")),
+            ])),
+            ("file_path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Workspace-relative or absolute file path."))])),
+            ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
+            ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column number (default 1)."))])),
+            ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols."))])),
+            ("language", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional language name (e.g. 'xo', 'go', 'rust') when omitting file_path."))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("op")])),
+        ]),
+        read_only: true,
+      }, fn(payload: json.Value) -> json.Value ! Str uses sync {
+        let args = payload.get("args") ?? ambient.jobj([])
+        let ws = ambient.get_str(payload, "workspace").trim()
+        let eff_ws = if ws != "" { ws } else { default_workspace }
+        let out = lb.exec_query(args, eff_ws)?
+        Ok(ambient.jstr(out))
+      }, 10)
+
+      // Post-edit auto-diagnostics on Edit / Write / ApplyPatch (priority 14, before loop_guard prio 20).
+      let _ = ctx.intercept("after_tool", 14, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let tool = ambient.get_str(v, "tool")
+        let is_err = ambient.get_bool(v, "is_error", false)
+        if is_err || (tool != "Edit" && tool != "Write" && tool != "ApplyPatch") {
+          return Ok(v)
+        }
+        let args = v.get("args") ?? ambient.jobj([])
+        let files = extract_modified_files_from_tool(tool, args)
+        if files.is_empty() {
+          return Ok(v)
+        }
+        let ws = ambient.get_str(v, "workspace").trim()
+        let eff_ws = if ws != "" { ws } else { default_workspace }
+        let diag_block = lb.notify_changed(files, eff_ws).trim()
+        if diag_block == "" {
+          return Ok(v)
+        }
+        let prev_out = ambient.get_str(v, "output")
+        let next_out = if prev_out == "" { diag_block } else { "${prev_out}\n\n${diag_block}" }
+        // Preserve all existing fields in the `after_tool` payload while updating `output`.
+        match v {
+          json.Value.Object(pairs) => {
+            var np: List[(Str, json.Value)] = []
+            var set_out = false
+            for (k, val) in pairs {
+              if k == "output" {
+                np.push(("output", ambient.jstr(next_out)))
+                set_out = true
+              } else {
+                np.push((k, val))
+              }
+            }
+            if !set_out { np.push(("output", ambient.jstr(next_out))) }
+            Ok(ambient.jobj(np))
+          }
+          _ => Ok(v)
+        }
+      })
+      Ok(())
+    },
+  }
+}

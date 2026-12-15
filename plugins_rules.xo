@@ -1,0 +1,472 @@
+// Scoped Rules & Nested `AGENTS.md` Ambient plugin (`scoped_rules`) for hxo.
+//
+// - Discovers Markdown rules in:
+//   - `<workspace>/.hxo/rules/**/*.md`, `<workspace>/.claude/rules/**/*.md`
+//   - `~/.hxo/rules/**/*.md`, `~/.claude/rules/**/*.md`
+//   - Any extra rule directories contributed by installed shareable plugin bundles
+// - Unconditional rules (no `paths:` frontmatter) load into static `prompt:section:rules`.
+// - Path-scoped rules (`paths: ["visor/**", "*.xo"]`) and nested subdirectory
+//   `AGENTS.md` / `CLAUDE.md` files load lazily on the first tool call (`Read`, `Edit`,
+//   `Write`, `ApplyPatch`, `Lsp`, `Grep`) touching a matching path — appended once per
+//   session to the tool result so prior KV-cache prefixes are never invalidated while
+//   keeping the rules visible across subsequent turns in that subtree.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub struct ScopedRuleDef {
+  pub name: Str
+  pub paths: List[Str] = []
+  pub body: Str
+  pub file_path: Str
+  pub source: Str = ""
+}
+
+pub struct NestedAgentsDoc {
+  pub rel_dir: Str   // e.g. "tui" or "visor/gpu" (never root "")
+  pub file_name: Str // "AGENTS.md" or "CLAUDE.md"
+  pub body: Str
+}
+
+/// Match a workspace-relative path against a scoped-rule glob (`visor/**`, `**/*.xo`, `*.md`, `tui/*.xo`).
+pub fn matches_rule_glob(rel_raw: Str, pat_raw: Str) -> Bool {
+  var rel = rel_raw.trim().replace("\\", "/")
+  while rel.starts_with("./") { rel = rel[2..rel.len()] }
+  while rel.starts_with("/") { rel = rel[1..rel.len()] }
+  var pat = pat_raw.trim().replace("\\", "/")
+  while pat.starts_with("./") { pat = pat[2..pat.len()] }
+  if pat == "" || pat == "*" || pat == "**" || pat == "**/*" {
+    return true
+  }
+  // Directory prefix `dir/**` matches anything inside `dir/`.
+  if pat.ends_with("/**") {
+    let pfx = pat[0..pat.len() - 3]
+    if pfx == "" { return true }
+    return rel == pfx || rel.starts_with("${pfx}/")
+  }
+  // Pattern with leading `**/` matches either root or any nested subpath.
+  if pat.starts_with("**/") {
+    let sub = pat[3..pat.len()]
+    if matches_rule_glob(rel, sub) { return true }
+    var cur = rel
+    while true {
+      match cur.find("/") {
+        Some(idx) => {
+          cur = cur[idx + 1..cur.len()]
+          if matches_rule_glob(cur, sub) { return true }
+        }
+        None => break
+      }
+    }
+    return false
+  }
+  matches_file_glob(rel, pat)
+}
+
+/// Parse a Markdown rule file with optional YAML frontmatter (`paths:` / `globs:` inline or multi-line list).
+pub fn parse_rule_markdown(default_name: Str, raw: Str, file_path: Str, source: Str = "") -> ScopedRuleDef {
+  let text = raw.replace("\r\n", "\n")
+  let lines = text.split("\n")
+  var name = default_name
+  var paths: List[Str] = []
+  var body_start = 0
+
+  if !lines.is_empty() && lines[0].trim() == "---" {
+    var j = 1
+    var found_end = false
+    var in_paths_list = false
+    while j < lines.len() {
+      let ln = lines[j]
+      let tr = ln.trim()
+      if tr == "---" {
+        found_end = true
+        j = j + 1
+        break
+      }
+      let lo = tr.to_lower()
+      if lo.starts_with("name:") {
+        in_paths_list = false
+        let v = strip_yaml_scalar_quotes(tr[5..tr.len()])
+        if v != "" { name = v }
+      } else if lo.starts_with("paths:") || lo.starts_with("globs:") {
+        let rest = tr[6..tr.len()].trim()
+        if rest == "" {
+          in_paths_list = true
+        } else {
+          in_paths_list = false
+          for p in parse_yaml_list_inline(rest) {
+            paths.push(p)
+          }
+        }
+      } else if in_paths_list && tr.starts_with("-") {
+        let item = strip_yaml_scalar_quotes(tr[1..tr.len()])
+        if item != "" { paths.push(item) }
+      } else if tr != "" && !tr.starts_with("#") {
+        in_paths_list = false
+      }
+      j = j + 1
+    }
+    if found_end {
+      body_start = j
+    }
+  }
+
+  var body_lines: List[Str] = []
+  var i = body_start
+  while i < lines.len() {
+    body_lines.push(lines[i])
+    i = i + 1
+  }
+  let body = body_lines.join("\n").trim()
+  ScopedRuleDef{
+    name: name,
+    paths: paths,
+    body: body,
+    file_path: file_path,
+    source: source,
+  }
+}
+
+fn collect_rules_in_dir(
+  fs: Fs,
+  dir: Str,
+  rel_prefix: Str,
+  src_lbl: Str,
+  var out: List[ScopedRuleDef],
+  var seen: Map[Str, Bool],
+  depth: Int = 0,
+) uses fs.read {
+  if depth > 4 { return }
+  let entries = fs.read_dir(dir) ?? _ => return
+  var names: List[Str] = []
+  var is_dirs: Map[Str, Bool] = {}
+  for ent in entries {
+    names.push(ent.name)
+    is_dirs.put(ent.name, ent.is_dir)
+  }
+  for ename in names.sort() {
+    if ename.starts_with(".") { continue }
+    let full = path.join(dir, ename)
+    if is_dirs.get(ename) ?? false {
+      let next_pfx = if rel_prefix == "" { ename } else { "${rel_prefix}/${ename}" }
+      collect_rules_in_dir(fs, full, next_pfx, src_lbl, out, seen, depth + 1)
+    } else if ename.ends_with(".md") && ename.len() > 3 {
+      let stem = ename[0..ename.len() - 3]
+      let def_nm = if rel_prefix == "" { stem } else { "${rel_prefix}/${stem}" }
+      match fs.read_text(full) {
+        Ok(raw) => {
+          let r = parse_rule_markdown(def_nm, raw, full, src_lbl)
+          if r.body != "" && !(seen.get(r.name) ?? false) {
+            seen.put(r.name, true)
+            out.push(r)
+          }
+        }
+        Err(_) => {}
+      }
+    }
+  }
+}
+
+/// Discover Markdown rules across project `.hxo/rules/`, `.claude/rules/`,
+/// user-global `~/.hxo/rules/`, `~/.claude/rules/`, and any extra bundle rule dirs.
+pub fn discover_scoped_rules(
+  fs: Fs,
+  workspace: Str,
+  home_dir: Str = "",
+  extra_rule_dirs: List[(Str, Str)] = [],
+) -> List[ScopedRuleDef] uses fs.read {
+  let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var dirs: List[(Str, Str)] = [
+    (path.join(ws, ".hxo/rules"), "project:.hxo"),
+    (path.join(ws, ".claude/rules"), "project:.claude"),
+  ]
+  for ed in extra_rule_dirs { dirs.push(ed) }
+  if home_dir.trim() != "" {
+    let hd = home_dir.trim()
+    dirs.push((path.join(hd, ".hxo/rules"), "global:.hxo"))
+    dirs.push((path.join(hd, ".claude/rules"), "global:.claude"))
+  }
+  var out: List[ScopedRuleDef] = []
+  var seen: Map[Str, Bool] = {}
+  for (rdir, src_lbl) in dirs {
+    collect_rules_in_dir(fs, rdir, "", src_lbl, out, seen, 0)
+  }
+  out
+}
+
+fn should_skip_agents_scan_dir(name: Str) -> Bool {
+  name == ".git" || name == ".hxo" || name == "node_modules" || name == "target" || name == "vendor" || name == "dist" || name == "build" || name == ".venv" || name == "__pycache__"
+}
+
+fn scan_nested_agents_dir(
+  fs: Fs,
+  abs_dir: Str,
+  rel_dir: Str,
+  max_bytes: Int,
+  var out: List[NestedAgentsDoc],
+  depth: Int,
+) uses fs.read {
+  if depth > 6 || out.len() >= 64 { return }
+  let entries = fs.read_dir(abs_dir) ?? _ => return
+  var subdirs: List[Str] = []
+  for ent in entries {
+    if ent.is_dir {
+      if !ent.name.starts_with(".") && !should_skip_agents_scan_dir(ent.name) {
+        subdirs.push(ent.name)
+      }
+    }
+  }
+  // Check subdirectory AGENTS.md / CLAUDE.md (never root, which is already loaded by `prompt.agents_md`).
+  if rel_dir != "" {
+    for fname in ["AGENTS.md", "CLAUDE.md"] {
+      match fs.read_text(path.join(abs_dir, fname)) {
+        Ok(raw) => {
+          let tr = raw.trim()
+          if tr != "" {
+            out.push(NestedAgentsDoc{
+              rel_dir: rel_dir,
+              file_name: fname,
+              body: truncate_head_tail(tr, max_bytes),
+            })
+            break
+          }
+        }
+        Err(_) => {}
+      }
+    }
+  }
+  for sd in subdirs.sort() {
+    let next_rel = if rel_dir == "" { sd } else { "${rel_dir}/${sd}" }
+    scan_nested_agents_dir(fs, path.join(abs_dir, sd), next_rel, max_bytes, out, depth + 1)
+  }
+}
+
+/// Discover nested subdirectory `AGENTS.md` / `CLAUDE.md` files under `workspace` (excluding root).
+pub fn discover_nested_agents_docs(fs: Fs, workspace: Str, max_bytes: Int = 8192) -> List[NestedAgentsDoc] uses fs.read {
+  let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var out: List[NestedAgentsDoc] = []
+  scan_nested_agents_dir(fs, ws, "", max_bytes, out, 0)
+  out
+}
+
+fn normalize_rel_for_rules(raw_fp: Str, workspace: Str) -> Str {
+  var fp = raw_fp.trim().replace("\\", "/")
+  if fp == "" { return "" }
+  let ws = path.clean(workspace).replace("\\", "/")
+  if ws != "" && ws != "." {
+    let pfx = if ws.ends_with("/") { ws } else { "${ws}/" }
+    if fp.starts_with(pfx) {
+      fp = fp[pfx.len()..fp.len()]
+    }
+  }
+  while fp.starts_with("./") { fp = fp[2..fp.len()] }
+  fp
+}
+
+fn extract_touched_files_for_rules(tool: Str, args: json.Value) -> List[Str] {
+  if tool == "Edit" || tool == "Write" || tool == "ApplyPatch" {
+    return extract_modified_files_from_tool(tool, args)
+  }
+  if tool == "Read" || tool == "Lsp" {
+    let fp = ambient.get_str(args, "file_path").trim()
+    return if fp != "" { [fp] } else { [] }
+  }
+  if tool == "Grep" || tool == "Glob" {
+    let p = ambient.get_str(args, "path").trim()
+    return if p != "" { [p] } else { [] }
+  }
+  []
+}
+
+/// Ancestor relative directories of `rel_path` from outermost to innermost (e.g. "a/b/c.xo" -> ["a", "a/b"]).
+pub fn ancestor_rel_dirs(rel_path: Str) -> List[Str] {
+  let clean = rel_path.trim().replace("\\", "/")
+  let parts = clean.split("/")
+  if parts.len() <= 1 { return [] }
+  var out: List[Str] = []
+  var cur = ""
+  var i = 0
+  while i + 1 < parts.len() {
+    let seg = parts[i].trim()
+    if seg != "" && seg != "." {
+      cur = if cur == "" { seg } else { "${cur}/${seg}" }
+      out.push(cur)
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Ambient plugin (`scoped_rules`) combining unconditional rules, lazy glob-scoped rules,
+/// and lazy nested subdirectory `AGENTS.md` / `CLAUDE.md` injection.
+pub fn scoped_rules_plugin(
+  rules: List[ScopedRuleDef],
+  nested_agents: List[NestedAgentsDoc],
+  default_workspace: Str = ".",
+) -> ambient.PluginSpec {
+  // Track delivered rule/nested keys per session: "<sid>:<key>" -> true.
+  let delivered: Mutex[Map[Str, Bool]] = Mutex.new({})
+  ambient.PluginSpec{
+    name: "scoped_rules",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      var uncond_blocks: List[Str] = []
+      var scoped_only: List[ScopedRuleDef] = []
+      var cat_rules: List[json.Value] = []
+      for r in rules {
+        var pv: List[json.Value] = []
+        for p in r.paths { pv.push(ambient.jstr(p)) }
+        cat_rules.push(ambient.jobj([
+          ("name", ambient.jstr(r.name)),
+          ("paths", ambient.jlist(pv)),
+          ("file_path", ambient.jstr(r.file_path)),
+          ("source", ambient.jstr(r.source)),
+        ]))
+        if r.paths.is_empty() {
+          uncond_blocks.push("### Rule: ${r.name}\n${r.body}")
+        } else {
+          scoped_only.push(r)
+        }
+      }
+      var cat_nested: List[json.Value] = []
+      var nested_map: Map[Str, NestedAgentsDoc] = {}
+      for nd in nested_agents {
+        nested_map.put(nd.rel_dir, nd)
+        cat_nested.push(ambient.jobj([
+          ("rel_dir", ambient.jstr(nd.rel_dir)),
+          ("file_name", ambient.jstr(nd.file_name)),
+        ]))
+      }
+      let _ = ctx.provide("rules:catalog", ambient.jobj([
+        ("rules", ambient.jlist(cat_rules)),
+        ("nested_agents", ambient.jlist(cat_nested)),
+      ]), 10)
+      if !uncond_blocks.is_empty() {
+        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}rules", ambient.jobj([
+          ("title", ambient.jstr("Project Rules")),
+          ("priority", ambient.jint(15)),
+          ("body", ambient.jstr("## Workspace Rules\n${uncond_blocks.join("\n\n")}")),
+        ]), 10)
+      }
+      if !scoped_only.is_empty() || !nested_agents.is_empty() {
+        let sc_rules = scoped_only
+        let n_map = nested_map
+        // Priority 13 (after fs_guard 12, before lsp 14 / drift_nudge 15 / loop_guard 20).
+        let _ = ctx.intercept("after_tool", 13, fn(v: json.Value) -> json.Value ! Str uses sync {
+          if ambient.get_bool(v, "is_error", false) {
+            return Ok(v)
+          }
+          let sid = ambient.get_str(v, "session_id")
+          let tool = ambient.get_str(v, "tool")
+          let args = v.get("args") ?? ambient.jobj([])
+          let touched = extract_touched_files_for_rules(tool, args)
+          if touched.is_empty() {
+            return Ok(v)
+          }
+          let ws = ambient.get_str(v, "workspace").trim()
+          let eff_ws = if ws != "" { ws } else { default_workspace }
+          let newly_matched = delivered.with(fn(var seen: Map[Str, Bool]) -> List[Str] {
+            var matched_blocks: List[Str] = []
+            for raw_fp in touched {
+              let rel = normalize_rel_for_rules(raw_fp, eff_ws)
+              if rel == "" { continue }
+              // 1. Nested subdirectory AGENTS.md / CLAUDE.md along ancestor directories (and `rel` itself if Grep/Glob dir).
+              var cand_dirs = ancestor_rel_dirs(rel)
+              if n_map.contains(rel) { cand_dirs.push(rel) }
+              for adir in cand_dirs {
+                match n_map.get(adir) {
+                  Some(nd) => {
+                    let dk = "${sid}:agents:${adir}"
+                    if !(seen.get(dk) ?? false) {
+                      seen.put(dk, true)
+                      matched_blocks.push("### ${nd.rel_dir}/${nd.file_name}\n${nd.body}")
+                    }
+                  }
+                  None => {}
+                }
+              }
+              // 2. Glob-scoped rules matching `rel`.
+              for r in sc_rules {
+                let rk = "${sid}:rule:${r.name}"
+                if seen.get(rk) ?? false { continue }
+                var matched = false
+                for pat in r.paths {
+                  if matches_rule_glob(rel, pat) {
+                    matched = true
+                    break
+                  }
+                }
+                if matched {
+                  seen.put(rk, true)
+                  matched_blocks.push("### Scoped Rule: ${r.name} (paths: ${r.paths.join(", ")})\n${r.body}")
+                }
+              }
+            }
+            matched_blocks
+          })
+          if newly_matched.is_empty() {
+            return Ok(v)
+          }
+          let block = "<scoped-rules>\n${newly_matched.join("\n\n")}\n</scoped-rules>"
+          let prev_out = ambient.get_str(v, "output")
+          let next_out = if prev_out == "" { block } else { "${prev_out}\n\n${block}" }
+          match v {
+            json.Value.Object(pairs) => {
+              var np: List[(Str, json.Value)] = []
+              var set_out = false
+              for (k, val) in pairs {
+                if k == "output" {
+                  np.push(("output", ambient.jstr(next_out)))
+                  set_out = true
+                } else {
+                  np.push((k, val))
+                }
+              }
+              if !set_out { np.push(("output", ambient.jstr(next_out))) }
+              Ok(ambient.jobj(np))
+            }
+            _ => Ok(v)
+          }
+        })
+      }
+      Ok(())
+    },
+  }
+}
+
+/// Live reloadable controller for `scoped_rules` (supports startup + `/rules reload`).
+pub struct RulesHolder {
+  pub pid: Mutex[Int]
+}
+
+pub fn new_rules_holder() -> RulesHolder {
+  RulesHolder{pid: Mutex.new(0)}
+}
+
+pub fn (rh: RulesHolder) reload(
+  fs: Fs,
+  rt: ambient.Ambient,
+  workspace: Str,
+  home_dir: Str,
+  extra_rule_dirs: List[(Str, Str)] = [],
+) -> (Int, Int) uses (fs.read, sync) {
+  let old_pid = rh.pid.with(fn(var p: Int) -> Int {
+    let prev = p
+    p = 0
+    prev
+  })
+  if old_pid != 0 {
+    rt.dispose_plugin(old_pid)
+  }
+  let rules = discover_scoped_rules(fs, workspace, home_dir, extra_rule_dirs)
+  let nested = discover_nested_agents_docs(fs, workspace)
+  if !rules.is_empty() || !nested.is_empty() {
+    match rt.mount(scoped_rules_plugin(rules, nested, workspace)) {
+      Ok(npid) => {
+        // xo:allow XO0804 FS discovery and Ambient mount run intentionally outside the PID lock
+        rh.pid.with(fn(var p: Int) { p = npid })
+      }
+      Err(_) => {}
+    }
+  }
+  (rules.len(), nested.len())
+}

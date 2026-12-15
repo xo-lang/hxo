@@ -1,0 +1,198 @@
+// Same-session Goal persistence and round-driver plugin (`goal` + `GoalUpdate` tool).
+//
+// Keeps a persisted objective active across turns in the same session. When the model
+// tries to finish while a goal is still active (and under `max_rounds`), `before_finish`
+// injects a `<goal_round>` continuation prompt requiring concrete verification evidence
+// before marking the goal complete via `GoalUpdate`.
+use github.com/xo-lang/ambient
+use std/json
+
+pub struct GoalRecord {
+  pub objective: Str
+  pub status: Str = "active" // "active" | "completed" | "blocked"
+  pub round: Int = 0
+  pub max_rounds: Int = 12
+  pub evidence: Str = ""
+}
+
+fn goal_to_json(g: GoalRecord) -> json.Value {
+  ambient.jobj([
+    ("objective", ambient.jstr(g.objective)),
+    ("status", ambient.jstr(g.status)),
+    ("round", ambient.jint(g.round)),
+    ("max_rounds", ambient.jint(g.max_rounds)),
+    ("evidence", ambient.jstr(g.evidence)),
+  ])
+}
+
+pub fn render_goal_round_prompt(g: GoalRecord) -> Str {
+  "<goal_round>\n" +
+    "Objective: ${ambient.jstr(g.objective).encode()}\n" +
+    "Round: ${g.round}/${g.max_rounds}\n\n" +
+    "Continue working toward the objective in this same session. Treat the current workspace, " +
+    "tool results, and files on disk as authoritative; inspect them instead of assuming earlier " +
+    "narration is still current. Make concrete progress and verify the result. Before claiming " +
+    "completion, gather evidence that the whole objective is achieved and call " +
+    "GoalUpdate(action=\"complete\", evidence=\"...\"). If genuinely blocked on an external " +
+    "dependency or user decision, call GoalUpdate(action=\"block\", evidence=\"...\").\n" +
+    "</goal_round>"
+}
+
+/// Ambient plugin providing same-session goal persistence (`goal.set`, `goal.get`, `goal.clear`
+/// services), the model-facing `GoalUpdate` tool, and the `before_finish` round driver.
+pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "goal",
+    config: ambient.jobj([("max_rounds", ambient.jint(default_max_rounds))]),
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let def_max_raw = ambient.get_int(ctx.config, "max_rounds", 12)
+      let def_max = if def_max_raw < 1 { 1 } else if def_max_raw > 100 { 100 } else { def_max_raw }
+      let goals: Mutex[Map[Str, GoalRecord]] = Mutex.new({})
+
+      let _ = ctx.provide_fn("goal.set", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id").trim()
+        let obj = ambient.get_str(inp, "objective").trim()
+        let req_max = ambient.get_int(inp, "max_rounds", def_max)
+        let eff_max = if req_max < 1 { def_max } else if req_max > 100 { 100 } else { req_max }
+        if sid == "" || obj == "" {
+          return Err("goal.set requires non-empty session_id and objective")
+        }
+        let rec = GoalRecord{objective: obj, status: "active", round: 0, max_rounds: eff_max, evidence: ""}
+        let _ = goals.with(fn(var m: Map[Str, GoalRecord]) -> Int {
+          m.put(sid, rec)
+          0
+        })
+        Ok(goal_to_json(rec))
+      }, 0)
+
+      let _ = ctx.provide_fn("goal.get", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id").trim()
+        let cur_opt = goals.with(fn(m: Map[Str, GoalRecord]) -> GoalRecord? { m.get(sid) })
+        match cur_opt {
+          Some(g) => Ok(goal_to_json(g))
+          None => Ok(ambient.jobj([("status", ambient.jstr("none"))]))
+        }
+      }, 0)
+
+      let _ = ctx.provide_fn("goal.clear", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id").trim()
+        let removed = goals.with(fn(var m: Map[Str, GoalRecord]) -> Bool {
+          m.remove(sid).is_some()
+        })
+        Ok(ambient.jobj([("cleared", ambient.jbool(removed))]))
+      }, 0)
+
+      register_tool(ctx, ToolDef{
+        name: "GoalUpdate",
+        description: "Inspect or update the active same-session goal (action='read'|'set'|'complete'|'block'). Call with action='complete' and verification evidence once the entire objective is achieved.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("action", ambient.jobj([
+              ("type", ambient.jstr("string")),
+              ("enum", ambient.jlist([ambient.jstr("read"), ambient.jstr("set"), ambient.jstr("complete"), ambient.jstr("block")])),
+            ])),
+            ("objective", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("evidence", ambient.jobj([("type", ambient.jstr("string"))])),
+            ("max_rounds", ambient.jobj([("type", ambient.jstr("integer"))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("action")])),
+        ]),
+        read_only: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id").trim()
+        let args = inp.get("args") ?? ambient.jobj([])
+        let action = ambient.get_str(args, "action").trim().to_lower()
+        if sid == "" {
+          return Ok(ambient.jstr("error: GoalUpdate requires a session_id"))
+        }
+        if action == "read" {
+          let cur_opt = goals.with(fn(m: Map[Str, GoalRecord]) -> GoalRecord? { m.get(sid) })
+          return match cur_opt {
+            Some(g) => Ok(ambient.jstr("Goal [${g.status}] round ${g.round}/${g.max_rounds}: ${g.objective}" + (if g.evidence != "" { "\nEvidence: ${g.evidence}" } else { "" })))
+            None => Ok(ambient.jstr("No active goal in this session."))
+          }
+        }
+        if action == "set" {
+          let obj = ambient.get_str(args, "objective").trim()
+          if obj == "" {
+            return Ok(ambient.jstr("error: GoalUpdate(action='set') requires non-empty objective"))
+          }
+          let req_max = ambient.get_int(args, "max_rounds", def_max)
+          let eff_max = if req_max < 1 { def_max } else if req_max > 100 { 100 } else { req_max }
+          let rec = GoalRecord{objective: obj, status: "active", round: 0, max_rounds: eff_max, evidence: ""}
+          let _ = goals.with(fn(var m: Map[Str, GoalRecord]) -> Int { m.put(sid, rec); 0 })
+          return Ok(ambient.jstr("Goal set (max_rounds=${eff_max}): ${obj}"))
+        }
+        if action == "complete" || action == "block" {
+          let ev = ambient.get_str(args, "evidence").trim()
+          if ev == "" {
+            return Ok(ambient.jstr("error: GoalUpdate(action='${action}') requires non-empty evidence"))
+          }
+          let new_st = if action == "complete" { "completed" } else { "blocked" }
+          let updated_msg = goals.with(fn(var m: Map[Str, GoalRecord]) -> Str {
+            match m.get(sid) {
+              Some(cur) => {
+                let next_g = GoalRecord{
+                  objective: cur.objective,
+                  status: new_st,
+                  round: cur.round,
+                  max_rounds: cur.max_rounds,
+                  evidence: ev,
+                }
+                m.put(sid, next_g)
+                "Goal marked ${new_st} (round ${next_g.round}/${next_g.max_rounds}): ${next_g.objective}"
+              }
+              None => "No active goal to mark ${new_st}."
+            }
+          })
+          return Ok(ambient.jstr(updated_msg))
+        }
+        Ok(ambient.jstr("error: GoalUpdate unknown action '${action}' (expected read|set|complete|block)"))
+      })
+
+      // Drive additional rounds in the same session while an active goal remains open.
+      // Runs at priority 25 (after verify_nudge at 10) so verification nudges take precedence.
+      let _ = ctx.intercept("before_finish", 25, fn(v: json.Value) -> json.Value ! Str uses sync {
+        if !ambient.get_bool(v, "allow_finish", true) {
+          return Ok(v)
+        }
+        if ambient.get_str(v, "mode") == "plan" {
+          return Ok(v)
+        }
+        let sid = ambient.get_str(v, "session_id").trim()
+        if sid == "" { return Ok(v) }
+        let next_round_opt = goals.with(fn(var m: Map[Str, GoalRecord]) -> GoalRecord? {
+          match m.get(sid) {
+            Some(cur) => {
+              if cur.status == "active" && cur.round < cur.max_rounds {
+                let adv = GoalRecord{
+                  objective: cur.objective,
+                  status: "active",
+                  round: cur.round + 1,
+                  max_rounds: cur.max_rounds,
+                  evidence: cur.evidence,
+                }
+                m.put(sid, adv)
+                Some(adv)
+              } else {
+                None
+              }
+            }
+            None => None
+          }
+        })
+        match next_round_opt {
+          Some(g) => Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("allow_finish", ambient.jbool(false)),
+            ("nudge_kind", ambient.jstr("goal_round")),
+            ("nudge", ambient.jstr(render_goal_round_prompt(g))),
+          ]))
+          None => Ok(v)
+        }
+      })
+      Ok(())
+    },
+  }
+}

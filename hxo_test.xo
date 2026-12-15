@@ -14,7 +14,7 @@ fn mk_tool_use(id: Str, name: Str, input: json.Value) -> json.Value {
   ])
 }
 
-test "reactive Ambient mode label toggles edit tools automatically on plan vs edit" uses (clock, fs, proc) {
+test "plan mode keeps tool catalog cache-stable while policy denies mutating calls" uses (clock, fs, proc) {
   let ws = "/tmp/xo_hxo_mode_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup mode test ws") }
@@ -27,25 +27,42 @@ test "reactive Ambient mode label toggles edit tools automatically on plan vs ed
       sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws}, bridge) })
       let mount_res = mount_default_plugins(rt, st, bridge)
       expect(mount_res.is_ok()) == true
-      // Edit mode: all 8 tools active (Bash, Edit, Glob, Grep, Read, TaskOutput, TaskStop, Write).
+      // Edit mode: all 9 tools active (ApplyPatch, Bash, Edit, Glob, Grep, Read, TaskOutput, TaskStop, Write).
       let edit_tools = active_tool_defs(rt)
-      expect(edit_tools.len()) == 8
+      expect(edit_tools.len()) == 9
 
-      // Ask mode: keeps all 8 tools mounted (policy gates mutating calls with approval prompts).
+      // Ask mode: keeps all 9 tools mounted (policy gates mutating calls with approval prompts).
       rt.set_label("mode", "ask")
-      expect(active_tool_defs(rt).len()) == 8
+      expect(active_tool_defs(rt).len()) == 9
 
-      // Plan mode: tools.fs.edit & tools.bash reactively unmount -> only Glob, Grep, Read remain!
+      // Plan mode: keeps the exact same 9-tool catalog for KV-cache stability, while policy denies mutations!
       rt.set_label("mode", "plan")
       let plan_tools = active_tool_defs(rt)
-      expect(plan_tools.len()) == 3
-      var pnames: List[Str] = []
-      for t in plan_tools { pnames.push(t.name) }
-      expect(pnames) == ["Glob", "Grep", "Read"]
+      expect(plan_tools.len()) == 9
+      let bt_write = rt.run_pipeline("before_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s-plan")),
+        ("mode", ambient.jstr("plan")),
+        ("tool", ambient.jstr("Write")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("a.xo")), ("content", ambient.jstr("x"))])),
+        ("decision", ambient.jstr("allow")),
+        ("reason", ambient.jstr("")),
+      ])) ?? _ => ambient.jobj([])
+      expect(ambient.get_str(bt_write, "decision")) == "deny"
+      expect(ambient.get_str(bt_write, "policy_class")) == "plan_mode"
 
-      // Switching back to edit remounts Write/Edit/Bash/TaskStop automatically!
+      let bt_read = rt.run_pipeline("before_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s-plan")),
+        ("mode", ambient.jstr("plan")),
+        ("tool", ambient.jstr("Read")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("a.xo"))])),
+        ("decision", ambient.jstr("allow")),
+        ("reason", ambient.jstr("")),
+      ])) ?? _ => ambient.jobj([])
+      expect(ambient.get_str(bt_read, "decision")) == "allow"
+
+      // Switching back to edit preserves the same 9-tool catalog!
       rt.set_label("mode", "edit")
-      expect(active_tool_defs(rt).len()) == 8
+      expect(active_tool_defs(rt).len()) == 9
       rt.shutdown()
       bridge.stop()
     }
@@ -259,7 +276,9 @@ test "policy pause-approval, auto_continue, tool shadowing, compactor, and daemo
       expect(pl.body.to_str_lossy().contains("tools.edit")) == true
       let m_plan = dr.call(http.new_request("POST", "http://x/mode", {"Content-Type": "application/json"}, "{\"mode\":\"plan\"}".bytes()))
       expect(m_plan.status) == 200
-      expect(m_plan.body.to_str_lossy().contains("Write")) == false
+      expect(m_plan.body.to_str_lossy().contains("\"mode\":\"plan\"")) == true
+      // Tool catalog stays stable in plan mode for KV-cache preservation.
+      expect(m_plan.body.to_str_lossy().contains("Write")) == true
       let m_edit = dr.call(http.new_request("POST", "http://x/mode", {"Content-Type": "application/json"}, "{\"mode\":\"edit\"}".bytes()))
       expect(m_edit.status) == 200
       expect(m_edit.body.to_str_lossy().contains("Write")) == true
@@ -3265,8 +3284,8 @@ test "compute_context_breakdown includes provider format guidance tokens" uses (
   let bd_sub = compute_context_breakdown(os.fs, rt, sess, sub_cfg)
   let bd_gpt = compute_context_breakdown(os.fs, rt, sess, gpt_cfg)
 
-  expect(bd_sub.system_prompt_tokens) > bd_local.system_prompt_tokens
-  expect(bd_gpt.system_prompt_tokens) == bd_sub.system_prompt_tokens
+  expect(bd_gpt.system_prompt_tokens) > bd_local.system_prompt_tokens
+  expect(bd_sub.system_prompt_tokens) > bd_gpt.system_prompt_tokens
 
   // Custom override file in prompts_dir changes /context count accordingly
   var big_sb = StrBuilder.new()
@@ -3277,7 +3296,7 @@ test "compute_context_breakdown includes provider format guidance tokens" uses (
   }
   os.fs.write("${pdir}/gpt.md", big_sb.freeze().bytes())?
   let bd_gpt_custom = compute_context_breakdown(os.fs, rt, sess, gpt_cfg)
-  expect(bd_gpt_custom.system_prompt_tokens) > bd_sub.system_prompt_tokens + 500
+  expect(bd_gpt_custom.system_prompt_tokens) > bd_gpt.system_prompt_tokens + 500
 }
 
 test "unified /model lists all authenticated providers and resume restores per-session provider and model" uses (clock, env, fs, proc, sync) {
@@ -3618,4 +3637,1209 @@ test "AskUserQuestion plugin handles non-interactive fast-fail, interactive Q&A,
     t2.await
   }
   expect(cancel_out.contains("declined")) == true
+}
+
+test "drift_nudge detects external git HEAD and file modifications once without false alarms" uses (clock, env, fs, net.dial, proc) {
+  let ws = "/tmp/xo_hxo_drift_${os.clock.now().unix_millis()}"
+  let state_dir = "${ws}/.state"
+  os.fs.create_dir_all("${ws}/.git/refs/heads")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup drift ws") }
+  os.fs.write("${ws}/.git/HEAD", "ref: refs/heads/main\n".bytes())?
+  os.fs.write("${ws}/.git/refs/heads/main", "1111111111111111111111111111111111111111\n".bytes())?
+  os.fs.write("${ws}/app.xo", "v1\n".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(state_dir)
+    let bridge = new_os_bridge()
+    let sid = "s-drift-1"
+
+    let run_bt = fn(turn: Int) -> Str uses sync {
+      let inp = ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("session_name", ambient.jstr("drift")),
+        ("workspace", ambient.jstr(ws)),
+        ("turn", ambient.jint(turn)),
+        ("session_turn", ambient.jint(turn)),
+        ("max_turns", ambient.jint(10)),
+        ("msg_chars", ambient.jint(100)),
+        ("compact_budget_chars", ambient.jint(100000)),
+        ("effort", ambient.jstr("high")),
+        ("reminder", ambient.jstr("")),
+        ("hook_context", ambient.jstr("")),
+      ])
+      let out = rt.run_pipeline("before_turn", inp) ?? _ => inp
+      ambient.get_str(out, "reminder")
+    }
+
+    let run_at = fn(tool: Str, args: json.Value) -> () uses sync {
+      let inp = ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("tool", ambient.jstr(tool)),
+        ("input", args),
+        ("output", ambient.jstr("ok")),
+        ("is_error", ambient.jbool(false)),
+      ])
+      let _ = rt.run_pipeline("after_tool", inp) ?? _ => inp
+    }
+
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws, state_dir: state_dir}, bridge) })
+      let _ = rt.mount(drift_nudge_plugin(bridge))?
+
+      // Turn 1: baseline observation is silent.
+      expect(run_bt(1)) == ""
+
+      // Read records fingerprint; Turn 2 with no external change stays silent.
+      run_at("Read", ambient.jobj([("file_path", ambient.jstr("app.xo"))]))
+      expect(run_bt(2)) == ""
+
+      // Agent's own Edit refreshes fingerprint; Turn 3 stays silent.
+      o.fs.write("${ws}/app.xo", "v2-self\n".bytes())?
+      run_at("Edit", ambient.jobj([("file_path", ambient.jstr("app.xo"))]))
+      expect(run_bt(3)) == ""
+
+      // External modification triggers [FILE DRIFT] once, then resets.
+      o.fs.write("${ws}/app.xo", "v3-external-modification\n".bytes())?
+      let r4 = run_bt(4)
+      expect(r4.contains("[FILE DRIFT:")) == true
+      expect(r4.contains("app.xo")) == true
+      expect(r4.contains("[GIT DRIFT:")) == false
+      expect(run_bt(5)) == ""
+
+      // External git HEAD movement triggers [GIT DRIFT] once, then resets.
+      o.fs.write("${ws}/.git/refs/heads/main", "2222222222222222222222222222222222222222\n".bytes())?
+      let r6 = run_bt(6)
+      expect(r6.contains("[GIT DRIFT: HEAD changed from main@1111111 to main@2222222.")) == true
+      expect(r6.contains("[FILE DRIFT:")) == false
+      expect(run_bt(7)) == ""
+
+      // Agent's own git commit via Bash re-baselines HEAD without firing a false alarm.
+      o.fs.write("${ws}/.git/refs/heads/main", "3333333333333333333333333333333333333333\n".bytes())?
+      run_at("Bash", ambient.jobj([("command", ambient.jstr("git commit -m 'update'"))]))
+      expect(run_bt(8)) == ""
+
+      // External file deletion triggers [FILE DRIFT: ... (deleted)] once, then stops tracking it.
+      o.fs.remove("${ws}/app.xo")?
+      let r9 = run_bt(9)
+      expect(r9.contains("[FILE DRIFT:")) == true
+      expect(r9.contains("app.xo (deleted)")) == true
+      expect(run_bt(10)) == ""
+
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "verify_nudge ignores messaging/read-only MCP tools and clears on verify MCP or Bash" {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(verify_nudge_plugin())?
+  let sid = "s-verify-mcp"
+
+  let call_at = fn(tool: Str) -> () {
+    let inp = ambient.jobj([
+      ("session_id", ambient.jstr(sid)),
+      ("tool", ambient.jstr(tool)),
+      ("input", ambient.jobj([])),
+      ("output", ambient.jstr("ok")),
+      ("is_error", ambient.jbool(false)),
+    ])
+    let _ = rt.run_pipeline("after_tool", inp) ?? _ => inp
+  }
+  let call_bf = fn() -> json.Value {
+    let inp = ambient.jobj([
+      ("session_id", ambient.jstr(sid)),
+      ("mode", ambient.jstr("edit")),
+      ("allow_finish", ambient.jbool(true)),
+      ("nudge", ambient.jstr("")),
+    ])
+    rt.run_pipeline("before_finish", inp) ?? _ => inp
+  }
+
+  // Edit followed only by messaging/read-only MCP calls must still trigger verify_nudge.
+  call_at("Edit")
+  call_at("mcp__xw__inbox")
+  call_at("mcp__xw__send")
+  call_at("mcp__xo__doc")
+  let bf1 = call_bf()
+  expect(ambient.get_bool(bf1, "allow_finish", true)) == false
+  expect(ambient.get_str(bf1, "nudge").contains("[VERIFY NUDGE:")) == true
+
+  // Edit followed by a verification MCP tool clears dirty.
+  call_at("Edit")
+  call_at("mcp__xo__check")
+  let bf2 = call_bf()
+  expect(ambient.get_bool(bf2, "allow_finish", false)) == true
+
+  // Write followed by Bash clears dirty.
+  call_at("Write")
+  call_at("Bash")
+  let bf3 = call_bf()
+  expect(ambient.get_bool(bf3, "allow_finish", false)) == true
+}
+
+test "loop_guard canonicalizes JSON keys, excludes TodoWrite, resets on TaskOutput and new turn" {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(loop_guard_plugin(6))?
+  let sid = "s-loop-canon"
+
+  let call_at = fn(tool: Str, inp: json.Value) -> json.Value {
+    let payload = ambient.jobj([
+      ("session_id", ambient.jstr(sid)),
+      ("tool", ambient.jstr(tool)),
+      ("input", inp),
+      ("output", ambient.jstr("ok")),
+      ("is_error", ambient.jbool(false)),
+      ("abort", ambient.jbool(false)),
+      ("abort_reason", ambient.jstr("")),
+    ])
+    rt.run_pipeline("after_tool", payload) ?? _ => payload
+  }
+
+  let a1 = ambient.jobj([("a", ambient.jint(1)), ("b", ambient.jstr("x"))])
+  let a2 = ambient.jobj([("b", ambient.jstr("x")), ("a", ambient.jint(1))])
+
+  // Calls 1 & 2 (different key order) stay quiet; TodoWrite in between is transparent.
+  let r1 = call_at("Grep", a1)
+  expect(ambient.get_str(r1, "output")) == "ok"
+  let _ = call_at("TodoWrite", ambient.jobj([("todos", ambient.jlist([]))]))
+  let r2 = call_at("Grep", a2)
+  expect(ambient.get_str(r2, "output")) == "ok"
+
+  // Call 3: gentle reminder.
+  let r3 = call_at("Grep", a1)
+  expect(ambient.get_str(r3, "output").contains("(3x)")) == true
+  expect(ambient.get_bool(r3, "abort", false)) == false
+
+  // Call 4: quiet between 3 and 5; Call 5: detailed reminder with canonical args.
+  let _ = call_at("Grep", a2)
+  let r5 = call_at("Grep", a1)
+  expect(ambient.get_str(r5, "output").contains("(5x)")) == true
+  expect(ambient.get_str(r5, "output").contains("{\"a\":1,\"b\":\"x\"}")) == true
+  expect(ambient.get_bool(r5, "abort", false)) == false
+
+  // Call 6 hits max_dups=6 -> abort!
+  let r6 = call_at("Grep", a2)
+  expect(ambient.get_bool(r6, "abort", false)) == true
+
+  // TaskOutput resets the chain so polling does not trigger a loop.
+  let _ = call_at("TaskOutput", ambient.jobj([("task_id", ambient.jstr("bg-1"))]))
+  let r7 = call_at("Grep", a1)
+  expect(ambient.get_str(r7, "output")) == "ok"
+  expect(ambient.get_bool(r7, "abort", false)) == false
+}
+
+test "spill-to-disk, Edit.replace_all, ApplyPatch preflight/commit, and opt-in fs_guard" uses (clock, env, fs, net.dial, proc) {
+  let ws = "/tmp/xo_hxo_dsh_tools_${os.clock.now().unix_millis()}"
+  let state_dir = "${ws}/.state"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup dsh tools ws") }
+  os.fs.write("${ws}/dup.txt", "foo 1\nfoo 2\nfoo 3\n".bytes())?
+  os.fs.write("${ws}/a.txt", "alpha\nbeta\ngamma\n".bytes())?
+  os.fs.write("${ws}/drop.txt", "bye\n".bytes())?
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(state_dir)
+    let bridge = new_os_bridge()
+    let sid = "s-dsh-1"
+
+    scope sc {
+      let cfg = HxoConfig{workspace: ws, state_dir: state_dir, bash_max_bytes: 500}
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      let _ = mount_default_plugins(rt, st, bridge)?
+      let _ = rt.mount(fs_guard_plugin(bridge))?
+
+      // 1. Spill-to-disk: oversized Bash output spills full log to state_dir/spills and is readable via Read.
+      let bash_res = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("python3 -c 'for i in range(1, 80): print(f\"LINE_{i:03d}_PAYLOAD_0123456789\")'"))])),
+      ]))?
+      let bash_txt = match bash_res { json.Value.Str(t) => t; other => other.encode() }
+      expect(bash_txt.contains("Full output stored at:")) == true
+      let marker = "Full output stored at: "
+      let pos = bash_txt.find(marker) ?? -1
+      expect(pos >= 0) == true
+      let rest = bash_txt[pos + marker.len()..bash_txt.len()]
+      let end_p = rest.find(". Use Read") ?? -1
+      expect(end_p > 0) == true
+      let spill_p = rest[0..end_p]
+      let read_spill = rt.call_service("tool:Read", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr(spill_p)), ("start_line", ambient.jint(40)), ("end_line", ambient.jint(42))])),
+      ]))?
+      let read_spill_txt = match read_spill { json.Value.Str(t) => t; other => other.encode() }
+      expect(read_spill_txt.contains("LINE_040_PAYLOAD")) == true
+
+      // 2. Edit.replace_all & no-op rejection.
+      let noop_res = rt.call_service("tool:Edit", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("dup.txt")), ("old_string", ambient.jstr("foo")), ("new_string", ambient.jstr("foo"))])),
+      ]))?
+      expect(noop_res.encode().contains("must differ")) == true
+
+      let repl_res = rt.call_service("tool:Edit", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("file_path", ambient.jstr("dup.txt")), ("old_string", ambient.jstr("foo")), ("new_string", ambient.jstr("bar")), ("replace_all", ambient.jbool(true))])),
+      ]))?
+      expect(repl_res.encode().contains("3 occurrences replaced")) == true
+      expect(o.fs.read_text("${ws}/dup.txt") ?? _ => "") == "bar 1\nbar 2\nbar 3\n"
+
+      // 3. ApplyPatch: preflight failure leaves disk untouched; valid multi-file patch applies Add/Update/Move/Delete.
+      let bad_patch = "*** Begin Patch\n*** Add File: untouched.txt\n+hello\n*** Update File: a.txt\n@@\n-NONEXISTENT\n+boom\n*** End Patch\n"
+      let bad_res = rt.call_service("tool:ApplyPatch", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("input", ambient.jstr(bad_patch))])),
+      ]))?
+      expect(bad_res.encode().contains("failed to match")) == true
+      expect(o.fs.exists("${ws}/untouched.txt") ?? _ => true) == false
+
+      let good_patch = "*** Begin Patch\n*** Add File: created.txt\n+hi\n+there\n*** Update File: a.txt\n*** Move to: a_moved.txt\n@@\n alpha\n-beta\n+BETA\n gamma\n*** Delete File: drop.txt\n*** End Patch\n"
+      let good_res = rt.call_service("tool:ApplyPatch", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("input", ambient.jstr(good_patch))])),
+      ]))?
+      expect(good_res.encode().contains("Applied patch (3 file(s))")) == true
+      expect(o.fs.read_text("${ws}/created.txt") ?? _ => "") == "hi\nthere\n"
+      expect(o.fs.exists("${ws}/a.txt") ?? _ => true) == false
+      expect(o.fs.read_text("${ws}/a_moved.txt") ?? _ => "") == "alpha\nBETA\ngamma\n"
+      expect(o.fs.exists("${ws}/drop.txt") ?? _ => true) == false
+
+      // 4. Opt-in fs_guard: denies Edit before Read, allows after Read, denies after external edit.
+      let bt_unread = rt.run_pipeline("before_tool", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("mode", ambient.jstr("edit")),
+        ("tool", ambient.jstr("Edit")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("created.txt"))])),
+        ("decision", ambient.jstr("allow")),
+        ("reason", ambient.jstr("")),
+      ])) ?? _ => ambient.jobj([])
+      expect(ambient.get_str(bt_unread, "decision")) == "deny"
+      expect(ambient.get_str(bt_unread, "policy_class")) == "fs_guard"
+
+      let _ = rt.run_pipeline("after_tool", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("tool", ambient.jstr("Read")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("created.txt"))])),
+        ("output", ambient.jstr("ok")),
+        ("is_error", ambient.jbool(false)),
+      ]))?
+      let bt_read = rt.run_pipeline("before_tool", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("mode", ambient.jstr("edit")),
+        ("tool", ambient.jstr("Edit")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("created.txt"))])),
+        ("decision", ambient.jstr("allow")),
+        ("reason", ambient.jstr("")),
+      ])) ?? _ => ambient.jobj([])
+      expect(ambient.get_str(bt_read, "decision")) == "allow"
+
+      // External write invalidates CAS version -> fs_guard denies with re-read remedy.
+      o.fs.write("${ws}/created.txt", "externally modified content\n".bytes())?
+      let bt_stale = rt.run_pipeline("before_tool", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("workspace", ambient.jstr(ws)),
+        ("mode", ambient.jstr("edit")),
+        ("tool", ambient.jstr("Edit")),
+        ("input", ambient.jobj([("file_path", ambient.jstr("created.txt"))])),
+        ("decision", ambient.jstr("allow")),
+        ("reason", ambient.jstr("")),
+      ])) ?? _ => ambient.jobj([])
+      expect(ambient.get_str(bt_stale, "decision")) == "deny"
+      expect(ambient.get_str(bt_stale, "reason").contains("changed on disk")) == true
+
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "HTTP 400 context overflow auto-compacts via cache-reusing checkpoint and retries cleanly" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_hxo_overflow_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup overflow ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let step = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let cur = step.add(1) - 1
+      let btxt = req.body.to_str_lossy()
+      if cur == 0 {
+        // First attempt fails with Anthropic-style HTTP 400 prompt overflow!
+        return Ok(http.text(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 1600357 tokens > 1000000 maximum\"}}").with_header("Content-Type", "application/json"))
+      }
+      if cur == 1 {
+        // Second call is the cache-reusing checkpoint summarizer (same tools + prefix + compaction prompt).
+        expect(btxt.contains("CONTEXT CHECKPOINT COMPACTION")) == true
+        expect(btxt.contains("\"name\":\"Read\"")) == true
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Progress: investigated module X. Next: reply done."))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(50)), ("output_tokens", ambient.jint(20))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      // Third call retries with the <compacted-summary> checkpoint and succeeds!
+      expect(btxt.contains("<compacted-summary>")) == true
+      expect(btxt.contains("Progress: investigated module X.")) == true
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Recovered cleanly after compaction."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(30)), ("output_tokens", ambient.jint(10))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 4, compact_budget_chars: 0}
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock overflow stop") })
+      let _ = mount_default_plugins(rt, st, bridge)?
+
+      let s0 = st.create_session(o.clock, ws, "edit")
+      var seeded = st.get_session(s0.id) ?? s0
+      seeded.messages = [
+        ChatMsg{role: "user", content: ambient.jstr("turn 1 prompt")},
+        ChatMsg{role: "assistant", content: ambient.jstr("turn 1 answer")},
+        ChatMsg{role: "user", content: ambient.jstr("turn 2 prompt")},
+        ChatMsg{role: "assistant", content: ambient.jstr("turn 2 answer")},
+        ChatMsg{role: "user", content: ambient.jstr("turn 3 prompt")},
+        ChatMsg{role: "assistant", content: ambient.jstr("turn 3 answer")},
+      ]
+      let _ = st.save_session_preserving_live(s0.id, seeded)
+
+      let out = run_hxo_turn(o, rt, st, s0.id, "continue work", cfg)
+      expect(out.error) == ""
+      expect(out.final_text) == "Recovered cleanly after compaction."
+      expect(step.get()) == 3
+      stopper.stop()
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "SubagentFork inherits parent history and goal round driver continues until GoalUpdate complete" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_hxo_fork_goal_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup fork goal ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let sub_bridge = new_subagent_bridge()
+    let step = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let cur = step.add(1) - 1
+      let btxt = req.body.to_str_lossy()
+      if cur == 0 {
+        // Parent Turn 1: calls SubagentFork to verify inherited context.
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            mk_tool_use("tf1", "SubagentFork", ambient.jobj([("task", ambient.jstr("report the secret code")), ("role", ambient.jstr("researcher"))])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(20)), ("output_tokens", ambient.jint(10))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      if cur == 1 {
+        // Forked child MUST see the parent's prior message ("SECRET_CODE_99")!
+        expect(btxt.contains("SECRET_CODE_99")) == true
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Confirmed SECRET_CODE_99 from parent history."))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(25)), ("output_tokens", ambient.jint(10))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      if cur == 2 {
+        // Parent tries to finish while goal is still active -> goal round driver injects <goal_round>!
+        expect(btxt.contains("Confirmed SECRET_CODE_99")) == true
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Intermediate progress"))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(30)), ("output_tokens", ambient.jint(8))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      if cur == 3 {
+        // Goal round 1/3 injected -> model calls GoalUpdate(action="complete", evidence=...).
+        expect(btxt.contains("<goal_round>")) == true
+        expect(btxt.contains("Round: 1/3")) == true
+        let body = ambient.jobj([
+          ("content", ambient.jlist([
+            mk_tool_use("tg1", "GoalUpdate", ambient.jobj([("action", ambient.jstr("complete")), ("evidence", ambient.jstr("Verified SECRET_CODE_99 via forked subagent"))])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(35)), ("output_tokens", ambient.jint(10))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      // Goal completed -> model finishes cleanly!
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Goal achieved and verified."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([("input_tokens", ambient.jint(40)), ("output_tokens", ambient.jint(8))])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let cfg = HxoConfig{llm_url: "http://${addr}/v1", workspace: ws, stream: false, max_turns: 8}
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { run_subagent_bridge(o, st, bridge, cfg, sub_bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock fork goal stop") })
+      let _ = mount_default_plugins(rt, st, bridge)?
+      let _ = rt.mount(subagent_plugin(sub_bridge))?
+      let _ = rt.mount(goal_plugin(3))?
+
+      let s0 = st.create_session(o.clock, ws, "edit")
+      var seeded = st.get_session(s0.id) ?? s0
+      seeded.messages = [
+        ChatMsg{role: "user", content: ambient.jstr("Remember SECRET_CODE_99")},
+        ChatMsg{role: "assistant", content: ambient.jstr("Noted SECRET_CODE_99.")},
+      ]
+      let _ = st.save_session_preserving_live(s0.id, seeded)
+      let _ = rt.call_service("goal.set", ambient.jobj([
+        ("session_id", ambient.jstr(s0.id)),
+        ("objective", ambient.jstr("Verify SECRET_CODE_99 via forked subagent")),
+        ("max_rounds", ambient.jint(3)),
+      ]))?
+
+      let out = run_hxo_turn(o, rt, st, s0.id, "run forked verification", cfg)
+      expect(out.error) == ""
+      expect(out.stopped_by) == "model"
+      expect(out.final_text) == "Goal achieved and verified."
+      let g_after = rt.call_service("goal.get", ambient.jobj([("session_id", ambient.jstr(s0.id))]))?
+      expect(ambient.get_str(g_after, "status")) == "completed"
+      stopper.stop()
+      sub_bridge.stop()
+      rt.shutdown()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "mcp management: .mcp.json, env expansion, SSE body, ToolSearch defer/activate, and config save/remove" {
+  // 1. Parse Claude/Cursor `.mcp.json` (`mcpServers` with stdio + HTTP + headers + env + defer_tools).
+  let raw_mcp_json = r#"{
+    "mcpServers": {
+      "github": {
+        "command": "npx",
+        "args": ["-y", "@mcp/github"],
+        "env": {"GITHUB_TOKEN": "${GH_TOK:-fallback_tok}"},
+        "defer_tools": true
+      },
+      "remote": {
+        "url": "https://mcp.example.com/v1",
+        "headers": {"Authorization": "Bearer ${API_KEY}"},
+        "disabled": true
+      }
+    }
+  }"#
+  let specs = parse_mcp_json_doc(raw_mcp_json, "/ws", "project:.mcp.json")?
+  expect(specs.len()) == 2
+  var found_gh = false
+  var found_rem = false
+  for sp in specs {
+    if sp.name == "github" {
+      found_gh = true
+      expect(sp.command) == "npx"
+      expect(sp.args.len()) == 2
+      expect(sp.defer_tools) == true
+      expect(sp.env.len()) == 1
+    } else if sp.name == "remote" {
+      found_rem = true
+      expect(sp.url) == "https://mcp.example.com/v1"
+      expect(sp.disabled) == true
+      expect(sp.headers.len()) == 1
+    }
+  }
+  expect(found_gh) == true
+  expect(found_rem) == true
+
+  // 2. Streamable HTTP SSE body parsing + plain JSON parsing.
+  let sse_body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n"
+  let sse_res = parse_mcp_http_body(sse_body, 7)?
+  expect(sse_res.encode().contains("ping")) == true
+  let json_res = parse_mcp_http_body("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}", 2)?
+  expect(ambient.get_bool(json_res, "ok", false)) == true
+
+  // 3. Deferred MCP mounting + `ToolSearch` dynamic activation + KV-cache prefix merge.
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let req_ch: Chan[McpReq] = Chan.new(8)
+  let dummy_spec = McpSpec{name: "demo", command: "demo", defer_tools: true}
+  let dummy_tools = [
+    McpDiscoveredTool{
+      server: "demo",
+      raw_name: "query_sql",
+      full_name: "mcp__demo__query_sql",
+      description: "[MCP:demo] Run a read-only SQL query against analytics DB",
+      input_schema: ambient.jobj([("type", ambient.jstr("object"))]),
+    },
+    McpDiscoveredTool{
+      server: "demo",
+      raw_name: "create_issue",
+      full_name: "mcp__demo__create_issue",
+      description: "[MCP:demo] Create a GitHub issue",
+      input_schema: ambient.jobj([("type", ambient.jstr("object"))]),
+    },
+  ]
+  let _ = mount_mcp_bridge(rt, dummy_spec, dummy_tools, req_ch, true)?
+  let _ = rt.mount(mcp_tool_search_plugin(rt))?
+
+  // Upfront catalog should contain ONLY `ToolSearch`, NOT the deferred schemas yet!
+  let initial_tools = active_tool_defs(rt)
+  expect(initial_tools.len()) == 1
+  expect(initial_tools[0].name) == "ToolSearch"
+  expect(deferred_tool_defs(rt).len()) == 2
+  // Prompt section should advertise deferred tools.
+  let psec = collect_prompt_sections(rt)
+  expect(psec.contains("Deferred MCP Tools")) == true
+  expect(psec.contains("mcp__demo__query_sql")) == true
+
+  // Call `ToolSearch(query="sql")` -> activates `mcp__demo__query_sql`!
+  let ts_out = rt.call_service("tool:ToolSearch", ambient.jobj([
+    ("args", ambient.jobj([("query", ambient.jstr("sql"))])),
+  ]))?
+  expect(ts_out.encode().contains("mcp__demo__query_sql")) == true
+
+  let after_tools = active_tool_defs(rt)
+  expect(after_tools.len()) == 2
+  // `merge_cached_and_live_tools` preserves cached order first and appends newly activated tools!
+  let merged = merge_cached_and_live_tools(initial_tools, after_tools)
+  expect(merged.len()) == 2
+  expect(merged[0].name) == "ToolSearch"
+  expect(merged[1].name) == "mcp__demo__query_sql"
+  rt.shutdown()
+}
+
+test "skills v2: multi-dir discovery, frontmatter flags, $ARGUMENTS, model Skill tool, and live reload" uses (clock, fs) {
+  let root = "/tmp/xo_hxo_skills_v2_${os.clock.now().unix_millis()}"
+  let ws = "${root}/proj"
+  let home = "${root}/home"
+  os.fs.create_dir_all("${ws}/.hxo/skills/deploy")?
+  os.fs.create_dir_all("${ws}/.claude/skills/review")?
+  os.fs.create_dir_all("${home}/.agents/skills")?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup skills v2 ws") }
+
+  os.fs.write("${ws}/.hxo/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: \"Deploy service safely\"\ndisable-model-invocation: true\nallowed-tools: Bash(git*), Read\n---\nRun deploy for $ARGUMENTS now.\n".bytes())?
+  os.fs.write("${ws}/.claude/skills/review/SKILL.md", "---\nname: review\ndescription: Review pull requests for bugs\nallowed-tools: [Read, Grep]\n---\nInspect $ARGUMENTS carefully.\n".bytes())?
+  os.fs.write("${home}/.agents/skills/notes.md", "---\ndescription: Take structured engineering notes\n---\nWrite clean notes.\n".bytes())?
+
+  let skills = discover_workspace_skills(os.fs, ws, home)
+  expect(skills.len()) == 3
+
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let sh = new_skills_holder()
+  let n1 = sh.reload(os.fs, rt, ws, home)
+  expect(n1) == 3
+
+  // Slash command expansion works for slash-only skills and substitutes `$ARGUMENTS`.
+  let exp_opt = expand_skill_command(rt, "/deploy prod-us-east")
+  expect(exp_opt.is_some()) == true
+  match exp_opt {
+    Some((nm, body)) => {
+      expect(nm) == "deploy"
+      expect(body.contains("Run deploy for prod-us-east now.")) == true
+      expect(body.contains("Skill directory:")) == true
+      expect(body.contains("Bash(git*)")) == true
+    }
+    None => {}
+  }
+
+  // `prompt:section:skills` includes model-triggerable skills (`review`, `notes`) and omits `disable-model-invocation` (`deploy`).
+  let psec = collect_prompt_sections(rt)
+  expect(psec.contains("## Available Skills")) == true
+  expect(psec.contains("`review`")) == true
+  expect(psec.contains("`notes`")) == true
+  expect(psec.contains("`deploy`")) == false
+
+  // `Skill` tool loads `review` with `$ARGUMENTS` and rejects slash-only `deploy`.
+  let sk_out = rt.call_service("tool:Skill", ambient.jobj([
+    ("args", ambient.jobj([("name", ambient.jstr("review")), ("args", ambient.jstr("PR #42"))])),
+  ]))?
+  expect(sk_out.encode().contains("Inspect PR #42 carefully.")) == true
+  expect(rt.call_service("tool:Skill", ambient.jobj([
+    ("args", ambient.jobj([("name", ambient.jstr("deploy"))])),
+  ])).is_err()) == true
+
+  // Live reload picks up a newly created skill in `.agents/skills`.
+  os.fs.create_dir_all("${ws}/.agents/skills")?
+  os.fs.write("${ws}/.agents/skills/bench.md", "---\ndescription: Run benchmarks\n---\nBenchmark all packages.\n".bytes())?
+  let n2 = sh.reload(os.fs, rt, ws, home)
+  expect(n2) == 4
+  let sk_out2 = rt.call_service("tool:Skill", ambient.jobj([
+    ("args", ambient.jobj([("name", ambient.jstr("bench"))])),
+  ]))?
+  expect(sk_out2.encode().contains("Benchmark all packages.")) == true
+  rt.shutdown()
+}
+
+test "lsp helpers: framing, URI mapping, modified-file extraction, and spec merging" {
+  let msg = ambient.jobj([("jsonrpc", ambient.jstr("2.0")), ("id", ambient.jint(1))])
+  let frame = lsp_encode_frame(msg).to_str_lossy()
+  expect(frame.starts_with("Content-Length: ")) == true
+  expect(frame.contains("\r\n\r\n")) == true
+
+  let uri = lsp_path_to_uri("/tmp/my proj/main.xo")
+  expect(uri) == "file:///tmp/my%20proj/main.xo"
+  expect(lsp_uri_to_path(uri)) == "/tmp/my proj/main.xo"
+
+  let f_edit = extract_modified_files_from_tool("Edit", ambient.jobj([("file_path", ambient.jstr("src/a.xo"))]))
+  expect(f_edit.len()) == 1
+  expect(f_edit[0]) == "src/a.xo"
+
+  let patch = "*** Begin Patch\n*** Update File: a.xo\n@@\n-x\n+y\n*** Add File: b.xo\n+fn hi() {}\n*** End Patch"
+  let f_patch = extract_modified_files_from_tool("ApplyPatch", ambient.jobj([("patch", ambient.jstr(patch))]))
+  expect(f_patch.len()) == 2
+  expect(f_patch[0]) == "a.xo"
+  expect(f_patch[1]) == "b.xo"
+
+  let defaults = default_lsp_specs("/Users/test")
+  let merged = merge_lsp_specs(defaults, [LspServerSpec{lang: "xo", command: "/custom/xo", disabled: false}])
+  var found_custom = false
+  for sp in merged {
+    if sp.lang == "xo" {
+      expect(sp.command) == "/custom/xo"
+      found_custom = true
+    }
+  }
+  expect(found_custom) == true
+}
+
+test "lsp plugin real xo lsp: symbols, hover, and post-edit auto-diagnostics" uses (clock, env, fs, proc) {
+  let ws = "/tmp/xo_hxo_lsp_real_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup lsp test ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    o.fs.write("${ws}/xo.mod", "module example.com/lsptest\n".bytes())?
+    let good_src = "pub fn add_nums(a: Int, b: Int) -> Int {\n  a + b\n}\n"
+    o.fs.write("${ws}/main.xo", good_src.bytes())?
+
+    // Also verify MCP config save/remove + env expansion in the same temp workspace.
+    let saved_p = save_mcp_config(o.fs, o.proc, ws, "", "project", McpSpec{
+      name: "demo_srv",
+      command: "echo",
+      args: ["ok"],
+      defer_tools: true,
+    })?
+    expect(saved_p.ends_with(".hxo.json")) == true
+    let (_, was_rm) = remove_mcp_config(o.fs, o.proc, ws, "", "project", "demo_srv")?
+    expect(was_rm) == true
+    expect(expand_mcp_env_str(r#"Bearer ${HXO_NONEXISTENT_VAR:-def123}"#, o.env, {})) == "Bearer def123"
+    expect(expand_mcp_env_str(r#"Bearer ${CFG_TOK}"#, o.env, {"CFG_TOK": "abc999"})) == "Bearer abc999"
+
+    let home_dir = o.env.get("HOME") ?? ""
+    let specs = default_lsp_specs(home_dir)
+    let lb = new_lsp_bridge()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    scope sc {
+      sc.spawn(fn() { run_lsp_bridge(o, ws, specs, lb) })
+      let _ = rt.mount(lsp_plugin(lb, ws))?
+
+      // 1. Symbols query lazily starts `xo lsp` and returns `add_nums`.
+      let sym_res = rt.call_service("tool:Lsp", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("op", ambient.jstr("symbols")), ("file_path", ambient.jstr("main.xo"))])),
+      ]))?
+      expect(sym_res.encode().contains("add_nums")) == true
+
+      // 2. Hover query on `add_nums` returns signature info.
+      let hov_res = rt.call_service("tool:Lsp", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([
+          ("op", ambient.jstr("hover")),
+          ("file_path", ambient.jstr("main.xo")),
+          ("line", ambient.jint(1)),
+          ("character", ambient.jint(9)),
+        ])),
+      ]))?
+      expect(hov_res.encode().contains("Int")) == true
+
+      // 3. Introduce a type error in `main.xo` and run `after_tool` for `Edit` -> auto-diagnostics appended!
+      let bad_src = "pub fn add_nums(a: Int, b: Int) -> Int {\n  \"wrong_type\"\n}\n"
+      o.fs.write("${ws}/main.xo", bad_src.bytes())?
+      let at_bad = rt.run_pipeline("after_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s1")),
+        ("workspace", ambient.jstr(ws)),
+        ("tool", ambient.jstr("Edit")),
+        ("args", ambient.jobj([("file_path", ambient.jstr("main.xo"))])),
+        ("output", ambient.jstr("Edited main.xo")),
+        ("is_error", ambient.jbool(false)),
+      ]))?
+      let out_bad = ambient.get_str(at_bad, "output")
+      expect(out_bad.contains("[LSP diagnostics: main.xo]")) == true
+      expect(out_bad.contains("error")) == true
+
+      // 4. Fix `main.xo` -> clean edit adds ZERO diagnostics!
+      o.fs.write("${ws}/main.xo", good_src.bytes())?
+      let at_good = rt.run_pipeline("after_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s1")),
+        ("workspace", ambient.jstr(ws)),
+        ("tool", ambient.jstr("Edit")),
+        ("args", ambient.jobj([("file_path", ambient.jstr("main.xo"))])),
+        ("output", ambient.jstr("Edited main.xo")),
+        ("is_error", ambient.jbool(false)),
+      ]))?
+      expect(ambient.get_str(at_good, "output")) == "Edited main.xo"
+
+      // 5. Status reports `xo` as `running`, then `stop_server("xo")` stops it cleanly.
+      let st_list = lb.status()
+      var xo_running = false
+      for it in st_list {
+        if it.lang == "xo" && it.status == "running" { xo_running = true }
+      }
+      expect(xo_running) == true
+      let stop_msg = lb.stop_server("xo")
+      expect(stop_msg.contains("xo")) == true
+
+      rt.shutdown()
+      lb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "scoped rules helpers: glob matching, YAML frontmatter, and ancestor dirs" {
+  expect(matches_rule_glob("visor/gpu/metal.xo", "visor/**")) == true
+  expect(matches_rule_glob("other/gpu/metal.xo", "visor/**")) == false
+  expect(matches_rule_glob("tui/render.xo", "**/*.xo")) == true
+  expect(matches_rule_glob("main.xo", "**/*.xo")) == true
+  expect(matches_rule_glob("tui/render.md", "**/*.xo")) == false
+  expect(matches_rule_glob("tui/render.xo", "tui/*.xo")) == true
+
+  let raw_multi = "---\nname: gpu-rules\npaths:\n  - \"visor/**\"\n  - \"**/*.metal\"\n---\nAlways check Metal alignment.\n"
+  let r = parse_rule_markdown("fallback", raw_multi, "/ws/.hxo/rules/gpu.md", "project:.hxo")
+  expect(r.name) == "gpu-rules"
+  expect(r.paths.len()) == 2
+  expect(r.paths[0]) == "visor/**"
+  expect(r.paths[1]) == "**/*.metal"
+  expect(r.body) == "Always check Metal alignment."
+
+  let ancs = ancestor_rel_dirs("visor/gpu/metal.xo")
+  expect(ancs.len()) == 2
+  expect(ancs[0]) == "visor"
+  expect(ancs[1]) == "visor/gpu"
+
+  expect(sanitize_worktree_name("Feat/My Branch #1!")) == "feat-my-branch-1"
+  let parsed_wt = parse_worktree_porcelain("worktree /repo\nHEAD abcdef123456\nbranch refs/heads/main\n\nworktree /repo/.hxo/worktrees/w1\nHEAD 9876543210ab\nbranch refs/heads/hxo/w1\n")
+  expect(parsed_wt.len()) == 2
+  expect(parsed_wt[0].branch) == "main"
+  expect(parsed_wt[1].branch) == "hxo/w1"
+}
+
+test "scoped rules & nested AGENTS.md: static unconditional + lazy 1-shot injection" uses (clock, fs) {
+  let root = "/tmp/xo_hxo_rules_${os.clock.now().unix_millis()}"
+  let ws = "${root}/ws"
+  os.fs.create_dir_all("${ws}/.hxo/rules")?
+  os.fs.create_dir_all("${ws}/.claude/rules")?
+  os.fs.create_dir_all("${ws}/visor/gpu")?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup rules test") }
+
+  os.fs.write("${ws}/.hxo/rules/global_style.md", "Keep functions short and clear.\n".bytes())?
+  os.fs.write("${ws}/.claude/rules/gpu_only.md", "---\npaths: [\"visor/**\"]\n---\nNever skip GPU fence waits.\n".bytes())?
+  os.fs.write("${ws}/AGENTS.md", "Root agents doc should NOT appear as nested.\n".bytes())?
+  os.fs.write("${ws}/visor/AGENTS.md", "Visor subdir rule: keep DMA zero-copy.\n".bytes())?
+  os.fs.write("${ws}/visor/gpu/CLAUDE.md", "GPU subdir rule: verify shader stage.\n".bytes())?
+
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let rh = new_rules_holder()
+  let (nr, nn) = rh.reload(os.fs, rt, ws, "")
+  expect(nr) == 2
+  expect(nn) == 2
+
+  // Static prompt gets unconditional `global_style`, NOT path-scoped `gpu_only` or nested AGENTS.
+  let psec = collect_prompt_sections(rt)
+  expect(psec.contains("Keep functions short and clear.")) == true
+  expect(psec.contains("Never skip GPU fence waits.")) == false
+  expect(psec.contains("keep DMA zero-copy")) == false
+
+  // Reading a file outside `visor/` triggers nothing.
+  let out_root = rt.run_pipeline("after_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("workspace", ambient.jstr(ws)),
+    ("tool", ambient.jstr("Read")),
+    ("args", ambient.jobj([("file_path", ambient.jstr("README.md"))])),
+    ("output", ambient.jstr("readme text")),
+    ("is_error", ambient.jbool(false)),
+  ]))?
+  expect(ambient.get_str(out_root, "output")) == "readme text"
+
+  // Reading `visor/gpu/metal.xo` injects BOTH nested docs and the `gpu_only` scoped rule once!
+  let out_gpu1 = rt.run_pipeline("after_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("workspace", ambient.jstr(ws)),
+    ("tool", ambient.jstr("Read")),
+    ("args", ambient.jobj([("file_path", ambient.jstr("visor/gpu/metal.xo"))])),
+    ("output", ambient.jstr("metal code")),
+    ("is_error", ambient.jbool(false)),
+  ]))?
+  let txt1 = ambient.get_str(out_gpu1, "output")
+  expect(txt1.contains("<scoped-rules>")) == true
+  expect(txt1.contains("keep DMA zero-copy")) == true
+  expect(txt1.contains("verify shader stage")) == true
+  expect(txt1.contains("Never skip GPU fence waits.")) == true
+
+  // Second read in the same subtree during the same session does NOT duplicate rules!
+  let out_gpu2 = rt.run_pipeline("after_tool", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("workspace", ambient.jstr(ws)),
+    ("tool", ambient.jstr("Read")),
+    ("args", ambient.jobj([("file_path", ambient.jstr("visor/gpu/other.xo"))])),
+    ("output", ambient.jstr("other code")),
+    ("is_error", ambient.jbool(false)),
+  ]))?
+  expect(ambient.get_str(out_gpu2, "output")) == "other code"
+  rt.shutdown()
+}
+
+test "git worktree isolation: create, clean auto-cleanup, and dirty preservation" uses (clock, env, fs, proc) {
+  let root = "/tmp/xo_hxo_wt_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(root)?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup wt test repo") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let _ = o.proc.cmd("git", ["init", "-q"]).dir(root).output()?
+    let _ = o.proc.cmd("git", ["config", "user.email", "test@example.com"]).dir(root).output()?
+    let _ = o.proc.cmd("git", ["config", "user.name", "Test"]).dir(root).output()?
+    o.fs.write("${root}/hello.txt", "v1\n".bytes())?
+    let _ = o.proc.cmd("git", ["add", "hello.txt"]).dir(root).output()?
+    let _ = o.proc.cmd("git", ["commit", "-q", "-m", "init"]).dir(root).output()?
+
+    // 1. Create worktree, verify clean status + listing + cleanup removes directory and branch.
+    let wt1 = create_git_worktree(o, root, "feature-a", "hxo")?
+    expect(wt1.branch) == "hxo/feature-a"
+    let wts = list_git_worktrees(o, root)?
+    expect(wts.len()) == 2
+    let (ch1, _) = worktree_has_changes(o, wt1)
+    expect(ch1) == false
+    cleanup_git_worktree(o, wt1, true)?
+    let wt1_gone = match o.fs.stat(wt1.path) {
+      Ok(None) => true
+      Err(_) => true
+      _ => false
+    }
+    expect(wt1_gone) == true
+
+    // 2. Second worktree with edits detects changes while main repo stays clean.
+    let wt2 = create_git_worktree(o, root, "feature-b", "hxo")?
+    o.fs.write("${wt2.path}/hello.txt", "v2 modified\n".bytes())?
+    let (ch2, sum2) = worktree_has_changes(o, wt2)
+    expect(ch2) == true
+    expect(sum2.contains("modified")) == true
+    let parent_st = o.proc.cmd("git", ["status", "--porcelain"]).dir(root).output()?
+    expect(parent_st.stdout.to_str_lossy().trim()) == ""
+    cleanup_git_worktree(o, wt2, true)?
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "shareable plugin bundles: install, ${HXO_PLUGIN_ROOT} expansion, skills/rules/mcps/hooks, enable/disable, remove" uses (clock, env, fs, proc) {
+  let root = "/tmp/xo_hxo_bundle_${os.clock.now().unix_millis()}"
+  let ws = "${root}/ws"
+  let home = "${root}/home"
+  let src_pack = "${root}/src_pack"
+  os.fs.create_dir_all(ws)?
+  os.fs.create_dir_all(home)?
+  os.fs.create_dir_all("${src_pack}/.hxo-plugin")?
+  os.fs.create_dir_all("${src_pack}/skills/pack-audit")?
+  os.fs.create_dir_all("${src_pack}/rules")?
+  os.fs.create_dir_all("${src_pack}/hooks")?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup bundle test") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let manifest = r#"{
+      "name": "acme-pack",
+      "version": "1.2.3",
+      "description": "Acme engineering workflow bundle",
+      "author": "acme"
+    }"#
+    o.fs.write("${src_pack}/.hxo-plugin/manifest.json", manifest.bytes())?
+    o.fs.write("${src_pack}/AGENTS.md", "Bundle instruction: always tag releases.\n".bytes())?
+    o.fs.write("${src_pack}/skills/pack-audit/SKILL.md", "---\ndescription: Run acme security audit\n---\nAudit $ARGUMENTS thoroughly.\n".bytes())?
+    o.fs.write("${src_pack}/rules/api.md", "---\npaths: [\"api/**\"]\n---\nValidate all API schemas.\n".bytes())?
+    let mcp_raw = r#"{
+      "mcpServers": {
+        "acme": {
+          "command": "${HXO_PLUGIN_ROOT}/bin/acme-mcp",
+          "args": ["--root", "${CLAUDE_PLUGIN_ROOT}"]
+        }
+      }
+    }"#
+    o.fs.write("${src_pack}/.mcp.json", mcp_raw.bytes())?
+    let hooks_raw = r#"{
+      "hooks": [
+        {"event": "after_tool", "tool": "Edit", "command": "${HXO_PLUGIN_ROOT}/scripts/lint.sh"}
+      ]
+    }"#
+    o.fs.write("${src_pack}/hooks/hooks.json", hooks_raw.bytes())?
+
+    // Install into project scope.
+    let installed = install_plugin_bundle(o, ws, home, "project", src_pack)?
+    expect(installed.name) == "acme-pack"
+    expect(installed.version) == "1.2.3"
+    expect(installed.scope) == "project"
+    expect(installed.enabled) == true
+    expect(installed.mcps.len()) == 1
+    expect(installed.mcps[0].command) == "${installed.root}/bin/acme-mcp"
+    expect(installed.mcps[0].args[1]) == installed.root
+    expect(installed.hooks.len()) == 1
+    expect(installed.hooks[0].command) == "${installed.root}/scripts/lint.sh"
+
+    // Verify skills, rules, and instructions compose cleanly onto Ambient.
+    let bs = discover_plugin_bundles(o.fs, ws, home)
+    expect(bs.len()) == 1
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let _ = rt.mount(bundles_plugin(bs))?
+    let sh = new_skills_holder()
+    let n_sk = sh.reload(o.fs, rt, ws, home, bundle_skill_dirs(bs))
+    expect(n_sk) == 1
+    let rh = new_rules_holder()
+    let (n_rl, _) = rh.reload(o.fs, rt, ws, home, bundle_rule_dirs(bs))
+    expect(n_rl) == 1
+    let psec = collect_prompt_sections(rt)
+    expect(psec.contains("always tag releases")) == true
+    expect(psec.contains("`pack-audit`")) == true
+    rt.shutdown()
+
+    // Disable -> excluded from active helpers; re-enable -> active again; remove -> deleted.
+    let (_, dis_ok) = set_plugin_bundle_enabled(o.fs, ws, home, "acme-pack", false)?
+    expect(dis_ok) == true
+    let bs_dis = discover_plugin_bundles(o.fs, ws, home)
+    expect(bs_dis[0].enabled) == false
+    expect(bundle_skill_dirs(bs_dis).len()) == 0
+    expect(bundle_mcps(bs_dis).len()) == 0
+
+    let (_, en_ok) = set_plugin_bundle_enabled(o.fs, ws, home, "acme-pack", true)?
+    expect(en_ok) == true
+    expect(bundle_skill_dirs(discover_plugin_bundles(o.fs, ws, home)).len()) == 1
+
+    let (_, rm_ok) = remove_plugin_bundle(o.fs, ws, home, "project", "acme-pack")?
+    expect(rm_ok) == true
+    expect(discover_plugin_bundles(o.fs, ws, home).len()) == 0
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "effort controls, cache hit %, USD cost telemetry, and format_done_line" {
+  expect(normalize_effort_level("OFF") ?? "") == "off"
+  expect(normalize_effort_level("med") ?? "") == "medium"
+  expect(normalize_effort_level("high") ?? "") == "high"
+  expect(normalize_effort_level("max") ?? "") == "max"
+  expect(normalize_effort_level("bogus").is_none()) == true
+
+  // Effort "off" omits reasoning fields across Responses, OpenAI Chat, and Claude wire formats.
+  let cfg_off = HxoConfig{provider: "subconscious", api_format: "responses", llm_url: "https://api.subconscious.dev/v1", model: "subconscious/deepseek-v4.1-flash-marathon", effort: "off"}
+  let resp_off = build_responses_payload(cfg_off, "sys", "", [ChatMsg{role: "user", content: ambient.jstr("hi")}], [], false)
+  expect(resp_off.contains("\"reasoning\"")) == false
+  let cfg_med = HxoConfig{provider: "subconscious", api_format: "responses", llm_url: "https://api.subconscious.dev/v1", model: "subconscious/deepseek-v4.1-flash-marathon", effort: "medium"}
+  let resp_med = build_responses_payload(cfg_med, "sys", "", [ChatMsg{role: "user", content: ambient.jstr("hi")}], [], false)
+  expect(resp_med.contains("\"effort\":\"medium\"")) == true
+
+  // Pricing, cache hit %, USD formatting, and TUI summary telemetry.
+  expect(cache_hit_percent(10000, 8400)) == 84
+  let cost_ds = estimate_tokens_cost_usd("subconscious/deepseek-v4.1-flash-marathon", "https://api.subconscious.dev/v1", 100000, 80000, 10000)
+  expect(cost_ds > 0.01) == true
+  expect(cost_ds < 0.02) == true
+  expect(format_usd(0.0042)) == "$0.0042"
+  expect(format_usd(1.256)) == "$1.26"
+  expect(estimate_tokens_cost_usd("qwen4", "http://127.0.0.1:18789/v1", 100000, 50000, 5000)) == 0.0
+
+  let hint = format_live_telemetry_hint("high", 10000, 8400, 0.015)
+  expect(hint.contains("effort:high")) == true
+  expect(hint.contains("cache 84%")) == true
+  expect(hint.contains("$0.02")) == true
+
+  let pal = tui.CliPalette{}
+  let done_ln = tui.format_done_line("Working", 4, 2, 3, 10000, 500, "model", pal, "8:30 AM", 8400, "$0.0042")
+  expect(done_ln.contains("84% cached")) == true
+  expect(done_ln.contains("$0.0042")) == true
+}
+
+test "thread title summarization helpers and cron/duration parsers" {
+  expect(clean_thread_title("Title: \"Fix Metal Shader Alignment.\"")) == "Fix Metal Shader Alignment"
+  expect(clean_thread_title("**Add /schedule cron support**\nextra line")) == "Add /schedule cron support"
+  expect(heuristic_thread_title("Please help me fix the GPU texture bug in visor. Thanks!")) == "Fix the GPU texture bug in visor"
+  expect(heuristic_thread_title("[Image #1]\nCan you refactor plugins_mcp.xo for SSE?\n```xo\nfn x(){}\n```")) == "Refactor plugins_mcp.xo for SSE"
+
+  // Duration & 5-field cron parsing + matching.
+  expect(parse_duration_seconds("30s") ?? 0) == 30
+  expect(parse_duration_seconds("5m") ?? 0) == 300
+  expect(parse_duration_seconds("1h30m") ?? 0) == 5400
+  expect(parse_duration_seconds("1d") ?? 0) == 86400
+  expect(parse_duration_seconds("bad").is_none()) == true
+
+  let cs = parse_cron_expr("*/15 9-17 * * 1-5")?
+  expect(cron_matches_parts(cs, 0, 9, 15, 6, 1)) == true
+  expect(cron_matches_parts(cs, 15, 17, 15, 6, 5)) == true
+  expect(cron_matches_parts(cs, 7, 9, 15, 6, 1)) == false
+  expect(cron_matches_parts(cs, 0, 9, 15, 6, 0)) == false // Sunday excluded from 1-5
+  expect(parse_cron_expr("@hourly").is_ok()) == true
+  expect(parse_cron_expr("99 * * * *").is_err()) == true
+}
+
+test "auto_title background summarization and scheduled task firing" uses (clock, env, fs, net.dial, net.listen, proc) {
+  let ws = "/tmp/xo_hxo_title_sched_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup title sched ws") }
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(ws)
+    let bridge = new_os_bridge()
+    let sched_bridge = new_schedule_bridge()
+    let title_bridge = new_title_bridge()
+
+    let call_n = Atomic.new(0)
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str {
+      let n = call_n.add(1)
+      let btxt = req.body.to_str_lossy()
+      // Title summarization call has no tools and asks for 3-6 word title!
+      if btxt.contains("3-6 word title") {
+        let body = ambient.jobj([
+          ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Fix Direct3D Texture Cache"))])])),
+          ("stop_reason", ambient.jstr("end_turn")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(30)), ("output_tokens", ambient.jint(6))])),
+        ]).encode()
+        return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+      }
+      let _ = n
+      let body = ambient.jobj([
+        ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Fixed the D3D12 texture cache cleanly."))])])),
+        ("stop_reason", ambient.jstr("end_turn")),
+        ("usage", ambient.jobj([
+          ("input_tokens", ambient.jint(1000)),
+          ("cache_read_input_tokens", ambient.jint(4000)),
+          ("output_tokens", ambient.jint(120)),
+        ])),
+      ]).encode()
+      Ok(http.text(200, body).with_header("Content-Type", "application/json"))
+    })
+
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let cfg = HxoConfig{
+      llm_url: "http://${addr}/v1",
+      model: "claude-sonnet-4-6",
+      workspace: ws,
+      state_dir: ws,
+      stream: false,
+      max_turns: 4,
+    }
+    let cfg_box = Mutex.new(cfg.clone_config())
+
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { run_schedule_bridge(o, rt, st, None, ws, sched_bridge) })
+      sc.spawn(fn() { run_title_bridge(o, rt, st, title_bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock title sched stop") })
+
+      let _ = mount_default_plugins(rt, st, bridge)?
+      let _ = rt.mount(schedule_plugin(sched_bridge))?
+      let _ = rt.mount(auto_title_plugin(st, cfg_box, title_bridge))?
+
+      // 1. Turn completes on an unnamed session -> cache tokens tracked + auto-title summarizes via LLM!
+      let s0 = st.create_session(o.clock, ws, "edit")
+      let out = run_hxo_turn(o, rt, st, s0.id, "Please help me fix the Direct3D texture cache leak", cfg)
+      expect(out.error) == ""
+      expect(out.cached_input_tokens) == 4000
+      expect(out.input_tokens) == 5000
+
+      // Wait briefly for the async background LLM title refinement to settle.
+      var refined = ""
+      for _ in 0..30 {
+        match st.get_session(s0.id) {
+          Some(cur_s) => {
+            refined = cur_s.name
+            if refined == "Fix Direct3D Texture Cache" { break }
+          }
+          None => {}
+        }
+        o.clock.sleep(50ms)
+      }
+      expect(refined) == "Fix Direct3D Texture Cache"
+
+      // Manual rename clears `auto_named` so future auto-naming never overwrites it.
+      let _ = st.rename_session(s0.id, "My Custom Name")
+      expect(st.set_auto_session_name(s0.id, "Should Not Overwrite", true).is_none()) == true
+      expect((st.get_session(s0.id) ?? s0).name) == "My Custom Name"
+
+      // 2. Schedule a 1-second one-shot timer via `ScheduleCreate` -> fires into session inbox!
+      let sc_res = rt.call_service("tool:ScheduleCreate", ambient.jobj([
+        ("session_id", ambient.jstr(s0.id)),
+        ("args", ambient.jobj([
+          ("prompt", ambient.jstr("check CI status now")),
+          ("in_seconds", ambient.jint(1)),
+        ])),
+      ]))?
+      expect(sc_res.encode().contains("sch-1")) == true
+
+      var got_sched_msg = false
+      for _ in 0..40 {
+        let msgs = drain_all_agent_messages(o.fs, st, s0.id)
+        for m in msgs {
+          if m.body.contains("check CI status now") && m.body.contains("sch-1") {
+            got_sched_msg = true
+          }
+        }
+        if got_sched_msg { break }
+        o.clock.sleep(100ms)
+      }
+      expect(got_sched_msg) == true
+      // One-shot schedule auto-completed so active list is now empty.
+      expect(sched_bridge.list(s0.id).len()) == 0
+
+      stopper.stop()
+      rt.shutdown()
+      sched_bridge.stop()
+      title_bridge.stop()
+      bridge.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }

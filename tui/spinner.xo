@@ -259,7 +259,7 @@ pub fn format_clock_12h(hour24: Int, minute: Int) -> Str {
 }
 
 /// Format the Claude-style post-turn summary line (no `---` dashes):
-///   `✻ Warped for 5s · done 2:50 AM · 2 turns · 3 tools · 4.2k in / 812 out`
+///   `✻ Warped for 5s · done 2:50 AM · 2 turns · 3 tools · 4.2k in (84% cached) / 812 out · $0.0041`
 pub fn format_done_line(
   word: Str,
   elapsed_secs: Int,
@@ -270,6 +270,8 @@ pub fn format_done_line(
   stopped_by: Str,
   pal: CliPalette,
   done_at: Str = "",
+  cached_input_tokens: Int = 0,
+  cost_usd_str: Str = "",
 ) -> Str {
   let verb = if stopped_by == "canceled" {
     "Canceled after"
@@ -290,7 +292,17 @@ pub fn format_done_line(
     parts.push("${tool_calls} tools")
   }
   if input_tokens > 0 || output_tokens > 0 {
-    parts.push("${format_tok_short(input_tokens)} in / ${format_tok_short(output_tokens)} out")
+    let cache_note = if input_tokens > 0 && cached_input_tokens > 0 {
+      let pct = (cached_input_tokens * 100) / input_tokens
+      let capped = if pct > 100 { 100 } else { pct }
+      " (${capped}% cached)"
+    } else {
+      ""
+    }
+    parts.push("${format_tok_short(input_tokens)} in${cache_note} / ${format_tok_short(output_tokens)} out")
+  }
+  if cost_usd_str.trim() != "" && cost_usd_str.trim() != "$0.00" {
+    parts.push(cost_usd_str.trim())
   }
   if stopped_by != "" && stopped_by != "model" && stopped_by != "canceled" {
     parts.push(stopped_by)

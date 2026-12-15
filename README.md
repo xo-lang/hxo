@@ -97,9 +97,9 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` / `\`+`Enter` | Insert newline |
 | `↑` / `↓` | Move across wrapped & multiline textarea rows; recall persistent history at top/bottom |
 | `Ctrl+V` / drag image path | Attach clipboard or local image (`[Image #1]`) |
-| `Shift+Tab` | Cycle `ask` → `edit` → `plan` mode (`ask` prompts before writes/shell, `plan` unmounts mutating tools) |
+| `Shift+Tab` | Cycle `ask` → `edit` → `plan` mode (`ask` prompts before writes/shell, `plan` blocks mutating tools at policy time while keeping tool schemas KV-cache-stable) |
 | `Esc` / `Ctrl+C` | Hard-cancel active LLM stream / Bash process group; press `Ctrl+C` twice when empty to exit |
-| `/` | Interactive slash menu: `/ask`, `/edit`, `/plan`, `/login`, `/logout`, `/model`, `/models`, `/rename`, `/msg`, `/watch`, `/compact`, `/context`, `/diff`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit` |
+| `/` | Interactive slash menu: `/ask`, `/edit`, `/plan`, `/login`, `/logout`, `/model`, `/effort`, `/cost`, `/title`, `/schedule`, `/mcp`, `/lsp`, `/skills`, `/rules`, `/plugin`, `/worktree`, `/goal`, `/memory`, `/rename`, `/msg`, `/watch`, `/compact`, `/context`, `/diff`, `/resume`, `/rewind`, `/clear`, `/plugins`, `/profile`, `/status`, `/help`, `/quit` |
 
 ## Project & Global Configuration (`~/.hxo/config.json`, `.hxo.json`, `.hxo/skills/`, & `AGENTS.md`)
 
@@ -128,8 +128,9 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
   - **Switching providers & models mid-session**:
     - `/login` (interactive provider picker + masked API key paste) or `/login <provider> [api-key]` — switches live and persists to `~/.hxo/config.json` without touching other providers' keys or permissions.
     - `/logout [provider]` — removes the saved API key from `~/.hxo/config.json` and clears it from the active session.
-    - `/model` — shows active provider/model + numbered acceptable & auto-discovered live models; switch via `/model <#>`, `/model <model-id>`, `/model <provider> [model-id]`, `/model refresh` (or `/models` to query `GET /models` via the mounted `llm:models:*` plugin), or `/model save`. Set `"models_strict": true` to restrict `/model` strictly to `"models"`.
-- **`.hxo.json`** (auto-discovered in workspace root): declaratively configures model defaults, plugins, MCP servers, `permissions`, and shell `hooks`. For example, this repo's `.hxo.json` mounts `xo mcp` (`check`, `query`, `edit`, `explain`, `fmt`, `test`, `build`) automatically with zero Xo-specific code in the harness.
+    - `/model` — shows active provider/model + numbered acceptable & auto-discovered live models; switch via `/model <#>`, `/model <model-id>`, `/model <provider> [model-id]`, `/model refresh` (queries `GET /models` via the mounted `llm:models:*` plugin), or `/model save`. Set `"models_strict": true` to restrict `/model` strictly to `"models"`.
+- **`.hxo.json` & `.mcp.json`** (auto-discovered in workspace root & `~/.hxo/`): declaratively configures model defaults, plugins, MCP servers (supporting both `mcps` and Claude-style `mcpServers`, custom HTTP headers/SSE, `${VAR}` env expansion, and deferred `ToolSearch`), `lsps`, `permissions`, and shell `hooks`. Manage MCP servers from the CLI (`hxo mcp list|get|add|remove`) or live mid-session (`/mcp [list|tools|enable|disable|restart|add|remove]`).
+- **LSP Language Servers (`lsp` plugin)**: lazily spawns matching LSP 3.17 servers on demand — `xo lsp` out of the box plus `gopls`, `rust-analyzer`, `typescript-language-server`, `basedpyright`/`pyright`, `clangd`, and `sourcekit-lsp` — exposing a unified read-only `Lsp` tool (`diagnostics`, `definition`, `type_definition`, `references`, `hover`, `symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`), automatic post-edit diagnostics on `Edit`/`Write`/`ApplyPatch`, and `/lsp [status|restart|stop|diagnostics <file>]`.
 - **Declarative Permission Rules** (in `~/.hxo/config.json` or `.hxo.json`):
   ```json
   "permissions": {
@@ -138,8 +139,15 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
     "ask":   ["WebFetch(*)"]
   }
   ```
-  Supports wildcard `*` globs over tool arguments; in `ask` mode, mutating tools (`Bash`, `Write`, `Edit`, `TaskStop`, `Agent(worker)`, mutating MCP calls) prompt `[y]es / [n]o / [a]lways` unless matched by `allow`.
-- **`.hxo/skills/`**: drop Markdown prompts in `.hxo/skills/<name>.md` or `.hxo/skills/<name>/SKILL.md` (with optional YAML frontmatter `name:` / `description:`). They are auto-discovered by the Ambient `skills` plugin and immediately become `/<name> [args]` slash commands in CLI autocomplete, `hxo run`, and the Web UI.
+  Supports wildcard `*` globs over tool arguments; in `ask` mode, mutating tools (`Bash`, `Write`, `Edit`, `ApplyPatch`, `TaskStop`, `Agent(worker)`, mutating MCP calls) prompt `[y]es / [n]o / [a]lways` unless matched by `allow`.
+- **Skills (`.hxo/skills/`, `.claude/skills/`, `.agents/skills/`)**: drop Markdown skills as `<name>.md` or `<name>/SKILL.md` (with optional YAML frontmatter `name:`, `description:`, `disable-model-invocation:`, `allowed-tools:`, and `$ARGUMENTS`). Auto-discovered across workspace and global directories as both `/<name> [args]` slash commands and model-triggered on-demand instructions via the `Skill` tool; inspect or hot-reload with `/skills [list|show <name>|reload]`.
+- **Scoped Rules & Nested `AGENTS.md`**: place unconditional or glob-scoped Markdown rules (`paths: ["visor/**", "*.xo"]`) in `.hxo/rules/`, `.claude/rules/`, or `~/.hxo/rules/`, plus subdirectory `AGENTS.md`/`CLAUDE.md` files anywhere in the repo. Unconditional rules load into the static prompt; path-scoped rules and nested `AGENTS.md` files load lazily once per session on the first tool call touching a matching path (KV-cache-safe); inspect or reload with `/rules [list|reload]`.
+- **Git Worktree Isolation (`--worktree` & `Agent(isolation="worktree")`)**: launch an isolated session with `hxo --worktree[=NAME]` / `hxo run --worktree`, delegate parallel subagents into temporary git worktrees via `Agent(isolation="worktree")` or `SubagentFork(isolation="worktree")` (auto-cleaned when unchanged, preserved with path + branch when modified), or manage worktrees live via `/worktree [list|create|remove]`.
+- **Shareable Plugin Bundles (`hxo plugin` & `/plugin`)**: install portable directory or Git-repo workflow packs (supporting both `.hxo-plugin/manifest.json` and Claude-compatible `.claude-plugin/plugin.json`) that bundle `skills/`, `rules/`, `.mcp.json`, `hooks/hooks.json`, `lsps`, `stdio_plugins`, and `AGENTS.md` with `${HXO_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_ROOT}` expansion via `hxo plugin install [--project|--user] <path-or-git-url>` or `/plugin [list|info|install|remove|enable|disable]`.
+- **Effort Controls, Live Cache/Cost Telemetry, Auto Thread Titles & Scheduled Tasks**:
+  - `/effort <off|minimal|low|medium|high|xhigh|max> [save]` switches reasoning effort live across Anthropic (`output_config.effort`), OpenAI/Subconscious (`reasoning.effort` / `reasoning_effort`), and local servers; `/cost` and the TUI footer/post-turn line display live KV-cache hit %, cache savings, and estimated USD cost.
+  - Unnamed sessions automatically get a concise thread title after turn 1 (instant heuristic + non-blocking background LLM summary via `auto_title`, never overwriting manual `/rename` or `--name`; inspect or refresh anytime with `/title [<text>|auto]`).
+  - `/schedule [in <dur> <prompt>|every <dur> <prompt>|cron "<5-field>" <prompt>|list|cancel <id>|clear]` and the `schedule` plugin tools (`ScheduleCreate`, `ScheduleList`, `ScheduleCancel`) run one-shot timers, fixed intervals, and 5-field cron jobs that deliver prompts back into your session (with optional persistence in `schedules.json`).
 - **Declarative Shell `hooks`** (in `.hxo.json` or `--profile`):
   ```json
   "hooks": [

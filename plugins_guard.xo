@@ -5,6 +5,8 @@
 // - `auto_continue`  (after_llm: recovers cleanly from max_tokens truncations)
 // - `verify_nudge`   (after_tool + before_finish: 1-shot verification reminder)
 // - `turn_meter`     (before_turn: KV-cache-friendly 1-line turn/context meter)
+// - `drift_nudge`    (after_tool + before_turn: 1-shot transient git HEAD & external file drift reminder)
+// - `fs_guard`       (opt-in before_tool + after_tool: strict read-before-edit & stale-version CAS guard)
 use github.com/xo-lang/ambient
 use std/json
 
@@ -347,10 +349,10 @@ pub fn matches_permission_rule(rule: Str, tool: Str, inp: json.Value) -> Bool {
 }
 
 fn is_mutating_tool_call(tool: Str, inp: json.Value) -> Bool {
-  if tool == "Write" || tool == "Edit" || tool == "Bash" || tool == "TaskStop" {
+  if tool == "Write" || tool == "Edit" || tool == "ApplyPatch" || tool == "Bash" || tool == "TaskStop" {
     return true
   }
-  if tool == "Agent" {
+  if tool == "Agent" || tool == "SubagentFork" {
     return ambient.get_str(inp, "role").trim().to_lower() == "worker"
   }
   if tool.starts_with("mcp__") {
@@ -604,6 +606,18 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
           ]))
         }
 
+        // 0.5. Plan mode: keep tool schemas stable for KV cache, deny mutating calls at policy time.
+        if mode == "plan" && is_mutating_tool_call(tool, inp) {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("deny")),
+            ("policy_class", ambient.jstr("plan_mode")),
+            ("reason", ambient.jstr("read-only plan mode blocks mutating tool '${tool}'; explore with Read/Grep/Glob and present your plan instead")),
+          ]))
+        }
+
         // 1. Hard deny rules (declarative `permissions.deny`, `deny_tools`, built-in destructive `deny_bash`).
         for dr in deny_rules {
           if matches_permission_rule(dr, tool, inp) {
@@ -741,46 +755,114 @@ struct LoopState {
   streak: Map[Str, Int] = {}
 }
 
-/// Duplicate-call loop breaker plugin (`after_tool` interceptor).
-pub fn loop_guard_plugin(max_dups: Int = 5) -> ambient.PluginSpec {
+fn canonical_json_str(v: json.Value) -> Str {
+  match v {
+    json.Value.Object(pairs) => {
+      var kv: Map[Str, json.Value] = {}
+      var ks: List[Str] = []
+      for (k, val) in pairs {
+        if !kv.contains(k) { ks.push(k) }
+        kv.put(k, val)
+      }
+      var parts: List[Str] = []
+      for k in ks.sort() {
+        let val = kv.get(k) ?? json.Value.Null
+        parts.push("${ambient.jstr(k).encode()}:${canonical_json_str(val)}")
+      }
+      "{${parts.join(",")}}"
+    }
+    json.Value.List(xs) => {
+      var parts: List[Str] = []
+      for x in xs {
+        parts.push(canonical_json_str(x))
+      }
+      "[${parts.join(",")}]"
+    }
+    _ => v.encode()
+  }
+}
+
+/// Duplicate-call loop breaker plugin (`before_turn` + `after_tool` interceptors):
+/// - Deep key-sorted canonical argument comparison
+/// - Transparent `exclude` bookkeeping tools (e.g. `TodoWrite`, `GoalUpdate`)
+/// - State-changing `restart_after` tools (e.g. `TaskOutput`, `AskUserQuestion`, `Edit`, `Write`, `ApplyPatch`)
+/// - Escalating gentle (3x) -> detailed (5x) -> abort (`max_dups`, default 8) thresholds
+/// - Automatically resets on new user turns (`turn == 1`)
+pub fn loop_guard_plugin(max_dups: Int = 8) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "loop_guard",
     config: ambient.jobj([("max_dups", ambient.jint(max_dups))]),
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
-      let limit = ambient.get_int(ctx.config, "max_dups", 5)
+      let limit_raw = ambient.get_int(ctx.config, "max_dups", 8)
+      let limit = if limit_raw < 3 { 3 } else { limit_raw }
+      let cfg_excl = list_str_field(ctx.config, "exclude")
+      let exclude_tools = if cfg_excl.is_empty() {
+        ["TodoWrite", "GoalUpdate"]
+      } else {
+        cfg_excl
+      }
+      let cfg_restart = list_str_field(ctx.config, "restart_after")
+      let restart_tools = if cfg_restart.is_empty() {
+        ["TaskOutput", "AskUserQuestion", "Edit", "Write", "ApplyPatch"]
+      } else {
+        cfg_restart
+      }
       let state = Mutex.new(LoopState{})
+      let _ = ctx.intercept("before_turn", 20, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let turn = ambient.get_int(v, "turn", 0)
+        let sid = ambient.get_str(v, "session_id")
+        if turn == 1 && sid != "" {
+          let _ = state.with(fn(var st: LoopState) -> Int {
+            let _ = st.last_sig.remove(sid)
+            let _ = st.streak.remove(sid)
+            0
+          })
+        }
+        Ok(v)
+      })
       let _ = ctx.intercept("after_tool", 20, fn(v: json.Value) -> json.Value ! Str uses sync {
         let sid = ambient.get_str(v, "session_id")
         let tool = ambient.get_str(v, "tool")
         let inp = v.get("input") ?? ambient.jobj([])
         var out = ambient.get_str(v, "output")
         let is_err = ambient.get_bool(v, "is_error", false)
-        let sig = "${tool}:${inp.encode()}"
-        let cur_streak = state.with(fn(var st: LoopState) -> Int {
-          if (tool == "Edit" || tool == "Write") && !is_err {
-            st.last_sig.put(sid, sig)
-            st.streak.put(sid, 0)
-            return 0
-          }
+        if str_list_contains(exclude_tools, tool) {
+          return Ok(v)
+        }
+        if !is_err && str_list_contains(restart_tools, tool) {
+          let _ = state.with(fn(var st: LoopState) -> Int {
+            let _ = st.last_sig.remove(sid)
+            let _ = st.streak.remove(sid)
+            0
+          })
+          return Ok(v)
+        }
+        let canon_args = canonical_json_str(inp)
+        let sig = "${tool}:${canon_args}"
+        let count = state.with(fn(var st: LoopState) -> Int {
           let prev = st.last_sig.get(sid) ?? ""
           if prev == sig {
-            let ns = (st.streak.get(sid) ?? 0) + 1
+            let ns = (st.streak.get(sid) ?? 1) + 1
             st.streak.put(sid, ns)
             ns
           } else {
             st.last_sig.put(sid, sig)
-            st.streak.put(sid, 0)
-            0
+            st.streak.put(sid, 1)
+            1
           }
         })
         var abort_flag = ambient.get_bool(v, "abort", false)
         var abort_reason = ambient.get_str(v, "abort_reason")
-        if cur_streak >= 1 {
-          out = out + "\n\n[LOOP GUARD: Duplicate ${tool} call #${cur_streak + 1}. Do not repeat identical calls — change your approach or apply an Edit.]"
-        }
-        if cur_streak >= limit {
+        if count >= limit {
+          let pv = if canon_args.len() > 400 { "${canon_args[0..400]}… (+${canon_args.len() - 400} more chars)" } else { canon_args }
+          out = out + "\n\n[LOOP GUARD: Repeated ${tool} call (${count}x) with identical arguments (${pv}). Aborting loop.]"
           abort_flag = true
-          abort_reason = "aborted after ${cur_streak + 1} identical ${tool} calls"
+          abort_reason = "aborted after ${count} identical ${tool} calls"
+        } else if count >= 5 {
+          let pv = if canon_args.len() > 400 { "${canon_args[0..400]}… (+${canon_args.len() - 400} more chars)" } else { canon_args }
+          out = out + "\n\n[LOOP GUARD: Repeated ${tool} call (${count}x) with identical arguments (${pv}). Stop repeating this call — inspect the latest result and choose a different action, different arguments, or finish if you have enough evidence.]"
+        } else if count == 3 {
+          out = out + "\n\n[LOOP GUARD: You are repeating the exact same ${tool} call with identical arguments (3x). Analyze the previous result and try a different approach or different arguments.]"
         }
         Ok(ambient.jobj([
           ("session_id", ambient.jstr(sid)),
@@ -797,21 +879,54 @@ pub fn loop_guard_plugin(max_dups: Int = 5) -> ambient.PluginSpec {
   }
 }
 
-/// Default swappable `compactor` service plugin (clips oversized older tool results
-/// while keeping the most recent turns verbatim). Higher-priority plugins can shadow
-/// the `"compactor"` service slot cleanly (e.g. a Qwen-specific semantic compactor!).
-pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 600) -> ambient.PluginSpec {
+fn prune_tool_result_text(txt: Str, threshold: Int, head: Int, tail: Int) -> Str {
+  if txt.len() <= threshold { return txt }
+  let marker = "\n\n[... tool result middle pruned ...]\n\n"
+  let eff_head = if head < 0 { 0 } else if head > txt.len() { txt.len() } else { head }
+  let eff_tail = if tail < 0 { 0 } else if eff_head + tail > txt.len() { txt.len() - eff_head } else { tail }
+  if eff_head + marker.len() + eff_tail >= txt.len() {
+    return truncate_head_tail(txt, threshold)
+  }
+  // Step safely to UTF-8 boundaries.
+  let bs = txt.bytes()
+  var h_end = eff_head
+  while h_end > 0 && (Int(bs[h_end]) & 0xC0) == 0x80 { h_end = h_end - 1 }
+  var t_start = txt.len() - eff_tail
+  while t_start < txt.len() && (Int(bs[t_start]) & 0xC0) == 0x80 { t_start = t_start + 1 }
+  "${txt[0..h_end]}${marker}${txt[t_start..txt.len()]}"
+}
+
+/// Stage-1 deterministic tool-result pruner (`compactor` service slot):
+/// keeps the most recent messages verbatim and prunes oversized older tool results
+/// (default threshold 8192 chars -> keep 4096 head + 1024 tail, or aggressive mode for overflow recovery).
+pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 8192) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "compactor",
-    config: ambient.jobj([("keep_recent", ambient.jint(keep_recent)), ("max_tool_chars", ambient.jint(max_tool_chars))]),
+    config: ambient.jobj([
+      ("keep_recent", ambient.jint(keep_recent)),
+      ("max_tool_chars", ambient.jint(max_tool_chars)),
+      ("head_chars", ambient.jint(4096)),
+      ("tail_chars", ambient.jint(1024)),
+    ]),
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
-      let keep = ambient.get_int(ctx.config, "keep_recent", 6)
-      let cap = ambient.get_int(ctx.config, "max_tool_chars", 600)
+      let base_keep = ambient.get_int(ctx.config, "keep_recent", 6)
+      let base_thresh = ambient.get_int(ctx.config, "max_tool_chars", 8192)
+      let base_head = ambient.get_int(ctx.config, "head_chars", 4096)
+      let base_tail = ambient.get_int(ctx.config, "tail_chars", 1024)
       let _ = ctx.provide_fn("compactor", fn(inp: json.Value) -> json.Value ! Str uses sync {
         let msgs = match inp.get("messages") {
           Some(json.Value.List(xs)) => xs
           _ => return Ok(ambient.jobj([("messages", ambient.jlist([])), ("compacted", ambient.jint(0))]))
         }
+        let aggressive = ambient.get_bool(inp, "aggressive", false)
+        let keep = if aggressive {
+          if base_keep < 4 { base_keep } else { 4 }
+        } else {
+          base_keep
+        }
+        let thresh = if aggressive { 600 } else { base_thresh }
+        let head = if aggressive { 360 } else if base_head + base_tail + 48 > thresh { (thresh * 2) / 3 } else { base_head }
+        let tail = if aggressive { 180 } else if base_head + base_tail + 48 > thresh { thresh / 4 } else { base_tail }
         let cutoff = msgs.len() - keep
         var n_comp = 0
         var out_msgs: List[json.Value] = []
@@ -826,12 +941,12 @@ pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 600) -> ambi
               for b in blocks {
                 if ambient.get_str(b, "type") == "tool_result" {
                   let txt = ambient.get_str(b, "content")
-                  if txt.len() > cap {
+                  if txt.len() > thresh {
                     n_comp = n_comp + 1
                     new_blocks.push(ambient.jobj([
                       ("type", ambient.jstr("tool_result")),
                       ("tool_use_id", ambient.jstr(ambient.get_str(b, "tool_use_id"))),
-                      ("content", ambient.jstr(truncate_head_tail(txt, cap))),
+                      ("content", ambient.jstr(prune_tool_result_text(txt, thresh, head, tail))),
                     ]))
                   } else {
                     new_blocks.push(b)
@@ -906,8 +1021,28 @@ struct VerifyState {
   nudged: Map[Str, Bool] = {}
 }
 
+fn is_verify_mcp_tool(tool: Str) -> Bool {
+  if !tool.starts_with("mcp__") { return false }
+  let parts = tool.split("__")
+  let leaf = if parts.is_empty() { "" } else { parts[parts.len() - 1].to_lower() }
+  leaf.contains("test") ||
+    leaf.contains("check") ||
+    leaf.contains("build") ||
+    leaf.contains("lint") ||
+    leaf.contains("verify") ||
+    leaf.contains("vet") ||
+    leaf.contains("compile") ||
+    leaf.contains("run") ||
+    leaf.contains("exec") ||
+    leaf.contains("eval") ||
+    leaf.contains("diag") ||
+    leaf.contains("typecheck") ||
+    leaf.contains("clippy")
+}
+
 /// Language-agnostic verification nudge plugin (`after_tool` + `before_finish`):
-/// reminds the agent once before finishing if files were modified since the last Bash/MCP check.
+/// reminds the agent once before finishing if files were modified since the last Bash or
+/// build/test MCP check (ignoring read-only / messaging MCP calls like `mcp__xw__inbox`).
 pub fn verify_nudge_plugin() -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "verify_nudge",
@@ -919,13 +1054,13 @@ pub fn verify_nudge_plugin() -> ambient.PluginSpec {
         let is_err = ambient.get_bool(v, "is_error", false)
         if !is_err {
           let is_mut_mcp = tool.starts_with("mcp__") && (tool.ends_with("__edit") || tool.ends_with("__write") || tool.ends_with("__fmt"))
-          if tool == "Write" || tool == "Edit" || is_mut_mcp {
+          if tool == "Write" || tool == "Edit" || tool == "ApplyPatch" || is_mut_mcp {
             let _ = state.with(fn(var st: VerifyState) -> Int {
               st.dirty.put(sid, true)
               st.nudged.put(sid, false)
               0
             })
-          } else if tool == "Bash" || tool.starts_with("mcp__") {
+          } else if tool == "Bash" || is_verify_mcp_tool(tool) {
             let _ = state.with(fn(var st: VerifyState) -> Int {
               st.dirty.put(sid, false)
               0
@@ -1011,6 +1146,356 @@ pub fn turn_meter_plugin() -> ambient.PluginSpec {
           ("reminder", ambient.jstr(combined)),
           ("hook_context", ambient.jstr(ambient.get_str(v, "hook_context"))),
         ]))
+      })
+      Ok(())
+    },
+  }
+}
+
+struct DriftState {
+  git_heads: Map[Str, Str] = {}
+  file_fps: Map[Str, Map[Str, Str]] = {}
+  file_order: Map[Str, List[Str]] = {}
+}
+
+fn drift_display_path(abs_p: Str, ws: Str) -> Str {
+  let w = ws.trim()
+  if w == "" { return abs_p }
+  let ws_slash = if w.ends_with("/") { w } else { "${w}/" }
+  if abs_p.starts_with(ws_slash) {
+    return abs_p[ws_slash.len()..abs_p.len()]
+  }
+  let priv_slash = "/private${ws_slash}"
+  if abs_p.starts_with(priv_slash) {
+    return abs_p[priv_slash.len()..abs_p.len()]
+  }
+  abs_p
+}
+
+fn bash_cmd_changes_git_head(cmd: Str) -> Bool {
+  let c = cmd.to_lower()
+  c.contains("git commit") ||
+    c.contains("git checkout") ||
+    c.contains("git switch") ||
+    c.contains("git rebase") ||
+    c.contains("git merge") ||
+    c.contains("git reset") ||
+    c.contains("git cherry-pick") ||
+    c.contains("git pull") ||
+    c.contains("git am") ||
+    c.contains("git revert")
+}
+
+/// KV-cache-safe external drift detector (`after_tool` + `before_turn`):
+/// - Tracks the workspace's git `HEAD` (`branch@sha`) via zero-subprocess FS reads;
+///   emits a 1-shot transient reminder when `HEAD` changes externally mid-session.
+/// - Fingerprints the last 32 files touched via `Read`/`Edit`/`Write` (`size:mtime_ns`);
+///   emits a 1-shot transient reminder when any tracked file changes on disk outside
+///   the agent's own `Edit`/`Write` calls.
+pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "drift_nudge",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let ws_map: Mutex[Map[Str, Str]] = Mutex.new({})
+      let state = Mutex.new(DriftState{})
+      let max_files = 32
+
+      let _ = ctx.intercept("after_tool", 15, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        let tool = ambient.get_str(v, "tool")
+        let is_err = ambient.get_bool(v, "is_error", false)
+        if is_err || sid == "" {
+          return Ok(v)
+        }
+        let ws_in = ambient.get_str(v, "workspace").trim()
+        let ws = if ws_in != "" {
+          ws_in
+        } else {
+          let cached_ws = ws_map.with(fn(m: Map[Str, Str]) -> Str { m.get(sid) ?? "" })
+          if cached_ws != "" { cached_ws } else { default_ws }
+        }
+        if ws == "" {
+          return Ok(v)
+        }
+        let inp = v.get("input") ?? ambient.jobj([])
+        if tool == "Read" || tool == "Edit" || tool == "Write" {
+          let fp0 = ambient.get_str(inp, "file_path").trim()
+          let raw_p = if fp0 != "" { fp0 } else { ambient.get_str(inp, "path").trim() }
+          if raw_p != "" {
+            let (abs_p, fp) = b.drift_stat_file(ws, raw_p)
+            if abs_p != "" && fp != "" {
+              let _ = state.with(fn(var st: DriftState) -> Int {
+                var m = st.file_fps.get(sid) ?? {}
+                m.put(abs_p, fp)
+                var ord = st.file_order.get(sid) ?? []
+                var next_ord: List[Str] = []
+                for ex in ord {
+                  if ex != abs_p { next_ord.push(ex) }
+                }
+                next_ord.push(abs_p)
+                while next_ord.len() > max_files {
+                  let drop = next_ord[0]
+                  var trimmed: List[Str] = []
+                  var k = 1
+                  while k < next_ord.len() {
+                    trimmed.push(next_ord[k])
+                    k = k + 1
+                  }
+                  next_ord = trimmed
+                  let _ = m.remove(drop)
+                }
+                st.file_fps.put(sid, m)
+                st.file_order.put(sid, next_ord)
+                0
+              })
+            }
+          }
+        } else if tool == "ApplyPatch" {
+          let raw_patch = ambient.get_str(inp, "input").replace("\r\n", "\n")
+          for pln in raw_patch.split("\n") {
+            let pt = pln.trim()
+            var target_rp = ""
+            if pt.starts_with("*** Add File:") {
+              target_rp = pt[13..pt.len()].trim()
+            } else if pt.starts_with("*** Update File:") {
+              target_rp = pt[16..pt.len()].trim()
+            } else if pt.starts_with("*** Move to:") {
+              target_rp = pt[12..pt.len()].trim()
+            }
+            if target_rp != "" {
+              let (abs_p, fp) = b.drift_stat_file(ws, target_rp)
+              if abs_p != "" && fp != "" {
+                let _ = state.with(fn(var st: DriftState) -> Int {
+                  var m = st.file_fps.get(sid) ?? {}
+                  m.put(abs_p, fp)
+                  var ord = st.file_order.get(sid) ?? []
+                  var next_ord: List[Str] = []
+                  for ex in ord {
+                    if ex != abs_p { next_ord.push(ex) }
+                  }
+                  next_ord.push(abs_p)
+                  st.file_fps.put(sid, m)
+                  st.file_order.put(sid, next_ord)
+                  0
+                })
+              }
+            }
+          }
+        } else if tool == "Bash" {
+          let cmd = ambient.get_str(inp, "command")
+          if bash_cmd_changes_git_head(cmd) {
+            let cur_head = b.drift_git_head(ws)
+            if cur_head != "" {
+              let _ = state.with(fn(var st: DriftState) -> Int {
+                st.git_heads.put(sid, cur_head)
+                0
+              })
+            }
+          }
+        }
+        Ok(v)
+      })
+
+      let _ = ctx.intercept("before_turn", 58, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        if sid == "" {
+          return Ok(v)
+        }
+        let ws_raw = ambient.get_str(v, "workspace").trim()
+        let eff_ws = if ws_raw != "" { ws_raw } else { default_ws }
+        if eff_ws != "" {
+          // xo:allow XO0804 Independent per-session workspace cache write in before_turn
+          let _ = ws_map.with(fn(var m: Map[Str, Str]) -> Int { m.put(sid, eff_ws); 0 })
+        }
+        let tracked_paths = state.with(fn(st: DriftState) -> List[Str] {
+          var out: List[Str] = []
+          for p in (st.file_order.get(sid) ?? []) {
+            out.push(p)
+          }
+          out
+        })
+        let cur_head = if eff_ws != "" { b.drift_git_head(eff_ws) } else { "" }
+        let live_fps = b.drift_stat_many(tracked_paths)
+
+        let notices = state.with(fn(var st: DriftState) -> List[Str] {
+          var out: List[Str] = []
+          if cur_head != "" {
+            let prev_head = st.git_heads.get(sid) ?? ""
+            if prev_head != "" && prev_head != cur_head {
+              out.push("[GIT DRIFT: HEAD changed from ${prev_head} to ${cur_head}. Verify your target fix/changes against the current tree before concluding.]")
+            }
+            st.git_heads.put(sid, cur_head)
+          }
+          // xo:allow XO0804 FS stat runs outside mutex; live_fps is reconciled under lock
+          if !live_fps.is_empty() {
+            var m = st.file_fps.get(sid) ?? {}
+            let ord = st.file_order.get(sid) ?? []
+            var drifted: List[Str] = []
+            var deleted_set: Map[Str, Bool] = {}
+            for p in ord {
+              match live_fps.get(p) {
+                Some(cur_fp) => {
+                  let prev_fp = m.get(p) ?? ""
+                  if prev_fp != "" && cur_fp != prev_fp {
+                    let disp = drift_display_path(p, eff_ws)
+                    if cur_fp == "" {
+                      drifted.push("${disp} (deleted)")
+                      let _ = m.remove(p)
+                      deleted_set.put(p, true)
+                    } else {
+                      drifted.push(disp)
+                      m.put(p, cur_fp)
+                    }
+                  }
+                }
+                None => {}
+              }
+            }
+            if !deleted_set.is_empty() {
+              var kept: List[Str] = []
+              for p in ord {
+                if !(deleted_set.get(p) ?? false) {
+                  kept.push(p)
+                }
+              }
+              st.file_order.put(sid, kept)
+            }
+            st.file_fps.put(sid, m)
+            if !drifted.is_empty() {
+              out.push("[FILE DRIFT: Modified on disk since you last read/edited them: ${drifted.join(", ")}. Re-read before editing or making claims about them.]")
+            }
+          }
+          out
+        })
+
+        if notices.is_empty() {
+          return Ok(v)
+        }
+        let prev = ambient.get_str(v, "reminder")
+        let add_txt = notices.join("\n")
+        let combined = if prev == "" { add_txt } else { "${prev}\n\n${add_txt}" }
+        Ok(ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("session_name", ambient.jstr(ambient.get_str(v, "session_name"))),
+          ("workspace", ambient.jstr(ws_raw)),
+          ("turn", ambient.jint(ambient.get_int(v, "turn", 0))),
+          ("session_turn", ambient.jint(ambient.get_int(v, "session_turn", 0))),
+          ("max_turns", ambient.jint(ambient.get_int(v, "max_turns", 0))),
+          ("msg_chars", ambient.jint(ambient.get_int(v, "msg_chars", 0))),
+          ("compact_budget_chars", ambient.jint(ambient.get_int(v, "compact_budget_chars", 0))),
+          ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
+          ("reminder", ambient.jstr(combined)),
+          ("hook_context", ambient.jstr(ambient.get_str(v, "hook_context"))),
+        ]))
+      })
+      Ok(())
+    },
+  }
+}
+
+/// Opt-in strict filesystem observation guard (`before_tool` + `after_tool`, disabled by default).
+/// Enable via `/profile enable fs_guard` to enforce read-before-edit and stale-version CAS
+/// protection with self-healing remediation messages (`Read` the file, then retry).
+pub fn fs_guard_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "fs_guard",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let observed: Mutex[Map[Str, Map[Str, Str]]] = Mutex.new({})
+
+      let _ = ctx.intercept("after_tool", 12, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        let tool = ambient.get_str(v, "tool")
+        let is_err = ambient.get_bool(v, "is_error", false)
+        if is_err || sid == "" { return Ok(v) }
+        let ws0 = ambient.get_str(v, "workspace").trim()
+        let ws = if ws0 != "" { ws0 } else { default_ws }
+        if ws == "" { return Ok(v) }
+        let inp = v.get("input") ?? ambient.jobj([])
+        if tool == "Read" || tool == "Edit" || tool == "Write" {
+          let fp0 = ambient.get_str(inp, "file_path").trim()
+          let raw_p = if fp0 != "" { fp0 } else { ambient.get_str(inp, "path").trim() }
+          if raw_p != "" {
+            let (abs_p, fp) = b.drift_stat_file(ws, raw_p)
+            if abs_p != "" && fp != "" {
+              let _ = observed.with(fn(var obs: Map[Str, Map[Str, Str]]) -> Int {
+                var m = obs.get(sid) ?? {}
+                m.put(abs_p, fp)
+                obs.put(sid, m)
+                0
+              })
+            }
+          }
+        } else if tool == "ApplyPatch" {
+          let raw_patch = ambient.get_str(inp, "input").replace("\r\n", "\n")
+          for pln in raw_patch.split("\n") {
+            let pt = pln.trim()
+            var target_rp = ""
+            if pt.starts_with("*** Add File:") {
+              target_rp = pt[13..pt.len()].trim()
+            } else if pt.starts_with("*** Update File:") {
+              target_rp = pt[16..pt.len()].trim()
+            } else if pt.starts_with("*** Move to:") {
+              target_rp = pt[12..pt.len()].trim()
+            }
+            if target_rp != "" {
+              let (abs_p, fp) = b.drift_stat_file(ws, target_rp)
+              if abs_p != "" && fp != "" {
+                let _ = observed.with(fn(var obs: Map[Str, Map[Str, Str]]) -> Int {
+                  var m = obs.get(sid) ?? {}
+                  m.put(abs_p, fp)
+                  obs.put(sid, m)
+                  0
+                })
+              }
+            }
+          }
+        }
+        Ok(v)
+      })
+
+      let _ = ctx.intercept("before_tool", 12, fn(v: json.Value) -> json.Value ! Str uses sync {
+        if ambient.get_str(v, "decision") == "deny" { return Ok(v) }
+        let sid = ambient.get_str(v, "session_id")
+        let tool = ambient.get_str(v, "tool")
+        if sid == "" || (tool != "Edit" && tool != "Write") { return Ok(v) }
+        let ws0 = ambient.get_str(v, "workspace").trim()
+        let ws = if ws0 != "" { ws0 } else { default_ws }
+        if ws == "" { return Ok(v) }
+        let inp = v.get("input") ?? ambient.jobj([])
+        let fp0 = ambient.get_str(inp, "file_path").trim()
+        let raw_p = if fp0 != "" { fp0 } else { ambient.get_str(inp, "path").trim() }
+        if raw_p == "" { return Ok(v) }
+        let (abs_p, live_fp) = b.drift_stat_file(ws, raw_p)
+        // Brand-new file creation via Write is always permitted.
+        if tool == "Write" && abs_p == "" { return Ok(v) }
+        if abs_p == "" { return Ok(v) }
+        let prior_fp = observed.with(fn(obs: Map[Str, Map[Str, Str]]) -> Str {
+          match obs.get(sid) {
+            Some(m) => m.get(abs_p) ?? ""
+            None => ""
+          }
+        })
+        if prior_fp == "" {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("deny")),
+            ("policy_class", ambient.jstr("fs_guard")),
+            ("reason", ambient.jstr("cannot modify '${raw_p}': file has not been read in this session — call Read first, then retry")),
+          ]))
+        }
+        if live_fp != "" && live_fp != prior_fp {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("deny")),
+            ("policy_class", ambient.jstr("fs_guard")),
+            ("reason", ambient.jstr("cannot modify '${raw_p}': file changed on disk since you last read it — re-read the file, then retry")),
+          ]))
+        }
+        Ok(v)
       })
       Ok(())
     },
