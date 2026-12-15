@@ -613,6 +613,30 @@ pub fn (st: SessionStore) drain_agent_inbox(sid: Str) -> List[AgentMessage] {
   })
 }
 
+/// The unread in-memory agent messages for `sid`, left in place.
+pub fn (st: SessionStore) peek_agent_inbox(sid: Str) -> List[AgentMessage] {
+  st.sessions.with(fn(m: Map[Str, Session]) -> List[AgentMessage] {
+    match m.get(sid) {
+      Some(s) => s.inbox
+      None => []
+    }
+  })
+}
+
+/// The unread agent messages in `sid`'s mailbox file, left in place.
+pub fn peek_mailbox_file(fs: Fs, state_dir: Str, sid: Str) -> List[AgentMessage] uses fs.read {
+  if state_dir == "" || state_dir == ":memory:" || sid == "" { return [] }
+  let mdir = path.join(state_dir, "mailboxes")
+  var out: List[AgentMessage] = []
+  for fp in [path.join(mdir, "${sid}.jsonl.draining"), path.join(mdir, "${sid}.jsonl")] {
+    match fs.read_text(fp) {
+      Ok(raw) => parse_mailbox_jsonl(raw, out)
+      Err(_) => {}
+    }
+  }
+  out
+}
+
 /// Atomically append an agent message to `<state_dir>/mailboxes/<to_sid>.jsonl` for cross-process delivery.
 pub fn append_mailbox_file(fs: Fs, state_dir: Str, to_sid: Str, msg: AgentMessage) uses fs {
   if state_dir == "" || state_dir == ":memory:" || to_sid == "" { return }

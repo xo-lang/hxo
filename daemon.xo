@@ -303,10 +303,20 @@ pub fn build_daemon_router(
     }
     var steer: List[json.Value] = []
     for p in st.pending_steer_previews(sid) { steer.push(ambient.jstr(p)) }
+    // Peer-agent messages its agent has not read yet (in memory and in its mailbox file).
+    var inbox: List[json.Value] = []
+    var unread = st.peek_agent_inbox(sid)
+    for fm in peek_mailbox_file(os.fs, st.effective_bus_dir(), sid) { unread.push(fm) }
+    for am in unread {
+      if am.from_id.starts_with("bg:") { continue }
+      let who = if am.from_name != "" { am.from_name } else { am.from_id }
+      inbox.push(ambient.jstr("${who}: ${am.body}"))
+    }
     Ok(json_resp(200, ambient.jobj([
       ("hint", ambient.jstr(format_live_telemetry_hint(cur.effort, in_tok, cached_tok, cost))),
       ("steer", ambient.jlist(steer)),
       ("name", ambient.jstr(name)),
+      ("inbox", ambient.jlist(inbox)),
     ]).encode()))
   })
 

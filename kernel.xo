@@ -843,7 +843,7 @@ pub fn run_hxo_turn(
       for am in pre_mail {
         if !am.from_id.starts_with("bg:") {
           let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
-          st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${single_line_cmd_preview(am.body, 180)}")
+          st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${am.body}")
         }
       }
       s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(pre_mail))})
@@ -1172,7 +1172,7 @@ pub fn run_hxo_turn(
         for am in post_mail {
           if !am.from_id.starts_with("bg:") {
             let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
-            st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${single_line_cmd_preview(am.body, 180)}")
+            st.push_event(os.clock, sid, "agent_msg", s.turns, "received from ${who}: ${am.body}")
           }
         }
         s.messages.push(ChatMsg{role: "user", content: ambient.jstr(format_agent_messages_for_prompt(post_mail))})

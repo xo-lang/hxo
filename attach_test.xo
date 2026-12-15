@@ -324,3 +324,48 @@ test "friendly session ids: adjective-noun-NN, unique, and checked against disk"
   }, os)
   expect(rc) == 0
 }
+
+// A peer message waits as unread (telemetry `inbox`, no transcript event)
+// until the agent reads it; only then does an `agent_msg` event show it.
+test "peer messages are listed unread until the agent reads them" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: "/tmp/hxo-inbox-test"}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, None, None, None, None, None)
+    let s = st.create_session(o.clock, "/tmp/hxo-inbox-test", "edit")
+    let _ = st.enqueue_agent_message(s.id, AgentMessage{id: "m1", from_id: "peer-1", from_name: "xw", to_id: s.id, body: "next: #2292"})
+
+    let t1 = r.call(http.new_request("GET", "http://x/sessions/${s.id}/telemetry", {}, b""))
+    expect(t1.status) == 200
+    let tv = json.parse_value(t1.body.to_str_lossy()) ?? _ => fault("telemetry json")
+    let inbox = match tv.get("inbox") {
+      Some(json.Value.List(xs)) => xs
+      _ => []
+    }
+    expect(inbox.len()) == 1
+    expect(inbox[0].encode().contains("xw: next: #2292")) == true
+    var early_event = false
+    match st.events_after(s.id, 0) {
+      Some((evs, _)) => {
+        for ev in evs { if ev.kind == "agent_msg" { early_event = true } }
+      }
+      None => {}
+    }
+    expect(early_event) == false
+
+    // The agent reads it (the run loop drains the inbox): the list empties.
+    let read = drain_all_agent_messages(o.fs, st, s.id)
+    expect(read.len()) == 1
+    let t2 = r.call(http.new_request("GET", "http://x/sessions/${s.id}/telemetry", {}, b""))
+    let tv2 = json.parse_value(t2.body.to_str_lossy()) ?? _ => fault("telemetry json 2")
+    let inbox2 = match tv2.get("inbox") {
+      Some(json.Value.List(xs)) => xs
+      _ => []
+    }
+    expect(inbox2.len()) == 0
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

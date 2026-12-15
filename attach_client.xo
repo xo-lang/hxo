@@ -146,6 +146,19 @@ fn att_sync_telemetry(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSh
         _ => {}
       }
       scr.set_queued(os.stdio, pal, items)
+      var unread: List[Str] = []
+      match v.get("inbox") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            match x {
+              json.Value.Str(t) => unread.push(t)
+              _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+      scr.set_inbox(os.stdio, pal, unread)
     }
     None => {}
   }
@@ -351,7 +364,15 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
   } else if kind == "subagent_start" || kind == "subagent_done" {
     att_note(io, scr, pal, r, "${pal.accent}◎${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
   } else if kind == "agent_msg" {
-    att_note(io, scr, pal, r, "${pal.accent}⇄${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
+    // Shown when the agent reads it (it waited as `⇄` above the input until then).
+    att_close_block(io, scr, pal, r)
+    let rest = if msg.starts_with("received from ") { msg["received from ".len()..msg.len()] } else { msg }
+    let ci = rest.find(": ") ?? 0
+    let who = if ci > 0 { rest[0..ci] } else { "agent" }
+    let body = if ci > 0 { rest[ci + 2..rest.len()] } else { rest }
+    scr.println(io, pal, "")
+    scr.print_gutter(io, pal, "${pal.accent}⇄${pal.reset} ", "  ", 2, 2, "${pal.bold}${who}${pal.reset} ${pal.muted}(read by the agent)${pal.reset}\n${body}")
+    scr.println(io, pal, "")
     if !sh.busy.get() { att_sync_telemetry(os, scr, pal, sh) }
   } else if kind == "bg_done" {
     if r.in_tool {
@@ -553,13 +574,10 @@ fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, al
     if tick % 125 == 0 {
       let _ = att_post(os, sh, "/sessions/${att_sid(sh)}/presence", ambient.jobj([]), 2000)
     }
-    // Every ~2 s: the session name for the composer divider (renamed by /rename,
-    // the auto title, the Web UI or a peer).
-    if tick % 50 == 0 {
-      match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 2000) {
-        Some(tv) => scr.set_session_name(os.stdio, pal, ambient.get_str(tv, "name"))
-        None => {}
-      }
+    // Every ~1 s: the session name (renamed by /rename, the auto title, the Web
+    // UI or a peer), unread peer messages, queued messages and the status hint.
+    if tick % 25 == 12 {
+      att_sync_telemetry(os, scr, pal, sh)
     }
     // Every ~1 s: background task count, and live refresh of an open task panel.
     if tick % 25 == 0 {
@@ -1373,11 +1391,16 @@ fn run_attached_tui(
                 }
                 if tr_exp != "" || !sp.image_paths.is_empty() {
                   let safe_disp = sanitize_login_echo(if tr_disp != "" { tr_disp } else if tr_exp != "" { tr_exp } else { "[Image]" })
-                  if sh.busy.get() { sh.tool_interrupted.set(true) }
-                  scr.println(os.stdio, pal, "")
-                  scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
-                  if !tr_exp.starts_with("/") {
+                  // Mid-run, a message waits in the queued list above the input and
+                  // reaches the transcript only when the agent reads it (`user_steer`),
+                  // or when it starts a turn of its own (`user`), as in Claude Code.
+                  let queue_only = sh.busy.get() && !tr_exp.starts_with("/")
+                  if !queue_only {
                     scr.println(os.stdio, pal, "")
+                    scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+                    if !tr_exp.starts_with("/") {
+                      scr.println(os.stdio, pal, "")
+                    }
                   }
                   if tr_exp.starts_with("/") && sp.image_paths.is_empty() && att_local_command(os, scr, pal, sh, tr_exp, web_base) {
                     // Handled here (pickers, session switch).
@@ -1410,7 +1433,9 @@ fn run_attached_tui(
                       let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb).ignore_err("remote slash prompt")
                     }
                   } else {
-                    let _ = sh.last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
+                    if !queue_only {
+                      let _ = sh.last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
+                    }
                     var img_vals: List[json.Value] = []
                     for ip in sp.image_paths { img_vals.push(ambient.jstr(ip)) }
                     let mb = ambient.jobj([("prompt", ambient.jstr(tr_exp)), ("image_paths", ambient.jlist(img_vals))]).encode()

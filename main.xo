@@ -3328,17 +3328,18 @@ fn run_daemon_inbox_waker(
       if ss.status != "idle" || ss.id == skip_sid { continue }
       let msgs = drain_all_agent_messages(os.fs, st, ss.id)
       if msgs.is_empty() || !alive.get() { continue }
-      // Show each peer message to every client of the session, as a `⇄` line.
-      for am in msgs {
-        if !am.from_id.starts_with("bg:") {
-          let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
-          st.push_event(os.clock, ss.id, "agent_msg", ss.turns, "${who}: ${am.body}")
-        }
-      }
       let formatted = format_agent_messages_for_prompt(msgs)
       if watch_on {
+        // The turn's prompt (a `user` event) shows the messages as they are read.
         jobs.send(WorkJob{sid: ss.id, prompt: formatted})
       } else {
+        // Read into context now, with no turn: show each one as read.
+        for am in msgs {
+          if !am.from_id.starts_with("bg:") {
+            let who = if am.from_name != "" && am.from_name != am.from_id { "${am.from_name} (${am.from_id})" } else if am.from_name != "" { am.from_name } else { am.from_id }
+            st.push_event(os.clock, ss.id, "agent_msg", ss.turns, "received from ${who}: ${am.body}")
+          }
+        }
         // `/watch off`: keep the messages in context without running a turn.
         st.append_received_messages(ss.id, formatted)
         let _ = st.persist_session_file(os.fs, ss.id).ignore_err("persist idle peer msg")

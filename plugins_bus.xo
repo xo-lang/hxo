@@ -245,8 +245,8 @@ pub fn deliver_peer_message(
       // Cross-process peer: write durable mailbox JSONL so the other CLI/daemon picks it up.
       append_mailbox_file(os.fs, st.effective_bus_dir(), tid, am)
     } else {
-      // Push live UI event on recipient session.
-      st.push_event(os.clock, tid, "agent_msg", 0, "from ${from_label}: ${single_line_preview(msg_body, 140)}")
+      // No transcript event yet: the recipient's clients list it as unread
+      // (GET /sessions/{id}/telemetry) until its agent reads it.
       // If running inside daemon with a job queue and recipient is idle, wake it!
       if wake {
         match wake_jobs {
