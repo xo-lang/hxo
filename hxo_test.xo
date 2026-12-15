@@ -5193,7 +5193,7 @@ test "Edit diffs show context and near_line picks the closest match" uses (clock
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup near ws") }
   os.fs.write("${ws}/f.txt", "x = 1\na\nb\nx = 1\nc\nx = 1\n".bytes())?
   let st = new_session_store("")
-  let e = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("f.txt")), ("old_string", ambient.jstr("x = 1")), ("new_string", ambient.jstr("x = 2")), ("near_line", ambient.jint(5))]), [])
+  let e = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("f.txt")), ("old_string", ambient.jstr("x = 1")), ("new_string", ambient.jstr("x = 2")), ("near_line", ambient.jint(4))]), [])
   expect(e.contains("Edited")) == true
   expect(os.fs.read_text("${ws}/f.txt")?) == "x = 1\na\nb\nx = 2\nc\nx = 1\n"
   let miss = exec_read_file(os.fs, os.env, ws, ambient.jobj([("file_path", ambient.jstr("nope.txt"))]), 800, 100000, [])
@@ -5361,9 +5361,38 @@ test "round 1: entities decoded, xo notes shortened, head_limit counts results" 
   for i in 0..40 { parts.push("runs/r${i} (example.com/x, the path of bench/x)") }
   let long_note = "note: not checked, another module under the root has its module path (check it with --dir=DIR): ${parts.join("; ")}"
   let short = short_xo_notes("a.xo:1:1: type A\n${long_note}")
-  expect(short.contains("and 37 more (pass path=DIR")) == true
+  expect(short.contains("note: 40 nested modules share another module's path")) == true
   expect(short.len() < 500) == true
   let capped = cap_lsp_output("3 call sites of f (caller  location  text):\na  x:1\nb  x:2\nc  x:3", 2, "incoming_calls")
   expect(capped.contains("a  x:1\nb  x:2\n(showing 2 of 3 results")) == true
   expect(capped.starts_with("3 call sites of f")) == true
+}
+
+test "round 2: menu lines skipped, near_line ties refused, receivers in outgoing calls" {
+  var menu: List[Str] = []
+  for i in 0..12 { menu.push("Section ${i}") }
+  let (txt, n) = skip_menu_lines("${menu.join("\n")}\nOverview\nThe Language Server Protocol defines the messages sent between a tool and a server.")
+  expect(n) == 12
+  expect(txt.starts_with("Overview\nThe Language Server Protocol")) == true
+  let (same, n0) = skip_menu_lines("Title\nA real sentence that is long enough to count as text here.")
+  expect(n0) == 0
+  expect(same.starts_with("Title")) == true
+  let outc = xo_outgoing_calls(["fn a() {", "  lexer.lex(src)", "  self.toks.push(t)", "  len(x)", "}"], 2)
+  expect(outc.contains("lexer.lex  line 2")) == true
+  expect(outc.contains("self.toks.push  line 3")) == true
+  expect(outc.contains("len  line 4")) == true
+}
+
+test "Edit near_line equally near two matches is refused" uses (clock, env, fs) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let d = "${canonicalize_path(o.fs, "/tmp")}/hxo_neartie_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(d)?
+    o.fs.write("${d}/f.txt", "x\nk\nx\nk\nx\n".bytes())?
+    let st = new_session_store("")
+    let out = exec_edit_file(o.fs, o.env, st, "", 0, d, ambient.jobj([("file_path", ambient.jstr("f.txt")), ("old_string", ambient.jstr("x")), ("new_string", ambient.jstr("y")), ("near_line", ambient.jint(4))]), [])
+    expect(out.contains("equally near the matches on lines 3 and 5")) == true
+    let _ = o.fs.remove_all(d).ignore_err("cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }

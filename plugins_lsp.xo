@@ -717,7 +717,7 @@ pub fn short_xo_notes(txt: Str) -> Str {
         Some(c) => {
           let parts = ln[c + 3..ln.len()].split("; ")
           if parts.len() > 3 {
-            out.push("${ln[0..c + 3]}${parts[0..3].join("; ")}; and ${parts.len() - 3} more (pass path=DIR to look in one module)")
+            out.push("note: ${parts.len()} nested modules share another module's path and were not searched; pass path=DIR to look in one")
             continue
           }
         }
@@ -1369,6 +1369,19 @@ pub fn run_lsp_bridge(
           }
         }
         let query_s = ambient.get_str(args, "query").trim()
+        // xo lsp's references stay in the file's package; xo refs covers the module.
+        if op == "references" && fp.ends_with(".xo") {
+          let nm = if sym_arg != "" { sym_arg } else { ident_at_column(pos_line, col_1) }
+          if nm == "" {
+            let _ = rch.send(Err("references: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
+          } else {
+            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, "refs", nm, "") {
+              Ok(t) => Ok("(xo refs ${nm}: every package of the module)\n${t}")
+              Err(e) => Err(e)
+            })
+          }
+          continue
+        }
         // xo has no call hierarchy: build it from `xo refs` and the source.
         if (op == "incoming_calls" || op == "outgoing_calls") && fp.ends_with(".xo") {
           if op == "outgoing_calls" {
@@ -1764,9 +1777,19 @@ pub fn xo_outgoing_calls(lines: List[Str], line_1: Int) -> Str {
         var j = k
         while ident_byte_at(bs, j) { j = j + 1 }
         let w = ln[k..j]
-        if j < bs.len() && bs[j] == 40 && !xo_keyword(w) && !(bs[k] >= 48 && bs[k] <= 57) && !seen.contains(w) {
-          seen.put(w, true)
-          out.push("${w}  line ${i + 1}")
+        if j < bs.len() && bs[j] == 40 && !xo_keyword(w) && !(bs[k] >= 48 && bs[k] <= 57) {
+          // Show the receiver or package: `lexer.lex`, `self.toks.push`.
+          var q = k
+          while q >= 2 && bs[q - 1] == 46 && ident_byte_at(bs, q - 2) {
+            var r = q - 2
+            while ident_byte_at(bs, r - 1) { r = r - 1 }
+            q = r
+          }
+          let full = ln[q..j]
+          if !seen.contains(full) {
+            seen.put(full, true)
+            out.push("${full}  line ${i + 1}")
+          }
         }
         k = j
       } else {

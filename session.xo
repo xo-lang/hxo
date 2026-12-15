@@ -609,6 +609,25 @@ pub fn (st: SessionStore) enqueue_agent_message(to_sid: Str, msg: AgentMessage) 
   })
 }
 
+/// Drops unread messages from `from_id` (a background task's completion
+/// notice once TaskOutput has shown the task finished).
+pub fn (st: SessionStore) drop_inbox_from(sid: Str, from_id: Str) -> Int {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        var kept: List[AgentMessage] = []
+        for am in s.inbox { if am.from_id != from_id { kept.push(am) } }
+        let n = s.inbox.len() - kept.len()
+        s.inbox = kept
+        m.put(sid, s)
+        n
+      }
+      None => 0
+    }
+  })
+}
+
 /// Drain all in-memory unread agent messages for `sid`.
 pub fn (st: SessionStore) drain_agent_inbox(sid: Str) -> List[AgentMessage] {
   st.sessions.with(fn(var m: Map[Str, Session]) -> List[AgentMessage] {

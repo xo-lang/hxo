@@ -1207,7 +1207,22 @@ fn exec_edit_file(
   }
   let n_match = parts.len() - 1
   let near = ambient.get_int(args, "near_line", 0)
-  let occurrence = if near > 0 && n_match > 1 { nearest_match_index(match_line_numbers(parts), near) } else { ambient.get_int(args, "occurrence", 0) }
+  let match_lns = match_line_numbers(parts)
+  if near > 0 && n_match > 1 {
+    // Two matches equally near is a guess: ask instead of picking one.
+    var dists: List[Int] = []
+    for ls in match_lns {
+      let ln = Int.parse(ls) ?? 0
+      dists.push(if ln > near { ln - near } else { near - ln })
+    }
+    let best = dists[nearest_match_index(match_lns, near) - 1]
+    var ties: List[Str] = []
+    for (i, d) in dists.indexed() { if d == best { ties.push(match_lns[i]) } }
+    if ties.len() > 1 {
+      return "error: near_line=${near} is equally near the matches on lines ${ties.join(" and ")} of ${fp}; pass a near_line closer to one, or occurrence=N"
+    }
+  }
+  let occurrence = if near > 0 && n_match > 1 { nearest_match_index(match_lns, near) } else { ambient.get_int(args, "occurrence", 0) }
   if occurrence > n_match {
     return "error: occurrence ${occurrence} asked, but old_string matches ${n_match} time(s) in ${fp} (on lines ${match_line_numbers(parts).join(", ")})"
   }
@@ -2180,6 +2195,8 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                     spill_or_truncate(os.fs, cfg.state_dir, sid, "taskoutput", spill_seq.add(1), tailed, cfg.bash_max_bytes)
                   }
                   let shown = if body.trim() != "" { body } else if tk.status == "running" { "(no output yet)" } else { "(the task printed nothing)" }
+                  // The finished status is shown here, so its later notice would repeat it.
+                  if tk.status != "running" && sid != "" { let _ = st.drop_inbox_from(sid, "bg:${tk.id}") }
                   let hdr = if tk.status == "running" {
                     "task=${tk.id} status=running elapsed=${el}s"
                   } else {
@@ -2674,7 +2691,7 @@ fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Grep",
-    description: "Search file contents (literal or regex). output_mode: files_with_matches (default, file paths only), content (matching lines as path:line: text, each cut at 500 characters), or count (matches per file). head_limit caps the entries returned (default 250) and offset skips entries for paging. Narrow with path and glob (e.g. '*.md', 'tui/*.xo'). In a git repository, files .gitignore excludes are skipped (include_ignored=true to search them).",
+    description: "Search file contents: pattern is literal text by default; pass regex=true for a regular expression. output_mode: files_with_matches (default, file paths only), content (matching lines as path:line: text, each cut at 500 characters), or count (matches per file). head_limit caps the entries returned (default 250) and offset skips entries for paging. Narrow with path and glob (e.g. '*.md', 'tui/*.xo'). In a git repository, files .gitignore excludes are skipped (include_ignored=true to search them).",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([

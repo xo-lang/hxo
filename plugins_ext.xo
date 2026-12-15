@@ -539,8 +539,11 @@ fn exec_web_fetch_now(net: Net, args: json.Value) -> Str uses net.dial {
   let trimmed = raw.trim()
   let is_html = ct.contains("text/html") || trimmed.to_lower().starts_with("<!doctype") || trimmed.to_lower().starts_with("<html")
   let main_html = if is_html && !full_page { html_main_part(raw) } else { "" }
-  let body = if main_html != "" { strip_html_to_text(main_html) } else if is_html { strip_html_to_text(raw) } else { trimmed }
-  let scope_s = if main_html != "" { "main content only (full_page=true for menus and footer too)" } else { "whole page" }
+  let body0 = if main_html != "" { strip_html_to_text(main_html) } else if is_html { strip_html_to_text(raw) } else { trimmed }
+  // Menus not marked as <nav> read as a long run of short lines before the text.
+  let (body, n_menu) = if is_html && !full_page { skip_menu_lines(body0) } else { (body0, 0) }
+  let menu_s = if n_menu > 0 { ", ${n_menu} leading menu lines skipped" } else { "" }
+  let scope_s = if main_html != "" || n_menu > 0 { "main content only${menu_s} (full_page=true for menus and footer too)" } else { "whole page" }
   let (part, end_b) = text_page(body, offset, max_b)
   let more = if end_b < body.len() { "; pass offset=${end_b} for the next part" } else { "" }
   if offset >= body.len() && body.len() > 0 { return "HTTP ${resp.status} ${url}\n(offset ${offset} is past the end: the text is ${body.len()} bytes)" }
@@ -557,7 +560,12 @@ pub fn html_main_part(raw: Str) -> Str {
       Some(a) => {
         let close = "</${tag}>"
         match lo.rfind(close) {
-          Some(b) => if b > a { return raw[a..b + close.len()] }
+          Some(b) => if b > a {
+            // A <main> can still hold the site's menus: drop those too.
+            var part = raw[a..b + close.len()]
+            for t2 in ["nav", "header", "footer", "aside"] { part = strip_html_blocks(part, t2) }
+            return part
+          }
           None => {}
         }
       }
@@ -567,6 +575,28 @@ pub fn html_main_part(raw: Str) -> Str {
   var s = raw
   for tag in ["nav", "header", "footer", "aside"] { s = strip_html_blocks(s, tag) }
   if s.len() < raw.len() { s } else { "" }
+}
+
+/// Drops a leading run of 8 or more short lines (menu and table of contents
+/// entries: under 50 characters, no sentence end) before the first line that
+/// reads as text; returns the rest and how many lines were dropped.
+pub fn skip_menu_lines(txt: Str) -> (Str, Int) {
+  let lines = txt.split("\n")
+  var i = 0
+  var short_n = 0
+  while i < lines.len() {
+    let t = lines[i].trim()
+    if t == "" { i = i + 1; continue }
+    let sentence = t.len() >= 50 || t.ends_with(".") || t.ends_with(":") || t.ends_with("?")
+    if sentence { break }
+    short_n = short_n + 1
+    i = i + 1
+  }
+  if short_n < 8 || i >= lines.len() { return (txt, 0) }
+  // Keep a heading just above the first text line.
+  var start = i
+  if start > 0 && lines[start - 1].trim() != "" { start = start - 1 }
+  (lines[start..lines.len()].join("\n"), short_n - (i - start))
 }
 
 /// `max` bytes of `txt` from `offset`, ending at a line break when one is in
