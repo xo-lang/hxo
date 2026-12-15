@@ -802,7 +802,6 @@ pub fn run_hxo_turn(
   var s = s0
   s.status = "running"
   s.cancel_flag.set(false)
-  s.soft_interrupt_latch.set(false)
   let turn_start_offset = s.messages.len()
   let next_user_turn = s.turns + 1
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
@@ -1160,10 +1159,8 @@ pub fn run_hxo_turn(
       s.synced_msg_count = s.messages.len()
     }
 
-    // 5. No tool calls -> model answered in text, so clear soft-interrupt latch,
-    //    drain any newly arrived mid-run steering, else run `before_finish`.
+    // 5. No tool calls -> drain any newly arrived mid-run message, else run `before_finish`.
     if reply.calls.is_empty() {
-      st.clear_soft_interrupt(sid)
       let post_steers = st.drain_steers(sid)
       if !post_steers.is_empty() && (cfg.max_turns <= 0 || turn_i < cfg.max_turns) {
         append_steer_messages(os, rt, st, sid, s.turns, s.messages, post_steers)
@@ -1208,7 +1205,7 @@ pub fn run_hxo_turn(
     }
 
     // 6. Execute tool batch (parallel read-only + researcher Agent fast path when all allowed).
-    var all_ro = reply.calls.len() >= 2 && !st.has_pending_steer(sid) && !st.is_soft_interrupted(sid)
+    var all_ro = reply.calls.len() >= 2
     if all_ro {
       for c in reply.calls {
         match tool_map.get(c.name) {
@@ -1230,7 +1227,6 @@ pub fn run_hxo_turn(
         let chk_in = ambient.jobj([
           ("session_id", ambient.jstr(sid)),
           ("mode", ambient.jstr(s.mode)),
-          ("soft_interrupted", ambient.jbool(st.is_soft_interrupted(sid))),
           ("tool", ambient.jstr(c.name)),
           ("input", c.input),
           ("decision", ambient.jstr("allow")),
@@ -1320,10 +1316,6 @@ pub fn run_hxo_turn(
         batch_abort = "canceled before execution"
         break
       }
-      if st.has_pending_steer(sid) {
-        batch_abort = "interrupted by new user message before execution"
-        break
-      }
       s.tool_calls = s.tool_calls + 1
       st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
 
@@ -1331,7 +1323,6 @@ pub fn run_hxo_turn(
         ("session_id", ambient.jstr(sid)),
         ("workspace", ambient.jstr(s.workspace)),
         ("mode", ambient.jstr(s.mode)),
-        ("soft_interrupted", ambient.jbool(st.is_soft_interrupted(sid))),
         ("tool", ambient.jstr(c.name)),
         ("input", c.input),
         ("decision", ambient.jstr("allow")),

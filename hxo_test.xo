@@ -439,7 +439,7 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
   expect(gout_files) == "src/ok.xo"
 }
 
-test "mid-run steering skips remaining tool batch and policy distinguishes Tool hint vs Policy denied" uses (clock, fs, net.dial, net.listen, proc) {
+test "mid-run message is delivered after the batch without blocking tools, and policy distinguishes Tool hint vs Policy denied" uses (clock, fs, net.dial, net.listen, proc) {
   let ws = "/tmp/xo_hxo_steer_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup steer test ws") }
@@ -465,7 +465,7 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
       let body_txt = req.body.to_str_lossy()
       if cur == 0 {
         // Turn 1: emits one policy redirect (grep -r .), one hard deny (rm -rf /),
-        // then step_one (which enqueues a mid-run steer), then step_two (must be skipped!).
+        // then step_one (which enqueues a mid-run steer), then step_two (still runs).
         let body = ambient.jobj([
           ("content", ambient.jlist([
             mk_tool_use("c1", "Bash", ambient.jobj([("command", ambient.jstr("grep -rn needle ."))])),
@@ -478,7 +478,20 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
         ]).encode()
         return Ok(http.text(200, body).with_header("Content-Type", "application/json"))
       }
-      let _ = seen_req2.with(fn(var slot: Str) -> Int { slot = body_txt; 0 })
+      if cur == 1 {
+        let _ = seen_req2.with(fn(var slot: Str) -> Int { slot = body_txt; 0 })
+        // Turn 2: answers the message in text AND calls a tool in the same reply
+        // (xo-2, 2026-12-15: the old soft-interrupt latch redirected this call).
+        let body2 = ambient.jobj([
+          ("content", ambient.jlist([
+            ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Understood, summarizing."))]),
+            mk_tool_use("c5", "StepTwo", ambient.jobj([])),
+          ])),
+          ("stop_reason", ambient.jstr("tool_use")),
+          ("usage", ambient.jobj([("input_tokens", ambient.jint(15)), ("output_tokens", ambient.jint(10))])),
+        ]).encode()
+        return Ok(http.text(200, body2).with_header("Content-Type", "application/json"))
+      }
       let body = ambient.jobj([
         ("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("Stopped and pivoted per your steering."))])])),
         ("stop_reason", ambient.jstr("end_turn")),
@@ -505,7 +518,7 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
           })
           register_tool(ctx, ToolDef{name: "StepTwo", description: "second", input_schema: ambient.jobj([("type", ambient.jstr("object"))]), read_only: false}, fn(_inp: json.Value) -> json.Value ! Str uses sync {
             let _ = ran_second.add(1)
-            Ok(ambient.jstr("step_two_should_not_run"))
+            Ok(ambient.jstr("step_two_ok"))
           })
           Ok(())
         },
@@ -517,13 +530,17 @@ test "mid-run steering skips remaining tool batch and policy distinguishes Tool 
       expect(out.error) == ""
       expect(out.stopped_by) == "model"
       expect(out.final_text) == "Stopped and pivoted per your steering."
+      // Like Claude Code: a message sent mid-run neither skips nor blocks the
+      // rest of the batch; it reaches the model with the batch's results.
       expect(ran_first.get()) == 1
-      expect(ran_second.get()) == 0
+      // Once in the first batch, once from the text-plus-tool reply after the message.
+      expect(ran_second.get()) == 2
 
       let req2 = seen_req2.with(fn(v: Str) -> Str { v })
       expect(req2.contains("Tool hint:")) == true
       expect(req2.contains("Policy denied:")) == true
-      expect(req2.contains("interrupted by new user message before execution")) == true
+      expect(req2.contains("interrupted by new user message")) == false
+      expect(req2.contains("step_two_ok")) == true
       expect(req2.contains("stop now and summarize")) == true
 
       // Verify distinct events emitted for policy_hint, policy_denied, and user_steer
@@ -904,18 +921,6 @@ test "ask mode, declarative permission rules, and soft-interrupt latch" uses (cl
     ("decision", ambient.jstr("allow")),
   ]))?
   expect(ambient.get_str(deny_ed, "decision")) == "deny"
-
-  // 5. Soft-interrupt latch blocks further tools until model replies in text.
-  let soft_int = rt.run_pipeline("before_tool", ambient.jobj([
-    ("session_id", ambient.jstr("s1")),
-    ("mode", ambient.jstr("edit")),
-    ("soft_interrupted", ambient.jbool(true)),
-    ("tool", ambient.jstr("Read")),
-    ("input", ambient.jobj([("file_path", ambient.jstr("README.md"))])),
-    ("decision", ambient.jstr("allow")),
-  ]))?
-  expect(ambient.get_str(soft_int, "decision")) == "redirect"
-  expect(ambient.get_str(soft_int, "policy_class")) == "soft_interrupt"
 
   rt.shutdown()
 }
@@ -3053,7 +3058,7 @@ test "instant slash commands, editable PromptQueue, and SessionStore.pop_pending
   }
   expect(pq.previews().is_empty()) == true
 
-  // SessionStore.pop_pending_steer recalls undelivered steering messages and clears soft-interrupt latch
+  // SessionStore.pop_pending_steer recalls undelivered steering messages, newest first
   let st = new_session_store(":memory:")
   let s = st.create_session(os.clock, "/tmp/ws", "edit")
   expect(st.enqueue_steer(s.id, "first steer")) == true
@@ -3063,12 +3068,10 @@ test "instant slash commands, editable PromptQueue, and SessionStore.pop_pending
     Some(sm) => expect(sm.text) == "second steer"
     None => fault("expected second steer")
   }
-  expect(st.is_soft_interrupted(s.id)) == true
   match st.pop_pending_steer(s.id) {
     Some(sm) => expect(sm.text) == "first steer"
     None => fault("expected first steer")
   }
-  expect(st.is_soft_interrupted(s.id)) == false
   expect(st.pending_steer_previews(s.id).is_empty()) == true
 }
 

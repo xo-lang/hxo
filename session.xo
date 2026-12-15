@@ -76,7 +76,6 @@ pub struct Session {
   pub bash_cwd: Str = ""
   pub cancel_flag: Atomic[Bool]
   pub live_stream_chars: Atomic[Int]
-  pub soft_interrupt_latch: Atomic[Bool]
 }
 
 pub struct SessionSummary {
@@ -262,7 +261,6 @@ pub fn (st: SessionStore) create_session(clock: Clock, workspace: Str, mode: Str
     updated_ms: now,
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),
-    soft_interrupt_latch: Atomic.new(false),
   }
   let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
     m.put(sid, sess)
@@ -435,7 +433,6 @@ pub fn (st: SessionStore) enqueue_steer(sid: Str, text: Str, image_paths: List[S
       Some(s0) => {
         var s = s0
         s.pending_steers.push(SteerMsg{text: text, image_paths: image_paths})
-        s.soft_interrupt_latch.set(true)
         m.put(sid, s)
         true
       }
@@ -455,7 +452,6 @@ pub fn (st: SessionStore) enqueue_steer_if_running(sid: Str, text: Str, image_pa
         }
         var s = s0
         s.pending_steers.push(SteerMsg{text: text, image_paths: image_paths})
-        s.soft_interrupt_latch.set(true)
         m.put(sid, s)
         true
       }
@@ -484,9 +480,6 @@ pub fn (st: SessionStore) pop_pending_steer(sid: Str) -> SteerMsg? {
         let n = s.pending_steers.len()
         let popped = s.pending_steers[n - 1]
         s.pending_steers = if n > 1 { s.pending_steers[0..n - 1] } else { [] }
-        if s.pending_steers.is_empty() {
-          s.soft_interrupt_latch.set(false)
-        }
         m.put(sid, s)
         Some(popped)
       }
@@ -509,28 +502,6 @@ pub fn (st: SessionStore) pending_steer_previews(sid: Str) -> List[Str] {
       }
       None => []
     }
-  })
-}
-
-/// True when a human steering message arrived mid-run and further tool calls
-/// should pause until the model answers the user in text.
-pub fn (st: SessionStore) is_soft_interrupted(sid: Str) -> Bool {
-  st.sessions.with(fn(m: Map[Str, Session]) -> Bool {
-    match m.get(sid) {
-      Some(s) => s.soft_interrupt_latch.get()
-      None => false
-    }
-  })
-}
-
-/// Clear the soft-interrupt latch once the model has answered in text (or on new turn).
-pub fn (st: SessionStore) clear_soft_interrupt(sid: Str) {
-  let _ = st.sessions.with(fn(m: Map[Str, Session]) -> Int {
-    match m.get(sid) {
-      Some(s) => s.soft_interrupt_latch.set(false)
-      None => {}
-    }
-    0
   })
 }
 
@@ -1398,7 +1369,6 @@ pub fn decode_session_value(v: json.Value) -> Session {
     bash_cwd: ambient.get_str(v, "bash_cwd"),
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),
-    soft_interrupt_latch: Atomic.new(false),
   }
 }
 

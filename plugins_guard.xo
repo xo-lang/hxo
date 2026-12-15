@@ -594,18 +594,6 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         let mode = ambient.get_str(v, "mode")
         let inp = v.get("input") ?? ambient.jobj([])
 
-        // 0. Soft-interrupt latch: pause further tool calls after a mid-run human message.
-        if ambient.get_bool(v, "soft_interrupted", false) {
-          return Ok(ambient.jobj([
-            ("session_id", ambient.jstr(sid)),
-            ("tool", ambient.jstr(tool)),
-            ("input", inp),
-            ("decision", ambient.jstr("redirect")),
-            ("policy_class", ambient.jstr("soft_interrupt")),
-            ("reason", ambient.jstr("Human interrupted mid-run — stop calling tools and answer the user's message directly in text first.")),
-          ]))
-        }
-
         // 0.5. Plan mode: keep tool schemas stable for KV cache, deny mutating calls at policy time.
         if mode == "plan" && is_mutating_tool_call(tool, inp) {
           return Ok(ambient.jobj([
