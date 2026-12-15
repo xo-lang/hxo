@@ -31,8 +31,10 @@ struct AttShared {
   spin: Mutex[AttSpin]
   // The latest thinking summary (seconds, text), shown in full by Ctrl+O.
   last_thinking: Mutex[(Int, Str)]
-  // "tree" or "flat" (HxoConfig.parallel_display).
-  parallel_display: Str = "tree"
+  // "tree" or "flat" (HxoConfig.parallel_display); /config changes it live.
+  parallel_display: Mutex[Str]
+  // The server's /config values while the /config screen is open.
+  config_vals: Mutex[Map[Str, Str]]
 }
 
 /// Spinner and turn-summary state, written by the event thread and read by the ticker.
@@ -289,9 +291,11 @@ pub fn same_prompt_echo(local: Str, ev: Str) -> Bool {
   }
 }
 
-/// The collapsed thinking line, like `Thought for 46s (ctrl+o to expand)`.
+/// The collapsed thinking line, like `Thought for 46s (ctrl+o to expand)`;
+/// "" for an untimed phase, which is not shown.
 pub fn format_thought_line(secs: Int, has_text: Bool) -> Str {
-  let head = if secs > 0 { "Thought for ${tui.format_elapsed_secs(secs)}" } else { "Thought" }
+  if secs <= 0 { return "" }
+  let head = "Thought for ${tui.format_elapsed_secs(secs)}"
   if has_text { "${head} (ctrl+o to expand)" } else { head }
 }
 
@@ -384,8 +388,11 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     let ms = ambient.get_int(tv, "ms", 0)
     let secs = if ms <= 0 { 0 } else if ms < 1500 { 1 } else { (ms + 500) / 1000 }
     let txt = ambient.get_str(tv, "text").trim()
-    let _ = sh.last_thinking.with(fn(var lt: (Int, Str)) -> Int { lt = (secs, txt); 0 })
-    att_note(io, scr, pal, r, "${pal.muted}✻${pal.reset} ", "${pal.muted}${format_thought_line(secs, txt != "")}${pal.reset}")
+    if txt != "" || secs > 0 {
+      let _ = sh.last_thinking.with(fn(var lt: (Int, Str)) -> Int { lt = (secs, txt); 0 })
+    }
+    let tl = format_thought_line(secs, txt != "")
+    if tl != "" { att_note(io, scr, pal, r, "${pal.muted}✻${pal.reset} ", "${pal.muted}${tl}${pal.reset}") }
   } else if kind == "text" {
     if !r.saw_stream && msg != "" {
       if r.after_tool {
@@ -418,7 +425,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       }
       None => {}
     }
-  } else if kind == "tool_batch" && sh.parallel_display == "tree" {
+  } else if kind == "tool_batch" && sh.parallel_display.with(fn(v: Str) -> Str { v }) == "tree" {
     // Hold the batch's call lines; the tree prints when its results arrive.
     if r.md_buf != "" {
       emit_assistant_md_line(io, scr, r.md_buf, pal, r.md_st, r.assistant_open)
@@ -1187,6 +1194,50 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
     }
     // The ask picker is driven by `pending_ask` in this client.
     TuiOverlay.AskQuestion(st: _) => return false
+    TuiOverlay.Config(tab: tab, changed: changed) => {
+      let vals = sh.config_vals.with(fn(m: Map[Str, Str]) -> Map[Str, Str] { m })
+      let n_tabs = config_tabs().len()
+      let show_tab = fn(t: Int, sel: Int) uses (stdio, sync) {
+        att_set_overlay(sh, Some(TuiOverlay.Config(tab: t, changed: changed)))
+        scr.set_picker(io, pal, Some(build_config_picker(vals, t, sel)))
+      }
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          let summary = if changed.is_empty() { "no changes" } else { changed.join(", ") }
+          emit_tui_cmd_output(io, scr, pal, "[config] ${summary}")
+        }
+        tui.KeyEvent.Left | tui.KeyEvent.ShiftTab => show_tab((tab + n_tabs - 1) % n_tabs, 0)
+        tui.KeyEvent.Right | tui.KeyEvent.Tab => show_tab((tab + 1) % n_tabs, 0)
+        tui.KeyEvent.Enter | tui.KeyEvent.Char(s: " ") => {
+          let key = scr.picker_selected_value() ?? ""
+          match find_config_setting(key) {
+            Some(cs) => {
+              let nxt = next_choice(cs.choices, vals.get(key) ?? "")
+              let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/config set ${key} ${nxt}")
+              if ok {
+                // xo:allow XO0804 only this key handler writes config_vals; nxt is the value the server just accepted
+                let _ = sh.config_vals.with(fn(var m: Map[Str, Str]) -> Int { m.put(key, nxt); 0 })
+                if key == "parallel_display" { let _ = sh.parallel_display.with(fn(var v: Str) -> Int { v = nxt; 0 }) }
+                var ch2: List[Str] = []
+                for c in changed { if !c.starts_with("${key}=") { ch2.push(c) } }
+                ch2.push("${key}=${nxt}")
+                let vals2 = sh.config_vals.with(fn(m: Map[Str, Str]) -> Map[Str, Str] { m })
+                att_set_overlay(sh, Some(TuiOverlay.Config(tab: tab, changed: ch2)))
+                scr.set_picker(io, pal, Some(build_config_picker(vals2, tab, config_index_in_tab(tab, key))))
+              } else {
+                att_set_overlay(sh, None)
+                scr.set_picker(io, pal, None)
+                emit_tui_cmd_output(io, scr, pal, out_s, false)
+              }
+            }
+            None => {}
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
   }
   true
 }
@@ -1214,6 +1265,16 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
       emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
     } else {
       emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
+    }
+  } else if cmd == "/config" && arg == "" {
+    let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/config get")
+    let vals = if ok { config_vals_from_json(out_s) } else { {} }
+    if vals.is_empty() {
+      emit_tui_cmd_output(io, scr, pal, "[config] the server did not answer /config get (restart it to run this version)", false)
+    } else {
+      let _ = sh.config_vals.with(fn(var m: Map[Str, Str]) -> Int { m = vals; 0 })
+      att_set_overlay(sh, Some(TuiOverlay.Config(tab: 0, changed: [])))
+      scr.set_picker(io, pal, Some(build_config_picker(vals, 0, 0)))
     }
   } else if cmd == "/version" {
     let mine = hxo_version_line()
@@ -1378,7 +1439,8 @@ fn run_attached_tui(
     last_local_echo: Mutex.new(""),
     spin: Mutex.new(AttSpin{}),
     last_thinking: Mutex.new((0, "")),
-    parallel_display: cfg.parallel_display,
+    parallel_display: Mutex.new(cfg.parallel_display),
+    config_vals: Mutex.new({}),
   }
   att_refresh_slash(os, scr, sh)
   att_sync_telemetry(os, scr, pal, sh)

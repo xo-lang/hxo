@@ -46,6 +46,7 @@ pub struct HxoProfileDoc {
   pub context_limit_tokens: Int = 0
   pub has_warn_limit_tokens: Bool = false
   pub parallel_display: Str = ""
+  pub ask_user_mode: Str = ""
   pub warn_limit_tokens: Int = 0
   pub has_stream: Bool = false
   pub stream: Bool = true
@@ -180,6 +181,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("context_limit_tokens") {
     Some(json.Value.Int(n)) => if n >= 0 { doc.has_context_limit_tokens = true; doc.context_limit_tokens = n }
+    _ => {}
+  }
+  match v.get("ask_user_mode") {
+    Some(json.Value.Str(s)) => if s.trim() == "block" || s.trim() == "async" { doc.ask_user_mode = s.trim() }
     _ => {}
   }
   match v.get("parallel_display") {
@@ -447,6 +452,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_context_limit_tokens { cfg.context_limit_tokens = doc.context_limit_tokens }
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
   if doc.parallel_display != "" { cfg.parallel_display = doc.parallel_display }
+  if doc.ask_user_mode != "" { cfg.ask_user_mode = doc.ask_user_mode }
   if doc.has_stream { cfg.stream = doc.stream }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_request_compression { cfg.request_compression = doc.request_compression }
@@ -1278,6 +1284,15 @@ pub fn save_global_models_config(
 }
 
 /// Surgically save default reasoning `effort` level to `~/.hxo/config.json`.
+/// Sets one top-level key in ~/.hxo/config.json, keeping the rest.
+pub fn save_global_config_value(fs: Fs, proc: Proc, home_dir: Str, key: Str, val: json.Value) -> Str ! Str uses (fs, proc) {
+  let cfg_path = global_config_path(home_dir)?
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  root = json_obj_set(root, key, val)
+  write_global_config_obj(fs, proc, cfg_path, root)?
+  Ok(cfg_path)
+}
+
 pub fn save_global_effort_config(
   fs: Fs,
   proc: Proc,

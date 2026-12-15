@@ -1266,9 +1266,13 @@ pub fn run_hxo_turn(
     // hooks, drift), not only inside the tool, so all of them see one file.
     let rel_base = session_shell_base(os.fs, st, sid, s.workspace)
     var calls: List[ToolUse] = []
+    // Calls whose relative paths were resolved from the shell's directory,
+    // not the workspace root: their results say so.
+    var rebased_ids: Map[Str, Bool] = {}
     for c0 in reply.calls {
       var c1 = c0
       c1.input = rebase_call_input(c0.name, c0.input, rel_base)
+      if c1.input.encode() != c0.input.encode() { rebased_ids.put(c0.id, true) }
       calls.push(c1)
     }
 
@@ -1343,6 +1347,7 @@ pub fn run_hxo_turn(
         if calls.len() > 1 { st.push_event(os.clock, sid, "tool_batch_done", s.turns, "${calls.len()} ${par_dur_ms}") }
         for (idx, c) in calls.indexed() {
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
+          if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
           let at_in = ambient.jobj([
             ("session_id", ambient.jstr(sid)),
             ("workspace", ambient.jstr(s.workspace)),
@@ -1453,6 +1458,7 @@ pub fn run_hxo_turn(
       }
       let tool_dur_ms = os.clock.now().unix_millis() - tool_t0
 
+      if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
       let at_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
         ("workspace", ambient.jstr(s.workspace)),

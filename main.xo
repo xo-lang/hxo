@@ -2155,6 +2155,8 @@ enum TuiOverlay {
   BgTaskList
   BgTaskDetail(task_id: Str)
   AskQuestion(st: AskQuestionState)
+  /// `/config`: the open tab and the changes made so far.
+  Config(tab: Int, changed: List[Str])
 }
 
 fn init_ask_multi_sel(q: AskQuestion, prev_ans: Str = "") -> List[Bool] {
@@ -3075,6 +3077,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   let chat_os_bridge = new_os_bridge()
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     st.set_interactive_questions(true)
+    st.set_ask_async(cfg.ask_user_mode == "async")
     let will_tui = tty_ok && tui_plugin_enabled(rt)
     var chat_cfg = read_cfg_box(cfg_box)
     let sid = if req_sid != "" {
@@ -3392,6 +3395,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       return 1
     }
     st.set_interactive_questions(true)
+    st.set_ask_async(read_cfg_box(cfg_box).ask_user_mode == "async")
     let base_url = "http://${ln.addr()}"
     write_daemon_info(os.fs, cfg.state_dir, base_url, "", cfg.workspace)
     defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url) }

@@ -585,12 +585,84 @@ pub fn clip_lsp_line(ln: Str) -> Str {
 }
 
 /// The first `limit` lines of an Lsp answer, with the total when it is cut.
-pub fn cap_lsp_output(out: Str, limit0: Int) -> Str {
+pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
   let limit = if limit0 <= 0 { LSP_DEFAULT_HEAD_LIMIT } else { limit0 }
   var lines: List[Str] = []
   for ln in out.split("\n") { lines.push(clip_lsp_line(ln)) }
   if lines.len() <= limit { return lines.join("\n") }
-  "${lines[0..limit].join("\n")}\n(showing ${limit} of ${lines.len()} lines; narrow the query, for example Type.method for xo_def, or raise head_limit)"
+  let hint = if op == "xo_def" || op == "xo_refs" || op == "xo_doc" {
+    "narrow it with Type.method or path=PACKAGE, or raise head_limit"
+  } else if op == "workspace_symbols" {
+    "narrow the query or path, or raise head_limit"
+  } else {
+    "raise head_limit to see more"
+  }
+  "${lines[0..limit].join("\n")}\n(showing ${limit} of ${lines.len()} lines; ${hint})"
+}
+
+/// Xo declarations across the workspace whose name contains `query` (case
+/// ignored) or matches it with `*` (`lex*`), as `kind name path:line  line`.
+/// Reads the .xo files git lists (or every .xo file outside a repository).
+pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str) -> Str uses (fs.read, proc) {
+  if query == "" { return "workspace_symbols needs `query`: part of a name, or a pattern like lex*" }
+  let root = if sub != "" { if path.is_abs(sub) { sub } else { path.join(ws, sub) } } else { ws }
+  var files: List[Str] = []
+  match git_file_list(os, root) {
+    Some(fl) => { for f in fl.files { if f.ends_with(".xo") { files.push(f) } } }
+    None => {
+      var all: List[Str] = []
+      walk_files(os.fs, root, root, all, WALK_MAX_FILES)
+      for f in all { if f.ends_with(".xo") { files.push(f) } }
+    }
+  }
+  let q_lo = query.to_lower()
+  let pat = q_lo.bytes()
+  var out: List[Str] = []
+  for f in files.sort() {
+    let txt = os.fs.read_text(path.join(root, f)) ?? _ => continue
+    for (i, ln) in txt.split("\n").indexed() {
+      match xo_decl_of_line(ln) {
+        Some((kind, name)) => {
+          let n_lo = name.to_lower()
+          let hit = if q_lo.contains("*") { wildcard_match_bytes(n_lo.bytes(), pat) } else { n_lo.contains(q_lo) }
+          if hit {
+            let rel = if sub != "" { path.join(sub, f) } else { f }
+            out.push("${kind} ${name} ${rel}:${i + 1}  ${ln.trim()}")
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  if out.is_empty() { return "(no xo declarations match ${query})" }
+  out.join("\n")
+}
+
+/// `(kind, name)` when the line declares a top-level or method item.
+pub fn xo_decl_of_line(ln: Str) -> (Str, Str)? {
+  var t = ln.trim()
+  if t.starts_with("pub ") { t = t[4..t.len()] }
+  for kw in ["fn", "struct", "enum", "trait", "type", "const", "interface"] {
+    if !t.starts_with("${kw} ") { continue }
+    var rest = t[kw.len() + 1..t.len()].trim()
+    if kw == "fn" && rest.starts_with("(") {
+      // A method: skip the receiver.
+      let close = rest.find(")") ?? return None
+      rest = rest[close + 1..rest.len()].trim()
+    }
+    let bs = rest.bytes()
+    var e = 0
+    while e < bs.len() {
+      let c = Int(bs[e])
+      let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+      if !ok { break }
+      e = e + 1
+    }
+    if e == 0 { return None }
+    let kind = if kw == "fn" { "func" } else { kw }
+    return Some((kind, rest[0..e]))
+  }
+  None
 }
 
 /// The xo subcommand behind a by-name Lsp op, or None.
@@ -1242,6 +1314,16 @@ pub fn run_lsp_bridge(
         let line_1 = ambient.get_int(args, "line", 1)
         let col_1 = ambient.get_int(args, "character", 1)
         let query_s = ambient.get_str(args, "query").trim()
+        // xo lsp has no workspace/symbol: scan the workspace's declarations instead.
+        let xo_ws = lang_arg == "xo" || fp.ends_with(".xo")
+        if op == "workspace_symbols" && (xo_ws || (lang_arg == "" && fp == "")) {
+          let found = xo_workspace_symbols(os, eff_ws, query_s, ambient.get_str(args, "path").trim())
+          // Without a language, fall through to another server when no xo declaration matches.
+          if xo_ws || !found.starts_with("(no xo declarations") {
+            let _ = rch.send(Ok(found))
+            continue
+          }
+        }
         // Name lookups through the xo CLI (decision 0261): no file position needed.
         match xo_name_op_subcommand(op) {
           Some(subc) => {
@@ -1387,7 +1469,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "Lsp",
-        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Ops by language: xo: diagnostics, definition, type_definition, references, hover, symbols, plus xo_def, xo_refs and xo_doc (by name, no position); it has no workspace_symbols, incoming_calls or outgoing_calls. Other servers: whatever their capabilities declare; an op a server lacks returns an error saying so.",
+        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Ops by language: xo: diagnostics, definition, type_definition, references, hover, symbols, plus xo_def, xo_refs and xo_doc (by name, no position); workspace_symbols scans the workspace's xo declarations (query: part of a name, or a pattern like lex*); it has no incoming_calls or outgoing_calls. Other servers: whatever their capabilities declare; an op a server lacks returns an error saying so.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
@@ -1425,7 +1507,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
         let ws = ambient.get_str(payload, "workspace").trim()
         let eff_ws = if ws != "" { ws } else { default_workspace }
         let out = lb.exec_query(args, eff_ws)?
-        Ok(ambient.jstr(cap_lsp_output(out, ambient.get_int(args, "head_limit", LSP_DEFAULT_HEAD_LIMIT))))
+        Ok(ambient.jstr(cap_lsp_output(out, ambient.get_int(args, "head_limit", LSP_DEFAULT_HEAD_LIMIT), ambient.get_str(args, "op").trim().to_lower())))
       }, 10)
 
       // Post-edit auto-diagnostics on Edit / Write / ApplyPatch (priority 14, before loop_guard prio 20).

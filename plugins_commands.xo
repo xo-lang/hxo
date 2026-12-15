@@ -1025,6 +1025,36 @@ pub fn run_cmd_bridge(
           }
         } else if name == "version" {
           cmd_ok(hxo_version_line())
+        } else if name == "config" {
+          let toks = arg.trim().split(" ")
+          if arg.trim() == "" {
+            cmd_ok(format_config_list(read_cfg_box(cfg_box)))
+          } else if toks[0] == "get" {
+            cmd_ok(config_values_json(read_cfg_box(cfg_box)).encode())
+          } else if toks[0] == "set" && toks.len() == 3 {
+            let key = toks[1]
+            let val = toks[2]
+            match config_with(read_cfg_box(cfg_box), key, val) {
+              Err(e) => cmd_err("[config] ${e}")
+              Ok(next_cfg) => {
+                write_cfg_box(cfg_box, next_cfg)
+                if key == "ask_user_mode" { st.set_ask_async(val == "async") }
+                let home_c = os.env.get("HOME") ?? ""
+                match save_global_config_value(os.fs, os.proc, home_c, key, config_json_value(key, val)) {
+                  Ok(p) => {
+                    let when = match find_config_setting(key) {
+                      Some(cs) => if cs.applies == "now" { "" } else { " (applies: ${cs.applies})" }
+                      None => ""
+                    }
+                    cmd_ok("${key} = ${val}${when} · saved to ${p}")
+                  }
+                  Err(e) => cmd_err("[config] ${key} = ${val} applied, but saving failed: ${e}")
+                }
+              }
+            }
+          } else {
+            cmd_err("[config] usage: /config, /config get, or /config set KEY VALUE")
+          }
         } else if name == "help" {
           cmd_ok(format_help_lines(collect_slash_commands(rt), pal))
         } else {
@@ -1071,6 +1101,7 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("skills", "List, inspect, or reload discovered skills (/skills [list|show <name>|reload])", false),
         ("status", "Show session ID, title, model, effort, cache %, cost, mode, and counts", false),
         ("title", "View, set, or auto-summarize the current thread title (/title [<text>|auto])", false),
+        ("config", "Change settings in tabs, saved to ~/.hxo/config.json (/config [set KEY VALUE])", false),
         ("version", "Show the hxo version of this terminal and of the server", false),
         ("worktree", "List, create, or remove isolated git worktrees (/worktree [list|create|remove])", false),
       ]

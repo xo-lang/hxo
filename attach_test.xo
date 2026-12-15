@@ -417,7 +417,7 @@ test "done line names only abnormal stops" {
 test "thinking shows as a collapsed line that Ctrl+O expands" {
   expect(format_thought_line(146, true)) == "Thought for 2m 26s (ctrl+o to expand)"
   expect(format_thought_line(46, false)) == "Thought for 46s"
-  expect(format_thought_line(0, true)) == "Thought (ctrl+o to expand)"
+  expect(format_thought_line(0, true)) == ""
   expect(thinking_event_message(46200, " plan it \n")) == "{\"ms\":46200,\"text\":\"plan it\"}"
   var kp = tui.RawKeyParser{}
   let evs = kp.feed(b"\x0f")

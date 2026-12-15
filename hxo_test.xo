@@ -3777,6 +3777,20 @@ test "drift_nudge detects external git HEAD and file modifications once without 
       expect(r9.contains("app.xo (deleted)")) == true
       expect(run_bt(10)) == ""
 
+      // The session's own Bash changes (an edit, a delete) are not drift.
+      o.fs.write("${ws}/app.xo", "v4\n".bytes())?
+      o.fs.write("${ws}/tmp.xo", "t\n".bytes())?
+      run_at("Read", ambient.jobj([("file_path", ambient.jstr("app.xo"))]))
+      run_at("Read", ambient.jobj([("file_path", ambient.jstr("tmp.xo"))]))
+      expect(run_bt(11)) == ""
+      o.fs.write("${ws}/app.xo", "v5 by sed\n".bytes())?
+      o.fs.remove("${ws}/tmp.xo")?
+      run_at("Bash", ambient.jobj([("command", ambient.jstr("sed -i '' s/v4/v5/ app.xo && rm tmp.xo"))]))
+      expect(run_bt(12)) == ""
+      // An outside change after that is still caught.
+      o.fs.write("${ws}/app.xo", "v6 outside\n".bytes())?
+      expect(run_bt(13).contains("[FILE DRIFT:")) == true
+
       bridge.stop()
     }
     Ok(())
@@ -5147,7 +5161,8 @@ test "DuckDuckGo results are parsed and capped, not the whole page" {
 test "diff headers, line counts and read_only_dirs" uses (clock, env, fs) {
   expect(text_lines("a\nb\n").len()) == 2
   expect(text_lines("a\nb").len()) == 2
-  expect(diff_header_path("/Users/x/a.xo")) == "Users/x/a.xo"
+  expect(diff_header_path("/Users/x/a.xo", "b")) == "/Users/x/a.xo"
+  expect(diff_header_path("src/a.xo", "a")) == "a/src/a.xo"
   let ws = "/tmp/hxo_ro_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all("${ws}/vendor")?
   defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup ro ws") }
@@ -5167,7 +5182,7 @@ test "diff headers, line counts and read_only_dirs" uses (clock, env, fs) {
 
 test "Edit diffs show context and near_line picks the closest match" uses (clock, env, fs) {
   let d = format_unified_diff("/a/b.txt", "1\n2\n3\n4\n5\n6\n7\n", "1\n2\n3\nX\n5\n6\n7\n", 36)
-  expect(d.contains("--- a/a/b.txt")) == true
+  expect(d.contains("--- /a/b.txt")) == true
   expect(d.contains(" 2\n 3\n-4\n+X\n 5\n 6")) == true
   expect(d.contains("@@ -2,5 +2,5 @@")) == true
   expect(d.ends_with(" 6")) == true
@@ -5255,4 +5270,68 @@ test "external names resolve by alias, refs show once, pages read in parts" uses
   expect(refs_out) == "a.xo:2:12  pub struct Point {"
   let def_out = format_lsp_locations_src(os.fs, loc, ws, 3)
   expect(def_out.contains("  2: pub struct Point {\n  3:   x: Int")) == true
+}
+
+test "a failed hunk shows its closest match; xo declarations are found by pattern" {
+  let lines = ["fn a() {", "  let x = 1", "  let y = 2", "}", "fn b() {}"]
+  let miss = hunk_near_miss(lines, ["fn a() {", "  let x = 1", "  let y = 3"])
+  expect(miss.contains("Closest match: lines 1-3 (2 of 3 lines agree).")) == true
+  expect(miss.contains("First difference at line 3:\n  hunk:   let y = 3\n  file:   let y = 2")) == true
+  expect(miss.contains("2:   let x = 1")) == true
+  expect(hunk_near_miss(lines, ["nothing here"]).contains("None of the hunk's")) == true
+  expect(xo_decl_of_line("pub fn (l: Lexer) next_token(x: Int) -> Token {")) == Some(("func", "next_token"))
+  expect(xo_decl_of_line("struct Lexer {")) == Some(("struct", "Lexer"))
+  expect(xo_decl_of_line("  let x = fn() {}").is_none()) == true
+  expect(cap_lsp_output("a\nb\nc", 2, "symbols").contains("Type.method")) == false
+  expect(cap_lsp_output("a\nb\nc", 2, "xo_def").contains("Type.method")) == true
+}
+
+test "xo workspace_symbols scans declarations under the workspace" uses (clock, env, fs, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = canonicalize_path(o.fs, "/tmp")
+    let d = "${ws}/hxo_wsym_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${d}/lexer")?
+    o.fs.write("${d}/lexer/lex.xo", "pub fn lex_ident() {}\nstruct Lexer {}\nfn other() {}\n".bytes())?
+    let out = xo_workspace_symbols(o, d, "lex*", "")
+    expect(out.contains("func lex_ident lexer/lex.xo:1")) == true
+    expect(out.contains("struct Lexer lexer/lex.xo:2")) == true
+    expect(out.contains("other")) == false
+    let _ = o.fs.remove_all(d).ignore_err("cleanup wsym")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "/config settings cycle, validate and render by tab" {
+  let cfg = HxoConfig{}
+  expect(config_value(cfg, "parallel_display")) == "tree"
+  expect(config_value(cfg, "ask_user_mode")) == "block"
+  let c2 = config_with(cfg, "ask_user_mode", "async") ?? _ => cfg
+  expect(c2.ask_user_mode) == "async"
+  expect(config_with(cfg, "ask_user_mode", "maybe").is_err()) == true
+  expect(config_with(cfg, "nope", "x").is_err()) == true
+  let c3 = config_with(cfg, "bash_timeout_s", "300") ?? _ => cfg
+  expect(c3.bash_timeout_s) == 300
+  expect(config_json_value("stream", "false").encode()) == "false"
+  expect(next_choice(["tree", "flat"], "flat")) == "tree"
+  let vals = config_vals_from_json(config_values_json(cfg).encode())
+  expect(vals.get("stream")) == Some("true")
+  let pm = build_config_picker(vals, 1, 0)
+  expect(pm.subtitle.contains("[Tools]")) == true
+  expect(pm.items[0].label) == "AskUserQuestion: block"
+  expect(config_index_in_tab(1, "bash_timeout_s")) == 1
+  expect(format_config_list(cfg).contains("ask_user_mode = block")) == true
+}
+
+test "an async AskUserQuestion answer arrives as a message" uses clock {
+  let st = new_session_store("")
+  let sid = st.create_session(os.clock, ".", "edit").id
+  st.set_ask_async(true)
+  let qs = [AskQuestion{question: "Which?", header: "Pick", options: [AskOption{label: "A", description: ""}], multi_select: false}]
+  let (req, _) = st.request_question(sid, qs, true)
+  expect(st.resolve_question(sid, req.id, QuestionAnswer{declined: false, answers: {"Which?": "A"}})) == "ok"
+  let msgs = st.drain_agent_inbox(sid)
+  expect(msgs.len()) == 1
+  expect(msgs[0].from_id) == "ask:${req.id}"
+  expect(format_agent_messages_for_prompt(msgs).contains("[Answer to your question ${req.id}]")) == true
 }

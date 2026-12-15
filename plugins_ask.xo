@@ -199,6 +199,11 @@ pub fn ask_user_plugin(st: SessionStore) -> ambient.PluginSpec {
         if sid == "" || !st.has_interactive_questions() {
           return Ok(ambient.jstr("No interactive user is attached in non-interactive mode. Proceed using your best judgment and state your assumptions clearly."))
         }
+        if st.ask_is_async() {
+          let (areq, _) = st.request_question(sid, qs, true)
+          push_question_event_sync(st, sid, turn, json.encode_str(areq))
+          return Ok(ambient.jstr("Question ${areq.id} is shown to the user. Keep working on what does not depend on it; the answer arrives later as a message headed [Answer to your question ${areq.id}]."))
+        }
         let (req, ch) = st.request_question(sid, qs)
         push_question_event_sync(st, sid, turn, json.encode_str(req))
         let ans = st.wait_question(req.id, ch)

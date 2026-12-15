@@ -1220,6 +1220,37 @@ fn bash_cmd_changes_git_head(cmd: Str) -> Bool {
 /// - Fingerprints the last 32 files touched via `Read`/`Edit`/`Write` (`size:mtime_ns`);
 ///   emits a 1-shot transient reminder when any tracked file changes on disk outside
 ///   the agent's own `Edit`/`Write` calls.
+/// What a session's own Bash command did to its tracked files is its own
+/// change, not drift: take the files' state after the command as known, and
+/// stop tracking the ones it deleted.
+fn drift_absorb_own_changes(b: OsBridge, state: Mutex[DriftState], sid: Str) uses sync {
+  let tracked = state.with(fn(st: DriftState) -> List[Str] { st.file_order.get(sid) ?? [] })
+  if !tracked.is_empty() {
+    let after_fps = b.drift_stat_many(tracked)
+    // xo:allow XO0804 FS stat runs outside mutex; after_fps is reconciled under lock
+    let _ = state.with(fn(var st: DriftState) -> Int {
+      var m = st.file_fps.get(sid) ?? {}
+      var kept: List[Str] = []
+      for tp in st.file_order.get(sid) ?? [] {
+        match after_fps.get(tp) {
+          Some(fp) => {
+            if fp == "" {
+              let _ = m.remove(tp)
+            } else {
+              m.put(tp, fp)
+              kept.push(tp)
+            }
+          }
+          None => kept.push(tp)
+        }
+      }
+      st.file_fps.put(sid, m)
+      st.file_order.put(sid, kept)
+      0
+    })
+  }
+}
+
 pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "drift_nudge",
@@ -1338,6 +1369,7 @@ pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSp
           }
         } else if tool == "Bash" {
           let cmd = ambient.get_str(inp, "command")
+          drift_absorb_own_changes(b, state, sid)
           if bash_cmd_changes_git_head(cmd) {
             let cur_head = b.drift_git_head(ws)
             if cur_head != "" {

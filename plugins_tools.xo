@@ -995,6 +995,52 @@ pub fn prune_old_entries(fs: Fs, dir: Str, cutoff_ms: Int) uses fs {
   }
 }
 
+/// Where a hunk that failed to match comes closest: the place where most of
+/// its context and removed lines agree (ignoring indentation), the first line
+/// that differs, and the file's lines there, numbered as Read shows them.
+pub fn hunk_near_miss(lines: List[Str], want: List[Str]) -> Str {
+  let n = want.len()
+  if n == 0 || lines.is_empty() { return "(the file is empty or the hunk has no context lines)" }
+  var best = -1
+  var best_score = 0
+  var p = 0
+  let last_start = if lines.len() > n { lines.len() - n } else { 0 }
+  while p <= last_start {
+    var sc = 0
+    var i = 0
+    while i < n && p + i < lines.len() {
+      if lines[p + i].trim() == want[i].trim() { sc = sc + 1 }
+      i = i + 1
+    }
+    if sc > best_score {
+      best_score = sc
+      best = p
+    }
+    p = p + 1
+  }
+  if best < 0 { return "None of the hunk's context or removed lines appear in the file; re-read it before patching." }
+  let end = if best + n < lines.len() { best + n } else { lines.len() }
+  var out: List[Str] = ["Closest match: lines ${best + 1}-${end} (${best_score} of ${n} lines agree)."]
+  var k = 0
+  while k < n && best + k < lines.len() {
+    if lines[best + k] != want[k] {
+      let why = if lines[best + k].trim() == want[k].trim() { " (only whitespace differs)" } else { "" }
+      out.push("First difference at line ${best + k + 1}${why}:")
+      out.push("  hunk: ${clip_grep_line(want[k])}")
+      out.push("  file: ${clip_grep_line(lines[best + k])}")
+      break
+    }
+    k = k + 1
+  }
+  out.push("File lines ${best + 1}-${end}:")
+  var j = best
+  while j < end && j < best + 15 {
+    out.push("${j + 1}: ${clip_grep_line(lines[j])}")
+    j = j + 1
+  }
+  out.join("\n")
+}
+
 /// A text's lines; the newline that ends the last line does not start another.
 pub fn text_lines(txt: Str) -> List[Str] {
   let parts = txt.split("\n")
@@ -1002,10 +1048,9 @@ pub fn text_lines(txt: Str) -> List[Str] {
 }
 
 /// A path as a diff header shows it after `a/` or `b/` (no doubled slash).
-pub fn diff_header_path(fp: Str) -> Str {
-  var p = fp
-  while p.starts_with("/") { p = p[1..p.len()] }
-  p
+pub fn diff_header_path(fp: Str, side: Str) -> Str {
+  // An absolute path reads as itself; a relative one gets git's a/ or b/.
+  if fp.starts_with("/") { fp } else { "${side}/${fp}" }
 }
 
 pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36) -> Str {
@@ -1025,8 +1070,8 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
   let ctx_start = if pre >= 2 { pre - 2 } else { 0 }
   let tail_n = if old_ls.len() - o_end < 2 { old_ls.len() - o_end } else { 2 }
   var out: List[Str] = [
-    "--- a/${diff_header_path(fp)}",
-    "+++ b/${diff_header_path(fp)}",
+    "--- ${diff_header_path(fp, "a")}",
+    "+++ ${diff_header_path(fp, "b")}",
     "@@ -${ctx_start + 1},${o_end - ctx_start + tail_n} +${ctx_start + 1},${n_end - ctx_start + tail_n} @@",
   ]
   var ci = ctx_start
@@ -1089,7 +1134,7 @@ fn exec_write_file(
     Some(old_t) => "Wrote ${fp} (${content.len()} bytes)\n${format_unified_diff(fp, old_t, content, 20)}"
     None => {
       let ls = text_lines(content.replace("\r\n", "\n"))
-      var prev_lines: List[Str] = ["Wrote ${fp} (${content.len()} bytes, ${ls.len()} lines)", "+++ b/${diff_header_path(fp)}"]
+      var prev_lines: List[Str] = ["Wrote ${fp} (${content.len()} bytes, ${ls.len()} lines)", "+++ ${diff_header_path(fp, "b")}"]
       let lim = if ls.len() < 10 { ls.len() } else { 10 }
       var i = 0
       while i < lim {
@@ -1386,7 +1431,7 @@ fn apply_hunks_to_text(rel: Str, orig: Str, hunks: List[PatchHunk]) -> Str ! Str
         }
       }
       if hits.is_empty() {
-        return Err("hunk #${hi + 1} failed to match in ${rel}")
+        return Err("hunk #${hi + 1} failed to match in ${rel}\n${hunk_near_miss(lines, hk.old_lines)}")
       }
       if hits.len() > 1 {
         return Err("hunk #${hi + 1} matched ${hits.len()} places in ${rel}; include more surrounding context")
@@ -2698,7 +2743,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Bash",
-    description: "Execute a bash command (`bash -c`, foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs); pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
+    description: "Standard input is empty (a command that reads stdin, like `cat` alone, ends at once). Execute a bash command (`bash -c`, foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs); pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([

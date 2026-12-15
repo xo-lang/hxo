@@ -96,6 +96,8 @@ struct PendingQuestion {
   req: QuestionRequest
   reply: Chan[QuestionAnswer]
   decided: Bool = false
+  /// Nobody waits on `reply`: the answer goes to the session as a message.
+  async_mode: Bool = false
 }
 
 pub struct SessionStore {
@@ -105,6 +107,7 @@ pub struct SessionStore {
   approvals: Mutex[Map[Str, ApprovalRequest]]
   questions: Mutex[Map[Str, PendingQuestion]]
   interactive_questions: Atomic[Bool]
+  ask_async: Atomic[Bool]
   disabled_compression_urls: Mutex[Map[Str, Bool]]
   bus_log: Mutex[List[AgentMessage]]
   seq: Atomic[Int]
@@ -119,6 +122,7 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
     approvals: Mutex.new({}),
     questions: Mutex.new({}),
     interactive_questions: Atomic.new(false),
+    ask_async: Atomic.new(false),
     disabled_compression_urls: Mutex.new({}),
     bus_log: Mutex.new([]),
     seq: Atomic.new(0),
@@ -128,6 +132,15 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
 
 pub fn (st: SessionStore) set_interactive_questions(enabled: Bool) {
   st.interactive_questions.set(enabled)
+}
+
+/// AskUserQuestion returns at once and the answer arrives as a message (ask_user_mode "async").
+pub fn (st: SessionStore) set_ask_async(on: Bool) {
+  st.ask_async.set(on)
+}
+
+pub fn (st: SessionStore) ask_is_async() -> Bool {
+  st.ask_async.get()
 }
 
 pub fn (st: SessionStore) has_interactive_questions() -> Bool {
@@ -921,38 +934,56 @@ pub fn (st: SessionStore) wait_approval(clock: Clock, aid: Str, max_wait_ms: Int
   false
 }
 
-pub fn (st: SessionStore) request_question(sid: Str, questions: List[AskQuestion]) -> (QuestionRequest, Chan[QuestionAnswer]) {
+pub fn (st: SessionStore) request_question(sid: Str, questions: List[AskQuestion], async_mode: Bool = false) -> (QuestionRequest, Chan[QuestionAnswer]) {
   let n = st.seq.add(1)
   let qid = "ask-${n}"
   let req = QuestionRequest{id: qid, session_id: sid, questions: questions}
   let ch: Chan[QuestionAnswer] = Chan.new(1)
   let _ = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> Int {
-    m.put(qid, PendingQuestion{req: req, reply: ch, decided: false})
+    m.put(qid, PendingQuestion{req: req, reply: ch, decided: false, async_mode: async_mode})
     0
   })
   (req, ch)
 }
 
 pub fn (st: SessionStore) resolve_question(sid: Str, qid: Str, ans: QuestionAnswer) -> Str {
-  let (status, ch_opt) = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> (Str, Chan[QuestionAnswer]?) {
+  let (status, ch_opt, async_req) = st.questions.with(fn(var m: Map[Str, PendingQuestion]) -> (Str, Chan[QuestionAnswer]?, QuestionRequest?) {
     match m.get(qid) {
       Some(p0) => {
         if sid != "" && p0.req.session_id != sid {
-          return ("forbidden", None)
+          return ("forbidden", None, None)
         }
         if p0.decided {
-          return ("ok", None)
+          return ("ok", None, None)
+        }
+        if p0.async_mode {
+          let _ = m.remove(qid)
+          return ("ok", None, Some(p0.req))
         }
         var p = p0
         p.decided = true
         m.put(qid, p)
-        ("ok", Some(p.reply))
+        ("ok", Some(p.reply), None)
       }
-      None => ("not_found", None)
+      None => ("not_found", None, None)
     }
   })
   match ch_opt {
     Some(ch) => { let _ = ch.try_send(ans) }
+    None => {}
+  }
+  // An async question's answer reaches the agent as a message (and wakes an idle session).
+  match async_req {
+    Some(rq) => {
+      let _ = st.enqueue_agent_message(rq.session_id, AgentMessage{
+        id: "ans-${rq.id}",
+        from_id: "ask:${rq.id}",
+        from_name: "user",
+        to_id: rq.session_id,
+        body: format_question_answer_result(rq.questions, ans),
+        ts_ms: 0,
+      })
+    }
     None => {}
   }
   status

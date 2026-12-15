@@ -37,6 +37,9 @@ pub struct HxoConfig {
   /// naming the batch, each call a branch with its result) or "flat" (one
   /// line per call above its result).
   pub parallel_display: Str = "tree"
+  /// AskUserQuestion: "block" waits for the answer; "async" returns at once
+  /// and the answer arrives later as a message.
+  pub ask_user_mode: Str = "block"
   pub read_max_lines: Int = 800
   pub read_max_bytes: Int = 46080
   pub grep_max_bytes: Int = 46080
@@ -101,6 +104,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     context_limit_tokens: c.context_limit_tokens,
     warn_limit_tokens: c.warn_limit_tokens,
     parallel_display: c.parallel_display,
+    ask_user_mode: c.ask_user_mode,
     read_max_lines: c.read_max_lines,
     read_max_bytes: c.read_max_bytes,
     grep_max_bytes: c.grep_max_bytes,
