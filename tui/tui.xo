@@ -991,6 +991,36 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
 /// Collapse bare `\r` progress overwrites (e.g. `git` checkout progress) to the
 /// final visible frame and expand tabs so tool/command lines never jump back to col 0
 /// and overwrite the left gutter.
+/// A tool block hung on a batch tree: the first line gets `first_pfx`, the
+/// rest `rest_pfx`. With `drop_gutter` the block's own 2-column gutter (the
+/// `⏺` of a call line, or the indent of its other lines) goes first.
+pub fn tree_branch_block(block: Str, first_pfx: Str, rest_pfx: Str, drop_gutter: Bool, pal: CliPalette) -> Str {
+  var out: List[Str] = []
+  for (i, ln0) in block.split("\n").indexed() {
+    var ln = ln0
+    if drop_gutter {
+      match ln.find("⏺") {
+        Some(k) => {
+          ln = ln[k + "⏺".len()..ln.len()]
+          if pal.reset != "" && ln.starts_with(pal.reset) { ln = ln[pal.reset.len()..ln.len()] }
+          if ln.starts_with(" ") { ln = ln[1..ln.len()] }
+        }
+        None => if ln.starts_with("  ") { ln = ln[2..ln.len()] }
+      }
+    }
+    let pfx = if i == 0 { first_pfx } else { rest_pfx }
+    out.push("${pal.muted}${pfx}${pal.reset}${ln}")
+  }
+  out.join("\n")
+}
+
+/// The line that opens a parallel batch in the tree display.
+pub fn format_batch_header(n: Int, ms: Int, pal: CliPalette) -> Str {
+  let dur = if ms >= 1000 { "${ms / 1000}.${(ms % 1000) / 100}s" } else { "${ms}ms" }
+  let dot = if pal.ansi { "${pal.ok}⏺${pal.reset} " } else { "⏺ " }
+  "${dot}${pal.bold}${n} tools in parallel${pal.reset} ${pal.muted}· ${dur}${pal.reset}"
+}
+
 fn sanitize_terminal_line(ln: Str) -> Str {
   var s = ln
   if s.contains("\r") {

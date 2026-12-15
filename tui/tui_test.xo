@@ -716,3 +716,13 @@ test "composer rule shows the session name near its right end" {
   // Too narrow for a name: plain rule.
   expect(composer_rule(6, "x", p)) == repeat_str("─", 6)
 }
+
+test "a parallel batch renders as a tree under a header" {
+  let pal = CliPalette{ansi: false}
+  expect(format_batch_header(4, 1234, pal)) == "⏺ 4 tools in parallel · 1.2s"
+  expect(format_batch_header(2, 80, pal)) == "⏺ 2 tools in parallel · 80ms"
+  let start = format_tool_start_block("Glob {\"pattern\":\"compiler/lexer/*.xo\"}", pal, 80)
+  expect(tree_branch_block(start, "  ├ ", "  │ ", true, pal)) == "  ├ Glob(compiler/lexer/*.xo)"
+  let done = format_tool_done_block("Glob -> a.xo\nb.xo", pal, 80)
+  expect(tree_branch_block(done, "    ", "    ", false, pal)) == "      ⎿  a.xo\n         b.xo"
+}

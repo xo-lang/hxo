@@ -33,6 +33,10 @@ pub struct HxoConfig {
   pub context_limit_tokens: Int = 0
   /// Tokens at which the turn meter tells the model how full its context is (0: never).
   pub warn_limit_tokens: Int = 0
+  /// How a terminal shows a parallel batch of tool calls: "tree" (a header
+  /// naming the batch, each call a branch with its result) or "flat" (one
+  /// line per call above its result).
+  pub parallel_display: Str = "tree"
   pub read_max_lines: Int = 800
   pub read_max_bytes: Int = 46080
   pub grep_max_bytes: Int = 46080
@@ -96,6 +100,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     compact_budget_chars: c.compact_budget_chars,
     context_limit_tokens: c.context_limit_tokens,
     warn_limit_tokens: c.warn_limit_tokens,
+    parallel_display: c.parallel_display,
     read_max_lines: c.read_max_lines,
     read_max_bytes: c.read_max_bytes,
     grep_max_bytes: c.grep_max_bytes,

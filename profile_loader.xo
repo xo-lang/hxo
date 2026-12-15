@@ -45,6 +45,7 @@ pub struct HxoProfileDoc {
   pub has_context_limit_tokens: Bool = false
   pub context_limit_tokens: Int = 0
   pub has_warn_limit_tokens: Bool = false
+  pub parallel_display: Str = ""
   pub warn_limit_tokens: Int = 0
   pub has_stream: Bool = false
   pub stream: Bool = true
@@ -179,6 +180,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("context_limit_tokens") {
     Some(json.Value.Int(n)) => if n >= 0 { doc.has_context_limit_tokens = true; doc.context_limit_tokens = n }
+    _ => {}
+  }
+  match v.get("parallel_display") {
+    Some(json.Value.Str(s)) => if s.trim() == "tree" || s.trim() == "flat" { doc.parallel_display = s.trim() }
     _ => {}
   }
   // Empty or 0 turns the context notice off.
@@ -441,6 +446,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_compact_budget_chars { cfg.compact_budget_chars = doc.compact_budget_chars }
   if doc.has_context_limit_tokens { cfg.context_limit_tokens = doc.context_limit_tokens }
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
+  if doc.parallel_display != "" { cfg.parallel_display = doc.parallel_display }
   if doc.has_stream { cfg.stream = doc.stream }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_request_compression { cfg.request_compression = doc.request_compression }

@@ -1309,6 +1309,8 @@ pub fn run_hxo_turn(
       if all_allowed {
         let par_outs: Mutex[Map[Int, Str]] = Mutex.new({})
         let par_t0 = os.clock.now().unix_millis()
+        // Terminals group a batch: its size first, its time before the results.
+        if calls.len() > 1 { st.push_event(os.clock, sid, "tool_batch", s.turns, "${calls.len()}") }
         for c in calls {
           s.tool_calls = s.tool_calls + 1
           st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
@@ -1338,6 +1340,7 @@ pub fn run_hxo_turn(
           }
         }
         let par_dur_ms = os.clock.now().unix_millis() - par_t0
+        if calls.len() > 1 { st.push_event(os.clock, sid, "tool_batch_done", s.turns, "${calls.len()} ${par_dur_ms}") }
         for (idx, c) in calls.indexed() {
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
           let at_in = ambient.jobj([

@@ -525,6 +525,9 @@ fn exec_web_fetch_now(net: Net, args: json.Value) -> Str uses net.dial {
   }
   let req_max = ambient.get_int(args, "max_bytes", 24576)
   let max_b = if req_max < 1024 { 1024 } else if req_max > 65536 { 65536 } else { req_max }
+  let off0 = ambient.get_int(args, "offset", 0)
+  let offset = if off0 < 0 { 0 } else { off0 }
+  let full_page = ambient.get_bool(args, "full_page", false)
   let c = http.client(net, 20s)
   let req = http.new_request("GET", url, {"User-Agent": "hxo/0.1", "Accept": "text/markdown, text/plain, text/html, application/json;q=0.9"}, b"")
   let resp = match c.send(req) {
@@ -535,8 +538,51 @@ fn exec_web_fetch_now(net: Net, args: json.Value) -> Str uses net.dial {
   let raw = resp.body.to_str_lossy()
   let trimmed = raw.trim()
   let is_html = ct.contains("text/html") || trimmed.to_lower().starts_with("<!doctype") || trimmed.to_lower().starts_with("<html")
-  let body = if is_html { strip_html_to_text(raw) } else { trimmed }
-  "HTTP ${resp.status} ${url}\n\n${truncate_head_tail(body, max_b)}"
+  let main_html = if is_html && !full_page { html_main_part(raw) } else { "" }
+  let body = if main_html != "" { strip_html_to_text(main_html) } else if is_html { strip_html_to_text(raw) } else { trimmed }
+  let scope_s = if main_html != "" { "main content only (full_page=true for menus and footer too)" } else { "whole page" }
+  let (part, end_b) = text_page(body, offset, max_b)
+  let more = if end_b < body.len() { "; pass offset=${end_b} for the next part" } else { "" }
+  if offset >= body.len() && body.len() > 0 { return "HTTP ${resp.status} ${url}\n(offset ${offset} is past the end: the text is ${body.len()} bytes)" }
+  "HTTP ${resp.status} ${url}\n(${scope_s}; bytes ${offset}-${end_b} of ${body.len()}${more})\n\n${part}"
+}
+
+/// The page's main content: its <main> element, else its <article>s, else the
+/// page without <nav>, <header>, <footer> and <aside>; "" when none of those
+/// narrows it.
+pub fn html_main_part(raw: Str) -> Str {
+  let lo = raw.to_lower()
+  for tag in ["main", "article"] {
+    match lo.find("<${tag}") {
+      Some(a) => {
+        let close = "</${tag}>"
+        match lo.rfind(close) {
+          Some(b) => if b > a { return raw[a..b + close.len()] }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+  var s = raw
+  for tag in ["nav", "header", "footer", "aside"] { s = strip_html_blocks(s, tag) }
+  if s.len() < raw.len() { s } else { "" }
+}
+
+/// `max` bytes of `txt` from `offset`, ending at a line break when one is in
+/// the second half, never inside a UTF-8 character; and where the part ends.
+pub fn text_page(txt: Str, offset: Int, max: Int) -> (Str, Int) {
+  if offset >= txt.len() { return ("", txt.len()) }
+  let bs = txt.bytes()
+  var start = offset
+  while start > 0 && start < bs.len() && (bs[start] & 192) == 128 { start = start - 1 }
+  if start + max >= txt.len() { return (txt[start..txt.len()], txt.len()) }
+  var end = start + max
+  var k = end
+  while k > start + max / 2 && bs[k - 1] != 10 { k = k - 1 }
+  if k > start + max / 2 { end = k }
+  while end > start && (bs[end] & 192) == 128 { end = end - 1 }
+  (txt[start..end], end)
 }
 
 fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)]) -> (Int, Str) uses (clock, fs.read, proc, sync) {
@@ -1073,12 +1119,14 @@ pub fn webfetch_plugin(eb: ExtBridge) -> ambient.PluginSpec {
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "WebFetch",
-        description: "Fetch a public http:// or https:// URL and return readable text (HTML tags stripped cleanly, JSON/Markdown preserved).",
+        description: "Fetch a public http:// or https:// URL and return readable text (HTML tags stripped, JSON/Markdown kept). For HTML it keeps the main content (the <main> or <article> element, else the page without nav, header, footer and aside); full_page=true keeps everything. Returns max_bytes (default 24576, up to 65536) from offset; the first line gives the byte range and the offset of the next part.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
             ("url", ambient.jobj([("type", ambient.jstr("string"))])),
             ("max_bytes", ambient.jobj([("type", ambient.jstr("integer"))])),
+            ("offset", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Byte offset into the page's text, from the previous answer's 'next part' hint."))])),
+            ("full_page", ambient.jobj([("type", ambient.jstr("boolean"))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("url")])),
         ]),

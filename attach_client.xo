@@ -31,6 +31,8 @@ struct AttShared {
   spin: Mutex[AttSpin]
   // The latest thinking summary (seconds, text), shown in full by Ctrl+O.
   last_thinking: Mutex[(Int, Str)]
+  // "tree" or "flat" (HxoConfig.parallel_display).
+  parallel_display: Str = "tree"
 }
 
 /// Spinner and turn-summary state, written by the event thread and read by the ticker.
@@ -57,6 +59,37 @@ struct EvRender {
   last_tool_start: Str = ""
   saw_stream: Bool = false
   deferred_bg: List[Str] = []
+  /// Calls of a parallel batch whose line waits until the call before it shows its result.
+  queued_starts: List[Str] = []
+  /// Tree display: the open batch's size and how many of its results are left (0: none open).
+  batch_total: Int = 0
+  batch_left: Int = 0
+}
+
+/// A `tool_start` while another call is still open (a parallel batch) waits,
+/// so each call's line is followed by its own result. True: print it now.
+fn ev_take_tool_start(var r: EvRender, msg: Str) -> Bool {
+  if r.in_tool {
+    r.queued_starts.push(msg)
+    return false
+  }
+  r.in_tool = true
+  r.last_tool_start = msg
+  true
+}
+
+/// After a result: the next waiting call's line to print, or "" when none waits.
+fn ev_next_tool_start(var r: EvRender) -> Str {
+  if r.queued_starts.is_empty() {
+    r.in_tool = false
+    r.last_tool_start = ""
+    return ""
+  }
+  let nxt = r.queued_starts[0]
+  r.queued_starts = r.queued_starts[1..r.queued_starts.len()]
+  r.in_tool = true
+  r.last_tool_start = nxt
+  nxt
 }
 
 fn att_sid(sh: AttShared) -> Str {
@@ -385,7 +418,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       }
       None => {}
     }
-  } else if kind == "tool_start" {
+  } else if kind == "tool_batch" && sh.parallel_display == "tree" {
+    // Hold the batch's call lines; the tree prints when its results arrive.
     if r.md_buf != "" {
       emit_assistant_md_line(io, scr, r.md_buf, pal, r.md_st, r.assistant_open)
       r.md_buf = ""
@@ -394,25 +428,81 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     if r.assistant_open || r.after_tool { scr.println(io, pal, "") }
     r.assistant_open = false
     r.after_tool = false
+    let n = Int.parse(msg.trim()) ?? 0
+    r.batch_total = n
+    r.batch_left = n
     r.in_tool = true
-    r.last_tool_start = msg
-    sh.tool_interrupted.set(false)
-    let sp_i = msg.find(" ") ?? msg.len()
-    let tname = msg[0..sp_i]
-    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${tname}"; 0 })
-    scr.println(io, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n} tools in parallel"; 0 })
+  } else if kind == "tool_batch_done" && r.batch_total > 0 {
+    let parts = msg.trim().split(" ")
+    let ms = if parts.len() > 1 { Int.parse(parts[1]) ?? 0 } else { 0 }
+    scr.println(io, pal, tui.format_batch_header(r.batch_total, ms, pal))
+  } else if kind == "tool_start" && r.batch_left > 0 {
+    r.queued_starts.push(msg)
+  } else if kind == "tool_done" && r.batch_left > 0 {
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; 0 })
+    let start = if r.queued_starts.is_empty() { "" } else { r.queued_starts[0] }
+    if !r.queued_starts.is_empty() { r.queued_starts = r.queued_starts[1..r.queued_starts.len()] }
+    r.batch_left = r.batch_left - 1
+    let last = r.batch_left == 0
+    let cols = scr.cols() - 4
+    if start != "" {
+      scr.println(io, pal, tui.tree_branch_block(tui.format_tool_start_block(start, pal, cols), if last { "  └ " } else { "  ├ " }, if last { "    " } else { "  │ " }, true, pal))
+    }
+    let rest = if last { "    " } else { "  │ " }
+    scr.println(io, pal, tui.tree_branch_block(tui.format_tool_done_block(msg, pal, cols), rest, rest, false, pal))
+    if last {
+      r.batch_total = 0
+      r.in_tool = false
+      r.last_tool_start = ""
+      r.after_tool = true
+      r.assistant_open = false
+      if !r.deferred_bg.is_empty() {
+        for bm in r.deferred_bg {
+          scr.println(io, pal, "")
+          scr.print_gutter(io, pal, "${pal.accent}⚙${pal.reset} ", "  ", 2, 2, "${pal.muted}${bm}${pal.reset}")
+          scr.println(io, pal, "")
+        }
+        r.deferred_bg = []
+        r.after_tool = false
+      }
+    }
+  } else if kind == "tool_start" {
+    if r.md_buf != "" {
+      emit_assistant_md_line(io, scr, r.md_buf, pal, r.md_st, r.assistant_open)
+      r.md_buf = ""
+    }
+    flush_assistant_md(io, scr, pal, r.md_st, r.assistant_open)
+    if ev_take_tool_start(r, msg) {
+      if r.assistant_open || r.after_tool { scr.println(io, pal, "") }
+      r.assistant_open = false
+      r.after_tool = false
+      sh.tool_interrupted.set(false)
+      let sp_i = msg.find(" ") ?? msg.len()
+      let tname = msg[0..sp_i]
+      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${tname}"; 0 })
+      scr.println(io, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
+    } else {
+      let n_par = r.queued_starts.len() + 1
+      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n_par} tools in parallel"; 0 })
+    }
   } else if kind == "tool_progress" {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = msg; 0 })
   } else if kind == "tool_done" {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; 0 })
-    r.in_tool = false
     if sh.tool_interrupted.swap(false) && r.last_tool_start != "" {
       scr.println(io, pal, tui.format_tool_start_block(r.last_tool_start, pal, scr.cols()))
     }
-    r.last_tool_start = ""
     scr.println(io, pal, tui.format_tool_done_block(msg, pal, scr.cols()))
     r.after_tool = true
     r.assistant_open = false
+    // The next call of a parallel batch shows its line now, right above its result.
+    let nxt = ev_next_tool_start(r)
+    if nxt != "" {
+      scr.println(io, pal, "")
+      scr.println(io, pal, tui.format_tool_start_block(nxt, pal, scr.cols()))
+      r.after_tool = false
+    }
     if !r.deferred_bg.is_empty() {
       for bm in r.deferred_bg {
         scr.println(io, pal, "")
@@ -423,6 +513,10 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       r.after_tool = false
     }
   } else if kind == "error" || (kind == "policy_denied" && !r.in_tool) {
+    for qs in r.queued_starts { scr.println(io, pal, tui.format_tool_start_block(qs, pal, scr.cols())) }
+    r.queued_starts = []
+    r.batch_total = 0
+    r.batch_left = 0
     r.in_tool = false
     att_note(io, scr, pal, r, "${pal.err}✕${pal.reset} ", "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
   } else if kind == "policy_hint" && !r.in_tool {
@@ -1284,6 +1378,7 @@ fn run_attached_tui(
     last_local_echo: Mutex.new(""),
     spin: Mutex.new(AttSpin{}),
     last_thinking: Mutex.new((0, "")),
+    parallel_display: cfg.parallel_display,
   }
   att_refresh_slash(os, scr, sh)
   att_sync_telemetry(os, scr, pal, sh)

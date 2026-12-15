@@ -614,7 +614,20 @@ fn run_xo_name_lookup(os: Os, insts: List[LspInstance], ws: Str, subc: Str, name
   let txt = o.stdout.to_str_lossy().trim()
   if o.code == 1 && txt == "" { return Ok("(no match for ${name})") }
   if o.code != 0 && o.code != 1 { return Err("xo ${subc} ${name} exited ${o.code}: ${truncate_head_tail(txt, 2000)}") }
-  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(txt, 20000) })
+  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(dedupe_xo_refs(txt), 20000) })
+}
+
+/// `xo refs` opens with `declaration: LOC ...` and lists `LOC (declaration)`
+/// again; keep the listed one so each location shows once.
+pub fn dedupe_xo_refs(txt: Str) -> Str {
+  let lines = txt.split("\n")
+  if lines.is_empty() || !lines[0].starts_with("declaration: ") { return txt }
+  let rest = lines[0]["declaration: ".len()..lines[0].len()]
+  let loc = rest[0..(rest.find(" ") ?? rest.len())]
+  for ln in lines[1..lines.len()] {
+    if ln.starts_with("${loc} ") { return lines[1..lines.len()].join("\n") }
+  }
+  txt
 }
 
 fn resolve_lsp_binary(os: Os, spec: LspServerSpec) -> Str uses (fs.read, proc) {
@@ -863,6 +876,73 @@ fn format_lsp_diagnostics(rel_path: Str, diags: List[LspDiag], include_hints: Bo
   lines.join("\n")
 }
 
+/// Locations as `path:line:col` plus source: the line itself for references
+/// (`ctx_lines` 0), the line and the `ctx_lines` after it for a definition.
+/// Repeated locations are shown once.
+fn format_lsp_locations_src(fs: Fs, val: json.Value, workspace: Str, ctx_lines: Int, max_items: Int = 40) -> Str uses fs.read {
+  let plain = format_lsp_locations(val, workspace, 100000)
+  if plain == "No locations found." || !plain.contains(":") { return plain }
+  var files: Map[Str, List[Str]] = {}
+  var seen: Map[Str, Bool] = {}
+  var out: List[Str] = []
+  var n = 0
+  var extra = 0
+  for loc in lsp_location_list(val) {
+    let (abs_p, ln, col) = loc
+    let key = "${abs_p}:${ln}:${col}"
+    if seen.get(key) ?? false { continue }
+    seen.put(key, true)
+    if n >= max_items { extra = extra + 1; continue }
+    n = n + 1
+    if !files.contains(abs_p) {
+      let txt = fs.read_text(abs_p) ?? _ => ""
+      files.put(abs_p, txt.split("\n"))
+    }
+    let src = files.get(abs_p) ?? []
+    let at = "${lsp_rel_path(abs_p, workspace)}:${ln}:${col}"
+    if ln < 1 || ln > src.len() {
+      out.push(at)
+    } else if ctx_lines <= 0 {
+      out.push("${at}  ${clip_lsp_line(src[ln - 1].trim())}")
+    } else {
+      out.push(at)
+      var k = ln
+      while k <= src.len() && k <= ln + ctx_lines {
+        out.push("  ${k}: ${clip_lsp_line(src[k - 1])}")
+        k = k + 1
+      }
+    }
+  }
+  if extra > 0 { out.push("... (+${extra} more locations)") }
+  out.join("\n")
+}
+
+/// `(absolute path, 1-based line, 1-based column)` of each Location or LocationLink.
+fn lsp_location_list(val: json.Value) -> List[(Str, Int, Int)] {
+  var locs: List[json.Value] = []
+  match val {
+    json.Value.Object(_) => locs.push(val)
+    json.Value.List(xs) => { for x in xs { locs.push(x) } }
+    _ => {}
+  }
+  var out: List[(Str, Int, Int)] = []
+  for it in locs {
+    let u1 = ambient.get_str(it, "uri").trim()
+    let uri = if u1 != "" { u1 } else { ambient.get_str(it, "targetUri").trim() }
+    if uri == "" { continue }
+    let rng = it.get("range") ?? it.get("targetSelectionRange") ?? it.get("targetRange")
+    let (ln, col) = match rng {
+      Some(r) => match r.get("start") {
+        Some(st) => (ambient.get_int(st, "line", 0) + 1, ambient.get_int(st, "character", 0) + 1)
+        None => (1, 1)
+      }
+      None => (1, 1)
+    }
+    out.push((lsp_uri_to_path(uri), ln, col))
+  }
+  out
+}
+
 fn format_lsp_locations(val: json.Value, workspace: Str, max_items: Int = 40) -> Str {
   var locs: List[json.Value] = []
   match val {
@@ -1068,11 +1148,11 @@ fn exec_lsp_query_on_inst(
   }
   if op == "definition" {
     let res = lsp_request(inst, os.clock, "textDocument/definition", pos_params, 10s)?
-    return Ok(format_lsp_locations(res, workspace))
+    return Ok(format_lsp_locations_src(os.fs, res, workspace, 3))
   }
   if op == "type_definition" {
     let res = lsp_request(inst, os.clock, "textDocument/typeDefinition", pos_params, 10s)?
-    return Ok(format_lsp_locations(res, workspace))
+    return Ok(format_lsp_locations_src(os.fs, res, workspace, 3))
   }
   if op == "references" {
     let ref_params = ambient.jobj([
@@ -1081,7 +1161,7 @@ fn exec_lsp_query_on_inst(
       ("context", ambient.jobj([("includeDeclaration", ambient.jbool(true))])),
     ])
     let res = lsp_request(inst, os.clock, "textDocument/references", ref_params, 10s)?
-    return Ok(format_lsp_locations(res, workspace))
+    return Ok(format_lsp_locations_src(os.fs, res, workspace, 0))
   }
   if op == "symbols" {
     let sym_params = ambient.jobj([

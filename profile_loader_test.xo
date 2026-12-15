@@ -75,3 +75,18 @@ test "ProfileController hot-reconciles plugins via Ambient and daemon /profile e
   }, os)
   expect(rc) == 0
 }
+
+test "parallel_display reads tree or flat and defaults to tree" {
+  expect(HxoConfig{}.parallel_display) == "tree"
+  let doc = parse_hxo_profile("t", "{\"parallel_display\": \"flat\"}") ?? e => fault(e)
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var plugs: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, plugs)
+  expect(cfg.parallel_display) == "flat"
+  let bad = parse_hxo_profile("t", "{\"parallel_display\": \"zigzag\"}") ?? e => fault(e)
+  var cfg2 = HxoConfig{}
+  apply_profile_doc_defaults(bad, cfg2, mode, mcps, plugs)
+  expect(cfg2.parallel_display) == "tree"
+}

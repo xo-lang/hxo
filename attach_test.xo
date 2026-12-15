@@ -452,3 +452,17 @@ test "harness notices are not drawn as typed prompts" {
   expect(system_notice_icon("[Incoming message from agent xw]: hi")) == Some("⇄")
   expect(system_notice_icon("fix the build")) == None
 }
+
+test "a parallel batch shows each call's line right above its own result" {
+  var r = EvRender{}
+  expect(ev_take_tool_start(r, "TodoWrite {}")) == true
+  expect(ev_take_tool_start(r, "Glob {}")) == false
+  expect(ev_take_tool_start(r, "Read {}")) == false
+  // TodoWrite's result arrives, then Glob's line, then its result, then Read's.
+  expect(ev_next_tool_start(r)) == "Glob {}"
+  expect(r.in_tool) == true
+  expect(ev_next_tool_start(r)) == "Read {}"
+  expect(ev_next_tool_start(r)) == ""
+  expect(r.in_tool) == false
+  expect(ev_take_tool_start(r, "Bash {}")) == true
+}

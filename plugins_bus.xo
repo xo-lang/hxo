@@ -21,7 +21,7 @@ pub const BUS_EXTERNAL_AGENTS_SVC: Str = "bus:external_agents"
 
 pub enum BusOp {
   ListAgents(sender_sid: Str, reply: Chan[Str])
-  SendMessage(sender_sid: Str, to_ref: Str, body: Str, wake: Bool, dry_run: Bool, reply: Chan[Str])
+  SendMessage(sender_sid: Str, to_ref: Str, body: Str, wake: Bool, dry_run: Bool, force: Bool, reply: Chan[Str])
   ReadMessages(sender_sid: Str, reply: Chan[Str])
   Stop
 }
@@ -56,8 +56,9 @@ pub fn (bus: AgentBus) send_message(inp: json.Value) -> json.Value ! Str uses sy
   let body = ambient.get_str(args, "message").trim()
   let wake = ambient.get_bool(args, "wake", true)
   let dry = ambient.get_bool(args, "dry_run", false)
+  let force = ambient.get_bool(args, "force", false)
   let rch: Chan[Str] = Chan.new(1)
-  bus.ch.send(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, dry_run: dry, reply: rch))
+  bus.ch.send(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, dry_run: dry, force: force, reply: rch))
   match rch.recv() {
     Some(txt) => Ok(ambient.jstr(txt))
     None => Err("agent bus closed")
@@ -86,6 +87,53 @@ fn single_line_preview(s: Str, max_chars: Int) -> Str {
 }
 
 /// Helper for direct CLI/Web `/msg <target> <text>` delivery from a human or session.
+/// The external bus's agents as `(name, alias)`, from `bus:external_agents`.
+fn external_roster(rt: ambient.Ambient?, sid: Str) -> List[(Str, Str)] uses sync {
+  var out: List[(Str, Str)] = []
+  let art = match rt {
+    Some(a) => a
+    None => return out
+  }
+  if !rt_has_service(art, BUS_EXTERNAL_AGENTS_SVC) { return out }
+  let v: json.Value = match art.get_service(BUS_EXTERNAL_AGENTS_SVC) {
+    Some(x) => x
+    None => art.call_service(BUS_EXTERNAL_AGENTS_SVC, ambient.jobj([("session_id", ambient.jstr(sid))])) ?? _ => return out
+  }
+  match v {
+    json.Value.List(xs) => {
+      for item in xs {
+        let nm = ambient.get_str(item, "name").trim()
+        let id_s = ambient.get_str(item, "id")
+        let al = match id_s.find("(alias:") {
+          Some(i) => {
+            let r = id_s[i + 7..id_s.len()]
+            r[0..(r.find(")") ?? r.len())].trim()
+          }
+          None => ""
+        }
+        if nm != "" { out.push((nm, al)) }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn norm_agent_name(s: Str) -> Str {
+  s.trim().to_lower().replace(" ", "-").replace("_", "-")
+}
+
+/// The roster name `want` refers to (by name or alias, ignoring case, spaces,
+/// dashes and underscores, and an `xw:` prefix), if any.
+pub fn match_external_agent(roster: List[(Str, Str)], want: Str) -> Str? {
+  var w = norm_agent_name(want)
+  if w.starts_with("xw:") { w = w[3..w.len()] }
+  for (nm, al) in roster {
+    if norm_agent_name(nm) == w || (al != "" && norm_agent_name(al) == w) { return Some(nm) }
+  }
+  None
+}
+
 pub fn deliver_peer_message(
   os: Os,
   st: SessionStore,
@@ -97,6 +145,7 @@ pub fn deliver_peer_message(
   seq_counter: Atomic[Int],
   rt: ambient.Ambient? = None,
   dry_run: Bool = false,
+  force: Bool = false,
 ) -> Str uses (clock, fs, sync) {
   let tgt_ref = to_ref.trim()
   let msg_body = body.trim()
@@ -162,8 +211,30 @@ pub fn deliver_peer_message(
     if resolved_id != "" && resolved_id == from_id {
       return "error: '${tgt_ref}' is this session itself; nothing was sent (ListAgents marks your own row with (you))"
     }
-    if resolved_id == "" && dry_run {
-      return "Dry run: '${tgt_ref}' is not a session on this server; a real send would try the external bus. Nothing was sent."
+    // Not a session here: check the name against the external bus's roster,
+    // so a typo fails instead of going out, and a known alias ("Xo Lead",
+    // "xo-lead") goes to the agent's own name.
+    var ext_target = tgt_ref
+    if resolved_id == "" {
+      let roster = external_roster(rt, sender_sid)
+      if !roster.is_empty() {
+        match match_external_agent(roster, tgt_ref) {
+          Some(nm) => ext_target = nm
+          None => {
+            if !force {
+              var names: List[Str] = []
+              for (nm, al) in roster { names.push(if al != "" && al != nm { "${nm} (alias ${al})" } else { nm }) }
+              return "error: no session or agent named '${tgt_ref}'. Known: ${names.join(", ")}. Nothing was sent (force=true sends to the external bus anyway)."
+            }
+          }
+        }
+      }
+      if dry_run {
+        if roster.is_empty() {
+          return "Dry run: '${tgt_ref}' is not a session on this server, and no external bus roster is available to check it. Nothing was sent."
+        }
+        return if ext_target != tgt_ref || match_external_agent(roster, tgt_ref).is_some() { "Dry run: would deliver through the external bus to ${ext_target}. Nothing was sent." } else { "Dry run: '${tgt_ref}' is not on the external bus roster; force=true would send it anyway. Nothing was sent." }
+      }
     }
     if resolved_id == "" {
       match rt {
@@ -172,7 +243,7 @@ pub fn deliver_peer_message(
             let fb_req = ambient.jobj([
               ("from_id", ambient.jstr(from_id)),
               ("from_name", ambient.jstr(from_name)),
-              ("to", ambient.jstr(tgt_ref)),
+              ("to", ambient.jstr(ext_target)),
               ("message", ambient.jstr(msg_body)),
               ("wake", ambient.jbool(wake)),
             ])
@@ -383,8 +454,8 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
         }
         rch.send(txt)
       }
-      Some(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, dry_run: dry, reply: rch)) => {
-        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq, rt, dry)
+      Some(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, dry_run: dry, force: force, reply: rch)) => {
+        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq, rt, dry, force)
         rch.send(res)
       }
       Some(BusOp.ReadMessages(sender_sid: sid, reply: rch)) => {
@@ -425,7 +496,8 @@ pub fn agent_bus_plugin(bus: AgentBus) -> ambient.PluginSpec {
             ("to", ambient.jobj([("type", ambient.jstr("string"))])),
             ("message", ambient.jobj([("type", ambient.jstr("string"))])),
             ("wake", ambient.jobj([("type", ambient.jstr("boolean"))])),
-            ("dry_run", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Resolve the recipient and report who would get the message, without sending it."))])),
+            ("dry_run", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Resolve the recipient (a local session, or an agent on the external bus's roster) and report who would get the message, without sending it."))])),
+            ("force", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Send to the external bus even when the name is not on its roster."))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("to"), ambient.jstr("message")])),
         ]),

@@ -5218,3 +5218,31 @@ test "Glob lists what git shows, newest first, in pages, with where the rest are
   }, os)
   expect(rc) == 0
 }
+
+test "external names resolve by alias, refs show once, pages read in parts" uses (clock, fs) {
+  let roster = [("lead", "xo-lead"), ("xo-1", "")]
+  expect(match_external_agent(roster, "Xo Lead")) == Some("lead")
+  expect(match_external_agent(roster, "xw:xo-1")) == Some("xo-1")
+  expect(match_external_agent(roster, "xo-lade").is_none()) == true
+  let refs = "declaration: a.xo:7:8 func f\nb.xo:3:1  f()\na.xo:7:8 (declaration)  pub fn f() {\n2 reference(s)"
+  expect(dedupe_xo_refs(refs)) == "b.xo:3:1  f()\na.xo:7:8 (declaration)  pub fn f() {\n2 reference(s)"
+  let page = "<html><nav>Menu</nav><main><h1>Go 1.25</h1><p>Notes</p></main><footer>F</footer></html>"
+  let m = strip_html_to_text(html_main_part(page))
+  expect(m.contains("Go 1.25")) == true
+  expect(m.contains("Menu")) == false
+  expect(html_main_part("<p>plain</p>")) == ""
+  let txt = "line one\nline two\nline three\n"
+  let (p1, e1) = text_page(txt, 0, 12)
+  expect(p1) == "line one\n"
+  let (p2, _) = text_page(txt, e1, 100)
+  expect(p2) == "line two\nline three\n"
+  let ws = "/tmp/hxo_lsploc_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup lsp loc") }
+  os.fs.write("${ws}/a.xo", "fn a() {}\npub struct Point {\n  x: Int\n}\n".bytes())?
+  let loc = ambient.jobj([("uri", ambient.jstr("file://${ws}/a.xo")), ("range", ambient.jobj([("start", ambient.jobj([("line", ambient.jint(1)), ("character", ambient.jint(11))]))]))])
+  let refs_out = format_lsp_locations_src(os.fs, ambient.jlist([loc, loc]), ws, 0)
+  expect(refs_out) == "a.xo:2:12  pub struct Point {"
+  let def_out = format_lsp_locations_src(os.fs, loc, ws, 3)
+  expect(def_out.contains("  2: pub struct Point {\n  3:   x: Int")) == true
+}
