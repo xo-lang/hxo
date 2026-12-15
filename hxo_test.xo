@@ -2806,6 +2806,22 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
       ])) ?? e => fault(e)
       expect(r_bash.encode().contains("bash-proc-sub")) == true
 
+      // 1b. on_timeout=stop kills the command; a batched cd is not kept.
+      let r_stop = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("echo started; sleep 5; echo late")), ("timeout", ambient.jint(1)), ("on_timeout", ambient.jstr("stop"))])),
+      ])) ?? e => fault(e)
+      expect(r_stop.encode().contains("exit 124 (stopped after 1s")) == true
+      expect(r_stop.encode().contains("started")) == true
+      expect(r_stop.encode().contains("late")) == false
+      let r_bcd = rt.call_service("tool:Bash", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("command", ambient.jstr("cd sub")), ("_hxo_batch", ambient.jint(2))])),
+      ])) ?? e => fault(e)
+      expect(r_bcd.encode().contains("not kept: this call ran in a batch")) == true
+
       // 2. Persisted cwd across Bash calls (within allowed dirs)
       let _ = rt.call_service("tool:Bash", ambient.jobj([
         ("session_id", ambient.jstr(s.id)),
@@ -5395,4 +5411,18 @@ test "Edit near_line equally near two matches is refused" uses (clock, env, fs) 
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "round 3: notes shown once, callee locations, ~ paths, refs header not counted" uses env {
+  let (t1, s1) = drop_seen_notes("a\nnote: testdata left out", [])
+  expect(t1) == "a\nnote: testdata left out"
+  let (t2, _) = drop_seen_notes("b\nnote: testdata left out", s1)
+  expect(t2) == "b"
+  let outc = xo_outgoing_calls(["fn a() {", "  lexer.lex(src)", "}"], 2, {"lex": "compiler/lexer/lexer.xo:52"})
+  expect(outc.contains("lexer.lex  line 2  -> compiler/lexer/lexer.xo:52")) == true
+  let home = os.env.get("HOME") ?? ""
+  if home != "" { expect(home_short(os.env, "${home}/.hxo/x.txt")) == "~/.hxo/x.txt" }
+  expect(home_short(os.env, "/opt/x")) == "/opt/x"
+  let capped = cap_lsp_output("(xo refs f: every package of the module)\na:1\nb:2\nc:3", 2, "references")
+  expect(capped.contains("a:1\nb:2\n(showing 2 of 3 results")) == true
 }

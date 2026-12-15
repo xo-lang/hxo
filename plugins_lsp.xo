@@ -596,7 +596,7 @@ pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
   for (i, ln) in lines.indexed() {
     if ln.starts_with("note:") {
       notes.push(ln)
-    } else if body.is_empty() && (ln.starts_with("declaration: ") || (i == 0 && ln.ends_with(":"))) {
+    } else if body.is_empty() && (ln.starts_with("declaration: ") || ln.starts_with("(xo refs ") || (i == 0 && ln.ends_with(":"))) {
       head.push(ln)
     } else {
       body.push(ln)
@@ -654,6 +654,41 @@ pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str) -> Str uses (
   }
   if out.is_empty() { return "(no xo declarations match ${query})" }
   out.join("\n")
+}
+
+/// Declarations in the .xo files of `dir` (one package), name -> rel:line.
+/// A name declared twice keeps the first.
+pub fn xo_package_decls(fs: Fs, ws: Str, dir: Str) -> Map[Str, Str] uses fs.read {
+  var out: Map[Str, Str] = {}
+  let ents = fs.read_dir(dir) ?? _ => return out
+  for e in ents {
+    if !e.name.ends_with(".xo") { continue }
+    let p = path.join(dir, e.name)
+    let txt = fs.read_text(p) ?? _ => continue
+    let rel = lsp_rel_path(p, ws)
+    for (i, ln) in txt.split("\n").indexed() {
+      match xo_decl_of_line(ln) {
+        Some((_, name)) => if !out.contains(name) { out.put(name, "${rel}:${i + 1}") }
+        None => {}
+      }
+    }
+  }
+  out
+}
+
+/// Note lines already shown by an earlier answer are left out; returns the
+/// text and the notes seen so far.
+pub fn drop_seen_notes(txt: Str, seen: List[Str]) -> (Str, List[Str]) {
+  var keep: List[Str] = []
+  var seen2 = seen
+  for ln in txt.split("\n") {
+    if ln.starts_with("note:") {
+      if seen2.contains(ln) { continue }
+      seen2.push(ln)
+    }
+    keep.push(ln)
+  }
+  (keep.join("\n"), seen2)
 }
 
 /// `(kind, name)` when the line declares a top-level or method item.
@@ -1344,6 +1379,8 @@ pub fn run_lsp_bridge(
       i = i + 1
     }
   }
+  // A note an earlier answer showed (testdata left out, nested modules) is not repeated.
+  var seen_notes: List[Str] = []
   while true {
     match lb.ch.recv() {
       Some(LspOp.Query(args: args, workspace: ws_arg, reply: rch)) => {
@@ -1376,7 +1413,11 @@ pub fn run_lsp_bridge(
             let _ = rch.send(Err("references: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
           } else {
             let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, "refs", nm, "") {
-              Ok(t) => Ok("(xo refs ${nm}: every package of the module)\n${t}")
+              Ok(t) => {
+                let (t2, s2) = drop_seen_notes(t, seen_notes)
+                seen_notes = s2
+                Ok("(xo refs ${nm}: every package of the module)\n${t2}")
+              }
               Err(e) => Err(e)
             })
           }
@@ -1385,14 +1426,22 @@ pub fn run_lsp_bridge(
         // xo has no call hierarchy: build it from `xo refs` and the source.
         if (op == "incoming_calls" || op == "outgoing_calls") && fp.ends_with(".xo") {
           if op == "outgoing_calls" {
-            let fl = (os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, fp)) ?? _ => "").split("\n")
-            let _ = rch.send(Ok(xo_outgoing_calls(fl, line_1)))
+            let abs_fp = lsp_resolve_abs(os.fs, eff_ws, fp)
+            let fl = (os.fs.read_text(abs_fp) ?? _ => "").split("\n")
+            let _ = rch.send(Ok(xo_outgoing_calls(fl, line_1, xo_package_decls(os.fs, eff_ws, path.dir(abs_fp)))))
           } else {
             let nm = if sym_arg != "" { sym_arg } else if query_s != "" { query_s } else { ident_at_column(pos_line, col_1) }
             if nm == "" {
               let _ = rch.send(Err("incoming_calls: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
             } else {
-              let _ = rch.send(xo_incoming_calls(os, insts, eff_ws, nm))
+              let _ = rch.send(match xo_incoming_calls(os, insts, eff_ws, nm) {
+                Ok(t) => {
+                  let (t2, s2) = drop_seen_notes(t, seen_notes)
+                  seen_notes = s2
+                  Ok(t2)
+                }
+                Err(e) => Err(e)
+              })
             }
           }
           continue
@@ -1410,7 +1459,14 @@ pub fn run_lsp_bridge(
         // Name lookups through the xo CLI (decision 0261): no file position needed.
         match xo_name_op_subcommand(op) {
           Some(subc) => {
-            let _ = rch.send(run_xo_name_lookup(os, insts, eff_ws, subc, query_s, ambient.get_str(args, "path").trim()))
+            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, subc, query_s, ambient.get_str(args, "path").trim()) {
+              Ok(t) => {
+                let (t2, s2) = drop_seen_notes(t, seen_notes)
+                seen_notes = s2
+                Ok(t2)
+              }
+              Err(e) => Err(e)
+            })
             continue
           }
           None => {}
@@ -1762,7 +1818,7 @@ pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str) -
 
 /// `outgoing_calls` for xo: the calls in the body of the function declared at
 /// or above `line_1`, each name once with its first line.
-pub fn xo_outgoing_calls(lines: List[Str], line_1: Int) -> Str {
+pub fn xo_outgoing_calls(lines: List[Str], line_1: Int, decls: Map[Str, Str] = {}) -> Str {
   let (fname, start) = enclosing_xo_fn(lines, line_1) ?? return "(line ${line_1} is not inside a function)"
   var seen: Map[Str, Bool] = {}
   var out: List[Str] = []
@@ -1788,7 +1844,11 @@ pub fn xo_outgoing_calls(lines: List[Str], line_1: Int) -> Str {
           let full = ln[q..j]
           if !seen.contains(full) {
             seen.put(full, true)
-            out.push("${full}  line ${i + 1}")
+            let at = match decls.get(w) {
+              Some(loc) => "  -> ${loc}"
+              None => ""
+            }
+            out.push("${full}  line ${i + 1}${at}")
           }
         }
         k = j
@@ -1799,5 +1859,5 @@ pub fn xo_outgoing_calls(lines: List[Str], line_1: Int) -> Str {
     i = i + 1
   }
   if out.is_empty() { return "(${fname} makes no calls)" }
-  "${fname} (line ${start}) calls ${out.len()} names (first line each):\n${out.join("\n")}"
+  "${fname} (line ${start}) calls ${out.len()} names (first line each; -> where the package declares it):\n${out.join("\n")}"
 }

@@ -1048,6 +1048,13 @@ pub fn text_lines(txt: Str) -> List[Str] {
 }
 
 /// A path as a diff header shows it after `a/` or `b/` (no doubled slash).
+/// `p` with the home directory written as ~ (tools accept ~/ paths), so
+/// long scratch paths take less room in results.
+pub fn home_short(env: Env, p: Str) -> Str uses env {
+  let home = (env.get("HOME") ?? "").trim()
+  if home != "" && (p == home || p.starts_with("${home}/")) { "~${p[home.len()..p.len()]}" } else { p }
+}
+
 pub fn diff_header_path(fp: Str, side: Str) -> Str {
   // An absolute path reads as itself; a relative one gets git's a/ or b/.
   if fp.starts_with("/") { fp } else { "${side}/${fp}" }
@@ -1131,10 +1138,10 @@ fn exec_write_file(
   let _ = fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir parent")
   fs.write(abs_p, content.bytes()) ?? e => return "error: write ${fp}: ${e}"
   match prev_opt {
-    Some(old_t) => "Wrote ${fp} (${content.len()} bytes)\n${format_unified_diff(fp, old_t, content, 20)}"
+    Some(old_t) => "Wrote ${home_short(env, fp)} (${content.len()} bytes)\n${format_unified_diff(home_short(env, fp), old_t, content, 20)}"
     None => {
       let ls = text_lines(content.replace("\r\n", "\n"))
-      var prev_lines: List[Str] = ["Wrote ${fp} (${content.len()} bytes, ${ls.len()} lines)", "+++ ${diff_header_path(fp, "b")}"]
+      var prev_lines: List[Str] = ["Wrote ${home_short(env, fp)} (${content.len()} bytes, ${ls.len()} lines)", "+++ ${diff_header_path(home_short(env, fp), "b")}"]
       let lim = if ls.len() < 10 { ls.len() } else { 10 }
       var i = 0
       while i < lim {
@@ -1239,9 +1246,9 @@ fn exec_edit_file(
   }
   fs.write(abs_p, updated.bytes()) ?? e => return "error: write ${fp}: ${e}"
   if replace_all && parts.len() > 2 {
-    "Edited ${fp} (${parts.len() - 1} occurrences replaced)\n${format_unified_diff(fp, txt, updated, 36)}"
+    "Edited ${home_short(env, fp)} (${parts.len() - 1} occurrences replaced)\n${format_unified_diff(home_short(env, fp), txt, updated, 36)}"
   } else {
-    "Edited ${fp}\n${format_unified_diff(fp, txt, updated, 36)}"
+    "Edited ${home_short(env, fp)}\n${format_unified_diff(home_short(env, fp), txt, updated, 36)}"
   }
 }
 
@@ -1544,6 +1551,12 @@ fn exec_apply_patch(
       let _ = fs.create_dir_all(path.dir(item.abs_path)).ignore_err("mkdir patch parent")
       fs.write(item.abs_path, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.rel_path}: ${e}"
       summary.push("A ${item.rel_path} (${item.new_text.len()} bytes)")
+      if plan.len() <= 5 {
+        let als = text_lines(item.new_text)
+        let lim = if als.len() < 8 { als.len() } else { 8 }
+        for al in als[0..lim] { summary.push("+${al}") }
+        if als.len() > lim { summary.push("... (+${als.len() - lim} more lines)") }
+      }
     } else if item.kind == "delete" {
       snapshot_before_write(fs, st, sid, turn, item.rel_path, item.abs_path)
       fs.remove(item.abs_path) ?? e => return "error: ApplyPatch remove ${item.rel_path}: ${e}"
@@ -1556,10 +1569,13 @@ fn exec_apply_patch(
         fs.write(item.move_abs, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.move_rel}: ${e}"
         fs.remove(item.abs_path) ?? e => return "error: ApplyPatch remove moved ${item.rel_path}: ${e}"
         summary.push("R ${item.rel_path} -> ${item.move_rel}")
+        if plan.len() <= 5 && item.old_text != item.new_text {
+          summary.push(format_unified_diff(item.move_rel, item.old_text, item.new_text, 24))
+        }
       } else {
         fs.write(item.abs_path, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.rel_path}: ${e}"
         summary.push("M ${item.rel_path}")
-        if plan.len() <= 3 {
+        if plan.len() <= 5 {
           summary.push(format_unified_diff(item.rel_path, item.old_text, item.new_text, 24))
         }
       }
@@ -2352,7 +2368,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                           if was_running && owner_sid != "" {
                             let cmd_short = single_line_cmd_preview(cmd_s, 64)
                             st.push_event(os.clock, owner_sid, "bg_done", 0, "${tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
-                            if !had_waiter {
+                            if !had_waiter && ambient.get_bool(args, "notify", true) {
                               let tail_out = truncate_head_tail(tail_lines_text(final_out, 5), 1000)
                               let shown = if tail_out.trim() == "" { "(No output)" } else { tail_out }
                               let body = "task=${tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\nlast lines:\n${shown}\n(TaskOutput task_id=${tid} for the rest)"
@@ -2491,7 +2507,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               var cd_note = ""
                               if !keep_cd && cwd_done != "" && canonicalize_path(os.fs, cwd_done) != canonicalize_path(os.fs, eff_cwd) {
                                 let why = if in_batch { "this call ran in a batch" } else { "bash_cwd is reset" }
-                                cd_note = "\n[cd to ${cwd_done} not kept: ${why}; the next call starts in ${eff_cwd}]"
+                                cd_note = "\n[cd to ${home_short(os.env, cwd_done)} not kept: ${why}; the next call starts in ${home_short(os.env, eff_cwd)}]"
                               }
                               if keep_cd && sid != "" && cwd_done != "" {
                                 match resolve_tool_path(os.fs, os.env, ws, cwd_done, eff_allowed, cfg.disallowed_dirs) {
@@ -2525,7 +2541,22 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                             }
                             let user_bg = bg_req.get()
                             let now_ms = os.clock.now().unix_millis()
+                            if !user_bg && now_ms >= deadline_ms && ambient.get_str(args, "on_timeout") == "stop" {
+                              kill_child_group(ch)
+                              var w_ms = 0
+                              while w_ms < 1000 && !fg_st.with(fn(fs0: FgBashState) -> Bool { fs0.done }) {
+                                os.clock.sleep(50ms)
+                                w_ms = w_ms + 50
+                              }
+                              let out_stop = fg_st.with(fn(fs0: FgBashState) -> Str { fs0.output })
+                              let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
+                              let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { let _ = m.remove(fg_key); 0 })
+                              let tail_stop = truncate_head_tail(tail_lines_text(out_stop, 40), 2000).trim()
+                              result_str = "exit 124 (stopped after ${timeout_s}s: on_timeout=stop)${if tail_stop != "" { "\n${tail_stop}" } else { "" }}"
+                              break
+                            }
                             if user_bg || now_ms >= deadline_ms {
+                              // xo:allow XO0804 the on_timeout=stop branch above breaks out of the loop; tail_stop never reaches this read
                               let promo_res = fg_st.with(fn(var fs0: FgBashState) -> (Bool, Str, Int, Str, Str) {
                                 if fs0.done {
                                   (false, "", fs0.exit_code, fs0.output, fs0.captured_cwd)
@@ -2581,13 +2612,14 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               let hdr = if user_bg {
                                 "Moved foreground command to background as ${tid} (Ctrl+B, running ${el_s}s). You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
                               } else {
-                                "Command still running after ${timeout_s}s — moved to background as ${tid}. You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
+                                "Command still running after ${timeout_s}s: moved to background as ${tid}. You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
                               }
                               result_str = if partial != "" { "${hdr}\n\nOutput so far:\n${partial}" } else { hdr }
                               break
                             }
                             ptick = ptick + 1
                             if sid != "" && ptick % 25 == 0 {
+                              // xo:allow XO0804 the on_timeout=stop branch above breaks out of the loop; tail_stop never reaches this read
                               let live_raw = fg_st.with(fn(fs0: FgBashState) -> Str { fs0.output })
                               let ll = last_non_empty_line(live_raw)
                               if ll != "" {
@@ -2791,6 +2823,8 @@ fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
         ("workdir", ambient.jobj([("type", ambient.jstr("string"))])),
         ("timeout", ambient.jobj([("type", ambient.jstr("integer"))])),
         ("background", ambient.jobj([("type", ambient.jstr("boolean"))])),
+        ("on_timeout", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("background"), ambient.jstr("stop")])), ("description", ambient.jstr("What a foreground command past its timeout does: background (default) keeps it running as a task; stop kills it and returns exit 124."))])),
+        ("notify", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("With background=true: false skips the completion notice (check it with TaskOutput)."))])),
       ])),
       ("required", ambient.jlist([ambient.jstr("command")])),
     ]),
