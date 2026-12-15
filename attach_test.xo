@@ -428,3 +428,27 @@ test "thinking shows as a collapsed line that Ctrl+O expands" {
   }
   expect(is_o) == true
 }
+
+test "a long prompt the server cut is still recognized as the local echo" {
+  var p = "You are xo-2 (Hxo, Opus 5.5) in the Xo harness trial, a fresh session."
+  while p.len() < 600 { p = p + " Read CLAUDE.md, then your resume note, then agent-tools.md." }
+  expect(same_prompt_echo(p, p)) == true
+  expect(same_prompt_echo(p, truncate_head_tail(p, 400))) == true
+  expect(same_prompt_echo(p, "something else")) == false
+  expect(same_prompt_echo("", p)) == false
+  expect(truncate_head_tail(p, USER_EVENT_MAX_BYTES)) == p
+}
+
+test "the /effort picker lists every level with the current one selected" {
+  let m = build_effort_picker("high")
+  expect(m.items.len()) == 7
+  expect(m.items[m.selected].value) == "high"
+  expect(m.items[m.selected].active) == true
+  expect(build_effort_picker("").items[build_effort_picker("").selected].value) == "off"
+}
+
+test "harness notices are not drawn as typed prompts" {
+  expect(system_notice_icon("[Background task completed — bg-1]:\ntask=bg-1 status=done exit=3")) == Some("⚙")
+  expect(system_notice_icon("[Incoming message from agent xw]: hi")) == Some("⇄")
+  expect(system_notice_icon("fix the build")) == None
+}

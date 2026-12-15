@@ -564,7 +564,21 @@ fn exec_grep_files(
   }
   let sub = ambient.get_str(args, "path").trim()
   let glob_pat = ambient.get_str(args, "glob").trim()
-  let files_only = ambient.get_bool(args, "files_only", false)
+  let mode0 = ambient.get_str(args, "output_mode").trim().to_lower()
+  let mode = if mode0 == "content" || mode0 == "count" || mode0 == "files_with_matches" {
+    mode0
+  } else if ambient.get_bool(args, "files_only", false) {
+    "files_with_matches"
+  } else if mode0 == "" {
+    "files_with_matches"
+  } else {
+    return "error: Grep output_mode must be files_with_matches, content or count"
+  }
+  let head_limit0 = ambient.get_int(args, "head_limit", GREP_DEFAULT_HEAD_LIMIT)
+  let head_limit = if head_limit0 <= 0 { GREP_DEFAULT_HEAD_LIMIT } else { head_limit0 }
+  let offset0 = ambient.get_int(args, "offset", 0)
+  let offset = if offset0 < 0 { 0 } else { offset0 }
+  let want = offset + head_limit
   let use_regex = ambient.get_bool(args, "regex", false)
   let case_ins = ambient.get_bool(args, "case_insensitive", false)
   let compiled_re: regexp.Regex? = if use_regex {
@@ -611,6 +625,7 @@ fn exec_grep_files(
     Err(e) => return "error: stat ${sub}: ${e}"
   }
   var hits: List[Str] = []
+  var more = false
   for rel in files.sort() {
     if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
     if is_likely_binary_ext(rel) { continue }
@@ -626,30 +641,41 @@ fn exec_grep_files(
     let raw_bs = fs.read(full) ?? _ => continue
     if has_nul_prefix(raw_bs) { continue }
     let txt = raw_bs.to_str_lossy()
+    var n_in_file = 0
     for (idx, ln) in txt.split("\n").indexed() {
       let matched = match compiled_re {
         Some(re) => re.is_match(ln)
         None => if case_ins { ln.to_lower().contains(pat_lo) } else { ln.contains(pat) }
       }
       if matched {
-        if files_only {
-          hits.push(rel)
-          break
-        }
-        hits.push("${rel}:${idx + 1}: ${ln}")
-        if hits.len() >= 200 {
-          break
+        n_in_file = n_in_file + 1
+        if mode == "files_with_matches" { break }
+        if mode == "content" {
+          if hits.len() >= want { more = true; break }
+          hits.push("${rel}:${idx + 1}: ${clip_grep_line(ln)}")
         }
       }
     }
-    if hits.len() >= 200 {
-      break
+    if n_in_file > 0 && mode != "content" {
+      if hits.len() >= want { more = true } else {
+        hits.push(if mode == "count" { "${rel}:${n_in_file}" } else { rel })
+      }
     }
+    if more { break }
   }
   if hits.is_empty() {
     return "(no matches for '${pat}')"
   }
-  hits.join("\n")
+  let page = if offset >= hits.len() { [] } else { hits[offset..hits.len()] }
+  if page.is_empty() {
+    return "(no results past offset ${offset})"
+  }
+  let body = page.join("\n")
+  if more {
+    "${body}\n(more results: showing ${page.len()} from offset ${offset}; pass offset=${offset + page.len()} for the next page, or narrow path/glob)"
+  } else {
+    body
+  }
 }
 
 fn sanitize_spill_id(raw: Str) -> Str {
@@ -675,6 +701,19 @@ fn sanitize_spill_id(raw: Str) -> Str {
 /// `<state_dir>/spills/<sid>/<tool>-<seq>.txt` so the agent can inspect any omitted span
 /// via `Read`/`Grep` without re-running the tool. Falls back to plain `truncate_head_tail`
 /// if `state_dir` is empty or the write fails.
+pub const SPILL_PREVIEW_BYTES: Int = 2048
+pub const GREP_DEFAULT_HEAD_LIMIT: Int = 250
+pub const GREP_LINE_MAX_CHARS: Int = 500
+
+/// Cuts a matched line to `GREP_LINE_MAX_CHARS` bytes on a character boundary.
+pub fn clip_grep_line(ln: Str) -> Str {
+  if ln.len() <= GREP_LINE_MAX_CHARS { return ln }
+  var end = GREP_LINE_MAX_CHARS
+  let bs = ln.bytes()
+  while end > 0 && (Int(bs[end]) & 0xC0) == 0x80 { end = end - 1 }
+  "${ln[0..end]} [... ${ln.len() - end} more bytes on this line]"
+}
+
 pub fn spill_or_truncate(
   fs: Fs,
   state_dir: Str,
@@ -704,7 +743,8 @@ pub fn spill_or_truncate(
   if !wrote {
     return truncate_head_tail(text, max_bytes)
   }
-  let preview_cap = if max_bytes > 512 { max_bytes - 280 } else { max_bytes }
+  // A small preview, as Claude Code gives: the model reads the file for the rest.
+  let preview_cap = if max_bytes < SPILL_PREVIEW_BYTES { max_bytes } else { SPILL_PREVIEW_BYTES }
   let preview = truncate_head_tail(text, preview_cap)
   let omitted = if text.len() > preview_cap { text.len() - preview_cap } else { 0 }
   "${preview}\n\n(Omitted ~${omitted} bytes of ${text.len()} total bytes. Full output stored at: ${spill_path}. Use Read with start_line/end_line or Grep on that path to inspect.)"
@@ -1094,6 +1134,7 @@ fn exec_apply_patch(
   args: json.Value,
   allowed_dirs: List[Str],
   disallowed_dirs: List[Str] = [],
+  rel_base: Str = "",
 ) -> Str uses (env, fs) {
   let raw = ambient.get_str(args, "input")
   if raw.trim() == "" {
@@ -1104,7 +1145,7 @@ fn exec_apply_patch(
   // Phase 1: full preflight check (zero writes until every path & hunk validates).
   var plan: List[PlannedPatchCommit] = []
   for op in ops {
-    let abs_p = resolve_tool_path(fs, env, ws, op.rel_path, allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch ${op.rel_path}: ${e}"
+    let abs_p = resolve_tool_path(fs, env, ws, rebase_rel_path(rel_base, op.rel_path), allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch ${op.rel_path}: ${e}"
     if op.kind == "add" {
       if fs.exists(abs_p) ?? _ => false {
         return "error: ApplyPatch Add File already exists: ${op.rel_path}"
@@ -1123,7 +1164,7 @@ fn exec_apply_patch(
       }
       var m_abs = ""
       if op.move_to != "" {
-        m_abs = resolve_tool_path(fs, env, ws, op.move_to, allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch Move to ${op.move_to}: ${e}"
+        m_abs = resolve_tool_path(fs, env, ws, rebase_rel_path(rel_base, op.move_to), allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch Move to ${op.move_to}: ${e}"
       }
       plan.push(PlannedPatchCommit{
         kind: "update",
@@ -1230,6 +1271,51 @@ fn fs_is_dir(fs: Fs, p: Str) -> Bool uses fs.read {
     Ok(Some(info)) => info.is_dir
     _ => false
   }
+}
+
+fn is_file_tool_kind(kind: Str) -> Bool {
+  kind == "Read" || kind == "Write" || kind == "Edit" || kind == "ApplyPatch" || kind == "Glob" || kind == "Grep"
+}
+
+/// The shell's current directory when it is not the workspace root, else "".
+fn session_rel_base(
+  fs: Fs,
+  env: Env,
+  ws: Str,
+  session_cwds: Mutex[Map[Str, Str]],
+  st: SessionStore,
+  sid: Str,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str],
+) -> Str uses (env, fs.read, sync) {
+  match resolve_session_bash_cwd(fs, env, ws, "", session_cwds, st, sid, allowed_dirs, disallowed_dirs) {
+    Ok(d) => if d == canonicalize_path(fs, ws) { "" } else { d }
+    Err(_) => ""
+  }
+}
+
+/// Joins a relative path onto `base`; absolute, `~` and empty paths are unchanged.
+pub fn rebase_rel_path(base: Str, p: Str) -> Str {
+  let t = p.trim()
+  if base == "" || t == "" || path.is_abs(t) || t == "~" || t.starts_with("~/") { return p }
+  path.clean(path.join(base, t))
+}
+
+/// Rewrites a file tool's relative path argument onto `base` (the shell's directory),
+/// and points a Glob or Grep with no path at it.
+pub fn rebase_tool_args(kind: Str, args: json.Value, base: Str) -> json.Value {
+  if base == "" { return args }
+  if kind == "Read" || kind == "Write" || kind == "Edit" {
+    let fp = ambient.get_str(args, "file_path")
+    if fp.trim() == "" { return args }
+    return json_obj_set(args, "file_path", ambient.jstr(rebase_rel_path(base, fp)))
+  }
+  if kind == "Glob" || kind == "Grep" {
+    let sp = ambient.get_str(args, "path")
+    let np = if sp.trim() == "" { base } else { rebase_rel_path(base, sp) }
+    return json_obj_set(args, "path", ambient.jstr(np))
+  }
+  args
 }
 
 fn resolve_session_bash_cwd(
@@ -1619,6 +1705,14 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
       match b.ch.recv() {
         Some(OsToolOp.Exec(kind: kind, sid: sid, turn: turn, workspace: ws, args: args, reply: rch)) => {
           bg_sc.spawn(fn() uses (clock, env, fs, proc, sync) {
+          // Relative file paths follow the shell: after `cd` into a worktree,
+          // `foo.xo` means the worktree's file, as it would in Bash.
+          let rel_base = if is_file_tool_kind(kind) && sid != "" {
+            session_rel_base(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)
+          } else {
+            ""
+          }
+          let args = rebase_tool_args(kind, args, rel_base)
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
@@ -1631,7 +1725,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           } else if kind == "Edit" {
             exec_edit_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "ApplyPatch" {
-            exec_apply_patch(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
+            exec_apply_patch(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs, rel_base)
           } else if kind == "TaskOutput" {
             let tid = ambient.get_str(args, "task_id").trim()
             if tid == "" {
@@ -2143,7 +2237,7 @@ fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Grep",
-    description: "Search across workspace files (supports literal or regex matching, optional path, glob filter like '*.md' or 'tui/*.xo', case_insensitive, and files_only).",
+    description: "Search file contents (literal or regex). output_mode: files_with_matches (default, file paths only), content (matching lines as path:line: text, each cut at 500 characters), or count (matches per file). head_limit caps the entries returned (default 250) and offset skips entries for paging. Narrow with path and glob (e.g. '*.md', 'tui/*.xo').",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
@@ -2153,6 +2247,9 @@ fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
         ("regex", ambient.jobj([("type", ambient.jstr("boolean"))])),
         ("case_insensitive", ambient.jobj([("type", ambient.jstr("boolean"))])),
         ("files_only", ambient.jobj([("type", ambient.jstr("boolean"))])),
+        ("output_mode", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("files_with_matches"), ambient.jstr("content"), ambient.jstr("count")]))])),
+        ("head_limit", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("offset", ambient.jobj([("type", ambient.jstr("integer"))])),
       ])),
       ("required", ambient.jlist([ambient.jstr("pattern")])),
     ]),

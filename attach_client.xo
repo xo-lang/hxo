@@ -234,6 +234,28 @@ pub fn att_done_stopped_by(kind: Str, msg: Str) -> Str {
   "error"
 }
 
+/// The icon for a `user` event the harness wrote rather than the user typed, or
+/// None for a real prompt.
+pub fn system_notice_icon(msg: Str) -> Str? {
+  let tr = msg.trim()
+  if tr.starts_with("[Background task completed") { return Some("⚙") }
+  if tr.starts_with("[Incoming message from agent ") { return Some("⇄") }
+  None
+}
+
+/// Whether a `user` event is the prompt this client already echoed: the same
+/// text, one a prefix of the other, or the server's head-and-tail cut of it.
+pub fn same_prompt_echo(local: Str, ev: Str) -> Bool {
+  let a = local.trim()
+  let b = ev.trim()
+  if a == "" || b == "" { return false }
+  if a == b || a.starts_with(b) || b.starts_with(a) { return true }
+  match b.find("\n... [") {
+    Some(cut) => cut > 0 && a.starts_with(b[0..cut])
+    None => false
+  }
+}
+
 /// The collapsed thinking line, like `Thought for 46s (ctrl+o to expand)`.
 pub fn format_thought_line(secs: Int, has_text: Bool) -> Str {
   let head = if secs > 0 { "Thought for ${tui.format_elapsed_secs(secs)}" } else { "Thought" }
@@ -278,7 +300,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     sh.busy.set(true)
     sh.canceling.set(false)
     let was_local = sh.last_local_echo.with(fn(var s: Str) -> Bool {
-      if s != "" && (s == msg || msg.starts_with(s) || s.starts_with(msg)) {
+      if s != "" && same_prompt_echo(s, msg) {
         s = ""
         true
       } else {
@@ -287,7 +309,12 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     })
     if !was_local {
       scr.println(io, pal, "")
-      scr.println(io, pal, tui.format_user_prompt_block(pal, msg, scr.cols()))
+      match system_notice_icon(msg) {
+        // A notice the harness sent (a background task ended, a peer wrote) is
+        // drawn as a plain muted note, not highlighted like a typed prompt.
+        Some(icon) => scr.print_gutter(io, pal, "${pal.accent}${icon}${pal.reset} ", "  ", 2, 2, "${pal.muted}${msg.trim()}${pal.reset}")
+        None => scr.println(io, pal, tui.format_user_prompt_block(pal, msg, scr.cols()))
+      }
       scr.println(io, pal, "")
     }
     scr.set_activity(io, pal, tui.format_spinner_line(0, tui.pick_think_word(now), "", 0, 0, pal), "")
@@ -320,7 +347,9 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     }
   } else if kind == "thinking" {
     let tv = json.parse_value(msg) ?? _ => ambient.jobj([("ms", ambient.jint(0)), ("text", ambient.jstr(msg))])
-    let secs = ambient.get_int(tv, "ms", 0) / 1000
+    // Round to the nearest second, and a timed phase is at least 1s.
+    let ms = ambient.get_int(tv, "ms", 0)
+    let secs = if ms <= 0 { 0 } else if ms < 1500 { 1 } else { (ms + 500) / 1000 }
     let txt = ambient.get_str(tv, "text").trim()
     let _ = sh.last_thinking.with(fn(var lt: (Int, Str)) -> Int { lt = (secs, txt); 0 })
     att_note(io, scr, pal, r, "${pal.muted}✻${pal.reset} ", "${pal.muted}${format_thought_line(secs, txt != "")}${pal.reset}")
@@ -696,6 +725,27 @@ fn att_picker_nav(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, k: tui.Key
   }
 }
 
+/// The `/effort` picker: every level, the current one marked and selected.
+pub fn build_effort_picker(current: Str) -> tui.PickerMenu {
+  let levels = [
+    ("off", "no reasoning effort sent"),
+    ("minimal", "fastest, least thinking"),
+    ("low", "quick answers, simple tasks"),
+    ("medium", "balanced"),
+    ("high", "deeper thinking for hard tasks"),
+    ("xhigh", "most coding and agentic work on the newest models"),
+    ("max", "no limit on thinking"),
+  ]
+  let cur = if current.trim() == "" { "off" } else { current.trim().to_lower() }
+  var items: List[tui.PickerItem] = []
+  var sel = 0
+  for (i, lv) in levels.indexed() {
+    if lv.0 == cur { sel = i }
+    items.push(tui.PickerItem{value: lv.0, label: lv.0, description: lv.1, active: lv.0 == cur})
+  }
+  tui.PickerMenu{title: "Reasoning effort", subtitle: "Applies to this session. /effort LEVEL save also makes it the default.", items: items, selected: sel}
+}
+
 fn att_open_model_picker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, refresh: Bool) uses (net.dial, stdio, sync) {
   let q = if refresh { "?refresh=1" } else { "" }
   match att_get(os, sh, "/models${q}", 30000) {
@@ -906,6 +956,26 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
         _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
       }
     }
+    TuiOverlay.PickEffort => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, "[effort] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          if chosen != "" {
+            let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/effort ${chosen}")
+            emit_tui_cmd_output(io, scr, pal, out_s, ok)
+            att_sync_telemetry(os, scr, pal, sh)
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 7) }
+      }
+    }
     TuiOverlay.PickProvider => {
       match k {
         tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
@@ -1042,7 +1112,7 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     emit_tui_cmd_output(io, scr, pal, msg, ok)
   } else if (cmd == "/clear" || cmd == "/new") && arg == "" {
     let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
-    let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm))]))
+    let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm)), ("from", ambient.jstr(att_sid(sh)))]))
     let new_id = ambient.get_str(v, "id").trim()
     if code >= 200 && code < 300 && new_id != "" {
       att_switch_session(os, sh, new_id, 0)
@@ -1051,6 +1121,13 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     } else {
       emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
     }
+  } else if cmd == "/effort" && arg == "" {
+    let cur = match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
+      Some(tv) => ambient.get_str(tv, "effort")
+      None => ""
+    }
+    att_set_overlay(sh, Some(TuiOverlay.PickEffort))
+    scr.set_picker(io, pal, Some(build_effort_picker(cur)))
   } else if cmd == "/model" && (arg == "" || arg.to_lower() == "refresh") {
     att_open_model_picker(os, scr, pal, sh, arg != "")
   } else if cmd == "/login" && arg == "" {

@@ -186,6 +186,10 @@ test "each session on a shared server runs on its own model" uses (clock, env, f
     expect(session_run_cfg(o.env, rt, st, b, shared).effort) == "high"
     let c = jget(r.call(http.new_request("POST", "http://x/sessions", {}, b"")).body.to_str_lossy(), "id")
     expect(session_run_cfg(o.env, rt, st, c, shared).model) == "qwen4"
+    // /new from A keeps A's model and effort.
+    let d = jget(r.call(http.new_request("POST", "http://x/sessions", {}, "{\"from\":\"${a}\"}".bytes())).body.to_str_lossy(), "id")
+    expect(session_run_cfg(o.env, rt, st, d, shared).model) == "qwen4-mini"
+    expect(session_run_cfg(o.env, rt, st, d, shared).effort) == "low"
     Ok(())
   }, os)
   expect(rc) == 0

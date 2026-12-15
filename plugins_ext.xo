@@ -901,6 +901,8 @@ pub fn hooks_plugin(eb: ExtBridge, rules: List[HookRule], workspace: Str) -> amb
             ("max_turns", ambient.jint(ambient.get_int(v, "max_turns", 0))),
             ("msg_chars", ambient.jint(ambient.get_int(v, "msg_chars", 0))),
             ("compact_budget_chars", ambient.jint(ambient.get_int(v, "compact_budget_chars", 0))),
+            ("context_limit_tokens", ambient.jint(ambient.get_int(v, "context_limit_tokens", 0))),
+            ("warn_limit_tokens", ambient.jint(ambient.get_int(v, "warn_limit_tokens", 0))),
             ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
             ("reminder", ambient.jstr(ambient.get_str(v, "reminder"))),
             ("hook_context", ambient.jstr(extra.join("\n\n"))),

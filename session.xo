@@ -1714,8 +1714,11 @@ pub fn compute_context_breakdown(
   let img_tok = img_cnt * 1500
   let total_tok = sys_tok + tools_tok + skills_tok + msg_tok + tr_tok + img_tok
   let auto_compact = cfg.compact_budget_chars > 0
-  let budget_tok = if auto_compact { cfg.compact_budget_chars / 4 } else { 0 }
-  let buf_tok = if auto_compact && budget_tok >= 32000 {
+  let compact_tok = if auto_compact { cfg.compact_budget_chars / 4 } else { 0 }
+  let budget_tok = if cfg.context_limit_tokens > 0 { cfg.context_limit_tokens } else { compact_tok }
+  let buf_tok = if auto_compact && cfg.context_limit_tokens > compact_tok {
+    cfg.context_limit_tokens - compact_tok
+  } else if auto_compact && budget_tok >= 32000 {
     let est_b = budget_tok / 12
     if est_b > 33000 { 33000 } else { est_b }
   } else {

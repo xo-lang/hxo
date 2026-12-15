@@ -2150,6 +2150,7 @@ enum TuiOverlay {
   PickProvider
   PasteKey(provider: Str, env_name: Str, buf: Str)
   PickModel
+  PickEffort
   PickPrefixReuse(sid: Str)
   BgTaskList
   BgTaskDetail(task_id: Str)

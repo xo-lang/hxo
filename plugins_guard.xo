@@ -1086,10 +1086,20 @@ pub fn verify_nudge_plugin() -> ambient.PluginSpec {
   }
 }
 
+/// The meter's context note, or "" when `warn_tok` is 0 or not reached yet.
+pub fn context_meter_note(chars: Int, budget_chars: Int, ctx_limit: Int, warn_tok: Int) -> Str {
+  if warn_tok <= 0 { return "" }
+  let est_tok = if chars > 0 { (chars + 3) / 4 } else { 0 }
+  if est_tok < warn_tok { return "" }
+  let compact_tok = if budget_chars > 0 { budget_chars / 4 } else { 0 }
+  let limit_tok = if ctx_limit > 0 { ctx_limit } else { compact_tok }
+  let used = if limit_tok > 0 { "ctx ~${est_tok}/${limit_tok} tok (${(est_tok * 100) / limit_tok}%)" } else { "ctx ~${est_tok} tok" }
+  let tail = if compact_tok > 0 { "auto-compacts at ~${compact_tok} tok" } else { "auto-compact off" }
+  "${used}, ${tail}"
+}
+
 /// Lightweight turn/context meter plugin (`before_turn` interceptor).
-/// Stays completely quiet about context usage until >= 75% of `compact_budget_chars`
-/// (and stays silent when auto-compact is disabled with `compact_budget_chars <= 0`),
-/// preventing premature "context anxiety" while still warning before compaction.
+/// Says nothing about context unless `warn_limit_tokens` is set and reached.
 pub fn turn_meter_plugin() -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "turn_meter",
@@ -1099,9 +1109,8 @@ pub fn turn_meter_plugin() -> ambient.PluginSpec {
         let max_t = ambient.get_int(v, "max_turns", 0)
         let chars = ambient.get_int(v, "msg_chars", 0)
         let budget_chars = ambient.get_int(v, "compact_budget_chars", 0)
-        let est_tok = if chars > 0 { (chars + 3) / 4 } else { 0 }
-        let budget_tok = if budget_chars > 0 { (budget_chars + 3) / 4 } else { 0 }
-        let pct = if budget_chars > 0 { (chars * 100) / budget_chars } else { 0 }
+        let ctx_limit = ambient.get_int(v, "context_limit_tokens", 0)
+        let warn_tok = ambient.get_int(v, "warn_limit_tokens", 0)
         var parts: List[Str] = []
         if max_t > 0 {
           let rem = max_t - turn
@@ -1111,9 +1120,8 @@ pub fn turn_meter_plugin() -> ambient.PluginSpec {
             parts.push("turn ${turn}/${max_t}")
           }
         }
-        if budget_chars > 0 && pct >= 75 {
-          parts.push("ctx ~${est_tok}/${budget_tok} tok (${pct}% — auto-compacts at 100%)")
-        }
+        let ctx_note = context_meter_note(chars, budget_chars, ctx_limit, warn_tok)
+        if ctx_note != "" { parts.push(ctx_note) }
         let prev = ambient.get_str(v, "reminder")
         let combined = if parts.is_empty() {
           prev
@@ -1130,6 +1138,8 @@ pub fn turn_meter_plugin() -> ambient.PluginSpec {
           ("max_turns", ambient.jint(max_t)),
           ("msg_chars", ambient.jint(chars)),
           ("compact_budget_chars", ambient.jint(budget_chars)),
+          ("context_limit_tokens", ambient.jint(ctx_limit)),
+          ("warn_limit_tokens", ambient.jint(warn_tok)),
           ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
           ("reminder", ambient.jstr(combined)),
           ("hook_context", ambient.jstr(ambient.get_str(v, "hook_context"))),

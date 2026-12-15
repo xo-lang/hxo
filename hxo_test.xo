@@ -418,7 +418,7 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
   let _ = os.fs.write("${ws}/src/blob.dat", b"\x00\x01needle\x00").ignore_err("write blob")
   let _ = os.fs.write("${ws}/src/ok.xo", "let x = \"needle\"\nlet y = \"needle\"\n".bytes()).ignore_err("write ok")
   let _ = os.fs.write("${ws}/src/guide.md", "found needle in docs\n".bytes()).ignore_err("write md")
-  let gout = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("needle"))]), 8192)
+  let gout = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("needle")), ("output_mode", ambient.jstr("content"))]), 8192)
   expect(gout.contains("src/ok.xo:1:")) == true
   expect(gout.contains("src/guide.md:1:")) == true
   expect(gout.contains("bin/ignored.xo")) == false
@@ -427,6 +427,7 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
   let gout_md = exec_grep_files(os.fs, ws, ambient.jobj([
     ("pattern", ambient.jstr("needle")),
     ("glob", ambient.jstr("*.md")),
+    ("output_mode", ambient.jstr("content")),
   ]), 8192)
   expect(gout_md.contains("src/guide.md:1:")) == true
   expect(gout_md.contains("src/ok.xo")) == false
@@ -582,6 +583,7 @@ test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agen
   let re_out = exec_grep_files(os.fs, ws, ambient.jobj([
     ("pattern", ambient.jstr("0\\.6[0-9]\\.[0-9]+")),
     ("regex", ambient.jbool(true)),
+    ("output_mode", ambient.jstr("content")),
   ]), 8192)
   expect(re_out.contains("src/ver.xo:1:")) == true
   expect(re_out.contains("0.48.2")) == false
@@ -589,6 +591,7 @@ test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agen
   let ci_out = exec_grep_files(os.fs, ws, ambient.jobj([
     ("pattern", ambient.jstr("const old")),
     ("case_insensitive", ambient.jbool(true)),
+    ("output_mode", ambient.jstr("content")),
   ]), 8192)
   expect(ci_out.contains("src/ver.xo:2:")) == true
 
@@ -2395,7 +2398,7 @@ test "resumed session synthesizes replay events from persisted messages for Web 
   expect(rc) == 0
 }
 
-test "turn_meter stays quiet until 75% of compact_budget_chars and silent when disabled" {
+test "turn_meter says nothing about context without a warn limit, and warns past it" {
   let rt = ambient.new_ambient({"mode": "edit"})
   let _ = rt.mount(turn_meter_plugin())?
   defer { rt.shutdown() }
@@ -2431,8 +2434,20 @@ test "turn_meter stays quiet until 75% of compact_budget_chars and silent when d
     ("compact_budget_chars", ambient.jint(400000)),
     ("reminder", ambient.jstr("")),
   ]))?
-  let hi_rem = ambient.get_str(hi, "reminder")
-  expect(hi_rem.contains("[METER] ctx ~80000/100000 tok (80%")) == true
+  expect(ambient.get_str(hi, "reminder")) == ""
+
+  // With a warn limit at 75,000 tokens: names the context limit and the compact point.
+  let warned = rt.run_pipeline("before_turn", ambient.jobj([
+    ("session_id", ambient.jstr("s1")),
+    ("turn", ambient.jint(50)),
+    ("max_turns", ambient.jint(0)),
+    ("msg_chars", ambient.jint(320000)),
+    ("compact_budget_chars", ambient.jint(360000)),
+    ("context_limit_tokens", ambient.jint(100000)),
+    ("warn_limit_tokens", ambient.jint(75000)),
+    ("reminder", ambient.jstr("")),
+  ]))?
+  expect(ambient.get_str(warned, "reminder")) == "[METER] ctx ~80000/100000 tok (80%), auto-compacts at ~90000 tok"
 }
 
 test "Claude-style /context breakdown renders 10x10 grid, categories, memory files, and skills" uses (clock, fs, sync) {
@@ -2806,7 +2821,8 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
           match rt.call_service("tool:Read", ambient.jobj([
             ("session_id", ambient.jstr(s.id)),
             ("workspace", ambient.jstr(ws)),
-            ("args", ambient.jobj([("file_path", ambient.jstr("hello.txt"))])),
+            // The shell is in sub/ (the cd above), so relative paths start there.
+            ("args", ambient.jobj([("file_path", ambient.jstr("../hello.txt"))])),
           ])) {
             Ok(rv) => {
               read_ms.set(o.clock.now().unix_millis() - t0)
@@ -3362,7 +3378,8 @@ test "unified /model lists all authenticated providers and resume restores per-s
   expect(after_s.provider) == "subconscious"
   expect(after_s.api_format) == "subconscious"
   expect(after_s.api_key) == "sk-sub-multi-111"
-  expect(after_s.compact_budget_chars) == 0
+  expect(after_s.compact_budget_chars) == 1800000 * 4
+  expect(after_s.context_limit_tokens) == 2000000
 
   // Reload persisted session from disk: verify provider & model survived!
   let st2 = new_session_store(state_dir)
@@ -4869,4 +4886,75 @@ test "a 23 KB CLAUDE.md loads into the prompt whole" uses (clock, fs) {
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "file tool paths follow the shell's directory" {
+  expect(rebase_rel_path("/w/tree", "std/a.xo")) == "/w/tree/std/a.xo"
+  expect(rebase_rel_path("/w/tree", "/abs/a.xo")) == "/abs/a.xo"
+  expect(rebase_rel_path("/w/tree", "~/a.xo")) == "~/a.xo"
+  expect(rebase_rel_path("", "std/a.xo")) == "std/a.xo"
+  let a = rebase_tool_args("Edit", ambient.jobj([("file_path", ambient.jstr("poll.xo")), ("old_string", ambient.jstr("x"))]), "/w/tree")
+  expect(ambient.get_str(a, "file_path")) == "/w/tree/poll.xo"
+  expect(ambient.get_str(a, "old_string")) == "x"
+  let g = rebase_tool_args("Grep", ambient.jobj([("pattern", ambient.jstr("x"))]), "/w/tree")
+  expect(ambient.get_str(g, "path")) == "/w/tree"
+  let r = rebase_tool_args("Bash", ambient.jobj([("command", ambient.jstr("ls"))]), "/w/tree")
+  expect(ambient.get_str(r, "command")) == "ls"
+}
+
+test "the context notice appears only with a warn limit, at or past it" {
+  expect(context_meter_note(1600000, 1440000, 400000, 0)) == ""
+  expect(context_meter_note(1000000, 1440000, 400000, 300000)) == ""
+  expect(context_meter_note(1280000, 1440000, 400000, 300000)) == "ctx ~320000/400000 tok (80%), auto-compacts at ~360000 tok"
+  expect(context_meter_note(400, 0, 0, 50)) == "ctx ~100 tok, auto-compact off"
+}
+
+test "presets carry context and compact limits" {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(anthropic_preset_plugin()).ignore_err("test preset")
+  let _ = rt.mount(subconscious_preset_plugin()).ignore_err("test preset")
+  var c = HxoConfig{}
+  match find_llm_preset(rt, "anthropic") {
+    Some(p) => apply_llm_preset_defaults(p, c)
+    None => expect(false) == true
+  }
+  expect(c.context_limit_tokens) == 400000
+  expect(c.compact_budget_chars) == 360000 * 4
+  expect(c.warn_limit_tokens) == 0
+  match find_llm_preset(rt, "subconscious") {
+    Some(p) => apply_llm_preset_defaults(p, c)
+    None => expect(false) == true
+  }
+  expect(c.context_limit_tokens) == 2000000
+  expect(c.compact_budget_chars) == 1800000 * 4
+}
+
+test "Grep defaults to file names, pages with head_limit and offset, and cuts long lines" uses (clock, fs) {
+  let ws = "/tmp/hxo_grep_modes_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup grep ws") }
+  for i in 0..5 { os.fs.write("${ws}/f${i}.txt", "hit one\nmiss\nhit two\n".bytes())? }
+  os.fs.write("${ws}/long.md", "hit ${"x".repeat(2000)}\n".bytes())?
+  let files = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit"))]), 65536)
+  expect(files.split("\n").len()) == 6
+  expect(files.contains(":")) == false
+  let counts = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit")), ("output_mode", ambient.jstr("count"))]), 65536)
+  expect(counts.contains("f0.txt:2")) == true
+  let p1 = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit")), ("output_mode", ambient.jstr("content")), ("head_limit", ambient.jint(3))]), 65536)
+  expect(p1.contains("pass offset=3")) == true
+  let p2 = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit")), ("output_mode", ambient.jstr("content")), ("head_limit", ambient.jint(3)), ("offset", ambient.jint(3))]), 65536)
+  expect(p2.contains("pass offset=6")) == true
+  expect(p1.split("\n")[0] == p2.split("\n")[0]) == false
+  let long = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit")), ("output_mode", ambient.jstr("content")), ("glob", ambient.jstr("*.md"))]), 65536)
+  expect(long.contains("more bytes on this line")) == true
+  expect(long.len() < 700) == true
+}
+
+test "an oversized result is saved with a 2 KB preview" uses (fs) {
+  let sd = "/tmp/hxo_spill_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(sd).ignore_err("cleanup spill") }
+  let big = "y".repeat(300000)
+  let out = spill_or_truncate(os.fs, sd, "s1", "bash", 1, big, 46080)
+  expect(out.contains("Full output stored at:")) == true
+  expect(out.len() < 2600) == true
 }

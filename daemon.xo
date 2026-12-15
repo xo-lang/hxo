@@ -161,6 +161,20 @@ fn ensure_session_loaded(os: Os, st: SessionStore, sid: Str) -> Session? uses (c
   }
 }
 
+/// (provider, model, effort) for a new session: those of `from` when it names a
+/// session with a model, else the server's startup ones.
+pub fn new_session_model(st: SessionStore, from: Str, provider: Str, model: Str, effort: Str) -> (Str, Str, Str) uses sync {
+  if from != "" {
+    match st.get_session(from) {
+      Some(fs0) => if fs0.model != "" {
+        return (fs0.provider, fs0.model, if fs0.effort != "" { fs0.effort } else { effort })
+      }
+      None => {}
+    }
+  }
+  (provider, model, effort)
+}
+
 pub fn build_daemon_router(
   os: Os,
   rt: ambient.Ambient,
@@ -315,6 +329,7 @@ pub fn build_daemon_router(
     }
     Ok(json_resp(200, ambient.jobj([
       ("hint", ambient.jstr(format_live_telemetry_hint(cur.effort, in_tok, cached_tok, cost))),
+      ("effort", ambient.jstr(cur.effort)),
       ("steer", ambient.jlist(steer)),
       ("name", ambient.jstr(name)),
       ("inbox", ambient.jlist(inbox)),
@@ -626,10 +641,13 @@ pub fn build_daemon_router(
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()
     var s = st.create_session(os.clock, ws, mode, st.new_session_id(os.fs, os.clock))
-    // A new session starts on the model the server started with (its config
-    // files and flags), not on whatever another session last switched to.
-    st.set_session_model(s.id, cfg.provider, cfg.model)
-    if cfg.effort != "" { st.set_session_effort(s.id, cfg.effort) }
+    // `/new` passes `from`, its current session: the new one keeps that
+    // session's model and effort, as Claude Code's /clear does. Without it a
+    // session starts on the model the server started with, never on whatever
+    // another session last switched to.
+    let (np, nm, ne) = new_session_model(st, ambient.get_str(v, "from").trim(), cfg.provider, cfg.model, cfg.effort)
+    st.set_session_model(s.id, np, nm)
+    if ne != "" { st.set_session_effort(s.id, ne) }
     s = st.get_session(s.id) ?? s
     if init_name != "" {
       match st.rename_session(s.id, init_name) {

@@ -248,6 +248,8 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
           ("max_turns", ambient.jint(ambient.get_int(v, "max_turns", 0))),
           ("msg_chars", ambient.jint(ambient.get_int(v, "msg_chars", 0))),
           ("compact_budget_chars", ambient.jint(ambient.get_int(v, "compact_budget_chars", 0))),
+            ("context_limit_tokens", ambient.jint(ambient.get_int(v, "context_limit_tokens", 0))),
+            ("warn_limit_tokens", ambient.jint(ambient.get_int(v, "warn_limit_tokens", 0))),
           ("effort", ambient.jstr(ambient.get_str(v, "effort"))),
           ("reminder", ambient.jstr(combined)),
           ("hook_context", ambient.jstr(ambient.get_str(v, "hook_context"))),

@@ -34,6 +34,8 @@ pub struct LlmPreset {
   pub request_compression: Str = ""
   pub max_tokens: Int = 16384
   pub compact_budget_tokens: Int = 180000
+  pub context_limit_tokens: Int = 0
+  pub warn_limit_tokens: Int = 0
   pub order: Int = 100
 }
 
@@ -56,6 +58,8 @@ pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
     ("request_compression", ambient.jstr(p.request_compression)),
     ("max_tokens", ambient.jint(p.max_tokens)),
     ("compact_budget_tokens", ambient.jint(p.compact_budget_tokens)),
+    ("context_limit_tokens", ambient.jint(p.context_limit_tokens)),
+    ("warn_limit_tokens", ambient.jint(p.warn_limit_tokens)),
     ("order", ambient.jint(p.order)),
   ])
 }
@@ -105,6 +109,8 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     request_compression: ambient.get_str(v, "request_compression").trim().to_lower(),
     max_tokens: ambient.get_int(v, "max_tokens", 16384),
     compact_budget_tokens: ambient.get_int(v, "compact_budget_tokens", 180000),
+    context_limit_tokens: ambient.get_int(v, "context_limit_tokens", 0),
+    warn_limit_tokens: ambient.get_int(v, "warn_limit_tokens", 0),
     order: ambient.get_int(v, "order", 100),
   }
 }
@@ -138,7 +144,8 @@ pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
     responses_stateful: false,
     request_compression: "gzip",
     max_tokens: 32768,
-    compact_budget_tokens: 0,
+    context_limit_tokens: 2000000,
+    compact_budget_tokens: 1800000,
     order: 1,
   })
 }
@@ -161,7 +168,8 @@ pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
     responses_stateful: false,
     request_compression: "gzip",
     max_tokens: 16384,
-    compact_budget_tokens: 180000,
+    context_limit_tokens: 400000,
+    compact_budget_tokens: 360000,
     order: 2,
   })
 }
@@ -306,6 +314,8 @@ pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
   cfg.request_compression = p.request_compression
   if p.max_tokens > 0 { cfg.max_tokens = p.max_tokens }
   if p.compact_budget_tokens >= 0 { cfg.compact_budget_chars = p.compact_budget_tokens * 4 }
+  cfg.context_limit_tokens = if p.context_limit_tokens > 0 { p.context_limit_tokens } else { 0 }
+  cfg.warn_limit_tokens = if p.warn_limit_tokens > 0 { p.warn_limit_tokens } else { 0 }
 }
 
 pub struct LlmRequestPayload {
