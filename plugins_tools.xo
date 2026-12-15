@@ -745,9 +745,12 @@ pub fn spill_or_truncate(
   }
   // A small preview, as Claude Code gives: the model reads the file for the rest.
   let preview_cap = if max_bytes < SPILL_PREVIEW_BYTES { max_bytes } else { SPILL_PREVIEW_BYTES }
-  let preview = truncate_head_tail(text, preview_cap)
-  let omitted = if text.len() > preview_cap { text.len() - preview_cap } else { 0 }
-  "${preview}\n\n(Omitted ~${omitted} bytes of ${text.len()} total bytes. Full output stored at: ${spill_path}. Use Read with start_line/end_line or Grep on that path to inspect.)"
+  // The first bytes only, cut on a character boundary, as Claude Code does.
+  let bs = text.bytes()
+  var cut = preview_cap
+  while cut > 0 && cut < bs.len() && (Int(bs[cut]) & 0xC0) == 0x80 { cut = cut - 1 }
+  let preview = text[0..cut]
+  "${preview}\n\n(Output too large: ${text.len()} bytes; this is the first ${cut}. Full output stored at: ${spill_path}. Use Read with start_line/end_line or Grep on that path to inspect the rest.)"
 }
 
 fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str, abs_p: Str) uses fs.read {

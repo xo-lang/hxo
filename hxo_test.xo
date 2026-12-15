@@ -4953,8 +4953,11 @@ test "Grep defaults to file names, pages with head_limit and offset, and cuts lo
 test "an oversized result is saved with a 2 KB preview" uses (fs) {
   let sd = "/tmp/hxo_spill_${os.clock.now().unix_millis()}"
   defer { let _ = os.fs.remove_all(sd).ignore_err("cleanup spill") }
-  let big = "y".repeat(300000)
+  let big = "head-marker ${"y".repeat(300000)} tail-marker"
   let out = spill_or_truncate(os.fs, sd, "s1", "bash", 1, big, 46080)
   expect(out.contains("Full output stored at:")) == true
+  expect(out.starts_with("head-marker")) == true
+  expect(out.contains("tail-marker")) == false
+  expect(out.contains("this is the first 2048")) == true
   expect(out.len() < 2600) == true
 }
