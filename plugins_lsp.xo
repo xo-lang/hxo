@@ -536,6 +536,28 @@ fn lsp_stop_instance(var inst: LspInstance) uses proc {
   }
 }
 
+/// The xo subcommand behind a by-name Lsp op, or None.
+pub fn xo_name_op_subcommand(op: Str) -> Str? {
+  if op == "xo_def" { return Some("def") }
+  if op == "xo_refs" { return Some("refs") }
+  if op == "xo_doc" { return Some("doc") }
+  None
+}
+
+/// Runs `xo def|refs|doc NAME` in `dir` (default the workspace) and returns its output.
+fn run_xo_name_lookup(os: Os, insts: List[LspInstance], ws: Str, subc: Str, name: Str, dir: Str) -> Str ! Str uses (fs.read, proc) {
+  if name == "" { return Err("xo_${subc} needs `query`: the symbol name (e.g. `Lexer.next`)") }
+  var spec = LspServerSpec{lang: "xo", command: "xo", args: [], extensions: [], language_id: "xo"}
+  for ins in insts { if ins.spec.lang == "xo" { spec = ins.spec } }
+  let bin = resolve_lsp_binary(os, spec)
+  let run_dir = if dir == "" { ws } else if path.is_abs(dir) { dir } else { path.join(ws, dir) }
+  let o = os.proc.cmd(bin, [subc, name]).dir(run_dir).merge_stderr().output() ?? e => return Err("xo ${subc}: ${e}")
+  let txt = o.stdout.to_str_lossy().trim()
+  if o.code == 1 && txt == "" { return Ok("(no match for ${name})") }
+  if o.code != 0 && o.code != 1 { return Err("xo ${subc} ${name} exited ${o.code}: ${truncate_head_tail(txt, 2000)}") }
+  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(txt, 20000) })
+}
+
 fn resolve_lsp_binary(os: Os, spec: LspServerSpec) -> Str uses (fs.read, proc) {
   var cands: List[Str] = [spec.command]
   for fb in spec.fallback_commands { cands.push(fb) }
@@ -1073,6 +1095,14 @@ pub fn run_lsp_bridge(
         let line_1 = ambient.get_int(args, "line", 1)
         let col_1 = ambient.get_int(args, "character", 1)
         let query_s = ambient.get_str(args, "query").trim()
+        // Name lookups through the xo CLI (decision 0261): no file position needed.
+        match xo_name_op_subcommand(op) {
+          Some(subc) => {
+            let _ = rch.send(run_xo_name_lookup(os, insts, eff_ws, subc, query_s, ambient.get_str(args, "path").trim()))
+            continue
+          }
+          None => {}
+        }
         let idx_opt = if fp != "" {
           find_lsp_idx_for_file(insts, fp)
         } else if lang_arg != "" {
@@ -1215,13 +1245,17 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
                 ambient.jstr("workspace_symbols"),
                 ambient.jstr("incoming_calls"),
                 ambient.jstr("outgoing_calls"),
+                ambient.jstr("xo_def"),
+                ambient.jstr("xo_refs"),
+                ambient.jstr("xo_doc"),
               ])),
-              ("description", ambient.jstr("LSP operation to execute.")),
+              ("description", ambient.jstr("LSP operation to execute. xo_def, xo_refs and xo_doc look a symbol up by name across the whole module (xo def|refs|doc NAME): pass `query` and optionally `path`, the directory to run in (e.g. a worktree).")),
             ])),
             ("file_path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Workspace-relative or absolute file path."))])),
             ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
             ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column number (default 1)."))])),
-            ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols."))])),
+            ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols, or the symbol name for xo_def, xo_refs and xo_doc."))])),
+            ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Directory to run xo_def, xo_refs or xo_doc in (default the workspace)."))])),
             ("language", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional language name (e.g. 'xo', 'go', 'rust') when omitting file_path."))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("op")])),

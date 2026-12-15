@@ -4983,3 +4983,20 @@ test "Glob and Grep reach files past the first thousand and say when they stop" 
   expect(matches_file_glob("compiler/lexer/sub/x.xo", "compiler/lexer/*.xo")) == false
   expect(glob_literal_dir("knowledgebase/infrastructure/*.md")) == "knowledgebase/infrastructure"
 }
+
+test "Lsp xo_def, xo_refs and xo_doc look symbols up by name" uses (env, fs.read, proc) {
+  expect(xo_name_op_subcommand("xo_refs")) == Some("refs")
+  expect(xo_name_op_subcommand("hover")) == None
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var insts: List[LspInstance] = []
+    for sp in default_lsp_specs(o.env.get("HOME") ?? "") { insts.push(LspInstance{spec: sp, status: "idle"}) }
+    let d = run_xo_name_lookup(o, insts, ".", "def", "truncate_head_tail", "") ?? e => fault(e)
+    expect(d.contains("types.xo")) == true
+    let r = run_xo_name_lookup(o, insts, ".", "refs", "truncate_head_tail", "") ?? e => fault(e)
+    expect(r.split("\n").len() > 3) == true
+    let n = run_xo_name_lookup(o, insts, ".", "def", "no_such_symbol_zz9", "") ?? e => fault(e)
+    expect(n.contains("no match") || n.contains("no_such_symbol_zz9")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
