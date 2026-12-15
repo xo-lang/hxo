@@ -400,3 +400,31 @@ test "server reaps stale presence entries on its own" uses (clock, env, fs, sync
   }, os)
   expect(rc) == 0
 }
+
+test "done line names only abnormal stops" {
+  expect(att_done_stopped_by("done", "ok")) == "model"
+  expect(att_done_stopped_by("done", "")) == "model"
+  expect(att_done_stopped_by("done", "waiting_approval")) == "approval"
+  expect(att_done_stopped_by("done", "llm: 529 overloaded")) == "error"
+  expect(att_done_stopped_by("canceled", "")) == "canceled"
+  let out = RunOutcome{final_text: "", turns: 1, tool_calls: 0, input_tokens: 97700, output_tokens: 4600, stopped_by: att_done_stopped_by("done", "ok")}
+  let line = format_turn_done("Actualized", 46, out, tui.CliPalette{}, 0, "2:41 PM")
+  expect(line.contains("end_turn")) == false
+  expect(line.contains("model")) == false
+  expect(line.contains("done 2:41 PM")) == true
+}
+
+test "thinking shows as a collapsed line that Ctrl+O expands" {
+  expect(format_thought_line(146, true)) == "Thought for 2m 26s (ctrl+o to expand)"
+  expect(format_thought_line(46, false)) == "Thought for 46s"
+  expect(format_thought_line(0, true)) == "Thought (ctrl+o to expand)"
+  expect(thinking_event_message(46200, " plan it \n")) == "{\"ms\":46200,\"text\":\"plan it\"}"
+  var kp = tui.RawKeyParser{}
+  let evs = kp.feed(b"\x0f")
+  expect(evs.len()) == 1
+  let is_o = match evs[0] {
+    tui.KeyEvent.CtrlO => true
+    _ => false
+  }
+  expect(is_o) == true
+}

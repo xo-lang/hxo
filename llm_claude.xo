@@ -7,6 +7,7 @@
 //   - reasoning effort as output_config.effort, only for models that take it;
 //   - working guidance added to the system prompt (prompt_guidance.xo).
 use github.com/xo-lang/ambient
+use std/json
 
 /// The wire format cfg speaks. A config saved before format "claude" existed
 /// says "anthropic" with an api.anthropic.com URL; that is Anthropic's own API.
@@ -53,6 +54,56 @@ pub fn claude_effort_for(model: Str, effort: Str) -> Str {
   effort
 }
 
+/// The thinking parameter for model: adaptive thinking with a readable summary, so
+/// the client can show what the model thought. Models before 4.6 take only a
+/// fixed budget, and effort "off" sends nothing. Opus and Sonnet 4.6 already
+/// return summaries; 4.7 and later return empty thinking unless asked.
+pub fn claude_thinking_for(model: Str, effort: Str) -> json.Value? {
+  if !model.starts_with("claude-") || effort == "off" { return None }
+  for p in ["claude-3", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-4-0", "claude-sonnet-4-2", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2", "claude-opus-4-5"] {
+    if model.starts_with(p) { return None }
+  }
+  if model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6") {
+    return Some(ambient.jobj([("type", ambient.jstr("adaptive"))]))
+  }
+  Some(ambient.jobj([("type", ambient.jstr("adaptive")), ("display", ambient.jstr("summarized"))]))
+}
+
+/// Claude accepts a thinking block back only with the signature it came with; one
+/// without (reasoning from another provider, or a turn rebuilt from parts) is a
+/// 400, so it is left out. Signed and redacted blocks pass through unchanged.
+pub fn drop_unsigned_thinking(msgs: List[ChatMsg]) -> List[ChatMsg] {
+  var out: List[ChatMsg] = []
+  for m in msgs {
+    match m.content {
+      json.Value.List(blocks) => {
+        if m.role != "assistant" {
+          out.push(m)
+        } else {
+          var kept: List[json.Value] = []
+          var dropped = false
+          for b in blocks {
+            if ambient.get_str(b, "type") == "thinking" && ambient.get_str(b, "signature") == "" {
+              dropped = true
+            } else {
+              kept.push(b)
+            }
+          }
+          if !dropped {
+            out.push(m)
+          } else if !kept.is_empty() {
+            out.push(ChatMsg{role: m.role, content: ambient.jlist(kept)})
+          } else {
+            out.push(ChatMsg{role: m.role, content: ambient.jstr("(thinking)")})
+          }
+        }
+      }
+      _ => out.push(m)
+    }
+  }
+  out
+}
+
 /// The Messages payload for Anthropic's own API.
 pub fn build_claude_payload(
   cfg: HxoConfig,
@@ -62,8 +113,12 @@ pub fn build_claude_payload(
   tools: List[ToolDef],
   stream: Bool,
 ) -> Str {
-  var fields = anthropic_messages_fields(cfg, system_prompt, turn_reminder, msgs, tools, stream)
+  var fields = anthropic_messages_fields(cfg, system_prompt, turn_reminder, drop_unsigned_thinking(msgs), tools, stream)
   let eff = claude_effort_for(cfg.model, cfg.effort)
+  match claude_thinking_for(cfg.model, cfg.effort) {
+    Some(th) => fields.push(("thinking", th))
+    None => {}
+  }
   if eff != "" {
     fields.push(("output_config", ambient.jobj([("effort", ambient.jstr(eff))])))
   }

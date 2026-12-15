@@ -80,6 +80,11 @@ fn fill_missing_results(calls: List[ToolUse], var results: List[json.Value], rea
   }
 }
 
+/// The most of one instruction file (CLAUDE.md, AGENTS.md, HXO.md) loaded into
+/// the prompt. Large enough that a real repo briefing arrives whole: a 23 KB
+/// CLAUDE.md once lost its middle 6.8 KB under a 16 KB cap.
+pub const INSTRUCTIONS_MAX_BYTES: Int = 65536
+
 /// Auto-load workspace instruction file (`AGENTS.md`, falling back to `CLAUDE.md`)
 /// so the agent follows repo conventions from turn 1 without spending a Read turn.
 /// Load layered agent instructions from global `~/.hxo/HXO.md`, tracked project
@@ -87,7 +92,7 @@ fn fill_missing_results(calls: List[ToolUse], var results: List[json.Value], rea
 pub fn load_workspace_instructions(
   fs: Fs,
   workspace: Str,
-  max_bytes: Int = 16384,
+  max_bytes: Int = INSTRUCTIONS_MAX_BYTES,
   home_dir: Str = "",
 ) -> Str uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
@@ -483,6 +488,18 @@ fn call_llm_cancellable(
   let res_box: Mutex[Result[LlmReply, Str]] = Mutex.new(Err("canceled"))
   let done = Atomic.new(false)
   let timed_out = Atomic.new(false)
+  // The thinking phase in progress: when it started (0: none) and its summary.
+  let think_start = Atomic.new(0)
+  let think_buf: Mutex[Str] = Mutex.new("")
+  let think_pushed = Atomic.new(false)
+  let close_think = fn() uses (clock, sync) {
+    let t0 = think_start.get()
+    if t0 == 0 { return }
+    think_start.set(0)
+    let txt = think_buf.with(fn(var b: Str) -> Str { let o = b; b = ""; o })
+    st.push_event(os.clock, sid, "thinking", cur_turn, thinking_event_message(os.clock.now().unix_millis() - t0, txt))
+    think_pushed.set(true)
+  }
   scope lsc {
     lsc.spawn(fn() uses (clock, sync) {
       while !done.get() {
@@ -504,6 +521,14 @@ fn call_llm_cancellable(
           if dk == "text" || dk == "thinking" || dk == "tool_json" {
             let _ = live_stream_chars.add(dv.len())
           }
+          if dk == "thinking_start" || dk == "thinking" {
+            if think_start.get() == 0 { think_start.set(os.clock.now().unix_millis()) }
+            if dv != "" { let _ = think_buf.with(fn(var b: Str) -> Int { b = b + dv; 0 }) }
+          } else if dk == "thinking_end" {
+            close_think()
+          } else if dk == "text" || dk == "tool_json" {
+            close_think()
+          }
           if dk == "text" {
             st.push_event(os.clock, sid, "text_delta", cur_turn, dv)
           }
@@ -520,7 +545,20 @@ fn call_llm_cancellable(
     return Err("LLM request timed out after ${timeout_s}s")
   }
   let out_r: Result[LlmReply, Str] = res_box.with(fn(v: Result[LlmReply, Str]) -> Result[LlmReply, Str] { v })
+  close_think()
+  // A reply that was not streamed still shows its thinking, untimed.
+  match out_r {
+    Ok(rep) => if !think_pushed.get() && rep.thinking.trim() != "" {
+      st.push_event(os.clock, sid, "thinking", cur_turn, thinking_event_message(0, rep.thinking))
+    }
+    Err(_) => {}
+  }
   out_r
+}
+
+/// A `thinking` event's message: how long the phase took and its summary text.
+pub fn thinking_event_message(ms: Int, text: Str) -> Str {
+  ambient.jobj([("ms", ambient.jint(if ms > 0 { ms } else { 0 })), ("text", ambient.jstr(text.trim()))]).encode()
 }
 
 /// True when an LLM error represents a transient rate limit or gateway error that should be retried.
@@ -1146,9 +1184,6 @@ pub fn run_hxo_turn(
       break
     }
 
-    if reply.thinking != "" {
-      st.push_event(os.clock, sid, "thinking", s.turns, truncate_head_tail(reply.thinking, 600))
-    }
     if reply.text != "" {
       final_text = reply.text
       st.push_event(os.clock, sid, "text", s.turns, reply.text)

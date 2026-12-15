@@ -29,6 +29,8 @@ struct AttShared {
   overlay: Mutex[TuiOverlay?]
   last_local_echo: Mutex[Str]
   spin: Mutex[AttSpin]
+  // The latest thinking summary (seconds, text), shown in full by Ctrl+O.
+  last_thinking: Mutex[(Int, Str)]
 }
 
 /// Spinner and turn-summary state, written by the event thread and read by the ticker.
@@ -222,6 +224,38 @@ fn att_session_counts(os: Os, sh: AttShared, sid: Str) -> (Int, Int, Int, Int) u
   }
 }
 
+/// What ended a run, for the done line: a normal finish shows nothing (the line
+/// already says "done"); only an approval wait or an error is named.
+pub fn att_done_stopped_by(kind: Str, msg: Str) -> Str {
+  if kind == "canceled" { return "canceled" }
+  let m = msg.trim()
+  if m == "" || m == "ok" { return "model" }
+  if m == "waiting_approval" { return "approval" }
+  "error"
+}
+
+/// The collapsed thinking line, like `Thought for 46s (ctrl+o to expand)`.
+pub fn format_thought_line(secs: Int, has_text: Bool) -> Str {
+  let head = if secs > 0 { "Thought for ${tui.format_elapsed_secs(secs)}" } else { "Thought" }
+  if has_text { "${head} (ctrl+o to expand)" } else { head }
+}
+
+/// Ctrl+O: print the latest thinking summary in full.
+fn att_expand_thinking(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared) uses (stdio, sync) {
+  let (secs, txt) = sh.last_thinking.with(fn(lt: (Int, Str)) -> (Int, Str) { lt })
+  scr.println(io, pal, "")
+  if txt == "" {
+    scr.print_gutter(io, pal, "${pal.muted}✻${pal.reset} ", "  ", 2, 2, "${pal.muted}no thinking summary yet${pal.reset}")
+  } else {
+    let head = if secs > 0 { "Thinking (${tui.format_elapsed_secs(secs)})" } else { "Thinking" }
+    scr.print_gutter(io, pal, "${pal.muted}✻${pal.reset} ", "  ", 2, 2, "${pal.muted}${head}${pal.reset}")
+    for ln in txt.split("\n") {
+      scr.print_gutter(io, pal, "  ", "  ", 2, 2, "${pal.muted}${ln}${pal.reset}")
+    }
+  }
+  scr.println(io, pal, "")
+}
+
 fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
   let io = os.stdio
   let kind = ambient.get_str(ev, "kind")
@@ -284,6 +318,12 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
         None => break
       }
     }
+  } else if kind == "thinking" {
+    let tv = json.parse_value(msg) ?? _ => ambient.jobj([("ms", ambient.jint(0)), ("text", ambient.jstr(msg))])
+    let secs = ambient.get_int(tv, "ms", 0) / 1000
+    let txt = ambient.get_str(tv, "text").trim()
+    let _ = sh.last_thinking.with(fn(var lt: (Int, Str)) -> Int { lt = (secs, txt); 0 })
+    att_note(io, scr, pal, r, "${pal.muted}✻${pal.reset} ", "${pal.muted}${format_thought_line(secs, txt != "")}${pal.reset}")
   } else if kind == "text" {
     if !r.saw_stream && msg != "" {
       if r.after_tool {
@@ -424,7 +464,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       tool_calls: if nt >= sp_now.base_tools { nt - sp_now.base_tools } else { 0 },
       input_tokens: if ni >= sp_now.base_in { ni - sp_now.base_in } else { 0 },
       output_tokens: if no >= sp_now.base_out { no - sp_now.base_out } else { 0 },
-      stopped_by: if kind == "canceled" { "canceled" } else { "end_turn" },
+      stopped_by: att_done_stopped_by(kind, msg),
     }
     scr.println(io, pal, "")
     scr.println(io, pal, format_turn_done(if sp_now.word != "" { sp_now.word } else { "Baked" }, elapsed, done_out, pal, running_bg, local_clock_time_str(os)))
@@ -1158,6 +1198,7 @@ fn run_attached_tui(
     overlay: Mutex.new(None),
     last_local_echo: Mutex.new(""),
     spin: Mutex.new(AttSpin{}),
+    last_thinking: Mutex.new((0, "")),
   }
   att_refresh_slash(os, scr, sh)
   att_sync_telemetry(os, scr, pal, sh)
@@ -1308,6 +1349,7 @@ fn run_attached_tui(
           tui.KeyEvent.CtrlT => {
             let _ = scr.toggle_todos_collapsed(os.stdio, pal)
           }
+          tui.KeyEvent.CtrlO => att_expand_thinking(os.stdio, scr, pal, sh)
           tui.KeyEvent.CtrlB => {
             let (_, bv) = att_post(os, sh, "/sessions/${kb_sid}/background", ambient.jobj([]))
             if ambient.get_int(bv, "moved", 0) > 0 {

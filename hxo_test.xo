@@ -4846,3 +4846,27 @@ test "auto_title background summarization and scheduled task firing" uses (clock
   }, os)
   expect(rc) == 0
 }
+
+// A repo briefing the size of the Xo repo's CLAUDE.md (23 KB) loads whole: the
+// old 16 KB cap cut its middle, where the push rules were.
+test "a 23 KB CLAUDE.md loads into the prompt whole" uses (clock, fs) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = "/tmp/hxo_claudemd_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(dir)?
+    var body = "# Rules\n"
+    var i = 0
+    while body.len() < 23000 {
+      body = body + "rule ${i}: keep the gate list and the no-polling section intact.\n"
+      i = i + 1
+    }
+    body = body + "LAST-LINE-MARKER\n"
+    o.fs.write(dir + "/CLAUDE.md", body.bytes())?
+    let got = load_workspace_instructions(o.fs, dir)
+    expect(got.contains("bytes omitted")) == false
+    expect(got.contains("rule 180:")) == true
+    expect(got.contains("LAST-LINE-MARKER")) == true
+    let _ = o.fs.remove_all(dir).ignore_err("test cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

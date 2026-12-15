@@ -588,6 +588,10 @@ pub fn build_responses_payload(
 }
 
 pub fn reply_to_content_blocks(r: LlmReply) -> json.Value {
+  match replay_raw_blocks(r) {
+    Some(v) => return v
+    None => {}
+  }
   var blocks: List[json.Value] = []
   if r.thinking != "" {
     blocks.push(ambient.jobj([("type", ambient.jstr("thinking")), ("thinking", ambient.jstr(r.thinking))]))
@@ -606,6 +610,39 @@ pub fn reply_to_content_blocks(r: LlmReply) -> json.Value {
   ambient.jlist(blocks)
 }
 
+/// Anthropic's blocks as returned, so thinking blocks (with their signatures) go
+/// back unchanged and in place. Tool calls come from `r.calls` (a plugin may have
+/// rewritten them); `None` when the text or the number of calls no longer match
+/// the raw blocks, and the caller rebuilds the turn from its parts.
+fn replay_raw_blocks(r: LlmReply) -> json.Value? {
+  if r.content_blocks.is_empty() { return None }
+  var has_thinking = false
+  var texts: List[Str] = []
+  var n_tools = 0
+  for b in r.content_blocks {
+    let bt = ambient.get_str(b, "type")
+    if bt == "thinking" || bt == "redacted_thinking" { has_thinking = true }
+    if bt == "text" && ambient.get_str(b, "text") != "" { texts.push(ambient.get_str(b, "text")) }
+    if bt == "tool_use" { n_tools = n_tools + 1 }
+  }
+  if !has_thinking || n_tools != r.calls.len() || texts.join("\n") != r.text { return None }
+  var out: List[json.Value] = []
+  var ci = 0
+  for b in r.content_blocks {
+    let bt = ambient.get_str(b, "type")
+    if bt == "tool_use" {
+      let c = r.calls[ci]
+      ci = ci + 1
+      out.push(ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr(c.id)), ("name", ambient.jstr(c.name)), ("input", c.input)]))
+    } else if bt == "text" {
+      if ambient.get_str(b, "text") != "" { out.push(b) }
+    } else {
+      out.push(b)
+    }
+  }
+  Some(ambient.jlist(out))
+}
+
 pub fn parse_anthropic_response(raw: Str) -> LlmReply ! Str {
   let v = json.parse_value(raw) ?? e => return Err("invalid LLM JSON: ${e}")
   match v.get("error") {
@@ -615,8 +652,10 @@ pub fn parse_anthropic_response(raw: Str) -> LlmReply ! Str {
   var thinks: List[Str] = []
   var texts: List[Str] = []
   var calls: List[ToolUse] = []
+  var raw: List[json.Value] = []
   match v.get("content") {
     Some(json.Value.List(blocks)) => {
+      for b in blocks { raw.push(b) }
       for (i, b) in blocks.indexed() {
         let bt = ambient.get_str(b, "type")
         if bt == "thinking" {
@@ -647,6 +686,7 @@ pub fn parse_anthropic_response(raw: Str) -> LlmReply ! Str {
     output_tokens: ambient.get_int(usage, "output_tokens", 0),
     stop_reason: ambient.get_str(v, "stop_reason"),
     cached_input_tokens: usage_cached_tokens(usage),
+    content_blocks: raw,
   })
 }
 
@@ -805,6 +845,8 @@ struct SseBlock {
   name: Str = ""
   text: Str = ""
   input_json: Str = ""
+  signature: Str = ""
+  data: Str = ""
 }
 
 struct AnthSseState {
@@ -843,11 +885,24 @@ fn (var p: AnthSseState) feed(line: Str) -> (Str, Str) ! Str {
     let kind = ambient.get_str(cb, "type")
     var acc = SseBlock{kind: kind, id: ambient.get_str(cb, "id"), name: ambient.get_str(cb, "name")}
     if kind == "text" { acc.text = ambient.get_str(cb, "text") }
-    if kind == "thinking" { acc.text = ambient.get_str(cb, "thinking") }
+    if kind == "thinking" {
+      acc.text = ambient.get_str(cb, "thinking")
+      acc.signature = ambient.get_str(cb, "signature")
+    }
+    if kind == "redacted_thinking" { acc.data = ambient.get_str(cb, "data") }
     if p.blocks.get(idx).is_none() { p.order.push(idx) }
     p.blocks.put(idx, acc)
     if kind == "text" && acc.text != "" { return Ok(("text", acc.text)) }
-    if kind == "thinking" && acc.text != "" { return Ok(("thinking", acc.text)) }
+    // A thinking phase starts; its summary (if any) follows as thinking deltas.
+    if kind == "thinking" || kind == "redacted_thinking" { return Ok(("thinking_start", acc.text)) }
+    return Ok(("", ""))
+  }
+  if et == "content_block_stop" {
+    let idx = ambient.get_int(v, "index", 0)
+    match p.blocks.get(idx) {
+      Some(b) => if b.kind == "thinking" || b.kind == "redacted_thinking" { return Ok(("thinking_end", "")) }
+      None => {}
+    }
     return Ok(("", ""))
   }
   if et == "content_block_delta" {
@@ -862,6 +917,9 @@ fn (var p: AnthSseState) feed(line: Str) -> (Str, Str) ! Str {
       acc.text = acc.text + c
       p.blocks.put(idx, acc)
       if c != "" { return Ok(("thinking", c)) }
+    } else if dt == "signature_delta" {
+      acc.signature = acc.signature + ambient.get_str(d, "signature")
+      p.blocks.put(idx, acc)
     } else if dt == "text_delta" {
       if acc.kind == "" { acc.kind = "text" }
       let c = ambient.get_str(d, "text")
@@ -896,22 +954,31 @@ fn (p: AnthSseState) finish() -> LlmReply {
   var thinks: List[Str] = []
   var texts: List[Str] = []
   var calls: List[ToolUse] = []
+  var raw: List[json.Value] = []
   for (ord, idx) in p.order.indexed() {
     match p.blocks.get(idx) {
       Some(b) => {
-        if b.kind == "thinking" && b.text != "" {
-          thinks.push(b.text)
-        } else if b.kind == "text" && b.text != "" {
-          texts.push(b.text)
+        if b.kind == "thinking" {
+          if b.text != "" { thinks.push(b.text) }
+          raw.push(ambient.jobj([("type", ambient.jstr("thinking")), ("thinking", ambient.jstr(b.text)), ("signature", ambient.jstr(b.signature))]))
+        } else if b.kind == "redacted_thinking" {
+          raw.push(ambient.jobj([("type", ambient.jstr("redacted_thinking")), ("data", ambient.jstr(b.data))]))
+        } else if b.kind == "text" {
+          if b.text != "" {
+            texts.push(b.text)
+            raw.push(ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(b.text))]))
+          }
         } else if b.kind == "tool_use" {
           let iv = if b.input_json.trim() != "" { json.parse_value(b.input_json) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
-          calls.push(ToolUse{id: if b.id != "" { b.id } else { "tc_${ord + 1}" }, name: b.name, input: iv})
+          let tu = ToolUse{id: if b.id != "" { b.id } else { "tc_${ord + 1}" }, name: b.name, input: iv}
+          calls.push(tu)
+          raw.push(ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr(tu.id)), ("name", ambient.jstr(tu.name)), ("input", tu.input)]))
         }
       }
       None => {}
     }
   }
-  LlmReply{thinking: thinks.join("\n"), text: texts.join("\n"), calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason, cached_input_tokens: p.cached_tok}
+  LlmReply{thinking: thinks.join("\n"), text: texts.join("\n"), calls: calls, input_tokens: p.in_tok, output_tokens: p.out_tok, stop_reason: p.stop_reason, cached_input_tokens: p.cached_tok, content_blocks: raw}
 }
 
 struct OaToolAcc {

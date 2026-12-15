@@ -130,6 +130,9 @@ pub struct LlmReply {
   pub cached_input_tokens: Int = 0
   // set when a compressed request hit 415/unsupported and succeeded uncompressed
   pub compression_fallback: Bool = false
+  // Anthropic's content blocks as returned, in order (thinking blocks keep their
+  // signature), so the assistant turn is sent back unchanged; empty for others.
+  pub content_blocks: List[json.Value] = []
 }
 
 pub struct ToolDef {

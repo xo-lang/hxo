@@ -1574,7 +1574,7 @@ pub struct ContextBreakdown {
   pub skill_items: List[ContextItem] = []
 } derive Json
 
-fn collect_memory_file_items(fs: Fs, workspace: Str, home_dir: Str, max_bytes: Int = 16384) -> (List[ContextItem], Int) uses fs.read {
+fn collect_memory_file_items(fs: Fs, workspace: Str, home_dir: Str, max_bytes: Int = INSTRUCTIONS_MAX_BYTES) -> (List[ContextItem], Int) uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
   let ws_slash = if ws.ends_with("/") { ws } else { "${ws}/" }
   var items: List[ContextItem] = []

@@ -242,7 +242,7 @@ fn scan_nested_agents_dir(
 }
 
 /// Discover nested subdirectory `AGENTS.md` / `CLAUDE.md` files under `workspace` (excluding root).
-pub fn discover_nested_agents_docs(fs: Fs, workspace: Str, max_bytes: Int = 8192) -> List[NestedAgentsDoc] uses fs.read {
+pub fn discover_nested_agents_docs(fs: Fs, workspace: Str, max_bytes: Int = INSTRUCTIONS_MAX_BYTES) -> List[NestedAgentsDoc] uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
   var out: List[NestedAgentsDoc] = []
   scan_nested_agents_dir(fs, ws, "", max_bytes, out, 0)

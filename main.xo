@@ -625,7 +625,7 @@ fn run_with_runtime(
   var eff_ext_plugins: List[ambient.StdioPluginConfig] = []
   for bp in bundle_stdio_plugins(installed_bundles) { eff_ext_plugins.push(bp) }
   for ep in ext_plugins { eff_ext_plugins.push(ep) }
-  let agents_md = load_workspace_instructions(os.fs, cfg.workspace, 16384, home_dir)
+  let agents_md = load_workspace_instructions(os.fs, cfg.workspace, INSTRUCTIONS_MAX_BYTES, home_dir)
   let git_ctx = detect_git_context(os, cfg.workspace)
   let mem_dir = project_memory_dir(cfg.state_dir)
   let mem_idx = read_memory_index(os.fs, cfg.state_dir)

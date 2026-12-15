@@ -358,6 +358,7 @@ pub fn encode_llm_reply_json(r: LlmReply) -> json.Value {
     ("stop_reason", ambient.jstr(r.stop_reason)),
     ("response_id", ambient.jstr(r.response_id)),
     ("compression_fallback", ambient.jbool(r.compression_fallback)),
+    ("content_blocks", ambient.jlist(r.content_blocks)),
   ])
 }
 
@@ -385,6 +386,10 @@ pub fn decode_llm_reply_json(v: json.Value) -> LlmReply {
     response_id: ambient.get_str(v, "response_id"),
     cached_input_tokens: ambient.get_int(v, "cached_input_tokens", 0),
     compression_fallback: ambient.get_bool(v, "compression_fallback", false),
+    content_blocks: match v.get("content_blocks") {
+      Some(json.Value.List(bs)) => bs
+      _ => []
+    },
   }
 }
 
