@@ -32,8 +32,21 @@ pub fn active_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
       names.push(svc[TOOL_SCHEMA_PREFIX.len()..svc.len()])
     }
   }
+  var hidden: List[Str] = []
+  match rt.get_service(POLICY_HIDDEN_TOOLS_SVC) {
+    Some(json.Value.List(hv)) => {
+      for h in hv {
+        match h {
+          json.Value.Str(hs) => hidden.push(hs)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
   var out: List[ToolDef] = []
   for name in names.sort() {
+    if hidden.contains(name) { continue }
     match rt.get_service("${TOOL_SCHEMA_PREFIX}${name}") {
       Some(v) => match parse_tool_def(v) {
         Some(td) => out.push(td)

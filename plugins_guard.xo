@@ -561,6 +561,20 @@ pub fn dangerous_rm_reason(cmd: Str) -> Str {
   ""
 }
 
+pub const POLICY_HIDDEN_TOOLS_SVC: Str = "policy:hidden_tools"
+
+/// Tool names a deny rule names whole (`"Agent"`, not `"Bash(rm *)"` or `"*"`).
+pub fn hidden_tool_names(deny_rules: List[Str], deny_tools: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  for r0 in deny_rules {
+    let r = r0.trim()
+    if r == "" || r.contains("(") || r.contains("*") || r.contains("?") { continue }
+    out.push(r)
+  }
+  for t in deny_tools { if t.trim() != "" { out.push(t.trim()) } }
+  out
+}
+
 /// Permission policy plugin (`before_tool` interceptor, hot-reconfigurable via `rt.reconfigure`).
 pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
   ambient.PluginSpec{
@@ -584,6 +598,10 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         deny_bash.push(extra)
       }
       let ask_bash = list_str_field(ctx.config, "ask_bash")
+      // Tools denied outright are left out of the tool list, so the model never sees them.
+      var hidden: List[json.Value] = []
+      for nm in hidden_tool_names(deny_rules, deny_tools) { hidden.push(ambient.jstr(nm)) }
+      let _ = ctx.provide(POLICY_HIDDEN_TOOLS_SVC, ambient.jlist(hidden), 10)
 
       let _ = ctx.intercept("before_tool", 10, fn(v: json.Value) -> json.Value ! Str uses sync {
         if ambient.get_str(v, "decision") == "deny" {

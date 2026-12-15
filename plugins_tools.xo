@@ -676,6 +676,7 @@ fn exec_grep_files(
   }
   var hits: List[Str] = []
   var more = false
+  var total = 0
   for rel in files.sort() {
     if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
     if is_likely_binary_ext(rel) { continue }
@@ -701,17 +702,20 @@ fn exec_grep_files(
         n_in_file = n_in_file + 1
         if mode == "files_with_matches" { break }
         if mode == "content" {
-          if hits.len() >= want { more = true; break }
-          hits.push("${rel}:${idx + 1}: ${clip_grep_line(ln)}")
+          // Past the page, keep counting so the total is exact.
+          total = total + 1
+          if hits.len() >= want { more = true } else {
+            hits.push("${rel}:${idx + 1}: ${clip_grep_line(ln)}")
+          }
         }
       }
     }
     if n_in_file > 0 && mode != "content" {
+      total = total + 1
       if hits.len() >= want { more = true } else {
         hits.push(if mode == "count" { "${rel}:${n_in_file}" } else { rel })
       }
     }
-    if more { break }
   }
   let cut_note = if walk_cut { "(stopped after scanning ${WALK_MAX_FILES} files, so results may be incomplete; narrow path or glob)" } else { "" }
   if hits.is_empty() {
@@ -722,8 +726,11 @@ fn exec_grep_files(
     return "(no results past offset ${offset})"
   }
   let body = if walk_cut { "${page.join("\n")}\n${cut_note}" } else { page.join("\n") }
+  let unit = if mode == "content" { "matching lines" } else { "files" }
   if more {
-    "${body}\n(more results: showing ${page.len()} from offset ${offset}; pass offset=${offset + page.len()} for the next page, or narrow path/glob)"
+    "${body}\n(showing ${offset + 1}-${offset + page.len()} of ${total} ${unit}; pass offset=${offset + page.len()} for the next page, or narrow path/glob)"
+  } else if offset > 0 {
+    "${body}\n(showing ${offset + 1}-${offset + page.len()} of ${total} ${unit})"
   } else {
     body
   }
@@ -906,6 +913,19 @@ fn exec_write_file(
   }
 }
 
+/// The 1-based line each match starts on, from `text.split(old)` parts.
+pub fn match_line_numbers(parts: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  var line = 1
+  var i = 0
+  while i + 1 < parts.len() {
+    line = line + parts[i].split("\n").len() - 1
+    out.push("${line}")
+    i = i + 1
+  }
+  out
+}
+
 fn exec_edit_file(
   fs: Fs,
   env: Env,
@@ -933,11 +953,22 @@ fn exec_edit_file(
   if parts.len() == 1 {
     return "error: old_string not found in ${fp}"
   }
-  if !replace_all && parts.len() > 2 {
-    return "error: old_string matched ${parts.len() - 1} times in ${fp}; provide more surrounding context or pass replace_all=true"
+  let n_match = parts.len() - 1
+  let occurrence = ambient.get_int(args, "occurrence", 0)
+  if occurrence > n_match {
+    return "error: occurrence ${occurrence} asked, but old_string matches ${n_match} time(s) in ${fp} (on lines ${match_line_numbers(parts).join(", ")})"
+  }
+  if !replace_all && occurrence <= 0 && n_match > 1 {
+    return "error: old_string matched ${n_match} times in ${fp} (on lines ${match_line_numbers(parts).join(", ")}); add surrounding context, pass occurrence=N (1 = first) to pick one, or replace_all=true"
   }
   snapshot_before_write(fs, st, sid, turn, fp, abs_p)
-  let updated = if replace_all { parts.join(new_s) } else { parts[0] + new_s + parts[1] }
+  let updated = if replace_all {
+    parts.join(new_s)
+  } else if occurrence > 0 {
+    parts[0..occurrence].join(old_s) + new_s + parts[occurrence..parts.len()].join(old_s)
+  } else {
+    parts[0] + new_s + parts[1]
+  }
   fs.write(abs_p, updated.bytes()) ?? e => return "error: write ${fp}: ${e}"
   if replace_all && parts.len() > 2 {
     "Edited ${fp} (${parts.len() - 1} occurrences replaced)\n${format_unified_diff(fp, txt, updated, 36)}"
@@ -1349,6 +1380,22 @@ fn session_rel_base(
     Ok(d) => if d == canonicalize_path(fs, ws) { "" } else { d }
     Err(_) => ""
   }
+}
+
+/// "\n[cwd: DIR]" when the session shell is outside the workspace root, else "".
+fn bash_cwd_note(
+  fs: Fs,
+  env: Env,
+  ws: Str,
+  session_cwds: Mutex[Map[Str, Str]],
+  st: SessionStore,
+  sid: Str,
+  allowed_dirs: List[Str],
+  disallowed_dirs: List[Str],
+) -> Str uses (env, fs.read, sync) {
+  if sid == "" { return "" }
+  let d = session_rel_base(fs, env, ws, session_cwds, st, sid, allowed_dirs, disallowed_dirs)
+  if d == "" { "" } else { "\n[cwd: ${d}]" }
 }
 
 /// Joins a relative path onto `base`; absolute, `~` and empty paths are unchanged.
@@ -2117,6 +2164,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               } else {
                                 body
                               }
+                              result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}"
                               break
                             }
                             if cflag.get() {
@@ -2175,6 +2223,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                 } else {
                                   body2
                                 }
+                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}"
                                 break
                               }
                               let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
@@ -2344,7 +2393,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Edit",
-    description: "Replace literal text in a file (auto-snapshotted for /rewind). Provide file_path before old_string and new_string. By default old_string must match once; pass replace_all=true to replace all occurrences.",
+    description: "Replace literal text in a file (auto-snapshotted for /rewind). Provide file_path before old_string and new_string. By default old_string must match once; when it matches several times, pass occurrence=N (1 = first, as the error's line list orders them) to replace just that one, or replace_all=true for all.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
@@ -2352,6 +2401,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
         ("old_string", ambient.jobj([("type", ambient.jstr("string"))])),
         ("new_string", ambient.jobj([("type", ambient.jstr("string"))])),
         ("replace_all", ambient.jobj([("type", ambient.jstr("boolean"))])),
+        ("occurrence", ambient.jobj([("type", ambient.jstr("integer"))])),
       ])),
       ("required", ambient.jlist([ambient.jstr("file_path"), ambient.jstr("old_string"), ambient.jstr("new_string")])),
     ]),

@@ -2790,6 +2790,8 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
         ("args", ambient.jobj([("command", ambient.jstr("pwd -P"))])),
       ])) ?? e => fault(e)
       expect(r_pwd.encode().contains("/sub")) == true
+      // The result names the directory the shell is in, outside the workspace root.
+      expect(r_pwd.encode().contains("[cwd: ")) == true
 
       // Disallowed/outside cd (/etc) must NOT hijack persisted cwd
       let _ = rt.call_service("tool:Bash", ambient.jobj([
@@ -4999,4 +5001,57 @@ test "Lsp xo_def, xo_refs and xo_doc look symbols up by name" uses (env, fs.read
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "Edit picks one of several matches by occurrence and lists their lines" uses (clock, env, fs) {
+  let ws = "/tmp/hxo_edit_occ_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup edit ws") }
+  os.fs.write("${ws}/a.txt", "x = 1\ny = 2\nx = 1\nz\nx = 1\n".bytes())?
+  let st = new_session_store("")
+  let e0 = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("a.txt")), ("old_string", ambient.jstr("x = 1")), ("new_string", ambient.jstr("x = 9"))]), [])
+  expect(e0.contains("on lines 1, 3, 5")) == true
+  let e1 = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("a.txt")), ("old_string", ambient.jstr("x = 1")), ("new_string", ambient.jstr("x = 9")), ("occurrence", ambient.jint(2))]), [])
+  expect(e1.starts_with("Edited")) == true
+  expect(os.fs.read_text("${ws}/a.txt")?) == "x = 1\ny = 2\nx = 9\nz\nx = 1\n"
+  let e2 = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("a.txt")), ("old_string", ambient.jstr("x = 1")), ("new_string", ambient.jstr("x = 9")), ("occurrence", ambient.jint(3))]), [])
+  expect(e2.contains("matches 2 time(s)")) == true
+}
+
+test "Grep reports the exact total when it pages" uses (clock, env, fs) {
+  let ws = "/tmp/hxo_grep_total_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup grep total ws") }
+  for i in 0..30 { os.fs.write("${ws}/f${i}.txt", "hit\nhit\n".bytes())? }
+  let c = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit")), ("output_mode", ambient.jstr("content")), ("head_limit", ambient.jint(10))]), 65536)
+  expect(c.contains("(showing 1-10 of 60 matching lines; pass offset=10")) == true
+  let f = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("hit")), ("head_limit", ambient.jint(25)), ("offset", ambient.jint(25))]), 65536)
+  expect(f.contains("(showing 26-30 of 30 files)")) == true
+}
+
+test "denied tools leave the tool list; rule-scoped denies do not" {
+  expect(hidden_tool_names(["Agent", "SubagentFork", "Bash(rm *)", "*", "ScheduleCreate(*cron*)"], ["WebFetch"])) == ["Agent", "SubagentFork", "WebFetch"]
+  let rt = ambient.new_ambient({"mode": "edit"})
+  defer { rt.shutdown() }
+  let _ = rt.mount(policy_plugin(ambient.jobj([("deny_rules", ambient.jlist([ambient.jstr("Write")]))]))).ignore_err("mount policy")
+  let _ = rt.mount(ambient.PluginSpec{
+    name: "two_tools",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide("${TOOL_SCHEMA_PREFIX}Write", ambient.jobj([("name", ambient.jstr("Write")), ("description", ambient.jstr("w")), ("input_schema", ambient.jobj([]))]), 10)
+      let _ = ctx.provide("${TOOL_SCHEMA_PREFIX}Read", ambient.jobj([("name", ambient.jstr("Read")), ("description", ambient.jstr("r")), ("input_schema", ambient.jobj([]))]), 10)
+      Ok(())
+    },
+  }).ignore_err("mount tools")
+  var names: List[Str] = []
+  for td in active_tool_defs(rt) { names.push(td.name) }
+  expect(names.contains("Write")) == false
+  expect(names.contains("Read")) == true
+}
+
+test "Lsp answers past head_limit say how many lines there were" {
+  var ls: List[Str] = []
+  for i in 0..250 { ls.push("main.xo:${i}") }
+  let out = cap_lsp_output(ls.join("\n"), 0)
+  expect(out.contains("(showing 100 of 250 lines")) == true
+  expect(cap_lsp_output("a\nb", 0)) == "a\nb"
 }

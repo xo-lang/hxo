@@ -536,6 +536,16 @@ fn lsp_stop_instance(var inst: LspInstance) uses proc {
   }
 }
 
+pub const LSP_DEFAULT_HEAD_LIMIT: Int = 100
+
+/// The first `limit` lines of an Lsp answer, with the total when it is cut.
+pub fn cap_lsp_output(out: Str, limit0: Int) -> Str {
+  let limit = if limit0 <= 0 { LSP_DEFAULT_HEAD_LIMIT } else { limit0 }
+  let lines = out.split("\n")
+  if lines.len() <= limit { return out }
+  "${lines[0..limit].join("\n")}\n(showing ${limit} of ${lines.len()} lines; narrow the query, for example Type.method for xo_def, or raise head_limit)"
+}
+
 /// The xo subcommand behind a by-name Lsp op, or None.
 pub fn xo_name_op_subcommand(op: Str) -> Str? {
   if op == "xo_def" { return Some("def") }
@@ -1256,6 +1266,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
             ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column number (default 1)."))])),
             ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols, or the symbol name for xo_def, xo_refs and xo_doc."))])),
             ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Directory to run xo_def, xo_refs or xo_doc in (default the workspace)."))])),
+            ("head_limit", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Most lines to return (default 100); the answer says how many there were."))])),
             ("language", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional language name (e.g. 'xo', 'go', 'rust') when omitting file_path."))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("op")])),
@@ -1266,7 +1277,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
         let ws = ambient.get_str(payload, "workspace").trim()
         let eff_ws = if ws != "" { ws } else { default_workspace }
         let out = lb.exec_query(args, eff_ws)?
-        Ok(ambient.jstr(out))
+        Ok(ambient.jstr(cap_lsp_output(out, ambient.get_int(args, "head_limit", LSP_DEFAULT_HEAD_LIMIT))))
       }, 10)
 
       // Post-edit auto-diagnostics on Edit / Write / ApplyPatch (priority 14, before loop_guard prio 20).
