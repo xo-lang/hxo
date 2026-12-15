@@ -589,7 +589,20 @@ pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
   let limit = if limit0 <= 0 { LSP_DEFAULT_HEAD_LIMIT } else { limit0 }
   var lines: List[Str] = []
   for ln in out.split("\n") { lines.push(clip_lsp_line(ln)) }
-  if lines.len() <= limit { return lines.join("\n") }
+  // A heading ("21 call sites of X:", "declaration: ...") and notes are not results.
+  var head: List[Str] = []
+  var body: List[Str] = []
+  var notes: List[Str] = []
+  for (i, ln) in lines.indexed() {
+    if ln.starts_with("note:") {
+      notes.push(ln)
+    } else if body.is_empty() && (ln.starts_with("declaration: ") || (i == 0 && ln.ends_with(":"))) {
+      head.push(ln)
+    } else {
+      body.push(ln)
+    }
+  }
+  if body.len() <= limit { return lines.join("\n") }
   let hint = if op == "xo_def" || op == "xo_refs" || op == "xo_doc" {
     "narrow it with Type.method or path=PACKAGE, or raise head_limit"
   } else if op == "workspace_symbols" {
@@ -597,7 +610,12 @@ pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
   } else {
     "raise head_limit to see more"
   }
-  "${lines[0..limit].join("\n")}\n(showing ${limit} of ${lines.len()} lines; ${hint})"
+  var shown: List[Str] = []
+  for h in head { shown.push(h) }
+  for b in body[0..limit] { shown.push(b) }
+  shown.push("(showing ${limit} of ${body.len()} results; ${hint})")
+  for n in notes { shown.push(n) }
+  shown.join("\n")
 }
 
 /// Xo declarations across the workspace whose name contains `query` (case
@@ -686,7 +704,29 @@ fn run_xo_name_lookup(os: Os, insts: List[LspInstance], ws: Str, subc: Str, name
   let txt = o.stdout.to_str_lossy().trim()
   if o.code == 1 && txt == "" { return Ok("(no match for ${name})") }
   if o.code != 0 && o.code != 1 { return Err("xo ${subc} ${name} exited ${o.code}: ${truncate_head_tail(txt, 2000)}") }
-  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(dedupe_xo_refs(txt), 20000) })
+  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(short_xo_notes(dedupe_xo_refs(txt)), 20000) })
+}
+
+/// Older xo lists every module left out at the root on one note line (20 KB
+/// at the xo checkout); keep the first three and a count.
+pub fn short_xo_notes(txt: Str) -> Str {
+  var out: List[Str] = []
+  for ln in txt.split("\n") {
+    if ln.starts_with("note:") && ln.len() > 400 {
+      match ln.find("): ") {
+        Some(c) => {
+          let parts = ln[c + 3..ln.len()].split("; ")
+          if parts.len() > 3 {
+            out.push("${ln[0..c + 3]}${parts[0..3].join("; ")}; and ${parts.len() - 3} more (pass path=DIR to look in one module)")
+            continue
+          }
+        }
+        None => {}
+      }
+    }
+    out.push(ln)
+  }
+  out.join("\n")
 }
 
 /// `xo refs` opens with `declaration: LOC ...` and lists `LOC (declaration)`

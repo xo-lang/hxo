@@ -921,7 +921,12 @@ pub fn run_hxo_turn(
     st.push_event(os.clock, sid, "turn_start", s.turns, turn_label)
 
     // 1. Discover active tools from Ambient (cache-stable across plan/ask/edit modes!).
-    let tools = active_tool_defs(rt)
+    // AskUserQuestion is left out when no user can answer (hxo run).
+    var tools: List[ToolDef] = []
+    for td0 in active_tool_defs(rt) {
+      if td0.name == "AskUserQuestion" && !st.has_interactive_questions() { continue }
+      tools.push(td0)
+    }
     var tool_map: Map[Str, ToolDef] = {}
     for td in tools { tool_map.put(td.name, td) }
 

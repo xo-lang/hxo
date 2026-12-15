@@ -489,7 +489,7 @@ pub fn strip_html_to_text(raw: Str) -> Str {
   }
   if i > chunk { out.write(s[chunk..i]) }
   var txt = out.freeze()
-  txt = txt.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+  txt = html_unescape(txt)
   var clean_lines: List[Str] = []
   var prev_blank = true
   for ln in txt.replace("\r\n", "\n").split("\n") {
@@ -524,7 +524,7 @@ fn exec_web_fetch_now(net: Net, args: json.Value) -> Str uses net.dial {
     return "error: WebFetch only supports http:// and https:// URLs"
   }
   let req_max = ambient.get_int(args, "max_bytes", 24576)
-  let max_b = if req_max < 1024 { 1024 } else if req_max > 65536 { 65536 } else { req_max }
+  let max_b = if req_max < 256 { 256 } else if req_max > 65536 { 65536 } else { req_max }
   let off0 = ambient.get_int(args, "offset", 0)
   let offset = if off0 < 0 { 0 } else { off0 }
   let full_page = ambient.get_bool(args, "full_page", false)
@@ -681,9 +681,9 @@ fn format_json_search_items(items: List[json.Value], max_n: Int) -> Str {
     let snip = if snip1 != "" { snip1 } else { ambient.get_str(it, "content").trim() }
     if title == "" && u == "" { continue }
     count = count + 1
-    var entry = "${count}. ${if title != "" { title } else { u }}"
+    var entry = "${count}. ${if title != "" { html_unescape(title) } else { u }}"
     if u != "" { entry = "${entry}\n   ${u}" }
-    if snip != "" { entry = "${entry}\n   ${clip_words(snip.replace("\n", " "), 300)}" }
+    if snip != "" { entry = "${entry}\n   ${clip_words(html_unescape(snip.replace("\n", " ")), 300)}" }
     lines.push(entry)
   }
   if lines.is_empty() { return "(no search results)" }
@@ -810,6 +810,47 @@ pub fn exec_web_search_now(os: Os, args: json.Value, cfg_env: Map[Str, Str] = {}
 }
 
 /// `s` cut at a word boundary near `max` characters, ending with "…" when cut.
+/// Decodes the HTML entities pages and search snippets use: named ones
+/// (&amp; &ldquo; &mdash; ...) and numeric ones (&#39; &#x27;).
+pub fn html_unescape(s: Str) -> Str {
+  if !s.contains("&") { return s }
+  let named = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&ldquo;", "\u{201C}"), ("&rdquo;", "\u{201D}"), ("&lsquo;", "\u{2018}"), ("&rsquo;", "\u{2019}"), ("&mdash;", "\u{2014}"), ("&ndash;", "\u{2013}"), ("&hellip;", "\u{2026}"), ("&middot;", "\u{00B7}"), ("&copy;", "\u{00A9}"), ("&reg;", "\u{00AE}"), ("&trade;", "\u{2122}"), ("&times;", "\u{00D7}"), ("&rarr;", "\u{2192}"), ("&larr;", "\u{2190}")]
+  var t = s
+  for (k, v) in named { t = t.replace(k, v) }
+  // Numeric entities: &#NNN; and &#xHH;
+  var out = StrBuilder.new()
+  var i = 0
+  var chunk = 0
+  while i < t.len() {
+    match t[i..t.len()].find("&#") {
+      None => break
+      Some(rel) => {
+        let at = i + rel
+        let semi = t[at..t.len()].find(";") ?? break
+        let body = t[at + 2..at + semi]
+        let cp = if body.starts_with("x") || body.starts_with("X") { Int.parse_base(body[1..body.len()], 16) } else { Int.parse(body) }
+        match cp {
+          Some(n) => {
+            match Rune.try(n) {
+              Some(r) => if semi <= 10 {
+                out.write(t[chunk..at])
+                out.write("${r}")
+                chunk = at + semi + 1
+              }
+              None => {}
+            }
+            i = at + semi + 1
+          }
+          None => { i = at + 2 }
+        }
+      }
+    }
+  }
+  if chunk == 0 { return t.replace("&amp;", "&") }
+  out.write(t[chunk..t.len()])
+  out.freeze().replace("&amp;", "&")
+}
+
 pub fn clip_words(s: Str, max: Int) -> Str {
   let t = s.trim()
   if t.len() <= max { return t }
@@ -1124,7 +1165,7 @@ pub fn webfetch_plugin(eb: ExtBridge) -> ambient.PluginSpec {
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
             ("url", ambient.jobj([("type", ambient.jstr("string"))])),
-            ("max_bytes", ambient.jobj([("type", ambient.jstr("integer"))])),
+            ("max_bytes", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Bytes per part: 256 to 65536, default 24576."))])),
             ("offset", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Byte offset into the page's text, from the previous answer's 'next part' hint."))])),
             ("full_page", ambient.jobj([("type", ambient.jstr("boolean"))])),
           ])),

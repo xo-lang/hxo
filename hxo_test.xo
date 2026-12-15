@@ -5103,7 +5103,7 @@ test "Lsp answers past head_limit say how many lines there were" {
   var ls: List[Str] = []
   for i in 0..250 { ls.push("main.xo:${i}") }
   let out = cap_lsp_output(ls.join("\n"), 0)
-  expect(out.contains("(showing 100 of 250 lines")) == true
+  expect(out.contains("(showing 100 of 250 results")) == true
   expect(cap_lsp_output("a\nb", 0)) == "a\nb"
 }
 
@@ -5352,4 +5352,18 @@ test "Lsp positions: symbol column, column hints and xo call hierarchy" {
   expect(batch_tool_args("Bash", ambient.jobj([]), 2).encode().contains("_hxo_batch")) == true
   expect(batch_tool_args("Read", ambient.jobj([]), 2).encode().contains("_hxo_batch")) == false
   expect(filter_skills([SkillDef{name: "tigris", description: "", body: "", file_path: "t.md"}], ["tigris"]).len()) == 0
+}
+
+test "round 1: entities decoded, xo notes shortened, head_limit counts results" {
+  expect(html_unescape("&ldquo;Go&rdquo; isn&#x27;t &#39;slow&#39; &amp; ok")) == "\u{201C}Go\u{201D} isn't 'slow' & ok"
+  expect(html_unescape("a &#zz; b")) == "a &#zz; b"
+  var parts: List[Str] = []
+  for i in 0..40 { parts.push("runs/r${i} (example.com/x, the path of bench/x)") }
+  let long_note = "note: not checked, another module under the root has its module path (check it with --dir=DIR): ${parts.join("; ")}"
+  let short = short_xo_notes("a.xo:1:1: type A\n${long_note}")
+  expect(short.contains("and 37 more (pass path=DIR")) == true
+  expect(short.len() < 500) == true
+  let capped = cap_lsp_output("3 call sites of f (caller  location  text):\na  x:1\nb  x:2\nc  x:3", 2, "incoming_calls")
+  expect(capped.contains("a  x:1\nb  x:2\n(showing 2 of 3 results")) == true
+  expect(capped.starts_with("3 call sites of f")) == true
 }

@@ -2179,7 +2179,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   } else {
                     spill_or_truncate(os.fs, cfg.state_dir, sid, "taskoutput", spill_seq.add(1), tailed, cfg.bash_max_bytes)
                   }
-                  let shown = if body.trim() == "" { "(no output yet)" } else { body }
+                  let shown = if body.trim() != "" { body } else if tk.status == "running" { "(no output yet)" } else { "(the task printed nothing)" }
                   let hdr = if tk.status == "running" {
                     "task=${tk.id} status=running elapsed=${el}s"
                   } else {
@@ -2220,7 +2220,22 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   }
                   0
                 })
-                "Stopped background task ${tid}"
+                // The task's reader records its output once the process is gone.
+                var waited_ms = 0
+                while waited_ms < 1000 {
+                  let has_out = match bg_task_get(bg_tasks, tid) {
+                    Some(t2) => t2.output != ""
+                    None => true
+                  }
+                  if has_out { break }
+                  os.clock.sleep(100ms)
+                  waited_ms = waited_ms + 100
+                }
+                let last = match bg_task_get(bg_tasks, tid) {
+                  Some(t3) => tail_lines_text(t3.output, 5).trim()
+                  None => ""
+                }
+                if last == "" { "Stopped background task ${tid} (it printed nothing)" } else { "Stopped background task ${tid}. Its last lines:\n${last}" }
               }
               None => "error: background task not found: ${tid}"
             } }
@@ -2751,7 +2766,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Bash",
-    description: "Standard input is empty (a command that reads stdin, like `cat` alone, ends at once). Execute a bash command (`bash -c`, foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs); pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
+    description: "Standard input is empty (a command that reads stdin, like `cat` alone, ends at once). Execute a bash command (`bash -c`, foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs), except in a batch: calls sent together all start in the same directory and keep no `cd`. Pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
