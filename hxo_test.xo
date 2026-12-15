@@ -1030,6 +1030,12 @@ test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher 
         ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
       ]))?
       expect(bg_stop.encode().contains("Stopped background task bg-1")) == true
+      // Stopping it again reports that it had already finished.
+      let bg_stop2 = rt.call_service("tool:TaskStop", ambient.jobj([
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
+      ]))?
+      expect(bg_stop2.encode().contains("had already finished")) == true
 
       // 2. Parallel 2x researcher Agent fan-out runs both subagents concurrently!
       let s = st.create_session(o.clock, ws, "edit")
@@ -4839,6 +4845,15 @@ test "auto_title background summarization and scheduled task firing" uses (clock
         ])),
       ]))?
       expect(sc_res.encode().contains("sch-1")) == true
+      // Canceling an id that does not exist is an error, not "Canceled 0".
+      let bad_cancel = rt.call_service("tool:ScheduleCancel", ambient.jobj([
+        ("session_id", ambient.jstr(s0.id)),
+        ("args", ambient.jobj([("id", ambient.jstr("sch-999"))])),
+      ]))
+      match bad_cancel {
+        Ok(v) => expect(v.encode()) == "an error"
+        Err(e) => expect(e.contains("no scheduled task with id sch-999")) == true
+      }
 
       var got_sched_msg = false
       for _ in 0..40 {
@@ -5054,4 +5069,76 @@ test "Lsp answers past head_limit say how many lines there were" {
   let out = cap_lsp_output(ls.join("\n"), 0)
   expect(out.contains("(showing 100 of 250 lines")) == true
   expect(cap_lsp_output("a\nb", 0)) == "a\nb"
+}
+
+test "Lsp answers cut long lines and say when a server lacks an op" {
+  let long = "note: ${"m".repeat(21000)}"
+  let out = cap_lsp_output("a.xo:3 fn main\n${long}", 0)
+  expect(out.len() < 700) == true
+  expect(out.contains("more bytes on this line")) == true
+  let caps = ambient.jobj([("hoverProvider", ambient.jbool(true)), ("definitionProvider", ambient.jbool(true)), ("typeDefinitionProvider", ambient.jbool(false))])
+  expect(lsp_supports(caps, "hoverProvider")) == true
+  expect(lsp_supports(caps, "workspaceSymbolProvider")) == false
+  expect(lsp_supports(caps, "typeDefinitionProvider")) == false
+  expect(lsp_supports(json.Value.Null, "workspaceSymbolProvider")) == true
+  expect(lsp_unsupported_message("xo", "workspace_symbols").contains("xo_def")) == true
+}
+
+test "Lsp name lookups with path answer from the workspace root" uses (env, fs.read, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    var insts: List[LspInstance] = []
+    for sp in default_lsp_specs(o.env.get("HOME") ?? "") { insts.push(LspInstance{spec: sp, status: "idle"}) }
+    let d = run_xo_name_lookup(o, insts, ".", "def", "format_user_prompt_block", "tui") ?? e => fault(e)
+    expect(d.contains("tui/tui.xo")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "patch headers follow the shell and drift forgets patched-away files" {
+  let p = "*** Begin Patch\n*** Update File: a.xo\n*** Move to: b.xo\n@@\n-x\n+y\n*** Delete File: /abs/c.xo\n*** End Patch"
+  let r = rebase_patch_text(p, "/w/tree")
+  expect(r.contains("*** Update File: /w/tree/a.xo")) == true
+  expect(r.contains("*** Move to: /w/tree/b.xo")) == true
+  expect(r.contains("*** Delete File: /abs/c.xo")) == true
+  expect(r.contains("+y")) == true
+  expect(drift_path_is_gone("/w/tree/a.xo", ["a.xo"], "/w/tree")) == true
+  expect(drift_path_is_gone("/private/tmp/w/a.xo", ["/tmp/w/a.xo"], "/x")) == true
+  expect(drift_path_is_gone("/w/tree/keep.xo", ["a.xo"], "/w/tree")) == false
+}
+
+test "DuckDuckGo results are parsed and capped, not the whole page" {
+  var html = "<select><option>Argentina</option><option>Australia</option></select>"
+  for i in 0..9 {
+    html = html + "<div class=\"result\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fex.com%2Fp${i}%3Fa%3D1&amp;rut=x\">Title <b>${i}</b></a><a class=\"result__snippet\" href=\"x\">Snippet ${i} &amp; more</a></div>"
+  }
+  let items = parse_ddg_html_results(html)
+  expect(items.len()) == 9
+  expect(ambient.get_str(items[0], "url")) == "https://ex.com/p0?a=1"
+  expect(ambient.get_str(items[0], "title")) == "Title 0"
+  let txt = format_json_search_items(items, 3)
+  expect(txt.contains("Argentina")) == false
+  expect(txt.contains("3. Title 2")) == true
+  expect(txt.contains("Title 3")) == false
+}
+
+test "diff headers, line counts and read_only_dirs" uses (clock, env, fs) {
+  expect(text_lines("a\nb\n").len()) == 2
+  expect(text_lines("a\nb").len()) == 2
+  expect(diff_header_path("/Users/x/a.xo")) == "Users/x/a.xo"
+  let ws = "/tmp/hxo_ro_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${ws}/vendor")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup ro ws") }
+  os.fs.write("${ws}/.hxo.json", "{\"read_only_dirs\": [\"vendor\"]}".bytes())?
+  os.fs.write("${ws}/vendor/lib.go", "package lib\n".bytes())?
+  os.fs.write("${ws}/a.txt", "one\ntwo\nthree\n".bytes())?
+  let st = new_session_store("")
+  let w = exec_write_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("vendor/lib.go")), ("content", ambient.jstr("x"))]), [])
+  expect(w.contains("read_only_dirs")) == true
+  expect(os.fs.read_text("${ws}/vendor/lib.go")?) == "package lib\n"
+  let rd = exec_read_file(os.fs, os.env, ws, ambient.jobj([("file_path", ambient.jstr("vendor/lib.go"))]), 800, 100000, [])
+  expect(rd.contains("package lib")) == true
+  expect(rd.contains("of 1)")) == true
+  let e = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("a.txt")), ("old_string", ambient.jstr("three")), ("new_string", ambient.jstr("3"))]), [])
+  expect(e.contains("@@ -3")) == true
 }

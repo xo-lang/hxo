@@ -629,6 +629,8 @@ pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
         let id = ambient.get_str(args, "id").trim()
         if id == "" { return Err("ScheduleCancel requires `id`") }
         let n = sb.cancel(sid, id)?
+        if n == 0 && id != "all" { return Err("no scheduled task with id ${id} (ScheduleList shows the ids)") }
+        if n == 0 { return Ok(ambient.jstr("No scheduled tasks to cancel.")) }
         Ok(ambient.jstr("Canceled ${n} scheduled task(s)."))
       }, 10)
       Ok(())

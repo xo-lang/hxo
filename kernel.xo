@@ -1259,10 +1259,20 @@ pub fn run_hxo_turn(
       break
     }
 
+    // Relative paths follow the shell's directory for every check (policy,
+    // hooks, drift), not only inside the tool, so all of them see one file.
+    let rel_base = session_shell_base(os.fs, st, sid, s.workspace)
+    var calls: List[ToolUse] = []
+    for c0 in reply.calls {
+      var c1 = c0
+      c1.input = rebase_call_input(c0.name, c0.input, rel_base)
+      calls.push(c1)
+    }
+
     // 6. Execute tool batch (parallel read-only + researcher Agent fast path when all allowed).
-    var all_ro = reply.calls.len() >= 2
+    var all_ro = calls.len() >= 2
     if all_ro {
-      for c in reply.calls {
+      for c in calls {
         match tool_map.get(c.name) {
           Some(td) => {
             let par_ok = td.read_only || ((td.name == "Agent" || td.name == "SubagentFork") && ambient.get_str(c.input, "role").trim().to_lower() != "worker")
@@ -1278,7 +1288,7 @@ pub fn run_hxo_turn(
     if all_ro {
       // Pre-check `before_tool` for every call; if any denies/asks, fall back to sequential loop.
       var all_allowed = true
-      for c in reply.calls {
+      for c in calls {
         let chk_in = ambient.jobj([
           ("session_id", ambient.jstr(sid)),
           ("mode", ambient.jstr(s.mode)),
@@ -1296,12 +1306,12 @@ pub fn run_hxo_turn(
       if all_allowed {
         let par_outs: Mutex[Map[Int, Str]] = Mutex.new({})
         let par_t0 = os.clock.now().unix_millis()
-        for c in reply.calls {
+        for c in calls {
           s.tool_calls = s.tool_calls + 1
           st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
         }
         scope p {
-          for (idx, c) in reply.calls.indexed() {
+          for (idx, c) in calls.indexed() {
             let call_name = c.name
             let call_inp = ambient.jobj([
               ("session_id", ambient.jstr(sid)),
@@ -1325,7 +1335,7 @@ pub fn run_hxo_turn(
           }
         }
         let par_dur_ms = os.clock.now().unix_millis() - par_t0
-        for (idx, c) in reply.calls.indexed() {
+        for (idx, c) in calls.indexed() {
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
           let at_in = ambient.jobj([
             ("session_id", ambient.jstr(sid)),
@@ -1365,7 +1375,7 @@ pub fn run_hxo_turn(
       }
     }
 
-    for c in reply.calls {
+    for c in calls {
       if s.cancel_flag.get() {
         stopped_by = "canceled"
         batch_abort = "canceled before execution"
@@ -1477,8 +1487,8 @@ pub fn run_hxo_turn(
       }
     }
 
-    if results.len() < reply.calls.len() {
-      fill_missing_results(reply.calls, results, if batch_abort != "" { batch_abort } else { "skipped" })
+    if results.len() < calls.len() {
+      fill_missing_results(calls, results, if batch_abort != "" { batch_abort } else { "skipped" })
     }
     s.messages.push(ChatMsg{role: "user", content: ambient.jlist(results)})
     if run_err == "" && stopped_by != "canceled" && pending_apr.is_none() {

@@ -1322,7 +1322,8 @@ fn read_dir_rules_from_file(
 ) uses fs.read {
   let raw = fs.read_text(fp) ?? _ => return
   let v = json.parse_value(raw) ?? _ => return
-  for k_dirs in ["allowed_dirs", "additional_directories"] {
+  // read_only_dirs are readable like allowed_dirs; is_read_only_path refuses writes there.
+  for k_dirs in ["allowed_dirs", "additional_directories", "read_only_dirs"] {
     match v.get(k_dirs) {
       Some(json.Value.List(xs)) => {
         for x in xs {
@@ -1377,6 +1378,32 @@ pub fn read_live_dir_rules(
     read_dir_rules_from_file(fs, path.join(ws_abs, fname), home, ws_abs, allowed, disallowed)
   }
   (allowed, disallowed)
+}
+
+/// The live `read_only_dirs` from ~/.hxo/config.json and the workspace's config files.
+pub fn read_live_read_only_dirs(fs: Fs, env: Env, workspace: Str) -> List[Str] uses (env, fs.read) {
+  let home = (env.get("HOME") ?? "").trim()
+  let ws_abs = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var out: List[Str] = []
+  var files: List[(Str, Str)] = []
+  if home != "" { files.push((path.join(path.join(home, ".hxo"), "config.json"), home)) }
+  for fname in [".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] { files.push((path.join(ws_abs, fname), ws_abs)) }
+  for (fp, base) in files {
+    let raw = fs.read_text(fp) ?? _ => continue
+    let v = json.parse_value(raw) ?? _ => continue
+    match v.get("read_only_dirs") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Str(s) => push_unique_dir(out, expand_user_dir(home, base, s))
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  out
 }
 
 /// Backwards-compatible wrapper returning only the live `allowed_dirs` list.

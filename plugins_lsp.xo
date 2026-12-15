@@ -54,6 +54,8 @@ struct LspInstance {
   diagnostics: Map[Str, List[LspDiag]] = {}
   status: Str = "idle"
   last_error: Str = ""
+  /// The server's `initialize` capabilities (Null until it starts).
+  caps: json.Value = json.Value.Null
 }
 
 pub enum LspOp {
@@ -537,12 +539,55 @@ fn lsp_stop_instance(var inst: LspInstance) uses proc {
 }
 
 pub const LSP_DEFAULT_HEAD_LIMIT: Int = 100
+pub const LSP_LINE_MAX_CHARS: Int = 500
+
+/// The server capability an op needs ("" when every server has it).
+pub fn lsp_op_capability(op: Str) -> Str {
+  if op == "workspace_symbols" { return "workspaceSymbolProvider" }
+  if op == "incoming_calls" || op == "outgoing_calls" { return "callHierarchyProvider" }
+  if op == "type_definition" { return "typeDefinitionProvider" }
+  if op == "references" { return "referencesProvider" }
+  if op == "hover" { return "hoverProvider" }
+  if op == "definition" { return "definitionProvider" }
+  if op == "symbols" { return "documentSymbolProvider" }
+  ""
+}
+
+/// Whether `caps` (an `initialize` result's capabilities) offers `key`.
+/// Unknown capabilities (server not started, no key needed) count as offered.
+pub fn lsp_supports(caps: json.Value, key: Str) -> Bool {
+  if key == "" { return true }
+  match caps {
+    json.Value.Object(_) => match caps.get(key) {
+      None => false
+      Some(json.Value.Null) => false
+      Some(json.Value.Bool(b)) => b
+      Some(_) => true
+    }
+    _ => true
+  }
+}
+
+pub fn lsp_unsupported_message(lang: Str, op: Str) -> Str {
+  let hint = if lang == "xo" { " Use xo_def, xo_refs or xo_doc to look a symbol up by name." } else { "" }
+  "the ${lang} language server does not support ${op}.${hint}"
+}
+
+/// One answer line cut at `LSP_LINE_MAX_CHARS` bytes on a character boundary.
+pub fn clip_lsp_line(ln: Str) -> Str {
+  if ln.len() <= LSP_LINE_MAX_CHARS { return ln }
+  var end = LSP_LINE_MAX_CHARS
+  let bs = ln.bytes()
+  while end > 0 && (Int(bs[end]) & 0xC0) == 0x80 { end = end - 1 }
+  "${ln[0..end]} [... ${ln.len() - end} more bytes on this line]"
+}
 
 /// The first `limit` lines of an Lsp answer, with the total when it is cut.
 pub fn cap_lsp_output(out: Str, limit0: Int) -> Str {
   let limit = if limit0 <= 0 { LSP_DEFAULT_HEAD_LIMIT } else { limit0 }
-  let lines = out.split("\n")
-  if lines.len() <= limit { return out }
+  var lines: List[Str] = []
+  for ln in out.split("\n") { lines.push(clip_lsp_line(ln)) }
+  if lines.len() <= limit { return lines.join("\n") }
   "${lines[0..limit].join("\n")}\n(showing ${limit} of ${lines.len()} lines; narrow the query, for example Type.method for xo_def, or raise head_limit)"
 }
 
@@ -560,8 +605,10 @@ fn run_xo_name_lookup(os: Os, insts: List[LspInstance], ws: Str, subc: Str, name
   var spec = LspServerSpec{lang: "xo", command: "xo", args: [], extensions: [], language_id: "xo"}
   for ins in insts { if ins.spec.lang == "xo" { spec = ins.spec } }
   let bin = resolve_lsp_binary(os, spec)
-  let run_dir = if dir == "" { ws } else if path.is_abs(dir) { dir } else { path.join(ws, dir) }
-  let o = os.proc.cmd(bin, [subc, name]).dir(run_dir).merge_stderr().output() ?? e => return Err("xo ${subc}: ${e}")
+  // Run from the workspace with --dir, so answer paths read from the
+  // workspace root (compiler/lexer/lexer.xo), as the shell and other tools show them.
+  let cmd_args = if dir == "" { [subc, name] } else { [subc, "--dir=${dir}", name] }
+  let o = os.proc.cmd(bin, cmd_args).dir(ws).merge_stderr().output() ?? e => return Err("xo ${subc}: ${e}")
   let txt = o.stdout.to_str_lossy().trim()
   if o.code == 1 && txt == "" { return Ok("(no match for ${name})") }
   if o.code != 0 && o.code != 1 { return Err("xo ${subc} ${name} exited ${o.code}: ${truncate_head_tail(txt, 2000)}") }
@@ -658,7 +705,8 @@ fn ensure_lsp_started(os: Os, workspace: Str, var inst: LspInstance) -> Bool use
     ])),
   ])
   match lsp_request(inst, os.clock, "initialize", init_params, 15s) {
-    Ok(_) => {
+    Ok(init_res) => {
+      inst.caps = init_res.get("capabilities") ?? json.Value.Null
       let _ = lsp_notify(inst, "initialized", ambient.jobj([])).ignore_err("lsp initialized")
       true
     }
@@ -975,6 +1023,9 @@ fn exec_lsp_query_on_inst(
   if !ensure_lsp_started(os, workspace, inst) {
     return Err("LSP '${inst.spec.lang}' unavailable: ${inst.last_error}")
   }
+  if !lsp_supports(inst.caps, lsp_op_capability(op)) {
+    return Err(lsp_unsupported_message(inst.spec.lang, op))
+  }
   let line0 = if line_1 > 0 { line_1 - 1 } else { 0 }
   let col0 = if col_1 > 0 { col_1 - 1 } else { 0 }
 
@@ -1239,7 +1290,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "Lsp",
-        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions.",
+        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Not every server offers every op: an op the server lacks returns an error saying so (xo lsp has no workspace_symbols or call hierarchy; use xo_def and xo_refs).",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([

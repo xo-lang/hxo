@@ -336,6 +336,18 @@ pub fn matches_dir_rule(fs: Fs, resolved: Str, rule_raw: Str) -> Bool uses fs.re
   match_dir_segments(p_segs, pat_segs, 0, 0)
 }
 
+/// Whether `abs_p` is under a `read_only_dirs` entry (read from the live config files).
+pub fn is_read_only_path(fs: Fs, env: Env, ws: Str, abs_p: Str) -> Bool uses (env, fs.read) {
+  for ro in read_live_read_only_dirs(fs, env, canonicalize_path(fs, ws)) {
+    if matches_dir_rule(fs, abs_p, ro) { return true }
+  }
+  false
+}
+
+fn read_only_error(fp: Str) -> Str {
+  "error: ${fp} is under read_only_dirs: Read, Grep and Glob work there, but Write, Edit and ApplyPatch do not"
+}
+
 fn is_path_disallowed(fs: Fs, resolved: Str, disallowed: List[Str]) -> Bool uses fs.read {
   for dd in disallowed {
     if matches_dir_rule(fs, resolved, dd) {
@@ -400,7 +412,7 @@ fn exec_read_file(
   let fp = ambient.get_str(args, "file_path")
   let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
-  let lines = txt.split("\n")
+  let lines = text_lines(txt)
   let start0 = ambient.get_int(args, "start_line", 1)
   let start = if start0 < 1 { 1 } else { start0 }
   let end0 = ambient.get_int(args, "end_line", start + max_lines - 1)
@@ -825,6 +837,19 @@ fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str
 }
 
 /// Format a compact unified diff block between `old_s` and `new_s` for inline TUI/Web preview.
+/// A text's lines; the newline that ends the last line does not start another.
+pub fn text_lines(txt: Str) -> List[Str] {
+  let parts = txt.split("\n")
+  if txt.ends_with("\n") && parts.len() > 1 { parts[0..parts.len() - 1] } else { parts }
+}
+
+/// A path as a diff header shows it after `a/` or `b/` (no doubled slash).
+pub fn diff_header_path(fp: Str) -> Str {
+  var p = fp
+  while p.starts_with("/") { p = p[1..p.len()] }
+  p
+}
+
 pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36) -> Str {
   let old_ls = old_s.replace("\r\n", "\n").split("\n")
   let new_ls = new_s.replace("\r\n", "\n").split("\n")
@@ -839,8 +864,8 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
     n_end = n_end - 1
   }
   var out: List[Str] = [
-    "--- a/${fp}",
-    "+++ b/${fp}",
+    "--- a/${diff_header_path(fp)}",
+    "+++ b/${diff_header_path(fp)}",
     "@@ -${pre + 1},${o_end - pre} +${pre + 1},${n_end - pre} @@",
   ]
   if pre > 0 {
@@ -887,6 +912,7 @@ fn exec_write_file(
   let fp = ambient.get_str(args, "file_path")
   let content = ambient.get_str(args, "content")
   let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
+  if is_read_only_path(fs, env, ws, abs_p) { return read_only_error(fp) }
   let prev_opt: Str? = match fs.read_text(abs_p) {
     Ok(t) => Some(t)
     Err(_) => None
@@ -897,8 +923,8 @@ fn exec_write_file(
   match prev_opt {
     Some(old_t) => "Wrote ${fp} (${content.len()} bytes)\n${format_unified_diff(fp, old_t, content, 20)}"
     None => {
-      let ls = content.replace("\r\n", "\n").split("\n")
-      var prev_lines: List[Str] = ["Wrote ${fp} (${content.len()} bytes, ${ls.len()} lines)", "+++ b/${fp}"]
+      let ls = text_lines(content.replace("\r\n", "\n"))
+      var prev_lines: List[Str] = ["Wrote ${fp} (${content.len()} bytes, ${ls.len()} lines)", "+++ b/${diff_header_path(fp)}"]
       let lim = if ls.len() < 10 { ls.len() } else { 10 }
       var i = 0
       while i < lim {
@@ -948,6 +974,7 @@ fn exec_edit_file(
     return "error: Edit old_string and new_string must differ"
   }
   let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
+  if is_read_only_path(fs, env, ws, abs_p) { return read_only_error(fp) }
   let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
   let parts = txt.split(old_s)
   if parts.len() == 1 {
@@ -973,7 +1000,7 @@ fn exec_edit_file(
   if replace_all && parts.len() > 2 {
     "Edited ${fp} (${parts.len() - 1} occurrences replaced)\n${format_unified_diff(fp, txt, updated, 36)}"
   } else {
-    "Edited ${fp}\n${format_unified_diff(fp, old_s, new_s, 36)}"
+    "Edited ${fp}\n${format_unified_diff(fp, txt, updated, 36)}"
   }
 }
 
@@ -1234,6 +1261,7 @@ fn exec_apply_patch(
   var plan: List[PlannedPatchCommit] = []
   for op in ops {
     let abs_p = resolve_tool_path(fs, env, ws, rebase_rel_path(rel_base, op.rel_path), allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch ${op.rel_path}: ${e}"
+    if is_read_only_path(fs, env, ws, abs_p) { return "error: ApplyPatch ${op.rel_path} is under read_only_dirs; writes are not allowed there" }
     if op.kind == "add" {
       if fs.exists(abs_p) ?? _ => false {
         return "error: ApplyPatch Add File already exists: ${op.rel_path}"
@@ -1253,6 +1281,7 @@ fn exec_apply_patch(
       var m_abs = ""
       if op.move_to != "" {
         m_abs = resolve_tool_path(fs, env, ws, rebase_rel_path(rel_base, op.move_to), allowed_dirs, disallowed_dirs) ?? e => return "error: ApplyPatch Move to ${op.move_to}: ${e}"
+        if is_read_only_path(fs, env, ws, m_abs) { return "error: ApplyPatch Move to ${op.move_to}: under read_only_dirs" }
       }
       plan.push(PlannedPatchCommit{
         kind: "update",
@@ -1403,6 +1432,46 @@ pub fn rebase_rel_path(base: Str, p: Str) -> Str {
   let t = p.trim()
   if base == "" || t == "" || path.is_abs(t) || t == "~" || t.starts_with("~/") { return p }
   path.clean(path.join(base, t))
+}
+
+/// The session shell's directory when it is a directory other than the
+/// workspace root, else "" (relative paths then mean the workspace root).
+pub fn session_shell_base(fs: Fs, st: SessionStore, sid: Str, ws: Str) -> Str uses (fs.read, sync) {
+  if sid == "" { return "" }
+  let d = st.get_bash_cwd(sid).trim()
+  if d == "" || !fs_is_dir(fs, d) { return "" }
+  let cd = canonicalize_path(fs, d)
+  if cd == canonicalize_path(fs, ws) { "" } else { cd }
+}
+
+/// Rewrites the relative paths in a patch's file headers onto `base`.
+pub fn rebase_patch_text(raw: Str, base: Str) -> Str {
+  if base == "" { return raw }
+  var out: List[Str] = []
+  for ln in raw.split("\n") {
+    var done = false
+    for hdr in ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"] {
+      if !done && ln.trim_start().starts_with(hdr) {
+        let lead = ln[0..ln.len() - ln.trim_start().len()]
+        let p = ln.trim_start()[hdr.len()..ln.trim_start().len()].trim()
+        out.push("${lead}${hdr} ${rebase_rel_path(base, p)}")
+        done = true
+      }
+    }
+    if !done { out.push(ln) }
+  }
+  out.join("\n")
+}
+
+/// `rebase_tool_args` plus ApplyPatch headers: every relative file path in a call made absolute.
+pub fn rebase_call_input(tool: Str, args: json.Value, base: Str) -> json.Value {
+  if base == "" { return args }
+  if tool == "ApplyPatch" {
+    let raw = ambient.get_str(args, "input")
+    if raw == "" { return args }
+    return json_obj_set(args, "input", ambient.jstr(rebase_patch_text(raw, base)))
+  }
+  rebase_tool_args(tool, args, base)
 }
 
 /// Rewrites a file tool's relative path argument onto `base` (the shell's directory),
@@ -1889,7 +1958,12 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             }
           } else if kind == "TaskStop" {
             let tid = ambient.get_str(args, "task_id").trim()
-            match bg_task_get(bg_tasks, tid) {
+            let prior = bg_task_get(bg_tasks, tid)
+            let already = match prior {
+              Some(pt) => if pt.status != "running" { "Background task ${tid} had already finished (${pt.status}, exit ${pt.exit_code}); nothing to stop." } else { "" }
+              None => ""
+            }
+            if already != "" { already } else { match prior {
               Some(_) => {
                 let ch_opt = bg_children.with(fn(var m: Map[Str, Child]) -> Child? { m.remove(tid) })
                 match ch_opt {
@@ -1915,7 +1989,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                 "Stopped background task ${tid}"
               }
               None => "error: background task not found: ${tid}"
-            }
+            } }
           } else if kind == "Bash" {
             let sname = match st.get_session(sid) {
               Some(s) => s.name

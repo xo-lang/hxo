@@ -9,6 +9,7 @@
 // - `fs_guard`       (opt-in before_tool + after_tool: strict read-before-edit & stale-version CAS guard)
 use github.com/xo-lang/ambient
 use std/json
+use std/path
 
 fn list_str_field(v: json.Value, key: Str) -> List[Str] {
   var out: List[Str] = []
@@ -1174,6 +1175,17 @@ struct DriftState {
   file_order: Map[Str, List[Str]] = {}
 }
 
+/// Whether tracked path `tracked` is one of the patch paths `gone` (absolute,
+/// or relative to `ws`; a symlinked root such as /tmp vs /private/tmp still matches).
+pub fn drift_path_is_gone(tracked: Str, gone: List[Str], ws: Str) -> Bool {
+  for g in gone {
+    let gc = path.clean(if path.is_abs(g) { g } else { path.join(ws, g) })
+    if tracked == gc || tracked == "/private${gc}" || "/private${tracked}" == gc { return true }
+    if !path.is_abs(g) && tracked.ends_with("/${path.clean(g)}") { return true }
+  }
+  false
+}
+
 fn drift_display_path(abs_p: Str, ws: Str) -> Str {
   let w = ws.trim()
   if w == "" { return abs_p }
@@ -1268,6 +1280,33 @@ pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSp
           }
         } else if tool == "ApplyPatch" {
           let raw_patch = ambient.get_str(inp, "input").replace("\r\n", "\n")
+          // Files the patch deleted or moved away from are no longer tracked,
+          // so their absence is not reported as drift.
+          var gone: List[Str] = []
+          var last_update = ""
+          for pln0 in raw_patch.split("\n") {
+            let pt0 = pln0.trim()
+            if pt0.starts_with("*** Delete File:") {
+              gone.push(pt0[16..pt0.len()].trim())
+            } else if pt0.starts_with("*** Update File:") {
+              last_update = pt0[16..pt0.len()].trim()
+            } else if pt0.starts_with("*** Move to:") && last_update != "" {
+              gone.push(last_update)
+            }
+          }
+          if !gone.is_empty() {
+            let _ = state.with(fn(var st: DriftState) -> Int {
+              var m = st.file_fps.get(sid) ?? {}
+              var ord = st.file_order.get(sid) ?? []
+              var next_ord: List[Str] = []
+              for ex in ord {
+                if drift_path_is_gone(ex, gone, ws) { let _ = m.remove(ex) } else { next_ord.push(ex) }
+              }
+              st.file_fps.put(sid, m)
+              st.file_order.put(sid, next_ord)
+              0
+            })
+          }
           for pln in raw_patch.split("\n") {
             let pt = pln.trim()
             var target_rp = ""
