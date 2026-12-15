@@ -58,6 +58,13 @@ pub fn active_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
   out
 }
 
+/// A Bash call that shares its message with other calls is marked, so its
+/// `cd` is not kept: each call of a batch starts in the same directory.
+pub fn batch_tool_args(name: Str, input: json.Value, n_calls: Int) -> json.Value {
+  if name != "Bash" || n_calls < 2 { return input }
+  json_obj_set(input, "_hxo_batch", ambient.jint(n_calls))
+}
+
 fn is_tool_error_text(tool_name: Str, out_txt: Str) -> Bool {
   if out_txt.starts_with("error:") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Tool hint:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") {
     return true
@@ -1326,7 +1333,7 @@ pub fn run_hxo_turn(
               ("session_id", ambient.jstr(sid)),
               ("turn", ambient.jint(s.turns)),
               ("workspace", ambient.jstr(s.workspace)),
-              ("args", c.input),
+              ("args", batch_tool_args(c.name, c.input, calls.len())),
             ])
             p.spawn(fn() {
               let out_str = match rt.call_service("${TOOL_EXEC_PREFIX}${call_name}", call_inp) {
@@ -1446,7 +1453,7 @@ pub fn run_hxo_turn(
           ("session_id", ambient.jstr(sid)),
           ("turn", ambient.jint(s.turns)),
           ("workspace", ambient.jstr(s.workspace)),
-          ("args", c.input),
+          ("args", batch_tool_args(c.name, c.input, calls.len())),
         ])
         out_txt = match rt.call_service("${TOOL_EXEC_PREFIX}${c.name}", call_inp) {
           Ok(v) => match v {

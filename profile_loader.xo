@@ -47,6 +47,7 @@ pub struct HxoProfileDoc {
   pub has_warn_limit_tokens: Bool = false
   pub parallel_display: Str = ""
   pub ask_user_mode: Str = ""
+  pub bash_cwd: Str = ""
   pub warn_limit_tokens: Int = 0
   pub has_stream: Bool = false
   pub stream: Bool = true
@@ -181,6 +182,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("context_limit_tokens") {
     Some(json.Value.Int(n)) => if n >= 0 { doc.has_context_limit_tokens = true; doc.context_limit_tokens = n }
+    _ => {}
+  }
+  match v.get("bash_cwd") {
+    Some(json.Value.Str(s)) => if s.trim() == "persist" || s.trim() == "reset" { doc.bash_cwd = s.trim() }
     _ => {}
   }
   match v.get("ask_user_mode") {
@@ -453,6 +458,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
   if doc.parallel_display != "" { cfg.parallel_display = doc.parallel_display }
   if doc.ask_user_mode != "" { cfg.ask_user_mode = doc.ask_user_mode }
+  if doc.bash_cwd != "" { cfg.bash_cwd = doc.bash_cwd }
   if doc.has_stream { cfg.stream = doc.stream }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_request_compression { cfg.request_compression = doc.request_compression }
@@ -1423,6 +1429,42 @@ pub fn read_live_read_only_dirs(fs: Fs, env: Env, workspace: Str) -> List[Str] u
       }
       _ => {}
     }
+  }
+  out
+}
+
+/// The `skills_exclude` names from the global and project config files
+/// (read live, so a change applies at the next skill reload).
+pub fn read_live_skills_exclude(fs: Fs, home: Str, workspace: Str) -> List[Str] uses fs.read {
+  let ws_abs = if workspace.trim() != "" { workspace.trim() } else { "." }
+  var files: List[Str] = []
+  if home.trim() != "" { files.push(path.join(path.join(home.trim(), ".hxo"), "config.json")) }
+  for fname in [".hxo.json", ".hxo/config.json", ".hxo/config.local.json"] { files.push(path.join(ws_abs, fname)) }
+  var out: List[Str] = []
+  for fp in files {
+    let raw = fs.read_text(fp) ?? _ => continue
+    let v = json.parse_value(raw) ?? _ => continue
+    match v.get("skills_exclude") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Str(s) => if s.trim() != "" && !out.contains(s.trim()) { out.push(s.trim()) }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  out
+}
+
+/// Skills whose names are not in `exclude`.
+pub fn filter_skills(skills: List[SkillDef], exclude: List[Str]) -> List[SkillDef] {
+  if exclude.is_empty() { return skills }
+  var out: List[SkillDef] = []
+  for sk in skills {
+    if !exclude.contains(sk.name) { out.push(sk) }
   }
   out
 }

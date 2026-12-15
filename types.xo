@@ -40,6 +40,11 @@ pub struct HxoConfig {
   /// AskUserQuestion: "block" waits for the answer; "async" returns at once
   /// and the answer arrives later as a message.
   pub ask_user_mode: Str = "block"
+  /// Bash `cd`: "persist" keeps it for later calls (not within a batch);
+  /// "reset" starts every call in the workspace root.
+  pub bash_cwd: Str = "persist"
+  /// Skill names hidden from this project.
+  pub skills_exclude: List[Str] = []
   pub read_max_lines: Int = 800
   pub read_max_bytes: Int = 46080
   pub grep_max_bytes: Int = 46080
@@ -105,6 +110,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     warn_limit_tokens: c.warn_limit_tokens,
     parallel_display: c.parallel_display,
     ask_user_mode: c.ask_user_mode,
+    bash_cwd: c.bash_cwd,
+    skills_exclude: c.skills_exclude,
     read_max_lines: c.read_max_lines,
     read_max_bytes: c.read_max_bytes,
     grep_max_bytes: c.grep_max_bytes,

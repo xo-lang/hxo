@@ -355,7 +355,7 @@ pub fn (sh: SkillsHolder) reload(
   if old_pid != 0 {
     rt.dispose_plugin(old_pid)
   }
-  let skills = discover_workspace_skills(fs, workspace, home_dir, extra_skill_dirs)
+  let skills = filter_skills(discover_workspace_skills(fs, workspace, home_dir, extra_skill_dirs), read_live_skills_exclude(fs, home_dir, workspace))
   if !skills.is_empty() {
     match rt.mount(skills_plugin(skills)) {
       Ok(npid) => {

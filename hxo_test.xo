@@ -5319,7 +5319,7 @@ test "/config settings cycle, validate and render by tab" {
   let pm = build_config_picker(vals, 1, 0)
   expect(pm.subtitle.contains("[Tools]")) == true
   expect(pm.items[0].label) == "AskUserQuestion: block"
-  expect(config_index_in_tab(1, "bash_timeout_s")) == 1
+  expect(config_index_in_tab(1, "bash_timeout_s")) == 2
   expect(format_config_list(cfg).contains("ask_user_mode = block")) == true
 }
 
@@ -5334,4 +5334,22 @@ test "an async AskUserQuestion answer arrives as a message" uses clock {
   expect(msgs.len()) == 1
   expect(msgs[0].from_id) == "ask:${req.id}"
   expect(format_agent_messages_for_prompt(msgs).contains("[Answer to your question ${req.id}]")) == true
+}
+
+test "Lsp positions: symbol column, column hints and xo call hierarchy" {
+  expect(symbol_column("fn lex(l: Lexer) -> Token {", "Lexer")) == Some(11)
+  expect(symbol_column("let lexer = Lexer{}", "Lexer")) == Some(13)
+  expect(symbol_column("let x = 1", "Lexer")) == None
+  expect(ident_at_column("fn lex(l: Lexer) -> Token {", 12)) == "Lexer"
+  let hint = column_hint("fn lex(l: Lexer) -> Token {", 18)
+  expect(hint.contains("column 18 is \"->\", not a name")) == true
+  expect(hint.contains("Token (col 21)")) == true
+  let src = ["fn a() {", "  b(1)", "  c.d(2)", "}", "fn b(x: Int) {", "  let y = a()", "}"]
+  expect(enclosing_xo_fn(src, 6)) == Some(("b", 5))
+  let outc = xo_outgoing_calls(src, 2)
+  expect(outc.contains("b  line 2")) == true
+  expect(outc.contains("d  line 3")) == true
+  expect(batch_tool_args("Bash", ambient.jobj([]), 2).encode().contains("_hxo_batch")) == true
+  expect(batch_tool_args("Read", ambient.jobj([]), 2).encode().contains("_hxo_batch")) == false
+  expect(filter_skills([SkillDef{name: "tigris", description: "", body: "", file_path: "t.md"}], ["tigris"]).len()) == 0
 }

@@ -1083,7 +1083,7 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
   var oi = pre
   while oi < o_end {
     if shown >= max_lines {
-      out.push("... (${o_end - oi} more removed lines)")
+      out.push("... (${o_end - oi} more removed lines; diff cut, Read the file to see the rest)")
       break
     }
     out.push("-${old_ls[oi]}")
@@ -1093,7 +1093,7 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
   var ni = pre
   while ni < n_end {
     if shown >= max_lines {
-      out.push("... (${n_end - ni} more added lines)")
+      out.push("... (${n_end - ni} more added lines; diff cut, Read the file to see the rest)")
       break
     }
     out.push("+${new_ls[ni]}")
@@ -2453,7 +2453,15 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               (fs0.done, fs0.exit_code, fs0.output, fs0.captured_cwd)
                             })
                             if is_done {
-                              if sid != "" && cwd_done != "" {
+                              // A batched call, or bash_cwd "reset", keeps no `cd`.
+                              let in_batch = ambient.get_int(args, "_hxo_batch", 0) > 1
+                              let keep_cd = !in_batch && cfg.bash_cwd != "reset"
+                              var cd_note = ""
+                              if !keep_cd && cwd_done != "" && canonicalize_path(os.fs, cwd_done) != canonicalize_path(os.fs, eff_cwd) {
+                                let why = if in_batch { "this call ran in a batch" } else { "bash_cwd is reset" }
+                                cd_note = "\n[cd to ${cwd_done} not kept: ${why}; the next call starts in ${eff_cwd}]"
+                              }
+                              if keep_cd && sid != "" && cwd_done != "" {
                                 match resolve_tool_path(os.fs, os.env, ws, cwd_done, eff_allowed, cfg.disallowed_dirs) {
                                   Ok(valid_dir) => {
                                     if fs_is_dir(os.fs, valid_dir) {
@@ -2472,7 +2480,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               } else {
                                 body
                               }
-                              result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}"
+                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}"
                               break
                             }
                             if cflag.get() {

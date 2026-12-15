@@ -23,6 +23,7 @@ pub fn config_settings() -> List[ConfigSetting] {
   [
     ConfigSetting{key: "parallel_display", tab: "Display", label: "Parallel tool calls", help: "tree: a header and a branch per call; flat: one call after another", choices: ["tree", "flat"]},
     ConfigSetting{key: "ask_user_mode", tab: "Tools", label: "AskUserQuestion", help: "block: the agent waits for your answer; async: it keeps working and gets the answer as a message", choices: ["block", "async"]},
+    ConfigSetting{key: "bash_cwd", tab: "Tools", label: "Bash cd", help: "persist: a cd carries to later calls (never within a batch); reset: every call starts in the workspace root", choices: ["persist", "reset"], applies: "restart"},
     ConfigSetting{key: "bash_timeout_s", tab: "Tools", label: "Bash timeout (seconds)", help: "foreground limit before a command moves to the background", choices: ["60", "120", "300", "600"], applies: "restart"},
     ConfigSetting{key: "effort", tab: "Model", label: "Default reasoning effort", help: "for new sessions; /effort changes the current one", choices: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], applies: "new sessions"},
     ConfigSetting{key: "stream", tab: "Model", label: "Stream replies", help: "show text as it is written", choices: ["true", "false"]},
@@ -42,6 +43,8 @@ pub fn config_value(cfg: HxoConfig, key: Str) -> Str {
   if key == "parallel_display" { return cfg.parallel_display }
   if key == "ask_user_mode" { return cfg.ask_user_mode }
   if key == "bash_timeout_s" { return "${cfg.bash_timeout_s}" }
+  if key == "bash_cwd" { return cfg.bash_cwd }
+
   if key == "effort" { return if cfg.effort == "" { "off" } else { cfg.effort } }
   if key == "stream" { return if cfg.stream { "true" } else { "false" } }
   if key == "prompt_caching" { return if cfg.prompt_caching { "true" } else { "false" } }
@@ -58,6 +61,8 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
   if key == "parallel_display" { c2.parallel_display = val }
   if key == "ask_user_mode" { c2.ask_user_mode = val }
   if key == "bash_timeout_s" { c2.bash_timeout_s = Int.parse(val) ?? c2.bash_timeout_s }
+  if key == "bash_cwd" { c2.bash_cwd = val }
+
   if key == "effort" { c2.effort = val }
   if key == "stream" { c2.stream = val == "true" }
   if key == "prompt_caching" { c2.prompt_caching = val == "true" }
@@ -67,6 +72,7 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
 /// The JSON value a setting is saved as in config.json.
 pub fn config_json_value(key: Str, val: Str) -> json.Value {
   if key == "bash_timeout_s" { return ambient.jint(Int.parse(val) ?? 120) }
+
   if key == "stream" || key == "prompt_caching" { return ambient.jbool(val == "true") }
   ambient.jstr(val)
 }

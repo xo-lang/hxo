@@ -1312,8 +1312,38 @@ pub fn run_lsp_bridge(
         let fp = ambient.get_str(args, "file_path").trim()
         let lang_arg = ambient.get_str(args, "language").trim()
         let line_1 = ambient.get_int(args, "line", 1)
-        let col_1 = ambient.get_int(args, "character", 1)
+        let sym_arg = ambient.get_str(args, "symbol").trim()
+        // The position's line, read once: `symbol` finds its column, and a miss says what is there.
+        let pos_line = if fp != "" && line_1 >= 1 {
+          let fl = (os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, fp)) ?? _ => "").split("\n")
+          if line_1 <= fl.len() { fl[line_1 - 1] } else { "" }
+        } else { "" }
+        var col_1 = ambient.get_int(args, "character", 1)
+        if sym_arg != "" && fp != "" {
+          match symbol_column(pos_line, sym_arg) {
+            Some(c) => { col_1 = c }
+            None => {
+              let _ = rch.send(Err("symbol \"${sym_arg}\" is not on line ${line_1} of ${fp}: ${clip_lsp_line(pos_line.trim())}"))
+              continue
+            }
+          }
+        }
         let query_s = ambient.get_str(args, "query").trim()
+        // xo has no call hierarchy: build it from `xo refs` and the source.
+        if (op == "incoming_calls" || op == "outgoing_calls") && fp.ends_with(".xo") {
+          if op == "outgoing_calls" {
+            let fl = (os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, fp)) ?? _ => "").split("\n")
+            let _ = rch.send(Ok(xo_outgoing_calls(fl, line_1)))
+          } else {
+            let nm = if sym_arg != "" { sym_arg } else if query_s != "" { query_s } else { ident_at_column(pos_line, col_1) }
+            if nm == "" {
+              let _ = rch.send(Err("incoming_calls: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
+            } else {
+              let _ = rch.send(xo_incoming_calls(os, insts, eff_ws, nm))
+            }
+          }
+          continue
+        }
         // xo lsp has no workspace/symbol: scan the workspace's declarations instead.
         let xo_ws = lang_arg == "xo" || fp.ends_with(".xo")
         if op == "workspace_symbols" && (xo_ws || (lang_arg == "" && fp == "")) {
@@ -1359,8 +1389,15 @@ pub fn run_lsp_bridge(
             let r = exec_lsp_query_on_inst(os, eff_ws, ins, op, abs_p, line_1, col_1, query_s)
             insts[idx] = ins
             // Diagnostics name the checker, so a reader knows which version's rules they follow.
+            let positional = op == "definition" || op == "type_definition" || op == "references" || op == "hover" || op == "implementation"
             match r {
-              Ok(txt) => if op == "diagnostics" && ins.server_info != "" { Ok("(checked by ${ins.server_info})\n${txt}") } else { Ok(txt) }
+              Ok(txt) => if op == "diagnostics" && ins.server_info != "" {
+                Ok("(checked by ${ins.server_info})\n${txt}")
+              } else if positional && (txt.trim() == "" || txt.starts_with("No locations found") || txt.starts_with("No hover")) && pos_line != "" {
+                Ok("${txt}\n${column_hint(pos_line, col_1)}")
+              } else {
+                Ok(txt)
+              }
               Err(e) => Err(e)
             }
           }
@@ -1469,7 +1506,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "Lsp",
-        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Ops by language: xo: diagnostics, definition, type_definition, references, hover, symbols, plus xo_def, xo_refs and xo_doc (by name, no position); workspace_symbols scans the workspace's xo declarations (query: part of a name, or a pattern like lex*); it has no incoming_calls or outgoing_calls. Other servers: whatever their capabilities declare; an op a server lacks returns an error saying so.",
+        description: "Query a Language Server (xo lsp, gopls, rust-analyzer, typescript-language-server, pyright, clangd, sourcekit-lsp) for semantic code intelligence. Uses 1-based line and character positions. Ops by language: xo: diagnostics, definition, type_definition, references, hover, symbols, plus xo_def, xo_refs and xo_doc (by name, no position); workspace_symbols scans the workspace's xo declarations (query: part of a name, or a pattern like lex*); incoming_calls (callers, from xo refs, at a name's position or with symbol) and outgoing_calls (the calls in the function around line). Other servers: whatever their capabilities declare; an op a server lacks returns an error saying so.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
@@ -1493,7 +1530,8 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
             ])),
             ("file_path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Workspace-relative or absolute file path."))])),
             ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number, as Read shows it (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
-            ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column of a character inside the symbol (default 1); the first character of a line is column 1."))])),
+            ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column of a character inside the symbol (default 1); the first character of a line is column 1. Or give `symbol` instead."))])),
+            ("symbol", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("The name on `line` to look up; its column is found for you (use instead of `character`)."))])),
             ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols, or the symbol name for xo_def, xo_refs and xo_doc."))])),
             ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("For xo_def, xo_refs and xo_doc: only answer from this package or directory (e.g. compiler/lexer), so a common name like main is not answered from every package. Default the workspace."))])),
             ("head_limit", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Most lines to return (default 100); the answer says how many there were."))])),
@@ -1552,4 +1590,151 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
       Ok(())
     },
   }
+}
+
+fn ident_byte_at(bs: Bytes, i: Int) -> Bool {
+  if i < 0 || i >= bs.len() { return false }
+  let c = bs[i]
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+/// The 1-based column where `sym` stands as a whole word on `ln`.
+pub fn symbol_column(ln: Str, sym: Str) -> Int? {
+  if sym == "" || sym.len() > ln.len() { return None }
+  let bs = ln.bytes()
+  var from = 0
+  while from + sym.len() <= ln.len() {
+    let rel = ln[from..ln.len()].find(sym) ?? return None
+    let at = from + rel
+    if !ident_byte_at(bs, at - 1) && !ident_byte_at(bs, at + sym.len()) { return Some(at + 1) }
+    from = at + 1
+  }
+  None
+}
+
+/// The identifier covering 1-based column `col` of `ln`, or "".
+pub fn ident_at_column(ln: Str, col: Int) -> Str {
+  let bs = ln.bytes()
+  var i = col - 1
+  if !ident_byte_at(bs, i) { return "" }
+  while ident_byte_at(bs, i - 1) { i = i - 1 }
+  var j = col - 1
+  while ident_byte_at(bs, j + 1) { j = j + 1 }
+  ln[i..j + 1]
+}
+
+/// Says what is at a position that found nothing, with the names on the line.
+pub fn column_hint(ln: Str, col: Int) -> Str {
+  let bs = ln.bytes()
+  let here = if col < 1 || col > ln.len() {
+    "column ${col} is past the end of the line (${ln.len()} columns)"
+  } else {
+    let id = ident_at_column(ln, col)
+    if id != "" { "column ${col} is in \"${id}\"" } else {
+      var j = col - 1
+      while j + 1 < bs.len() && !ident_byte_at(bs, j + 1) && bs[j + 1] != 32 { j = j + 1 }
+      "column ${col} is \"${ln[col - 1..j + 1]}\", not a name"
+    }
+  }
+  var names: List[Str] = []
+  var i = 0
+  while i < bs.len() && names.len() < 6 {
+    if ident_byte_at(bs, i) && !ident_byte_at(bs, i - 1) {
+      var j = i
+      while ident_byte_at(bs, j) { j = j + 1 }
+      let w = ln[i..j]
+      let c0 = bs[i]
+      if !(c0 >= 48 && c0 <= 57) && !xo_keyword(w) { names.push("${w} (col ${i + 1})") }
+      i = j
+    } else {
+      i = i + 1
+    }
+  }
+  let nm = if names.is_empty() { "" } else { "; names on the line: ${names.join(", ")}. Or pass symbol=NAME with the line." }
+  "[${here}${nm}]"
+}
+
+fn xo_keyword(w: Str) -> Bool {
+  ["fn", "pub", "let", "var", "if", "else", "for", "in", "while", "match", "return", "struct", "enum", "trait", "type", "const", "use", "true", "false", "uses", "scope", "defer", "break", "continue", "Some", "None", "Ok", "Err"].contains(w)
+}
+
+/// The function a 1-based line sits in: the nearest `fn` declaration at or
+/// above it, as (name, line).
+pub fn enclosing_xo_fn(lines: List[Str], line_1: Int) -> (Str, Int)? {
+  var i = if line_1 > lines.len() { lines.len() - 1 } else { line_1 - 1 }
+  while i >= 0 {
+    let ln = lines[i]
+    if !ln.starts_with(" ") && !ln.starts_with("\t") {
+      match xo_decl_of_line(ln) {
+        Some((kind, name)) => {
+          if kind == "func" { return Some((name, i + 1)) }
+          return None
+        }
+        None => {}
+      }
+    }
+    i = i - 1
+  }
+  None
+}
+
+/// `incoming_calls` for xo: each `xo refs` location with the function it sits in.
+pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str) -> Str ! Str uses (fs.read, proc) {
+  let refs = run_xo_name_lookup(os, insts, ws, "refs", name, "")?
+  if refs.starts_with("(no match") { return Ok(refs) }
+  var out: List[Str] = []
+  var cache: Map[Str, List[Str]] = {}
+  for ln in refs.split("\n") {
+    let loc = ln.trim()[0..(ln.trim().find(" ") ?? ln.trim().len())]
+    if ln.contains("(declaration)") { continue }
+    let parts = loc.split(":")
+    if parts.len() < 2 { continue }
+    let file = parts[0]
+    let lno = Int.parse(parts[1]) ?? continue
+    if !cache.contains(file) {
+      let p = if file.starts_with("/") { file } else { path.join(ws, file) }
+      cache.put(file, (os.fs.read_text(p) ?? _ => "").split("\n"))
+    }
+    let fl = cache.get(file) ?? []
+    let text = if lno >= 1 && lno <= fl.len() { fl[lno - 1].trim() } else { "" }
+    let caller = match enclosing_xo_fn(fl, lno) {
+      Some((fname, _)) => fname
+      None => "(top level)"
+    }
+    out.push("${caller}  ${loc}  ${clip_lsp_line(text)}")
+  }
+  if out.is_empty() { return Ok("(no callers of ${name})") }
+  Ok("${out.len()} call sites of ${name} (caller  location  text):\n${out.join("\n")}")
+}
+
+/// `outgoing_calls` for xo: the calls in the body of the function declared at
+/// or above `line_1`, each name once with its first line.
+pub fn xo_outgoing_calls(lines: List[Str], line_1: Int) -> Str {
+  let (fname, start) = enclosing_xo_fn(lines, line_1) ?? return "(line ${line_1} is not inside a function)"
+  var seen: Map[Str, Bool] = {}
+  var out: List[Str] = []
+  var i = start
+  while i < lines.len() {
+    let ln = lines[i]
+    if ln.starts_with("}") { break }
+    let bs = ln.bytes()
+    var k = 0
+    while k < bs.len() {
+      if ident_byte_at(bs, k) && !ident_byte_at(bs, k - 1) {
+        var j = k
+        while ident_byte_at(bs, j) { j = j + 1 }
+        let w = ln[k..j]
+        if j < bs.len() && bs[j] == 40 && !xo_keyword(w) && !(bs[k] >= 48 && bs[k] <= 57) && !seen.contains(w) {
+          seen.put(w, true)
+          out.push("${w}  line ${i + 1}")
+        }
+        k = j
+      } else {
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+  if out.is_empty() { return "(${fname} makes no calls)" }
+  "${fname} (line ${start}) calls ${out.len()} names (first line each):\n${out.join("\n")}"
 }

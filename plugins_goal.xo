@@ -84,7 +84,7 @@ pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
 
       register_tool(ctx, ToolDef{
         name: "GoalUpdate",
-        description: "Inspect or update the active same-session goal (action='read'|'set'|'complete'|'block'). Call with action='complete' and verification evidence once the entire objective is achieved.",
+        description: "Inspect or update the active same-session goal (action='read'|'set'|'complete'|'block'). Call with action='complete' and verification evidence once the entire objective is achieved. Only for long, multi-step work: skip it for a short task.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
           ("properties", ambient.jobj([
