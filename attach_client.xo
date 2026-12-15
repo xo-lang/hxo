@@ -1,0 +1,1454 @@
+// The terminal client of an hxo server: the first `hxo` in a workspace runs
+// it against the server in its own process, and later terminals, `hxo
+// --attach URL` and `hxo` beside a running daemon run it against that server.
+//
+// Everything goes through the server's HTTP API (daemon.xo): events arrive
+// over the SSE stream (`/sessions/{id}/stream`, polling `/events` if it
+// fails), commands and prompts are posted, and pickers are built here from
+// the data the server returns (attach_api.xo). The server owns all state.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
+use std/http
+use std/json
+use std/path
+
+/// Handles shared between the attached client's threads.
+struct AttShared {
+  base_url: Str
+  state_dir: Str
+  active_sid: Mutex[Str]
+  // Bumped on every session switch so the event stream reconnects.
+  sid_epoch: Atomic[Int]
+  ev_cursor: Atomic[Int]
+  cur_mode: Mutex[Str]
+  busy: Atomic[Bool]
+  canceling: Atomic[Bool]
+  tool_interrupted: Atomic[Bool]
+  pending_ap: Mutex[(Str, Str)?]
+  pending_ask: Mutex[AskQuestionState?]
+  overlay: Mutex[TuiOverlay?]
+  last_local_echo: Mutex[Str]
+  spin: Mutex[AttSpin]
+}
+
+/// Spinner and turn-summary state, written by the event thread and read by the ticker.
+struct AttSpin {
+  word: Str = ""
+  detail: Str = ""
+  start_ms: Int = 0
+  live_tok: Int = 0
+  frame: Int = 0
+  base_in: Int = 0
+  base_out: Int = 0
+  base_tools: Int = 0
+  base_turns: Int = 0
+  tip: Str = ""
+}
+
+/// Markdown and block-layout state of the event renderer.
+struct EvRender {
+  md_buf: Str = ""
+  md_st: tui.CliMdStreamState = tui.CliMdStreamState{}
+  assistant_open: Bool = false
+  after_tool: Bool = false
+  in_tool: Bool = false
+  last_tool_start: Str = ""
+  saw_stream: Bool = false
+  deferred_bg: List[Str] = []
+}
+
+fn att_sid(sh: AttShared) -> Str {
+  read_active_sid(sh.active_sid)
+}
+
+fn att_set_overlay(sh: AttShared, v: TuiOverlay?) {
+  let _ = sh.overlay.with(fn(var ov: TuiOverlay?) -> Int { ov = v; 0 })
+}
+
+fn att_leave_presence(os: Os, sh: AttShared, sid: Str) uses net.dial {
+  let _ = daemon_http_json(os.net, "DELETE", "${sh.base_url}/sessions/${sid}/presence", "", 2000).ignore_err("leave presence")
+}
+
+/// Switches the client to another session; the old one leaves the active list (like standalone `/clear`).
+fn att_switch_session(os: Os, sh: AttShared, sid: Str, cursor: Int) uses net.dial {
+  let old = att_sid(sh)
+  if old != "" && old != sid { att_leave_presence(os, sh, old) }
+  write_active_sid(sh.active_sid, sid)
+  sh.ev_cursor.set(cursor)
+  let _ = sh.sid_epoch.add(1)
+}
+
+/// Runs a slash command on the server: (ok, output, raw result).
+fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str) -> (Bool, Str, json.Value) uses net.dial {
+  let cb = ambient.jobj([("command", ambient.jstr(cmd))]).encode()
+  match daemon_http_json(net, "POST", "${base_url}/sessions/${sid}/command", cb, 15000) {
+    Ok((200, v)) => {
+      if !ambient.get_bool(v, "handled", false) {
+        return (false, "", ambient.jobj([("handled", ambient.jbool(false))]))
+      }
+      let rv = v.get("result") ?? ambient.jobj([])
+      (ambient.get_bool(rv, "ok", true), ambient.get_str(rv, "output"), rv)
+    }
+    Ok((sc_c, v)) => (false, "HTTP ${sc_c}: ${ambient.get_str(v, "error")}", ambient.jobj([]))
+    Err(e) => (false, e, ambient.jobj([]))
+  }
+}
+
+fn att_get(os: Os, sh: AttShared, rel: Str, timeout_ms: Int = 15000) -> json.Value? uses net.dial {
+  match daemon_http_json(os.net, "GET", "${sh.base_url}${rel}", "", timeout_ms) {
+    Ok((200, v)) => Some(v)
+    _ => None
+  }
+}
+
+fn att_post(os: Os, sh: AttShared, rel: Str, body: json.Value, timeout_ms: Int = 15000) -> (Int, json.Value) uses net.dial {
+  match daemon_http_json(os.net, "POST", "${sh.base_url}${rel}", body.encode(), timeout_ms) {
+    Ok((c, v)) => (c, v)
+    Err(e) => (0, ambient.jobj([("error", ambient.jstr(e))]))
+  }
+}
+
+fn att_refresh_slash(os: Os, scr: tui.TuiScreen, sh: AttShared) uses (net.dial, sync) {
+  match att_get(os, sh, "/slash") {
+    Some(json.Value.List(xs)) => {
+      var cmds: List[tui.SlashCommand] = []
+      for x in xs {
+        let nm = ambient.get_str(x, "name")
+        if nm == "" { continue }
+        cmds.push(tui.SlashCommand{
+          name: nm,
+          description: ambient.get_str(x, "description"),
+          needs_arg: ambient.get_bool(x, "needs_arg", false),
+        })
+      }
+      if !cmds.is_empty() { scr.set_slash_commands(cmds) }
+    }
+    _ => {}
+  }
+}
+
+/// Status-line telemetry and the queued steering footer, from the server.
+fn att_sync_telemetry(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared) uses (net.dial, stdio, sync) {
+  match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
+    Some(v) => {
+      scr.set_status_hint(os.stdio, pal, ambient.get_str(v, "hint"))
+      var items: List[Str] = []
+      match v.get("steer") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            match x {
+              json.Value.Str(t) => items.push(t)
+              _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+      scr.set_queued(os.stdio, pal, items)
+    }
+    None => {}
+  }
+}
+
+fn att_latest_seq(os: Os, sh: AttShared, sid: Str) -> Int uses net.dial {
+  var mx = 0
+  match att_get(os, sh, "/sessions/${sid}/events?after=0") {
+    Some(v) => match v.get("events") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          let sq = ambient.get_int(x, "seq", 0)
+          if sq > mx { mx = sq }
+        }
+      }
+      _ => {}
+    }
+    None => {}
+  }
+  mx
+}
+
+fn att_read_session_file(os: Os, state_dir: Str, sid: Str) -> Session? uses fs.read {
+  let fp = path.join(path.join(state_dir, "sessions"), "${sid}.json")
+  match os.fs.read_text(fp) {
+    Ok(raw_s) => match json.parse_value(raw_s) {
+      Ok(jv) => Some(decode_session_value(jv))
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+// ---- Event rendering (one renderer for every event kind) ----
+
+fn att_close_block(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender) uses (stdio, sync) {
+  if r.md_buf != "" {
+    emit_assistant_md_line(io, scr, r.md_buf, pal, r.md_st, r.assistant_open)
+    r.md_buf = ""
+  }
+  flush_assistant_md(io, scr, pal, r.md_st, r.assistant_open)
+  if r.after_tool {
+    scr.println(io, pal, "")
+    r.after_tool = false
+  }
+  r.assistant_open = false
+}
+
+fn att_note(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, icon: Str, body: Str) uses (stdio, sync) {
+  att_close_block(io, scr, pal, r)
+  scr.println(io, pal, "")
+  scr.print_gutter(io, pal, icon, "  ", 2, 2, body)
+  scr.println(io, pal, "")
+}
+
+/// (input tokens, output tokens, tool calls, turns) so far in a session.
+fn att_session_counts(os: Os, sh: AttShared, sid: Str) -> (Int, Int, Int, Int) uses net.dial {
+  match att_get(os, sh, "/sessions/${sid}", 3000) {
+    Some(v) => (ambient.get_int(v, "input_tokens", 0), ambient.get_int(v, "output_tokens", 0), ambient.get_int(v, "tool_calls", 0), ambient.get_int(v, "turns", 0))
+    None => (0, 0, 0, 0)
+  }
+}
+
+fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
+  let io = os.stdio
+  let kind = ambient.get_str(ev, "kind")
+  let turn = ambient.get_int(ev, "turn", 0)
+  let msg = ambient.get_str(ev, "message")
+  if kind == "mode_changed" {
+    if msg != "" {
+      let _ = sh.cur_mode.with(fn(var m: Str) -> Int { m = msg; 0 })
+      scr.set_mode(io, pal, msg)
+    }
+  } else if kind == "user" {
+    r = EvRender{}
+    let now = os.clock.now().unix_millis()
+    let (bi, bo, bt, bn) = att_session_counts(os, sh, att_sid(sh))
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int {
+      let tip = if (now / 1000) % 4 == 0 { tui.pick_cli_tip(now / 4000) } else { "" }
+      sp = AttSpin{word: tui.pick_think_word(now), start_ms: now, base_in: bi, base_out: bo, base_tools: bt, base_turns: bn, tip: tip}
+      0
+    })
+    sh.busy.set(true)
+    sh.canceling.set(false)
+    let was_local = sh.last_local_echo.with(fn(var s: Str) -> Bool {
+      if s != "" && (s == msg || msg.starts_with(s) || s.starts_with(msg)) {
+        s = ""
+        true
+      } else {
+        false
+      }
+    })
+    if !was_local {
+      scr.println(io, pal, "")
+      scr.println(io, pal, tui.format_user_prompt_block(pal, msg, scr.cols()))
+      scr.println(io, pal, "")
+    }
+    scr.set_activity(io, pal, tui.format_spinner_line(0, tui.pick_think_word(now), "", 0, 0, pal), "")
+  } else if kind == "user_steer" {
+    att_close_block(io, scr, pal, r)
+    scr.println(io, pal, "")
+    if msg.trim() != "" {
+      scr.println(io, pal, tui.format_user_prompt_block(pal, msg, scr.cols()))
+    }
+    scr.print_gutter(io, pal, "${pal.accent}↳${pal.reset} ", "  ", 2, 2, "${pal.muted}[steering delivered]${pal.reset}")
+    scr.println(io, pal, "")
+    if r.in_tool { sh.tool_interrupted.set(true) }
+    att_sync_telemetry(os, scr, pal, sh)
+  } else if kind == "text_delta" {
+    if r.after_tool {
+      scr.println(io, pal, "")
+      r.after_tool = false
+    }
+    r.saw_stream = true
+    r.md_buf = r.md_buf + msg
+    while true {
+      match r.md_buf.find("\n") {
+        Some(nl) => {
+          let ln = r.md_buf[0..nl]
+          r.md_buf = if nl + 1 < r.md_buf.len() { r.md_buf[nl + 1..r.md_buf.len()] } else { "" }
+          emit_assistant_md_line(io, scr, ln, pal, r.md_st, r.assistant_open)
+        }
+        None => break
+      }
+    }
+  } else if kind == "text" {
+    if !r.saw_stream && msg != "" {
+      if r.after_tool {
+        scr.println(io, pal, "")
+        r.after_tool = false
+      }
+      for ln in msg.split("\n") {
+        emit_assistant_md_line(io, scr, ln, pal, r.md_st, r.assistant_open)
+      }
+      flush_assistant_md(io, scr, pal, r.md_st, r.assistant_open)
+    }
+  } else if kind == "approval_required" {
+    att_close_block(io, scr, pal, r)
+    let av = json.parse_value(msg) ?? _ => ambient.jobj([])
+    let aid = ambient.get_str(av, "id")
+    let tool = ambient.get_str(av, "tool")
+    let summary = ambient.get_str(av, "summary")
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "awaiting approval for ${tool}"; 0 })
+    scr.print_gutter(io, pal, "${pal.warn}▲${pal.reset} ", "  ", 2, 2, "${pal.warn}${pal.bold}[approval required]${pal.reset} ${summary}")
+    let _ = sh.pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = Some((aid, tool)); 0 })
+    scr.set_approval_prompt(io, pal, "Allow '${tool}'? [y]es / [n]o / [a]lways: ")
+  } else if kind == "question_required" {
+    att_close_block(io, scr, pal, r)
+    match parse_question_request_json(msg) {
+      Some(qreq) => {
+        let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "waiting for your answer"; 0 })
+        let qs = new_ask_question_state(qreq)
+        write_pending_ask(sh.pending_ask, Some(qs))
+        scr.set_picker(io, pal, Some(build_ask_question_picker(qs, 0)))
+      }
+      None => {}
+    }
+  } else if kind == "tool_start" {
+    if r.md_buf != "" {
+      emit_assistant_md_line(io, scr, r.md_buf, pal, r.md_st, r.assistant_open)
+      r.md_buf = ""
+    }
+    flush_assistant_md(io, scr, pal, r.md_st, r.assistant_open)
+    if r.assistant_open || r.after_tool { scr.println(io, pal, "") }
+    r.assistant_open = false
+    r.after_tool = false
+    r.in_tool = true
+    r.last_tool_start = msg
+    sh.tool_interrupted.set(false)
+    let sp_i = msg.find(" ") ?? msg.len()
+    let tname = msg[0..sp_i]
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${tname}"; 0 })
+    scr.println(io, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
+  } else if kind == "tool_progress" {
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = msg; 0 })
+  } else if kind == "tool_done" {
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; 0 })
+    r.in_tool = false
+    if sh.tool_interrupted.swap(false) && r.last_tool_start != "" {
+      scr.println(io, pal, tui.format_tool_start_block(r.last_tool_start, pal, scr.cols()))
+    }
+    r.last_tool_start = ""
+    scr.println(io, pal, tui.format_tool_done_block(msg, pal, scr.cols()))
+    r.after_tool = true
+    r.assistant_open = false
+    if !r.deferred_bg.is_empty() {
+      for bm in r.deferred_bg {
+        scr.println(io, pal, "")
+        scr.print_gutter(io, pal, "${pal.accent}⚙${pal.reset} ", "  ", 2, 2, "${pal.muted}${bm}${pal.reset}")
+        scr.println(io, pal, "")
+      }
+      r.deferred_bg = []
+      r.after_tool = false
+    }
+  } else if kind == "error" || (kind == "policy_denied" && !r.in_tool) {
+    r.in_tool = false
+    att_note(io, scr, pal, r, "${pal.err}✕${pal.reset} ", "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
+  } else if kind == "policy_hint" && !r.in_tool {
+    let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+    att_note(io, scr, pal, r, "${yel}◆${pal.reset} ", "${yel}${pal.bold}Tool Hint:${pal.reset} ${pal.muted}${msg}${pal.reset}")
+  } else if kind == "policy_hint" || kind == "policy_denied" {
+    // Rendered inline under the matching tool call by `tool_done`.
+  } else if kind == "subagent_start" || kind == "subagent_done" {
+    att_note(io, scr, pal, r, "${pal.accent}◎${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
+  } else if kind == "agent_msg" {
+    att_note(io, scr, pal, r, "${pal.accent}⇄${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
+    if !sh.busy.get() { att_sync_telemetry(os, scr, pal, sh) }
+  } else if kind == "bg_done" {
+    if r.in_tool {
+      r.deferred_bg.push(msg)
+    } else {
+      att_note(io, scr, pal, r, "${pal.accent}⚙${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
+    }
+  } else if kind == "llm_retry" {
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = msg; 0 })
+    let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
+    att_note(io, scr, pal, r, "${yel}↻${pal.reset} ", "${yel}${msg}${pal.reset}")
+  } else if kind == "todo_update" {
+    let steps = parse_todo_steps_json(msg)
+    scr.set_todos(io, pal, to_tui_todos(steps))
+    if !steps.is_empty() {
+      scr.set_todos_idle(io, pal, false)
+    }
+  } else if kind == "compacted" || kind == "auto_continue" || kind == "verify_nudge" {
+    att_note(io, scr, pal, r, "${pal.muted}✳${pal.reset} ", "${pal.muted}[t${turn} ${kind}] ${msg}${pal.reset}")
+  } else if kind == "done" || kind == "canceled" {
+    if r.md_buf != "" {
+      for ln in r.md_buf.split("\n") {
+        emit_assistant_md_line(io, scr, ln, pal, r.md_st, r.assistant_open)
+      }
+      r.md_buf = ""
+    }
+    flush_assistant_md(io, scr, pal, r.md_st, r.assistant_open)
+    r.assistant_open = false
+    r.after_tool = false
+    r.saw_stream = false
+    scr.set_activity(io, pal, "", "")
+    if clear_pending_ask(sh.pending_ask) {
+      scr.set_picker(io, pal, None)
+      scr.set_approval_prompt(io, pal, "")
+    }
+    scr.set_todos_idle(io, pal, true)
+    let sp_now = sh.spin.with(fn(sp: AttSpin) -> AttSpin { sp })
+    let sid = att_sid(sh)
+    let (ni, no, nt, nn) = att_session_counts(os, sh, sid)
+    let running_bg = match att_get(os, sh, "/sessions/${sid}/tasks", 3000) {
+      Some(tv) => ambient.get_int(tv, "running", 0)
+      None => 0
+    }
+    scr.set_bg_shell_count(io, pal, running_bg)
+    let elapsed = if sp_now.start_ms > 0 { (os.clock.now().unix_millis() - sp_now.start_ms) / 1000 } else { 0 }
+    let done_out = RunOutcome{
+      final_text: "",
+      turns: if nn > sp_now.base_turns { nn - sp_now.base_turns } else { turn },
+      tool_calls: if nt >= sp_now.base_tools { nt - sp_now.base_tools } else { 0 },
+      input_tokens: if ni >= sp_now.base_in { ni - sp_now.base_in } else { 0 },
+      output_tokens: if no >= sp_now.base_out { no - sp_now.base_out } else { 0 },
+      stopped_by: if kind == "canceled" { "canceled" } else { "end_turn" },
+    }
+    scr.println(io, pal, "")
+    scr.println(io, pal, format_turn_done(if sp_now.word != "" { sp_now.word } else { "Baked" }, elapsed, done_out, pal, running_bg, local_clock_time_str(os)))
+    scr.println(io, pal, "")
+    sh.busy.set(false)
+    sh.canceling.set(false)
+    att_sync_telemetry(os, scr, pal, sh)
+  }
+}
+
+// ---- Event sources: SSE stream, polling fallback ----
+
+/// Reads the SSE stream until it ends, fails, or the session switches.
+/// Returns 0 on a session switch or shutdown, 1 on a failure (retry later).
+fn att_stream_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, alive: Atomic[Bool], sid: Str, epoch: Int) -> Int uses (clock, env, net.dial, stdio, sync) {
+  let c = http.client(os.net, Duration.from_secs_int(3600))
+  let url = "${sh.base_url}/sessions/${sid}/stream?after=${sh.ev_cursor.get()}&ping_ms=1000"
+  let req = http.new_request("GET", url, {"Accept": "text/event-stream"}, b"")
+  var stream = c.open(req) ?? _ => return 1
+  defer { stream.close() }
+  if stream.head().status != 200 { return 1 }
+  let nl = "\n".bytes()
+  var buf = "".bytes()
+  var ev_name = ""
+  var data = ""
+  while alive.get() {
+    if sh.sid_epoch.get() != epoch { return 0 }
+    let maybe = stream.read(8192) ?? _ => return 1
+    let chunk = match maybe {
+      Some(ch) => ch
+      None => return 1
+    }
+    buf = Bytes.join([buf, chunk], "".bytes())
+    while true {
+      match buf.cut(nl) {
+        Some((lb, rest)) => {
+          buf = rest
+          let raw_ln = lb.to_str_lossy()
+          let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+          if ln == "" {
+            // End of one SSE event.
+            if data != "" && sh.sid_epoch.get() == epoch {
+              let v = json.parse_value(data) ?? _ => ambient.jobj([])
+              if ev_name == "live_tokens" {
+                let tk = ambient.get_int(v, "tokens", 0)
+                let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { if tk > sp.live_tok { sp.live_tok = tk }; 0 })
+              } else {
+                let sq = ambient.get_int(v, "seq", 0)
+                if sq > sh.ev_cursor.get() {
+                  sh.ev_cursor.set(sq)
+                  att_render_event(os, scr, pal, r, sh, v)
+                }
+              }
+            }
+            ev_name = ""
+            data = ""
+          } else if ln.starts_with("event:") {
+            ev_name = ln["event:".len()..ln.len()].trim()
+          } else if ln.starts_with("data:") {
+            let d = ln["data:".len()..ln.len()].trim()
+            data = if data == "" { d } else { data + "\n" + d }
+          }
+        }
+        None => break
+      }
+    }
+  }
+  0
+}
+
+/// One `/events` poll, for servers whose stream fails.
+fn att_poll_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, sid: Str) uses (clock, env, net.dial, stdio, sync) {
+  let after = sh.ev_cursor.get()
+  match daemon_http_json(os.net, "GET", "${sh.base_url}/sessions/${sid}/events?after=${after}", "", 2000) {
+    Ok((200, v)) => match v.get("events") {
+      Some(json.Value.List(evs)) => {
+        for ev in evs {
+          let sq = ambient.get_int(ev, "seq", 0)
+          if sq > sh.ev_cursor.get() {
+            sh.ev_cursor.set(sq)
+            att_render_event(os, scr, pal, r, sh, ev)
+          }
+        }
+      }
+      _ => {}
+    }
+    _ => {}
+  }
+}
+
+fn att_event_loop(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, alive: Atomic[Bool]) uses (clock, env, net.dial, stdio, sync) {
+  var r = EvRender{}
+  var fails = 0
+  while alive.get() {
+    let sid = att_sid(sh)
+    let epoch = sh.sid_epoch.get()
+    if fails < 3 {
+      let rc = att_stream_once(os, scr, pal, r, sh, alive, sid, epoch)
+      if rc == 1 {
+        fails = fails + 1
+        os.clock.sleep(300ms)
+      } else {
+        fails = 0
+      }
+    } else {
+      // The stream failed three times in a row: poll, and try streaming again every ~10 s.
+      att_poll_once(os, scr, pal, r, sh, sid)
+      os.clock.sleep(40ms)
+      fails = fails + 1
+      if fails > 250 { fails = 0 }
+    }
+  }
+}
+
+/// Resize, todo animation, and the spinner (driven by the shared spin state).
+fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, alive: Atomic[Bool]) uses (clock, env, net.dial, proc, stdio, sync) {
+  var seen_w = scr.cols()
+  var stable_w = 0
+  var tick = 0
+  while alive.get() {
+    os.clock.sleep(40ms)
+    if !alive.get() { break }
+    match os.stdio.width() {
+      Some(w) => {
+        if w >= 20 {
+          if w == seen_w {
+            if stable_w < 3 {
+              stable_w = stable_w + 1
+              if stable_w == 2 {
+                let (nr, nc) = tui.detect_term_size(os)
+                scr.sync_size(os.stdio, pal, nr, nc)
+              }
+            }
+          } else {
+            seen_w = w
+            stable_w = 0
+          }
+        }
+      }
+      None => {}
+    }
+    tick = tick + 1
+    if tick % 4 == 0 && stable_w >= 2 {
+      scr.tick_todo_anim(os.stdio, pal)
+    }
+    // Every ~5 s: presence heartbeat for bus peers (keeps the session listed for `ListAgents`).
+    if tick % 125 == 0 {
+      let _ = att_post(os, sh, "/sessions/${att_sid(sh)}/presence", ambient.jobj([]), 2000)
+    }
+    // Every ~1 s: background task count, and live refresh of an open task panel.
+    if tick % 25 == 0 {
+      let sid = att_sid(sh)
+      match att_get(os, sh, "/sessions/${sid}/tasks", 2000) {
+        Some(tv) => {
+          scr.set_bg_shell_count(os.stdio, pal, ambient.get_int(tv, "running", 0))
+          let ov_now = sh.overlay.with(fn(ov: TuiOverlay?) -> TuiOverlay? { ov })
+          match ov_now {
+            Some(TuiOverlay.BgTaskDetail(task_id: tid)) => {
+              match att_get(os, sh, "/tasks/${tid}", 2000) {
+                Some(dv) => match detail_panel_from_json(dv) {
+                  Some(dp) => scr.set_detail(os.stdio, pal, Some(dp))
+                  None => {}
+                }
+                None => {}
+              }
+            }
+            Some(TuiOverlay.BgTaskList) => {
+              let cur_sel = scr.picker_selected_value() ?? ""
+              match att_get(os, sh, "/sessions/${sid}/tasks?selected=${cur_sel}", 2000) {
+                Some(lv) => match lv.get("picker") {
+                  Some(pv) => match picker_menu_from_json(pv) {
+                    Some(pm) => scr.set_picker(os.stdio, pal, Some(pm))
+                    None => {}
+                  }
+                  None => {}
+                }
+                None => {}
+              }
+            }
+            _ => {}
+          }
+        }
+        None => {}
+      }
+    }
+    if tick % 4 == 0 && sh.busy.get() {
+      let now = os.clock.now().unix_millis()
+      let sp = sh.spin.with(fn(var s: AttSpin) -> AttSpin { s.frame = s.frame + 1; s })
+      if sp.start_ms > 0 {
+        let elapsed = (now - sp.start_ms) / 1000
+        let cur_tip = if sp.tip != "" && elapsed > 5 { sp.tip } else { "" }
+        scr.set_activity(os.stdio, pal, tui.format_spinner_line(sp.frame, sp.word, sp.detail, elapsed, sp.live_tok, pal), cur_tip)
+      }
+    }
+  }
+}
+
+// ---- Overlays (pickers, detail panels, key paste) ----
+
+/// Shared picker navigation: arrows, Tab, j/k, and digit jumps. True when handled.
+fn att_picker_nav(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, k: tui.KeyEvent, max_digit: Int) -> Bool uses (stdio, sync) {
+  match k {
+    tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => { let _ = scr.move_picker(io, pal, -1); true }
+    tui.KeyEvent.Down | tui.KeyEvent.Tab => { let _ = scr.move_picker(io, pal, 1); true }
+    tui.KeyEvent.Char(s: ch) => {
+      let lc = ch.to_lower()
+      if lc == "k" {
+        let _ = scr.move_picker(io, pal, -1)
+        true
+      } else if lc == "j" {
+        let _ = scr.move_picker(io, pal, 1)
+        true
+      } else {
+        match Int.parse(ch) {
+          Some(d) => {
+            if d >= 1 && d <= max_digit { let _ = scr.set_picker_index(io, pal, d - 1) }
+            true
+          }
+          None => false
+        }
+      }
+    }
+    _ => false
+  }
+}
+
+fn att_open_model_picker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, refresh: Bool) uses (net.dial, stdio, sync) {
+  let q = if refresh { "?refresh=1" } else { "" }
+  match att_get(os, sh, "/models${q}", 30000) {
+    Some(v) => {
+      att_set_overlay(sh, Some(TuiOverlay.PickModel))
+      scr.set_picker(os.stdio, pal, Some(model_picker_from_json(v)))
+    }
+    None => {
+      att_set_overlay(sh, None)
+      scr.set_picker(os.stdio, pal, None)
+      emit_tui_cmd_output(os.stdio, scr, pal, "[model] could not list models from ${sh.base_url}", false)
+    }
+  }
+}
+
+fn att_open_tasks(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, selected: Str = "") uses (net.dial, stdio, sync) {
+  let sid = att_sid(sh)
+  let tv = match att_get(os, sh, "/sessions/${sid}/tasks?selected=${selected}") {
+    Some(v) => v
+    None => {
+      emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+      return
+    }
+  }
+  scr.set_bg_shell_count(os.stdio, pal, ambient.get_int(tv, "running", 0))
+  let pm = match tv.get("picker") {
+    Some(pv) => picker_menu_from_json(pv)
+    None => None
+  }
+  match pm {
+    None => {
+      att_set_overlay(sh, None)
+      scr.set_picker(os.stdio, pal, None)
+      emit_tui_cmd_output(os.stdio, scr, pal, "(no background tasks)")
+    }
+    Some(m) => {
+      if m.items.len() == 1 && selected == "" {
+        att_open_task_detail(os, scr, pal, sh, m.items[0].value)
+      } else {
+        att_set_overlay(sh, Some(TuiOverlay.BgTaskList))
+        scr.set_picker(os.stdio, pal, Some(m))
+      }
+    }
+  }
+}
+
+fn att_open_task_detail(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, tid: Str) uses (net.dial, stdio, sync) {
+  let dp = match att_get(os, sh, "/tasks/${tid}") {
+    Some(v) => detail_panel_from_json(v)
+    None => None
+  }
+  match dp {
+    Some(d) => {
+      scr.set_picker(os.stdio, pal, None)
+      att_set_overlay(sh, Some(TuiOverlay.BgTaskDetail(task_id: tid)))
+      scr.set_detail(os.stdio, pal, Some(d))
+    }
+    None => {
+      att_set_overlay(sh, None)
+      scr.set_detail(os.stdio, pal, None)
+    }
+  }
+}
+
+fn att_stop_task(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, tid: Str) uses (net.dial, stdio, sync) {
+  let sid = att_sid(sh)
+  let (_, v) = att_post(os, sh, "/sessions/${sid}/tasks/${tid}/stop", ambient.jobj([]))
+  scr.set_bg_shell_count(os.stdio, pal, ambient.get_int(v, "running", 0))
+}
+
+fn att_login(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, prov: Str, key: Str) uses (net.dial, stdio, sync) {
+  let sid = att_sid(sh)
+  let (code, v) = att_post(os, sh, "/sessions/${sid}/login", ambient.jobj([("provider", ambient.jstr(prov)), ("key", ambient.jstr(key))]))
+  if code == 200 {
+    emit_tui_cmd_output(os.stdio, scr, pal, ambient.get_str(v, "output"), ambient.get_bool(v, "ok", true))
+    att_refresh_slash(os, scr, sh)
+  } else {
+    emit_tui_cmd_output(os.stdio, scr, pal, "[login] HTTP ${code}: ${ambient.get_str(v, "error")}", false)
+  }
+}
+
+/// Chooses a provider for `/login`: a key paste prompt when it needs one, else log in now.
+fn att_login_provider(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, prov: Str) uses (net.dial, stdio, sync) {
+  let env_name = match att_get(os, sh, "/providers") {
+    Some(pv) => provider_key_env(pv, prov)
+    None => ""
+  }
+  if env_name == "" {
+    att_set_overlay(sh, None)
+    att_login(os, scr, pal, sh, prov, "")
+  } else {
+    att_set_overlay(sh, Some(TuiOverlay.PasteKey(provider: prov, env_name: env_name, buf: "")))
+    scr.set_approval_prompt(os.stdio, pal, format_paste_key_prompt(env_name, ""))
+  }
+}
+
+fn att_switch_model(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, chosen: Str, save: Bool) uses (net.dial, stdio, sync) {
+  let sid = att_sid(sh)
+  let (ok, out, _) = attached_slash_command(os.net, sh.base_url, sid, "/model ${chosen}")
+  if !ok {
+    emit_tui_cmd_output(os.stdio, scr, pal, out, false)
+  } else if save {
+    let (ok_s, out_s, _) = attached_slash_command(os.net, sh.base_url, sid, "/model save")
+    emit_tui_cmd_output(os.stdio, scr, pal, "${out}\n${out_s}", ok_s)
+  } else {
+    emit_tui_cmd_output(os.stdio, scr, pal, "${out} (saved to this session)")
+  }
+}
+
+/// `/resume ID`: activate the session on the server, replay it, and offer prefix reuse.
+fn att_resume(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, arg: Str) uses (clock, fs.read, net.dial, stdio, sync) {
+  let tgt = resolve_resume_target(os.fs, sh.state_dir, arg)
+  let (code, v) = att_post(os, sh, "/sessions/${tgt}/activate", ambient.jobj([]))
+  if code != 200 {
+    emit_tui_cmd_output(os.stdio, scr, pal, "[resume] ${ambient.get_str(v, "error")}", false)
+    return
+  }
+  let sv = v.get("session") ?? ambient.jobj([])
+  let new_sid = ambient.get_str(sv, "id")
+  let mode = ambient.get_str(sv, "mode")
+  att_switch_session(os, sh, new_sid, att_latest_seq(os, sh, new_sid))
+  if mode != "" {
+    let _ = sh.cur_mode.with(fn(var m: Str) -> Int { m = mode; 0 })
+    scr.set_mode(os.stdio, pal, mode)
+    let _ = att_post(os, sh, "/mode", ambient.jobj([("mode", ambient.jstr(mode))]))
+  }
+  let restored = ambient.get_str(v, "restored")
+  match att_read_session_file(os, sh.state_dir, new_sid) {
+    Some(loaded) => {
+      if has_active_todos(loaded.todos) {
+        scr.set_todos(os.stdio, pal, to_tui_todos(loaded.todos))
+        scr.set_todos_idle(os.stdio, pal, true)
+      } else {
+        scr.set_todos(os.stdio, pal, [])
+      }
+      if !loaded.messages.is_empty() {
+        replay_session_history_tui(os.stdio, scr, pal, loaded)
+        if restored != "" {
+          scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Restored session model: ${restored}${pal.reset}")
+          scr.println(os.stdio, pal, "")
+        }
+      } else {
+        let rnote = if restored != "" { " · ${restored}" } else { "" }
+        emit_tui_cmd_output(os.stdio, scr, pal, "Resumed session ${pal.bold}${loaded.display_label()}${pal.reset} ${pal.muted}(turns=${loaded.turns}, msgs=${loaded.messages.len()}, mode=${loaded.mode}${rnote})${pal.reset}")
+      }
+    }
+    None => emit_tui_cmd_output(os.stdio, scr, pal, "Resumed session ${pal.bold}${new_sid}${pal.reset}")
+  }
+  let drift = v.get("prefix_drift") ?? ambient.jobj([])
+  if ambient.get_bool(drift, "changed", false) {
+    match drift.get("picker") {
+      Some(pv) => match picker_menu_from_json(pv) {
+        Some(pm) => {
+          att_set_overlay(sh, Some(TuiOverlay.PickPrefixReuse(sid: new_sid)))
+          scr.set_picker(os.stdio, pal, Some(pm))
+        }
+        None => {}
+      }
+      None => {}
+    }
+  }
+}
+
+fn att_set_prefix(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, psid: Str, reuse: Bool) uses (net.dial, stdio, sync) {
+  let _ = att_post(os, sh, "/sessions/${psid}/prefix", ambient.jobj([("reuse", ambient.jbool(reuse))]))
+  if reuse {
+    emit_tui_cmd_output(os.stdio, scr, pal, "Prompt prefix: ${pal.bold}reusing cached prefix${pal.reset} ${pal.muted}(keeping previous system prompt & tools)${pal.reset}")
+  } else {
+    emit_tui_cmd_output(os.stdio, scr, pal, "Prompt prefix: ${pal.bold}applying fresh prompt & tools${pal.reset} ${pal.muted}(prompt cache will rebuild once)${pal.reset}")
+  }
+}
+
+/// Handles a key while an overlay is open. True when the key was consumed.
+fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, k: tui.KeyEvent) -> Bool uses (clock, fs.read, net.dial, proc, stdio, sync) {
+  let ov_opt = sh.overlay.with(fn(ov: TuiOverlay?) -> TuiOverlay? { ov })
+  let ov = match ov_opt {
+    Some(o) => o
+    None => return false
+  }
+  let io = os.stdio
+  match ov {
+    TuiOverlay.PickModel => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, "[model] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          if chosen != "" { att_switch_model(os, scr, pal, sh, chosen, false) }
+        }
+        tui.KeyEvent.Char(s: ch) => {
+          let lc = ch.to_lower()
+          if lc == "d" || lc == "s" {
+            let chosen = scr.picker_selected_value() ?? ""
+            att_set_overlay(sh, None)
+            scr.set_picker(io, pal, None)
+            if chosen != "" { att_switch_model(os, scr, pal, sh, chosen, lc == "d") }
+          } else if lc == "r" {
+            att_open_model_picker(os, scr, pal, sh, true)
+          } else {
+            let _ = att_picker_nav(io, scr, pal, k, 9)
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
+    TuiOverlay.PickProvider => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, "[login] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          scr.set_picker(io, pal, None)
+          if chosen == "" {
+            att_set_overlay(sh, None)
+          } else {
+            att_login_provider(os, scr, pal, sh, chosen)
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
+    TuiOverlay.PasteKey(provider: prov, env_name: en, buf: b) => {
+      var nb = b
+      var changed = false
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_approval_prompt(io, pal, "")
+          emit_tui_cmd_output(io, scr, pal, "[login] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          att_set_overlay(sh, None)
+          scr.set_approval_prompt(io, pal, "")
+          att_login(os, scr, pal, sh, prov, b.trim())
+        }
+        tui.KeyEvent.Backspace => { nb = pop_last_ascii_or_utf8(b); changed = true }
+        tui.KeyEvent.CtrlU => { nb = ""; changed = true }
+        tui.KeyEvent.Char(s: ch) => { nb = b + strip_newlines_single(ch); changed = true }
+        tui.KeyEvent.Paste(text: ptxt) => { nb = b + strip_newlines_single(ptxt); changed = true }
+        tui.KeyEvent.CtrlV => {
+          let add = strip_newlines_single(try_read_clipboard_text(os))
+          if add != "" { nb = b + add; changed = true }
+        }
+        _ => {}
+      }
+      if changed {
+        att_set_overlay(sh, Some(TuiOverlay.PasteKey(provider: prov, env_name: en, buf: nb)))
+        scr.set_approval_prompt(io, pal, format_paste_key_prompt(en, nb))
+      }
+    }
+    TuiOverlay.PickPrefixReuse(sid: psid) => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          att_set_prefix(os, scr, pal, sh, psid, false)
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? "fresh"
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          att_set_prefix(os, scr, pal, sh, psid, chosen == "reuse")
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 2) }
+      }
+    }
+    TuiOverlay.BgTaskList => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          if chosen != "" {
+            att_open_task_detail(os, scr, pal, sh, chosen)
+          } else {
+            att_set_overlay(sh, None)
+            scr.set_picker(io, pal, None)
+          }
+        }
+        tui.KeyEvent.Char(s: ch) => {
+          if ch.to_lower() == "x" {
+            let chosen = scr.picker_selected_value() ?? ""
+            if chosen != "" {
+              att_stop_task(os, scr, pal, sh, chosen)
+              att_open_tasks(os, scr, pal, sh, chosen)
+            }
+          } else {
+            let _ = att_picker_nav(io, scr, pal, k, 9)
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
+    TuiOverlay.BgTaskDetail(task_id: tid) => {
+      match k {
+        tui.KeyEvent.Left => {
+          scr.set_detail(io, pal, None)
+          att_open_tasks(os, scr, pal, sh, tid)
+        }
+        tui.KeyEvent.Enter | tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_detail(io, pal, None)
+        }
+        tui.KeyEvent.Char(s: ch) => {
+          if ch == " " {
+            att_set_overlay(sh, None)
+            scr.set_detail(io, pal, None)
+          } else if ch.to_lower() == "x" {
+            att_stop_task(os, scr, pal, sh, tid)
+            att_open_task_detail(os, scr, pal, sh, tid)
+          }
+        }
+        _ => {}
+      }
+    }
+    // The ask picker is driven by `pending_ask` in this client.
+    TuiOverlay.AskQuestion(st: _) => return false
+  }
+  true
+}
+
+// ---- Locally handled commands ----
+
+/// Runs a slash command that needs the terminal (pickers, session switch). True when handled.
+fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, tr_exp: Str, web_base: Str) -> Bool uses (clock, fs.read, net.dial, proc, stdio, sync) {
+  let io = os.stdio
+  let sid = att_sid(sh)
+  let (cmd, arg) = match tr_exp.find(" ") {
+    Some(sp) => (tr_exp[0..sp].to_lower(), tr_exp[sp + 1..tr_exp.len()].trim())
+    None => (tr_exp.to_lower(), "")
+  }
+  if cmd == "/web" {
+    let (ok, msg) = format_web_command_output(os.proc, web_base, sid, arg, pal)
+    emit_tui_cmd_output(io, scr, pal, msg, ok)
+  } else if (cmd == "/clear" || cmd == "/new") && arg == "" {
+    let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
+    let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm))]))
+    let new_id = ambient.get_str(v, "id").trim()
+    if code >= 200 && code < 300 && new_id != "" {
+      att_switch_session(os, sh, new_id, 0)
+      scr.set_todos(io, pal, [])
+      emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
+    } else {
+      emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
+    }
+  } else if cmd == "/model" && (arg == "" || arg.to_lower() == "refresh") {
+    att_open_model_picker(os, scr, pal, sh, arg != "")
+  } else if cmd == "/login" && arg == "" {
+    match att_get(os, sh, "/providers") {
+      Some(pv) => {
+        att_set_overlay(sh, Some(TuiOverlay.PickProvider))
+        scr.set_picker(io, pal, Some(provider_picker_from_json(pv)))
+      }
+      None => emit_tui_cmd_output(io, scr, pal, "[login] could not list providers", false)
+    }
+  } else if cmd == "/login" && arg.find(" ").is_none() {
+    att_login_provider(os, scr, pal, sh, arg)
+  } else if cmd == "/login" {
+    let sp = arg.find(" ") ?? arg.len()
+    att_login(os, scr, pal, sh, arg[0..sp], arg[sp..arg.len()].trim())
+  } else if cmd == "/tasks" {
+    att_open_tasks(os, scr, pal, sh)
+  } else if cmd == "/watch" {
+    let cur = match att_get(os, sh, "/watch") {
+      Some(v) => ambient.get_bool(v, "on", true)
+      None => true
+    }
+    let lo = arg.to_lower()
+    let next_w = if lo == "on" || lo == "true" { true } else if lo == "off" || lo == "false" { false } else { !cur }
+    let (code, v) = att_post(os, sh, "/watch", ambient.jobj([("on", ambient.jbool(next_w))]))
+    if code == 200 {
+      let on = ambient.get_bool(v, "on", next_w)
+      let stxt = if on { "ON (autonomous responses to incoming peer messages)" } else { "OFF (displays incoming peer messages without auto-running)" }
+      emit_tui_cmd_output(io, scr, pal, "Peer inbox watch: ${pal.bold}${stxt}${pal.reset}")
+    } else {
+      emit_tui_cmd_output(io, scr, pal, "[watch] ${ambient.get_str(v, "error")}", false)
+    }
+  } else if cmd == "/resume" {
+    if arg == "" {
+      emit_tui_cmd_output(io, scr, pal, format_saved_sessions(os.fs, sh.state_dir, sid, pal))
+    } else {
+      att_resume(os, scr, pal, sh, arg)
+    }
+  } else {
+    return false
+  }
+  true
+}
+
+// ---- The client ----
+
+/// Thin TUI client attached to a live `hxo` server over HTTP, live-synced
+/// with the Web UI and any other attached terminals.
+fn run_attached_tui(
+  os: Os,
+  base_url_raw: Str,
+  health: json.Value,
+  cfg: HxoConfig,
+  req_sid: Str,
+  session_name: Str,
+  init_prompt: Str,
+  self_hosted: Bool = false,
+) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  var base_url = base_url_raw.trim()
+  while base_url.ends_with("/") { base_url = base_url[0..base_url.len() - 1] }
+  let init_mode = ambient.get_str(health, "mode")
+  let eff_mode = if init_mode == "plan" || init_mode == "ask" { init_mode } else { "edit" }
+  let model = ambient.get_str(health, "model")
+  let api_fmt = ambient.get_str(health, "api_format")
+  let tools_n = ambient.get_int(health, "active_tools", 0)
+  let plugins_n = ambient.get_int(health, "plugins", 0)
+  // Resolve the requested session, or create a fresh one on the server.
+  let sid = if req_sid.trim() != "" {
+    let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid.trim())
+    match daemon_http_json(os.net, "GET", "${base_url}/sessions/${resolved}") {
+      Ok((st_code, _)) => if st_code == 200 { resolved } else {
+        os.stdio.eprintln("error: session '${req_sid}' not found on ${base_url}")
+        return 1
+      }
+      Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+    }
+  } else {
+    let body = ambient.jobj([("mode", ambient.jstr(eff_mode))]).encode()
+    match daemon_http_json(os.net, "POST", "${base_url}/sessions", body) {
+      Ok((st_code, v)) => {
+        let new_id = ambient.get_str(v, "id").trim()
+        if st_code >= 200 && st_code < 300 && new_id != "" {
+          if session_name.trim() != "" {
+            let rb = ambient.jobj([("name", ambient.jstr(session_name.trim()))]).encode()
+            let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${new_id}/rename", rb).ignore_err("rename attached")
+          }
+          new_id
+        } else {
+          os.stdio.eprintln("error: failed to create session on ${base_url}")
+          return 1
+        }
+      }
+      Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
+    }
+  }
+  let (rows, cols) = tui.detect_term_size(os)
+  let scr = tui.new_tui_screen(rows, cols, eff_mode)
+  scr.set_slash_commands(tui.default_slash_commands())
+  if !os.stdio.raw_input(true) {
+    return -1
+  }
+  let pal = cli_default_palette()
+  scr.seed_history(load_cli_history(os.fs, cfg.state_dir))
+  let resumed_sess_opt: Session? = if req_sid != "" { att_read_session_file(os, cfg.state_dir, sid) } else { None }
+  let att_banner_sid = match resumed_sess_opt {
+    Some(rs) => rs.display_label()
+    None => sid
+  }
+  // With the Web UI off (`--no-web`), the own server listens on a private port:
+  // no banner line and no `/web` URL for it.
+  let web_base = if self_hosted && !cfg.web_enabled { "" } else { base_url }
+  let web_label = if web_base == "" { "" } else if self_hosted { "${base_url}/s/${sid}" } else { "${base_url}/s/${sid} (attached)" }
+  let banner = tui.render_tui_banner(
+    pal,
+    if model != "" { model } else { cfg.model },
+    if api_fmt != "" { api_fmt } else { cfg.api_format },
+    cfg.workspace,
+    att_banner_sid,
+    tools_n,
+    plugins_n,
+    web_label,
+  )
+  scr.start(os.stdio, pal, banner)
+  match resumed_sess_opt {
+    Some(rs) => {
+      if !rs.messages.is_empty() {
+        replay_session_history_tui(os.stdio, scr, pal, rs)
+      }
+    }
+    None => {}
+  }
+
+  let sh = AttShared{
+    base_url: base_url,
+    state_dir: cfg.state_dir,
+    active_sid: Mutex.new(sid),
+    sid_epoch: Atomic.new(0),
+    ev_cursor: Atomic.new(0),
+    cur_mode: Mutex.new(eff_mode),
+    busy: Atomic.new(false),
+    canceling: Atomic.new(false),
+    tool_interrupted: Atomic.new(false),
+    pending_ap: Mutex.new(None),
+    pending_ask: Mutex.new(None),
+    overlay: Mutex.new(None),
+    last_local_echo: Mutex.new(""),
+    spin: Mutex.new(AttSpin{}),
+  }
+  att_refresh_slash(os, scr, sh)
+  att_sync_telemetry(os, scr, pal, sh)
+
+  // Start after existing events, so history replays from the session file, not the stream.
+  match daemon_http_json(os.net, "GET", "${base_url}/sessions/${sid}/events?after=0") {
+    Ok((200, v)) => match v.get("events") {
+      Some(json.Value.List(xs)) => {
+        var mx = 0
+        for x in xs {
+          let sq = ambient.get_int(x, "seq", 0)
+          if sq > mx { mx = sq }
+        }
+        sh.ev_cursor.set(mx)
+        if !xs.is_empty() && !self_hosted {
+          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Attached to live session ${sid} (${xs.len()} prior events · ${base_url}/s/${sid})${pal.reset}")
+        }
+      }
+      _ => {}
+    }
+    _ => {}
+  }
+
+  if init_prompt != "" {
+    scr.println(os.stdio, pal, "")
+    scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, init_prompt, scr.cols()))
+    scr.println(os.stdio, pal, "")
+    let _ = sh.last_local_echo.with(fn(var s: Str) -> Int { s = init_prompt; 0 })
+    let body = ambient.jobj([("prompt", ambient.jstr(init_prompt))]).encode()
+    let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${sid}/messages", body).ignore_err("send init prompt")
+  }
+
+  let tui_alive = Atomic.new(true)
+  scope asc {
+    asc.spawn(fn() { att_ticker(os, scr, pal, sh, tui_alive) })
+    asc.spawn(fn() { att_event_loop(os, scr, pal, sh, tui_alive) })
+
+    // Main keyboard loop.
+    var last_ctrlc_ms = 0
+    var key_parser = tui.RawKeyParser{}
+    while true {
+      let maybe_bs = os.stdio.read_bytes(4096) ?? _ => None
+      let bs = match maybe_bs {
+        Some(b) => if b.is_empty() { break } else { b }
+        None => break
+      }
+      var should_quit = false
+      for k in key_parser.feed(bs) {
+        if att_overlay_key(os, scr, pal, sh, k) { continue }
+        let ask_opt = read_pending_ask(sh.pending_ask)
+        match ask_opt {
+          Some(qs) => {
+            let kb_sid = att_sid(sh)
+            let (next_qs, maybe_ans) = step_ask_question_key(os, scr, pal, qs, k)
+            match next_qs {
+              Some(nqs) => write_pending_ask(sh.pending_ask, Some(nqs))
+              None => {
+                write_pending_ask(sh.pending_ask, None)
+                match maybe_ans {
+                  Some(ans) => {
+                    let body = encode_question_answer_body(qs.qid, ans)
+                    let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/answer", body).ignore_err("remote answer")
+                    let sum = format_question_answer_summary(qs.questions, ans)
+                    if ans.declined {
+                      scr.println(os.stdio, pal, "  ${pal.muted}⎿  [question] declined${pal.reset}")
+                    } else {
+                      scr.println(os.stdio, pal, "  ${pal.ok}⎿  ${sum}${pal.reset}")
+                    }
+                  }
+                  None => {}
+                }
+              }
+            }
+            continue
+          }
+          None => {}
+        }
+        let ap_opt = sh.pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
+        match ap_opt {
+          Some((aid, tool)) => {
+            var handled = false
+            var allow = false
+            var always = false
+            match k {
+              tui.KeyEvent.Char(s: ch) => {
+                let lc = ch.to_lower()
+                if lc == "y" {
+                  handled = true; allow = true
+                } else if lc == "a" {
+                  handled = true; allow = true; always = true
+                } else if lc == "n" {
+                  handled = true; allow = false
+                }
+              }
+              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => { handled = true; allow = false }
+              _ => {}
+            }
+            if handled {
+              let kb_sid = att_sid(sh)
+              let ab = ambient.jobj([
+                ("id", ambient.jstr(aid)),
+                ("allow", ambient.jbool(allow)),
+                ("always", ambient.jbool(always)),
+                ("tool", ambient.jstr(tool)),
+              ]).encode()
+              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/approve", ab).ignore_err("remote approve")
+              let _ = sh.pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = None; 0 })
+              scr.set_approval_prompt(os.stdio, pal, "")
+              scr.println(os.stdio, pal, "${pal.muted}[approval] ${if allow { if always { "allowed for session" } else { "allowed" } } else { "denied" }}${pal.reset}")
+            }
+            continue
+          }
+          None => {}
+        }
+        let kb_sid = att_sid(sh)
+        match k {
+          tui.KeyEvent.Up => {
+            // Empty composer: take back the newest queued steering message to edit.
+            var recalled = ""
+            if scr.editor_is_empty() && !scr.slash_menu_open() {
+              let (_, pv) = att_post(os, sh, "/sessions/${kb_sid}/steer/pop", ambient.jobj([]), 3000)
+              recalled = ambient.get_str(pv, "text").trim()
+            }
+            if recalled != "" {
+              att_sync_telemetry(os, scr, pal, sh)
+              scr.set_editor_text(os.stdio, pal, recalled)
+            } else {
+              let _ = scr.apply_key(os.stdio, pal, k)
+            }
+          }
+          tui.KeyEvent.Down => {
+            // Empty composer: open background tasks when there are any.
+            var opened = false
+            if scr.editor_is_empty() && !scr.slash_menu_open() {
+              match att_get(os, sh, "/sessions/${kb_sid}/tasks", 3000) {
+                Some(tv) => match tv.get("picker") {
+                  Some(pv) => if picker_menu_from_json(pv).is_some() {
+                    att_open_tasks(os, scr, pal, sh)
+                    opened = true
+                  }
+                  None => {}
+                }
+                None => {}
+              }
+            }
+            if !opened { let _ = scr.apply_key(os.stdio, pal, k) }
+          }
+          tui.KeyEvent.CtrlT => {
+            let _ = scr.toggle_todos_collapsed(os.stdio, pal)
+          }
+          tui.KeyEvent.CtrlB => {
+            let (_, bv) = att_post(os, sh, "/sessions/${kb_sid}/background", ambient.jobj([]))
+            if ambient.get_int(bv, "moved", 0) > 0 {
+              scr.println(os.stdio, pal, "")
+              scr.print_gutter(os.stdio, pal, "${pal.accent}⚙${pal.reset} ", "  ", 2, 2, "${pal.muted}moving foreground Bash to background…${pal.reset}")
+              scr.println(os.stdio, pal, "")
+              scr.set_bg_shell_count(os.stdio, pal, ambient.get_int(bv, "running", 0))
+            }
+          }
+          tui.KeyEvent.CtrlC => {
+            if sh.busy.get() {
+              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")
+              last_ctrlc_ms = 0
+              if !sh.canceling.swap(true) {
+                scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              }
+            } else if !scr.editor_is_empty() {
+              scr.clear_editor(os.stdio, pal)
+              last_ctrlc_ms = 0
+            } else {
+              let now = os.clock.now().unix_millis()
+              if last_ctrlc_ms > 0 && now - last_ctrlc_ms <= 2500 {
+                should_quit = true
+                break
+              }
+              last_ctrlc_ms = now
+              scr.set_status_line2(os.stdio, pal, "ctrl+c again to exit")
+            }
+          }
+          tui.KeyEvent.Paste(text: ptxt) => {
+            last_ctrlc_ms = 0
+            scr.apply_paste(os.stdio, pal, os.fs, ptxt)
+          }
+          tui.KeyEvent.CtrlV => {
+            last_ctrlc_ms = 0
+            match try_read_clipboard_image(os, cfg.state_dir) {
+              Some(img_path) => scr.attach_image(os.stdio, pal, img_path)
+              None => {
+                let txt = try_read_clipboard_text(os)
+                if txt != "" {
+                  scr.apply_paste(os.stdio, pal, os.fs, txt)
+                }
+              }
+            }
+          }
+          tui.KeyEvent.ShiftTab => {
+            let nm = sh.cur_mode.with(fn(var m: Str) -> Str {
+              let nxt = cycle_mode(m)
+              m = nxt
+              nxt
+            })
+            scr.set_mode(os.stdio, pal, nm)
+            let mb = ambient.jobj([("mode", ambient.jstr(nm))]).encode()
+            let _ = daemon_http_json(os.net, "POST", "${base_url}/mode", mb).ignore_err("remote mode")
+          }
+          tui.KeyEvent.Esc => {
+            if scr.slash_menu_open() {
+              let _ = scr.apply_key(os.stdio, pal, tui.KeyEvent.Esc)
+            } else if sh.busy.get() {
+              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")
+              if !sh.canceling.swap(true) {
+                scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+              }
+            }
+          }
+          tui.KeyEvent.CtrlD => {
+            if scr.editor_is_empty() { should_quit = true; break }
+          }
+          _ => {
+            if last_ctrlc_ms > 0 {
+              last_ctrlc_ms = 0
+              scr.set_status_line2(os.stdio, pal, "")
+            }
+            match scr.apply_key(os.stdio, pal, k) {
+              Some(sp) => {
+                let tr_disp = sp.display.trim()
+                let tr_exp = sp.expanded.trim()
+                if tr_exp == "/quit" || tr_exp == "/exit" {
+                  should_quit = true
+                  break
+                }
+                if tr_exp != "" || !sp.image_paths.is_empty() {
+                  let safe_disp = sanitize_login_echo(if tr_disp != "" { tr_disp } else if tr_exp != "" { tr_exp } else { "[Image]" })
+                  if sh.busy.get() { sh.tool_interrupted.set(true) }
+                  scr.println(os.stdio, pal, "")
+                  scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+                  if !tr_exp.starts_with("/") {
+                    scr.println(os.stdio, pal, "")
+                  }
+                  if tr_exp.starts_with("/") && sp.image_paths.is_empty() && att_local_command(os, scr, pal, sh, tr_exp, web_base) {
+                    // Handled here (pickers, session switch).
+                    att_sync_telemetry(os, scr, pal, sh)
+                  } else if tr_exp.starts_with("/") && sp.image_paths.is_empty() {
+                    let (ok, out_s, rv) = attached_slash_command(os.net, base_url, kb_sid, tr_exp)
+                    if ambient.get_bool(rv, "handled", true) {
+                      let nm = ambient.get_str(rv, "mode")
+                      if nm != "" {
+                        let _ = sh.cur_mode.with(fn(var m: Str) -> Int { m = nm; 0 })
+                        scr.set_mode(os.stdio, pal, nm)
+                      }
+                      if tr_exp.starts_with("/todo") {
+                        match att_read_session_file(os, cfg.state_dir, kb_sid) {
+                          Some(ts) => if !has_active_todos(ts.todos) { scr.set_todos(os.stdio, pal, []) }
+                          None => {}
+                        }
+                      }
+                      if ambient.get_bool(rv, "refresh_slash", false) {
+                        att_refresh_slash(os, scr, sh)
+                      }
+                      let eff_out = if out_s.trim() != "" { out_s } else if nm != "" { "Switched mode -> ${nm}" } else { "" }
+                      emit_tui_cmd_output(os.stdio, scr, pal, eff_out, ok)
+                      att_sync_telemetry(os, scr, pal, sh)
+                    } else {
+                      // Not a command: a skill or prompt the server expands.
+                      scr.println(os.stdio, pal, "")
+                      let _ = sh.last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
+                      let mb = ambient.jobj([("prompt", ambient.jstr(tr_exp))]).encode()
+                      let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb).ignore_err("remote slash prompt")
+                    }
+                  } else {
+                    let _ = sh.last_local_echo.with(fn(var s: Str) -> Int { s = tr_exp; 0 })
+                    var img_vals: List[json.Value] = []
+                    for ip in sp.image_paths { img_vals.push(ambient.jstr(ip)) }
+                    let mb = ambient.jobj([("prompt", ambient.jstr(tr_exp)), ("image_paths", ambient.jlist(img_vals))]).encode()
+                    match daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb) {
+                      Ok((202, v)) => {
+                        if ambient.get_bool(v, "steered", false) {
+                          scr.set_status_line2(os.stdio, pal, "steering message queued")
+                          att_sync_telemetry(os, scr, pal, sh)
+                        }
+                      }
+                      Ok((404, _)) => {
+                        // The session was deleted from the Web UI: continue in a fresh one.
+                        let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
+                        let nb = ambient.jobj([("mode", ambient.jstr(cm))]).encode()
+                        match daemon_http_json(os.net, "POST", "${base_url}/sessions", nb) {
+                          Ok((sc_n, vn)) => {
+                            let new_id = ambient.get_str(vn, "id").trim()
+                            if sc_n >= 200 && sc_n < 300 && new_id != "" {
+                              att_switch_session(os, sh, new_id, 0)
+                              scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Previous session was removed; started new session ${new_id}${pal.reset}")
+                              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${new_id}/messages", mb).ignore_err("retry message")
+                            }
+                          }
+                          Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                        }
+                      }
+                      Ok((sc_c, v)) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}HTTP ${sc_c}: ${ambient.get_str(v, "error")}${pal.reset}")
+                      Err(e) => scr.print_gutter(os.stdio, pal, "${pal.err}✕${pal.reset} ", "  ", 2, 2, "${pal.err}${e}${pal.reset}")
+                    }
+                  }
+                }
+              }
+              None => {}
+            }
+          }
+        }
+      }
+      if should_quit { break }
+    }
+    tui_alive.set(false)
+  }
+
+  let final_sid = att_sid(sh)
+  att_leave_presence(os, sh, final_sid)
+  save_cli_history(os.fs, cfg.state_dir, scr.history_entries())
+  scr.stop(os.stdio)
+  let _ = os.stdio.raw_input(false)
+  print_resume_hint(os, pal, final_sid)
+  0
+}

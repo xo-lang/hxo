@@ -2,6 +2,7 @@
 // live reactive mode switching (`/plan` vs `/edit`), sessions, approvals,
 // and `/rewind` rollback.
 use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
 use std/base64
 use std/http
 use std/json
@@ -170,9 +171,233 @@ pub fn build_daemon_router(
   cfg_box: Mutex[HxoConfig]? = None,
   active_sid_box: Mutex[Str]? = None,
   server_alive: Atomic[Bool]? = None,
+  os_bridge: OsBridge? = None,
+  watch_flag: Atomic[Bool]? = None,
 ) -> http.Router uses (clock, env, fs, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
+
+  // Client API for terminal UIs (attached and self-attached), returning data
+  // that each client renders itself: models, providers, slash commands,
+  // background tasks, peer inbox watch, and session activation.
+  r.handle("GET /models", fn(req: http.Request) -> http.Response ! Str {
+    let refresh = (req.query("refresh") ?? "") != ""
+    var cur = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let (n_tot, n_prov) = discover_all_authenticated_models(os.env, rt, cur, refresh)
+    if n_tot > 0 {
+      match cfg_box {
+        Some(cb) => write_cfg_box(cb, cur)
+        None => {}
+      }
+    }
+    let note = if n_tot <= 0 { "" } else if n_prov > 1 { "${n_tot} live across ${n_prov} providers" } else { "${n_tot} live" }
+    Ok(json_resp(200, model_list_json(os.env, cur, rt, note).encode()))
+  })
+
+  r.handle("GET /providers", fn(_req: http.Request) -> http.Response ! Str {
+    let cur = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    Ok(json_resp(200, provider_list_json(os.env, cur, rt).encode()))
+  })
+
+  // Body: {"provider": NAME, "key": API_KEY (optional)}; the key never appears in a response or event.
+  r.handle("POST /sessions/{id}/login", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let prov = ambient.get_str(v, "provider").trim()
+    let key = ambient.get_str(v, "key").trim()
+    if prov == "" || prov.contains(" ") {
+      return Ok(json_err(400, "missing or invalid 'provider'"))
+    }
+    let cmd = if key != "" { "/login ${prov} ${key}" } else { "/login ${prov}" }
+    let (handled, res_v) = dispatch_ambient_command(rt, sid, cmd, false)
+    if !handled {
+      return Ok(json_err(400, "login command not available"))
+    }
+    Ok(json_resp(200, ambient.jobj([
+      ("ok", ambient.jbool(ambient.get_bool(res_v, "ok", true))),
+      ("output", ambient.jstr(ambient.get_str(res_v, "output"))),
+    ]).encode()))
+  })
+
+  r.handle("GET /slash", fn(_req: http.Request) -> http.Response ! Str {
+    var rows: List[json.Value] = []
+    for c in collect_slash_commands(rt) {
+      rows.push(ambient.jobj([
+        ("name", ambient.jstr(c.name)),
+        ("description", ambient.jstr(c.description)),
+        ("needs_arg", ambient.jbool(c.needs_arg)),
+      ]))
+    }
+    Ok(json_resp(200, ambient.jlist(rows).encode()))
+  })
+
+  r.handle("GET /sessions/{id}/tasks", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match os_bridge {
+      Some(br) => Ok(json_resp(200, ambient.jobj([
+        ("running", ambient.jint(br.running_bg_count(sid))),
+        ("picker", picker_menu_to_json(build_bg_tasks_picker(os, br, sid, req.query("selected") ?? ""))),
+      ]).encode()))
+      None => Ok(json_resp(200, ambient.jobj([("running", ambient.jint(0)), ("picker", picker_menu_to_json(tui.PickerMenu{title: "Background tasks", items: []}))]).encode()))
+    }
+  })
+
+  r.handle("GET /tasks/{tid}", fn(req: http.Request) -> http.Response ! Str {
+    let tid = req.param("tid")
+    match os_bridge {
+      Some(br) => match build_bg_task_detail(os, br, tid) {
+        Some(dp) => Ok(json_resp(200, detail_panel_to_json(dp).encode()))
+        None => Ok(json_err(404, "task not found: ${tid}"))
+      }
+      None => Ok(json_err(404, "task not found: ${tid}"))
+    }
+  })
+
+  r.handle("POST /sessions/{id}/tasks/{tid}/stop", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let tid = req.param("tid")
+    match os_bridge {
+      Some(br) => {
+        let _ = br.exec_tool("TaskStop", ambient.jobj([
+          ("session_id", ambient.jstr(sid)),
+          ("workspace", ambient.jstr(cfg.workspace)),
+          ("args", ambient.jobj([("task_id", ambient.jstr(tid))])),
+        ])).ignore_err("stop bg task over http")
+        Ok(json_resp(200, ambient.jobj([("running", ambient.jint(br.running_bg_count(sid)))]).encode()))
+      }
+      None => Ok(json_err(404, "task not found: ${tid}"))
+    }
+  })
+
+  // Ctrl+B: move the session's foreground shell command to the background.
+  r.handle("POST /sessions/{id}/background", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match os_bridge {
+      Some(br) => {
+        let n = br.background_foreground(sid)
+        Ok(json_resp(200, ambient.jobj([
+          ("moved", ambient.jint(n)),
+          ("running", ambient.jint(br.running_bg_count(sid) + n)),
+        ]).encode()))
+      }
+      None => Ok(json_resp(200, ambient.jobj([("moved", ambient.jint(0)), ("running", ambient.jint(0))]).encode()))
+    }
+  })
+
+  // Status-line telemetry (effort, tokens, cost) and queued steering messages.
+  r.handle("GET /sessions/{id}/telemetry", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let cur = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let (in_tok, cached_tok, cost) = match st.get_session(sid) {
+      Some(s) => (s.input_tokens, s.cached_input_tokens, s.cost_usd)
+      None => return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    var steer: List[json.Value] = []
+    for p in st.pending_steer_previews(sid) { steer.push(ambient.jstr(p)) }
+    Ok(json_resp(200, ambient.jobj([
+      ("hint", ambient.jstr(format_live_telemetry_hint(cur.effort, in_tok, cached_tok, cost))),
+      ("steer", ambient.jlist(steer)),
+    ]).encode()))
+  })
+
+  // Up on an empty composer: take back the newest queued steering message to edit it.
+  r.handle("POST /sessions/{id}/steer/pop", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match st.pop_pending_steer(sid) {
+      Some(sm) => Ok(json_resp(200, ambient.jobj([("text", ambient.jstr(sm.text))]).encode()))
+      None => Ok(json_resp(200, ambient.jobj([("text", ambient.jstr(""))]).encode()))
+    }
+  })
+
+  // Heartbeat from a terminal client: keeps the session listed as active for bus peers.
+  r.handle("POST /sessions/{id}/presence", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match st.get_session(sid) {
+      Some(s) => {
+        touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), s)
+        Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
+  })
+
+  // A terminal client left the session (switched away or exited): drop it from the active list.
+  r.handle("DELETE /sessions/{id}/presence", fn(req: http.Request) -> http.Response ! Str {
+    remove_active_presence(os.fs, st.effective_bus_dir(), req.param("id"))
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
+  })
+
+  r.handle("GET /watch", fn(_req: http.Request) -> http.Response ! Str {
+    let on = match watch_flag {
+      Some(w) => w.get()
+      None => true
+    }
+    Ok(json_resp(200, ambient.jobj([("on", ambient.jbool(on))]).encode()))
+  })
+
+  r.handle("POST /watch", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    match watch_flag {
+      Some(w) => {
+        w.set(ambient.get_bool(v, "on", !w.get()))
+        Ok(json_resp(200, ambient.jobj([("on", ambient.jbool(w.get()))]).encode()))
+      }
+      None => Ok(json_err(400, "inbox watch is not configurable on this server"))
+    }
+  })
+
+  // Makes a saved session live for a client that resumes it: restores its
+  // provider and model like the standalone `/resume`, and reports whether the
+  // cached prompt prefix drifted (the client then offers reuse or fresh).
+  r.handle("POST /sessions/{id}/activate", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let s = match ensure_session_loaded(os, st, sid) {
+      Some(x) => x
+      None => return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    var note = ""
+    var drift_v = ambient.jobj([("changed", ambient.jbool(false))])
+    match cfg_box {
+      Some(cb) => {
+        var cur = read_cfg_box(cb)
+        note = restore_session_provider_model(os.env, rt, Some(cb), cur, s, true, true)
+        let drift = inspect_prefix_drift(os.fs, rt, read_cfg_box(cb), s, os.clock.now().unix_millis())
+        if drift.changed {
+          drift_v = ambient.jobj([
+            ("changed", ambient.jbool(true)),
+            ("picker", picker_menu_to_json(build_prefix_reuse_picker(drift))),
+          ])
+        }
+      }
+      None => {}
+    }
+    Ok(json_resp(200, ambient.jobj([
+      ("session", json.parse_value(json.encode_str(s.summary())) ?? _ => ambient.jobj([])),
+      ("restored", ambient.jstr(note)),
+      ("prefix_drift", drift_v),
+    ]).encode()))
+  })
+
+  // Body: {"reuse": Bool}: keep the cached prompt prefix, or apply the fresh one.
+  r.handle("POST /sessions/{id}/prefix", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    if st.get_session(sid).is_none() {
+      return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    let reuse = ambient.get_bool(v, "reuse", false)
+    st.set_freeze_prefix(sid, reuse)
+    Ok(json_resp(200, ambient.jobj([("reuse", ambient.jbool(reuse))]).encode()))
+  })
 
   r.handle("GET /", fn(_req: http.Request) -> http.Response ! Str {
     let html = render_web_ui_html(rt, cfg, "")
@@ -439,6 +664,10 @@ pub fn build_daemon_router(
       return Ok(json_err(404, "session not found: ${sid}"))
     }
     let start_after = Int.parse(req.query("after") ?? "0") ?? 0
+    // `ping_ms`: keep-alive interval (default 12 s); terminal clients ask for
+    // about 1 s so a blocked read returns often enough to notice a session switch.
+    let ping_ms = Int.parse(req.query("ping_ms") ?? "") ?? 12000
+    let ping_ticks = if ping_ms < 100 { 4 } else { ping_ms / 25 }
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       w.set_header("Content-Type", "text/event-stream")
       w.set_header("Cache-Control", "no-cache")
@@ -466,7 +695,7 @@ pub fn build_daemon_router(
               w.flush()?
             } else {
               idle_ticks = idle_ticks + 1
-              if idle_ticks >= 480 {
+              if idle_ticks >= ping_ticks {
                 idle_ticks = 0
                 let _ = w.write(": ping\n\n".bytes())?
                 w.flush()?
@@ -506,7 +735,19 @@ pub fn build_daemon_router(
     }
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let prompt = ambient.get_str(v, "prompt").trim()
-    let img_paths = save_uploaded_images(os, cfg.state_dir, v)
+    var img_paths = save_uploaded_images(os, cfg.state_dir, v)
+    // A terminal client on this machine sends the paths of images it attached.
+    match v.get("image_paths") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Str(p) => if p != "" && (os.fs.exists(p) ?? _ => false) { img_paths.push(p) }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
     if prompt == "" && img_paths.is_empty() {
       return Ok(json_err(400, "missing 'prompt'"))
     }

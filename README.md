@@ -73,6 +73,25 @@ hxo run --profile profiles/local-qwen4.json "Run xo test and summarize any failu
 hxo run --json --profile profiles/local-qwen4.json "Fix the bug in foo.xo"
 ```
 
+### One terminal client
+
+Every terminal, the first one included, is a client of an hxo server's HTTP
+API: the first `hxo` in a workspace starts the server in its own process and
+attaches to it, and later terminals (and the Web UI) attach to the same server.
+So `/model`, `/login`, `/resume`, `/tasks` and `/watch` behave the same in every
+terminal. The server returns data (models, providers, background tasks) and each
+client draws its own pickers; events stream over SSE
+(`GET /sessions/{id}/stream`). With `--no-web` the server listens on a private
+loopback port that other terminals do not discover.
+
+Client API routes (besides sessions, messages, events, approvals and commands):
+`GET /models[?refresh=1]`, `GET /providers`, `POST /sessions/{id}/login`,
+`GET /slash`, `GET /sessions/{id}/tasks`, `GET /tasks/{tid}`,
+`POST /sessions/{id}/tasks/{tid}/stop`, `POST /sessions/{id}/background`,
+`GET|POST /watch`, `POST /sessions/{id}/activate`, `POST /sessions/{id}/prefix`,
+`GET /sessions/{id}/telemetry`, `POST /sessions/{id}/steer/pop`, and
+`POST|DELETE /sessions/{id}/presence`.
+
 ### Web UI Daemon (`daemon`)
 
 ```sh

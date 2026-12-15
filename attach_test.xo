@@ -1,0 +1,289 @@
+// Tests for the terminal-client API (daemon.xo routes for terminal
+// clients), the shared data shapes (attach_api.xo), and
+// a guard that the terminal client handles its local commands.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
+use std/http
+use std/json
+use std/testing
+
+fn aget(body: Str, key: Str) -> Str {
+  let v = json.parse_value(body) ?? _ => return ""
+  ambient.get_str(v, key)
+}
+
+test "client API routes: models, providers, slash, tasks, watch, activate, prefix, telemetry, steer, login" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: "/tmp/hxo-attach-test", model: "qwen4", models: ["qwen4", "qwen4-mini"]}
+    let cfg_box = Mutex.new(cfg)
+    let watch = Atomic.new(true)
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(cfg_box), None, None, Some(bridge), Some(watch))
+
+    // GET /models: rows with the current model marked, and a picker built from them.
+    let m = r.call(http.new_request("GET", "http://x/models", {}, b""))
+    expect(m.status) == 200
+    let mv = json.parse_value(m.body.to_str_lossy()) ?? _ => fault("models json")
+    let pm = model_picker_from_json(mv)
+    expect(pm.title) == "Select model"
+    var saw_mini = false
+    var cur_label = ""
+    for it in pm.items {
+      if it.label == "qwen4-mini" { saw_mini = true }
+      if it.active { cur_label = it.label }
+    }
+    expect(saw_mini) == true
+    expect(cur_label) == "qwen4"
+    expect(pm.items[pm.selected].label) == "qwen4"
+
+    // GET /providers: a list (may be empty without plugins), never a raw key.
+    let pr = r.call(http.new_request("GET", "http://x/providers", {}, b""))
+    expect(pr.status) == 200
+    expect(pr.body.to_str_lossy().contains("\"providers\"")) == true
+
+    // GET /slash: includes the built-in commands with descriptions.
+    let sl = r.call(http.new_request("GET", "http://x/slash", {}, b""))
+    expect(sl.status) == 200
+    expect(sl.body.to_str_lossy().contains("\"/model\"")) == true
+
+    // A session to work with.
+    let c1 = r.call(http.new_request("POST", "http://x/sessions", {}, b""))
+    let sid = aget(c1.body.to_str_lossy(), "id")
+    expect(sid != "") == true
+
+    // GET /sessions/{id}/tasks: none running, an empty picker; unknown task is 404.
+    let tk = r.call(http.new_request("GET", "http://x/sessions/${sid}/tasks", {}, b""))
+    expect(tk.status) == 200
+    let tv = json.parse_value(tk.body.to_str_lossy()) ?? _ => fault("tasks json")
+    expect(ambient.get_int(tv, "running", -1)) == 0
+    let t404 = r.call(http.new_request("GET", "http://x/tasks/nope", {}, b""))
+    expect(t404.status) == 404
+
+    // POST /sessions/{id}/background with nothing in the foreground moves nothing.
+    let bgr = r.call(http.new_request("POST", "http://x/sessions/${sid}/background", {}, b"{}"))
+    expect(bgr.status) == 200
+    expect(bgr.body.to_str_lossy().contains("\"moved\":0")) == true
+
+    // GET/POST /watch toggles the server's inbox watch flag.
+    let w0 = r.call(http.new_request("GET", "http://x/watch", {}, b""))
+    expect(w0.body.to_str_lossy().contains("\"on\":true")) == true
+    let w1 = r.call(http.new_request("POST", "http://x/watch", {}, "{\"on\":false}".bytes()))
+    expect(w1.status) == 200
+    expect(watch.get()) == false
+    let wbad = r.call(http.new_request("POST", "http://x/watch", {}, "nope".bytes()))
+    expect(wbad.status) == 400
+
+    // POST /sessions/{id}/activate: found returns the summary; unknown is 404.
+    let act = r.call(http.new_request("POST", "http://x/sessions/${sid}/activate", {}, b"{}"))
+    expect(act.status) == 200
+    let av = json.parse_value(act.body.to_str_lossy()) ?? _ => fault("activate json")
+    expect(ambient.get_str(av.get("session") ?? ambient.jobj([]), "id")) == sid
+    expect(ambient.get_bool(av.get("prefix_drift") ?? ambient.jobj([]), "changed", true)) == false
+    let act404 = r.call(http.new_request("POST", "http://x/sessions/ghost/activate", {}, b"{}"))
+    expect(act404.status) == 404
+
+    // POST /sessions/{id}/prefix records the reuse choice.
+    let px = r.call(http.new_request("POST", "http://x/sessions/${sid}/prefix", {}, "{\"reuse\":true}".bytes()))
+    expect(px.status) == 200
+    expect(px.body.to_str_lossy().contains("\"reuse\":true")) == true
+
+    // GET /sessions/{id}/telemetry and POST /sessions/{id}/steer/pop with no queue.
+    let te = r.call(http.new_request("GET", "http://x/sessions/${sid}/telemetry", {}, b""))
+    expect(te.status) == 200
+    expect(te.body.to_str_lossy().contains("\"steer\":[]")) == true
+    let te404 = r.call(http.new_request("GET", "http://x/sessions/ghost/telemetry", {}, b""))
+    expect(te404.status) == 404
+    let sp = r.call(http.new_request("POST", "http://x/sessions/${sid}/steer/pop", {}, b"{}"))
+    expect(aget(sp.body.to_str_lossy(), "text")) == ""
+
+    // Presence heartbeat and leave: found session 200, unknown heartbeat 404.
+    let ph = r.call(http.new_request("POST", "http://x/sessions/${sid}/presence", {}, b"{}"))
+    expect(ph.status) == 200
+    let ph404 = r.call(http.new_request("POST", "http://x/sessions/ghost/presence", {}, b"{}"))
+    expect(ph404.status) == 404
+    let pd = r.call(http.new_request("DELETE", "http://x/sessions/${sid}/presence", {}, b""))
+    expect(pd.status) == 200
+
+    // POST /sessions/{id}/login rejects a missing or spaced provider name.
+    let lg = r.call(http.new_request("POST", "http://x/sessions/${sid}/login", {}, "{\"provider\":\"a b\"}".bytes()))
+    expect(lg.status) == 400
+    let lg2 = r.call(http.new_request("POST", "http://x/sessions/${sid}/login", {}, "{}".bytes()))
+    expect(lg2.status) == 400
+
+    // POST /sessions/{id}/messages: local image paths that do not exist are dropped.
+    let im = r.call(http.new_request("POST", "http://x/sessions/${sid}/messages", {}, "{\"prompt\":\"hi\",\"image_paths\":[\"/nonexistent/x.png\"]}".bytes()))
+    expect(im.status) == 202
+    match jobs.recv() {
+      Some(j) => {
+        expect(j.prompt) == "hi"
+        expect(j.image_paths.len()) == 0
+      }
+      None => fault("expected job")
+    }
+
+    rt.shutdown()
+    bridge.stop()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "picker and detail panel JSON round trip" {
+  let pm = tui.PickerMenu{
+    title: "T",
+    subtitle: "S",
+    items: [
+      tui.PickerItem{value: "a", label: "A", description: "first"},
+      tui.PickerItem{value: "b", label: "B", description: "second", active: true},
+    ],
+    selected: 1,
+    footer_hint: "hint",
+  }
+  let back = picker_menu_from_json(picker_menu_to_json(pm)) ?? fault("picker decode")
+  expect(back.title) == "T"
+  expect(back.subtitle) == "S"
+  expect(back.items.len()) == 2
+  expect(back.items[1].value) == "b"
+  expect(back.items[1].active) == true
+  expect(back.selected) == 1
+  expect(back.footer_hint) == "hint"
+  // An empty picker decodes to None, and an out-of-range selection to 0.
+  expect(picker_menu_from_json(picker_menu_to_json(tui.PickerMenu{title: "E", items: []})).is_none()) == true
+  var bad = picker_menu_to_json(pm)
+  bad = ambient.jobj([("items", bad.get("items") ?? ambient.jlist([])), ("selected", ambient.jint(9))])
+  expect((picker_menu_from_json(bad) ?? fault("decode")).selected) == 0
+
+  let dp = tui.DetailPanel{
+    title: "task-1",
+    subtitle: "shell",
+    fields: [tui.DetailField{label: "Status", value: "running"}],
+    section_title: "Output",
+    body_lines: ["l1", "l2"],
+    footer_hint: "x to stop",
+  }
+  let dback = detail_panel_from_json(detail_panel_to_json(dp)) ?? fault("detail decode")
+  expect(dback.title) == "task-1"
+  expect(dback.fields[0].value) == "running"
+  expect(dback.body_lines.len()) == 2
+  expect(dback.footer_hint) == "x to stop"
+}
+
+test "model picker values carry the provider only for another provider" {
+  let v = ambient.jobj([
+    ("provider", ambient.jstr("p1")),
+    ("providers", ambient.jlist([ambient.jstr("p1"), ambient.jstr("p2")])),
+    ("models", ambient.jlist([
+      ambient.jobj([("provider", ambient.jstr("p1")), ("model", ambient.jstr("m1")), ("value", ambient.jstr("m1")), ("current", ambient.jbool(true)), ("live", ambient.jbool(true))]),
+      ambient.jobj([("provider", ambient.jstr("p2")), ("model", ambient.jstr("m2")), ("value", ambient.jstr("p2 m2"))]),
+    ])),
+    ("note", ambient.jstr("2 live")),
+  ])
+  let pm = model_picker_from_json(v)
+  expect(pm.items[0].description) == "p1 · current · live"
+  expect(pm.items[1].value) == "p2 m2"
+  expect(pm.subtitle.contains("Providers: p1, p2")) == true
+  expect(pm.subtitle.contains("(2 live)")) == true
+  expect(provider_key_env(ambient.jobj([("providers", ambient.jlist([ambient.jobj([("name", ambient.jstr("p2")), ("api_key_env", ambient.jstr("P2_KEY"))])]))]), "p2")) == "P2_KEY"
+}
+
+test "loopback_base_url maps wildcard hosts to loopback" {
+  expect(loopback_base_url("127.0.0.1:7781")) == "http://127.0.0.1:7781"
+  expect(loopback_base_url("0.0.0.0:9000")) == "http://127.0.0.1:9000"
+  expect(loopback_base_url("[::]:9001")) == "http://127.0.0.1:9001"
+}
+
+/// Slash command names a body of source handles locally, from `PREFIX "/name"` matches.
+fn local_command_names(src: Str, prefix: Str) -> List[Str] {
+  var out: List[Str] = []
+  var rest = src
+  while true {
+    match rest.find(prefix) {
+      Some(i) => {
+        let after = rest[i + prefix.len()..rest.len()]
+        match after.find("\"") {
+          Some(j) => {
+            let nm = after[0..j]
+            if nm.starts_with("/") && !out.contains(nm) { out.push(nm) }
+            rest = after[j..after.len()]
+          }
+          None => break
+        }
+      }
+      None => break
+    }
+  }
+  out
+}
+
+// Guard for the `/model` bug of 2026-12-15 (an attached terminal printed the
+// model list instead of opening the picker).
+// The commands the removed in-process TUI (run_chat_tui) handled in the
+// terminal instead of on the server. The terminal client must keep handling
+// each one itself: sent to the server they print text, not a picker.
+const TERMINAL_LOCAL_COMMANDS: List[Str] = ["/clear", "/new", "/resume", "/tasks", "/watch", "/web", "/login", "/model", "/quit", "/exit"]
+
+test "terminal client handles every command the old in-process TUI handled locally" uses fs {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let att_src = o.fs.read_text("attach_client.xo") ?? e => fault("read attach_client.xo (run from the hxo root): ${e}")
+    var attached = local_command_names(att_src, "cmd == \"")
+    for nm in local_command_names(att_src, "tr_exp == \"") { if !attached.contains(nm) { attached.push(nm) } }
+    var missing: List[Str] = []
+    for nm in TERMINAL_LOCAL_COMMANDS {
+      if !attached.contains(nm) { missing.push(nm) }
+    }
+    expect(missing.join(", ")) == ""
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+// With `/watch off` the server waker shows a peer message (an `agent_msg`
+// event) and keeps it in the session's context without running a turn; with
+// watch on it queues a turn. Standalone TUI behavior, now on the server.
+test "inbox waker: watch off adds peer messages to context, watch on runs them" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let st = new_session_store("")
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let s = st.create_session(o.clock, "/tmp/hxo-waker-test", "edit")
+    let watch = Atomic.new(false)
+    let alive = Atomic.new(true)
+    let _ = st.enqueue_agent_message(s.id, AgentMessage{id: "m1", from_id: "peer-1", from_name: "peer", to_id: s.id, body: "hello there"})
+    scope wsc {
+      wsc.spawn(fn() { run_daemon_inbox_waker(o, st, jobs, alive, None, Some(watch)) })
+      var tries = 0
+      var seen = false
+      while tries < 40 && !seen {
+        o.clock.sleep(50ms)
+        match st.events_after(s.id, 0) {
+          Some((evs, _)) => {
+            for ev in evs {
+              if ev.kind == "agent_msg" && ev.message.contains("hello there") { seen = true }
+            }
+          }
+          None => {}
+        }
+        tries = tries + 1
+      }
+      expect(seen) == true
+      let cur = st.get_session(s.id) ?? fault("session")
+      var in_ctx = false
+      for m in cur.messages {
+        if m.content.encode().contains("hello there") { in_ctx = true }
+      }
+      expect(in_ctx) == true
+      expect(jobs.try_recv().is_none()) == true
+
+      watch.set(true)
+      let _ = st.enqueue_agent_message(s.id, AgentMessage{id: "m2", from_id: "peer-1", from_name: "peer", to_id: s.id, body: "run this"})
+      let job = jobs.recv() ?? fault("expected a queued turn with watch on")
+      expect(job.sid) == s.id
+      expect(job.prompt.contains("run this")) == true
+      alive.set(false)
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
