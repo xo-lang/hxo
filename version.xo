@@ -1,0 +1,15 @@
+// Build identity. scripts/install.sh sets these with `xo build --stamp`
+// (decision 0165): VERSION from `git describe --tags --always --dirty`,
+// XO_VERSION from `xo version`. A plain `xo build` leaves the defaults.
+
+/// hxo's version (a git tag, commits since it and the commit), or "dev".
+const VERSION: Str = "dev"
+
+/// The xo toolchain that built this binary.
+const XO_VERSION: Str = ""
+
+/// One line naming this binary's version and the toolchain that built it.
+pub fn hxo_version_line() -> Str {
+  let built = if XO_VERSION != "" { " (built with ${XO_VERSION})" } else { "" }
+  "hxo ${VERSION}${built}"
+}

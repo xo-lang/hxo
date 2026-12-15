@@ -13,7 +13,7 @@ use std/path
 use std/time
 
 fn usage(os: Os) uses stdio {
-  os.stdio.println("hxo: Ambient-native composable coding agent harness")
+  os.stdio.println("hxo: Ambient-native composable coding agent harness (${hxo_version_line()})")
   os.stdio.println("Usage:")
   os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
@@ -4156,6 +4156,10 @@ pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, std
   let sub = args[0]
   if sub == "-h" || sub == "--help" || sub == "help" {
     usage(os)
+    return 0
+  }
+  if sub == "--version" || sub == "-V" || sub == "version" {
+    os.stdio.println(hxo_version_line())
     return 0
   }
   if sub.starts_with("-") {

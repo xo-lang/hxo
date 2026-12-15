@@ -512,6 +512,7 @@ pub fn build_daemon_router(
     }
     Ok(json_resp(200, ambient.jobj([
       ("ok", ambient.jbool(true)),
+      ("version", ambient.jstr(hxo_version_line())),
       ("provider", ambient.jstr(cur_cfg.provider)),
       ("model", ambient.jstr(cur_cfg.model)),
       ("models", ambient.jlist(model_vals)),

@@ -1632,7 +1632,7 @@ pub fn compute_context_breakdown(
   home_dir: Str = "",
 ) -> ContextBreakdown uses (fs.read, sync) {
   let tools = active_tool_defs(rt)
-  let base_sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, format_guidance(fs, cfg)).len()
+  let base_sys_chars = base_system_prompt(sess.workspace, sess.mode, tools, format_guidance(fs, cfg), project_scratch_dir(cfg.state_dir)).len()
   let (mem_items0, mem_chars0) = collect_memory_file_items(fs, sess.workspace, home_dir)
   var mem_items = mem_items0
   var mem_chars = mem_chars0

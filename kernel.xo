@@ -179,10 +179,13 @@ pub fn active_mcp_instructions(rt: ambient.Ambient) -> Str uses sync {
   "## MCP Server Instructions\n" + sections.join("\n")
 }
 
-pub fn base_system_prompt(workspace: Str, _mode: Str, tools: List[ToolDef], proj_instructions: Str = "") -> Str {
+pub fn base_system_prompt(workspace: Str, _mode: Str, tools: List[ToolDef], proj_instructions: Str = "", scratch_dir: Str = "") -> Str {
   var names: List[Str] = []
   for t in tools { names.push(t.name) }
   var header = "You are a general-purpose software engineering agent running inside the Ambient-powered Hxo harness.\nWorkspace root: `${workspace}`. Relative paths in file tools (Read, Write, Edit, ApplyPatch, Glob, Grep) resolve against the shell's current directory, which is the workspace root until a Bash `cd` moves it; absolute paths are never ambiguous.\nActive tools: ${names.join(", ")}.\nBe thorough, make surgical edits, verify changes by running the project's build/test command before finishing, and report exact outcomes.\nSeveral tool calls in one reply run as a batch; each runs on its own, and one failing does not cancel the others.\nBefore you start, say in a line what you're about to do; brief updates while you work help the user follow along. Close with a short recap that stands on its own: what you found, what you did, and what's next, so a reader who sees only the last message has the full picture.\nBackground tasks: `Bash(background=true)` has no default timeout, stays alive across turns for the lifetime of this `hxo` session, and automatically notifies you when it finishes — do not busy-poll `TaskOutput`; end your turn or do other work and wait for the completion notification. In-session background tasks are stopped only when the `hxo` process itself exits (detach a job only if it must survive an `hxo` restart)."
+  if scratch_dir != "" {
+    header = header + "\nScratch files (repros, notes, generated data) go in `${scratch_dir}`: Write, Edit and ApplyPatch always work there, it is outside the repository, and entries untouched for 7 days are removed when hxo starts."
+  }
   if proj_instructions.trim() != "" {
     header = header + "\n\n" + proj_instructions.trim()
   }
@@ -332,7 +335,7 @@ pub fn inspect_prefix_drift(
   let live_tools = active_tool_defs(rt)
   let live_tools_json = serialize_tools_canonical(live_tools)
   let (live_proj, git_body, agents_body, mem_body) = build_live_proj_instructions(fs, rt, cfg, s)
-  let live_sys = base_system_prompt(s.workspace, s.mode, live_tools, with_format_guidance(format_guidance(fs, cfg), live_proj))
+  let live_sys = base_system_prompt(s.workspace, s.mode, live_tools, with_format_guidance(format_guidance(fs, cfg), live_proj), project_scratch_dir(cfg.state_dir))
 
   var reasons: List[Str] = []
   if s.cached_model != "" && cfg.model != "" && cfg.model != s.cached_model {
@@ -988,7 +991,7 @@ pub fn run_hxo_turn(
       }
       (s.cached_system_prompt, rt_tools)
     } else {
-      (base_system_prompt(s.workspace, s.mode, tools, with_format_guidance(format_guidance(os.fs, call_cfg), proj_instructions)), tools)
+      (base_system_prompt(s.workspace, s.mode, tools, with_format_guidance(format_guidance(os.fs, call_cfg), proj_instructions), project_scratch_dir(call_cfg.state_dir)), tools)
     }
 
     // Stage-2 cache-reusing LLM checkpoint compaction if history still exceeds budget after Stage-1 pruning.

@@ -21,7 +21,7 @@ pub const BUS_EXTERNAL_AGENTS_SVC: Str = "bus:external_agents"
 
 pub enum BusOp {
   ListAgents(sender_sid: Str, reply: Chan[Str])
-  SendMessage(sender_sid: Str, to_ref: Str, body: Str, wake: Bool, reply: Chan[Str])
+  SendMessage(sender_sid: Str, to_ref: Str, body: Str, wake: Bool, dry_run: Bool, reply: Chan[Str])
   ReadMessages(sender_sid: Str, reply: Chan[Str])
   Stop
 }
@@ -55,8 +55,9 @@ pub fn (bus: AgentBus) send_message(inp: json.Value) -> json.Value ! Str uses sy
   let to_ref = ambient.get_str(args, "to").trim()
   let body = ambient.get_str(args, "message").trim()
   let wake = ambient.get_bool(args, "wake", true)
+  let dry = ambient.get_bool(args, "dry_run", false)
   let rch: Chan[Str] = Chan.new(1)
-  bus.ch.send(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, reply: rch))
+  bus.ch.send(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, dry_run: dry, reply: rch))
   match rch.recv() {
     Some(txt) => Ok(ambient.jstr(txt))
     None => Err("agent bus closed")
@@ -95,6 +96,7 @@ pub fn deliver_peer_message(
   wake: Bool,
   seq_counter: Atomic[Int],
   rt: ambient.Ambient? = None,
+  dry_run: Bool = false,
 ) -> Str uses (clock, fs, sync) {
   let tgt_ref = to_ref.trim()
   let msg_body = body.trim()
@@ -160,6 +162,9 @@ pub fn deliver_peer_message(
     if resolved_id != "" && resolved_id == from_id {
       return "error: '${tgt_ref}' is this session itself; nothing was sent (ListAgents marks your own row with (you))"
     }
+    if resolved_id == "" && dry_run {
+      return "Dry run: '${tgt_ref}' is not a session on this server; a real send would try the external bus. Nothing was sent."
+    }
     if resolved_id == "" {
       match rt {
         Some(art) => {
@@ -215,6 +220,11 @@ pub fn deliver_peer_message(
     targets.push((resolved_id, resolved_name))
   }
 
+  if dry_run {
+    var names: List[Str] = []
+    for (tid, tname) in targets { names.push(if tname != "" { "${tname} (${tid})" } else { tid }) }
+    return "Dry run: would deliver to ${names.join(", ")}${if wake { " and wake it if idle" } else { "" }}. Nothing was sent."
+  }
   var delivered: List[Str] = []
   for (tid, tname) in targets {
     let mid = "msg-${now}-${seq_counter.add(1)}"
@@ -373,8 +383,8 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
         }
         rch.send(txt)
       }
-      Some(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, reply: rch)) => {
-        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq, rt)
+      Some(BusOp.SendMessage(sender_sid: sid, to_ref: to_ref, body: body, wake: wake, dry_run: dry, reply: rch)) => {
+        let res = deliver_peer_message(os, st, bus.wake_jobs, sid, to_ref, body, wake, msg_seq, rt, dry)
         rch.send(res)
       }
       Some(BusOp.ReadMessages(sender_sid: sid, reply: rch)) => {
@@ -415,6 +425,7 @@ pub fn agent_bus_plugin(bus: AgentBus) -> ambient.PluginSpec {
             ("to", ambient.jobj([("type", ambient.jstr("string"))])),
             ("message", ambient.jobj([("type", ambient.jstr("string"))])),
             ("wake", ambient.jobj([("type", ambient.jstr("boolean"))])),
+            ("dry_run", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Resolve the recipient and report who would get the message, without sending it."))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("to"), ambient.jstr("message")])),
         ]),

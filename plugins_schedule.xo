@@ -564,7 +564,7 @@ pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
             ("every_seconds", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Recurring interval in seconds."))])),
             ("cron", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Standard 5-field cron expression (min hour dom month dow) or @hourly/@daily/@weekly."))])),
             ("max_runs", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Optional maximum number of triggers (defaults to 1 for one-shot, 0/unlimited for recurring)."))])),
-            ("persistent", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Persist to schedules.json across restarts (default false)."))])),
+            ("persistent", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("Keep across hxo restarts in schedules.json (default false: the schedule ends when hxo restarts)."))])),
             ("label", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional short human label."))])),
           ])),
           ("required", ambient.jlist([ambient.jstr("prompt")])),
@@ -590,7 +590,8 @@ pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
           return Err("ScheduleCreate requires one of `in_seconds`, `every_seconds`, or `cron`")
         }
         let ent = sb.create(sid, prompt, kind, spec, iv_s, max_r, pers, lbl)?
-        Ok(ambient.jstr("Scheduled ${ent.id} (${ent.kind}: ${ent.spec}, max_runs=${ent.max_runs}, persistent=${ent.persistent})"))
+        let life = if ent.persistent { "Persistent: kept in schedules.json across hxo restarts." } else { "Session-only: it ends when hxo restarts (pass persistent=true to keep it)." }
+        Ok(ambient.jstr("${life}\nScheduled ${ent.id} (${ent.kind}: ${ent.spec}, max_runs=${ent.max_runs})"))
       }, 10)
 
       register_tool(ctx, ToolDef{

@@ -1121,6 +1121,14 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     } else {
       emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
     }
+  } else if cmd == "/version" {
+    let mine = hxo_version_line()
+    let srv = match att_get(os, sh, "/health", 3000) {
+      Some(hv) => ambient.get_str(hv, "version")
+      None => ""
+    }
+    let srv_line = if srv == "" { "server: version unknown (older than /version, or unreachable)" } else if srv == mine { "server: same" } else { "server: ${srv}  ${pal.muted}(restart the server to run this terminal's version)${pal.reset}" }
+    emit_tui_cmd_output(io, scr, pal, "this terminal: ${mine}\n${srv_line}")
   } else if cmd == "/effort" && arg == "" {
     let cur = match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
       Some(tv) => ambient.get_str(tv, "effort")

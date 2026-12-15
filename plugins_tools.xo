@@ -26,8 +26,6 @@ pub struct BgTask {
   pub started_ms: Int
   pub finished_ms: Int = 0
   pub active_waiters: Int = 0
-  /// A completion notice carrying the output went to the owner session.
-  pub notice_sent: Bool = false
 }
 
 pub fn single_line_cmd_preview(s: Str, max_chars: Int) -> Str {
@@ -573,6 +571,79 @@ pub fn matches_file_glob(rel: Str, pat_raw: Str) -> Bool {
   rel.contains(p)
 }
 
+/// The files git shows under a directory (tracked plus untracked, minus what
+/// .gitignore excludes), relative to `root`.
+pub struct FileList {
+  pub root: Str
+  pub files: List[Str]
+}
+
+/// `git ls-files` under `dir`; None outside a git work tree or when git fails.
+pub fn git_file_list(os: Os, dir: Str) -> FileList? uses proc {
+  if dir == "" { return None }
+  let o = os.proc.cmd("git", ["-C", dir, "-c", "core.quotePath=off", "ls-files", "--cached", "--others", "--exclude-standard"]).output() ?? _ => return None
+  if o.code != 0 { return None }
+  let d = os.proc.cmd("git", ["-C", dir, "-c", "core.quotePath=off", "ls-files", "--deleted"]).output() ?? _ => return None
+  var gone: Map[Str, Bool] = {}
+  if d.code == 0 {
+    for ln in d.stdout.to_str_lossy().split("\n") { if ln != "" { gone.put(ln, true) } }
+  }
+  var seen: Map[Str, Bool] = {}
+  var files: List[Str] = []
+  for ln in o.stdout.to_str_lossy().split("\n") {
+    if ln == "" || (gone.get(ln) ?? false) || (seen.get(ln) ?? false) { continue }
+    seen.put(ln, true)
+    files.push(ln)
+  }
+  Some(FileList{root: dir, files: files})
+}
+
+/// The listed files under `start`, relative to `root` as walk_files gives them;
+/// None when the listing does not cover `start`.
+pub fn listed_files_under(fl: FileList, root: Str, start: Str) -> List[Str]? {
+  let fr_s = if fl.root.ends_with("/") { fl.root } else { "${fl.root}/" }
+  let root_s = if root.ends_with("/") { root } else { "${root}/" }
+  if start != fl.root && !start.starts_with(fr_s) { return None }
+  if fl.root != root && !fl.root.starts_with(root_s) { return None }
+  let pre = if fl.root == root { "" } else { "${fl.root[root_s.len()..fl.root.len()]}/" }
+  let start_rel = if start == fl.root { "" } else { "${start[fr_s.len()..start.len()]}/" }
+  var out: List[Str] = []
+  for f in fl.files {
+    if start_rel == "" || f.starts_with(start_rel) { out.push("${pre}${f}") }
+  }
+  Some(out)
+}
+
+/// The directory Glob or Grep searches from (its `path`, else the workspace), when it is a directory.
+pub fn search_base_dir(fs: Fs, env: Env, ws: Str, args: json.Value, allowed_dirs: List[Str], disallowed_dirs: List[Str]) -> Str uses (env, fs.read) {
+  let sub = ambient.get_str(args, "path").trim()
+  let base = if sub != "" { resolve_tool_path(fs, env, ws, sub, allowed_dirs, disallowed_dirs) ?? _ => return "" } else { canonicalize_path(fs, ws) }
+  if fs_is_dir(fs, base) { base } else { "" }
+}
+
+/// Where the paths cluster: the top `k` parent directories (up to two levels) by count.
+pub fn dir_breakdown(paths: List[Str], k: Int) -> Str {
+  var counts: Map[Str, Int] = {}
+  var order: List[Str] = []
+  for p in paths {
+    let segs = p.split("/")
+    let d = if segs.len() <= 1 { "." } else if segs.len() == 2 { segs[0] } else { "${segs[0]}/${segs[1]}" }
+    if !counts.contains(d) { order.push(d) }
+    counts.put(d, (counts.get(d) ?? 0) + 1)
+  }
+  let ranked = order.sort_by_desc(fn(d: Str) -> Int { counts.get(d) ?? 0 })
+  var parts: List[Str] = []
+  for (i, d) in ranked.indexed() {
+    if i >= k { break }
+    parts.push("${d}/ ${counts.get(d) ?? 0}")
+  }
+  let rest = ranked.len() - parts.len()
+  if rest > 0 { parts.push("${rest} other dirs") }
+  parts.join(", ")
+}
+
+pub const GLOB_DEFAULT_HEAD_LIMIT: Int = 100
+
 fn exec_glob_files(
   fs: Fs,
   env: Env,
@@ -580,9 +651,18 @@ fn exec_glob_files(
   args: json.Value,
   allowed_dirs: List[Str],
   disallowed_dirs: List[Str] = [],
+  fl: FileList? = None,
 ) -> Str uses (env, fs.read) {
   let pat = ambient.get_str(args, "pattern").trim()
   let sub = ambient.get_str(args, "path").trim()
+  let mode = ambient.get_str(args, "output_mode").trim().to_lower()
+  if mode != "" && mode != "files" && mode != "count" { return "error: Glob output_mode must be files or count" }
+  let sort_by = ambient.get_str(args, "sort").trim().to_lower()
+  if sort_by != "" && sort_by != "mtime" && sort_by != "name" { return "error: Glob sort must be mtime or name" }
+  let hl0 = ambient.get_int(args, "head_limit", GLOB_DEFAULT_HEAD_LIMIT)
+  let head_limit = if hl0 <= 0 { GLOB_DEFAULT_HEAD_LIMIT } else { hl0 }
+  let off0 = ambient.get_int(args, "offset", 0)
+  let offset = if off0 < 0 { 0 } else { off0 }
   let ws_root = canonicalize_path(fs, ws)
   let base_root = if sub != "" {
     resolve_tool_path(fs, env, ws, sub, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
@@ -590,32 +670,69 @@ fn exec_glob_files(
     ws_root
   }
   let (_, deny_dirs) = read_live_dir_rules(fs, env, ws_root, allowed_dirs, disallowed_dirs)
-  var files: List[Str] = []
   // Start at the pattern's literal directory, so a narrow pattern in a large
-  // tree walks only that directory.
+  // tree looks only there.
   let lit = glob_literal_dir(pat)
   let start_dir = if lit == "" { base_root } else { path.join(base_root, lit) }
   if lit != "" && !fs_is_dir(fs, start_dir) {
     return "(no matching files: ${lit}/ does not exist)"
   }
-  walk_files(fs, base_root, start_dir, files, WALK_MAX_FILES)
-  let walk_cut = files.len() >= WALK_MAX_FILES
+  var walk_cut = false
+  var files: List[Str] = []
+  let listed: List[Str]? = match fl {
+    Some(l) => listed_files_under(l, base_root, start_dir)
+    None => None
+  }
+  match listed {
+    Some(xs) => files = xs
+    None => {
+      walk_files(fs, base_root, start_dir, files, WALK_MAX_FILES)
+      walk_cut = files.len() >= WALK_MAX_FILES
+    }
+  }
   var matched: List[Str] = []
-  var n_more = 0
-  for f in files.sort() {
+  for f in files {
     if !matches_file_glob(f, pat) { continue }
     if !deny_dirs.is_empty() {
       let abs_f = canonicalize_path(fs, if path.is_abs(f) { f } else { path.join(base_root, f) })
       if is_path_disallowed(fs, abs_f, deny_dirs) { continue }
     }
-    if matched.len() >= GLOB_MAX_RESULTS { n_more = n_more + 1 } else { matched.push(f) }
+    matched.push(f)
   }
+  let ign = if listed.is_some() { " (.gitignore honored; include_ignored=true to search everything)" } else { "" }
   let cut_note = if walk_cut { "(stopped after scanning ${WALK_MAX_FILES} files, so results may be incomplete; narrow path or pattern)" } else { "" }
   if matched.is_empty() {
-    return if walk_cut { "(no matching files) ${cut_note}" } else { "(no matching files)" }
+    return if walk_cut { "(no matching files) ${cut_note}" } else { "(no matching files)${ign}" }
   }
-  var out = matched.join("\n")
-  if n_more > 0 { out = "${out}\n(${n_more} more matching files not shown; narrow path or pattern)" }
+  let total = matched.len()
+  if mode == "count" {
+    return "${total} files match ${pat}${ign}: ${dir_breakdown(matched, 8)}${if walk_cut { "\n${cut_note}" } else { "" }}"
+  }
+  let ordered = if sort_by == "name" {
+    matched.sort()
+  } else {
+    var keyed: List[(Int, Str)] = []
+    for f in matched {
+      let abs_f = if path.is_abs(f) { f } else { path.join(base_root, f) }
+      let mt = match fs.stat(abs_f) {
+        Ok(Some(info)) => info.modified.unix_nanos()
+        _ => 0
+      }
+      keyed.push((mt, f))
+    }
+    var names: List[Str] = []
+    for kf in keyed.sort_by_desc(fn(x: (Int, Str)) -> Int { x.0 }) { names.push(kf.1) }
+    names
+  }
+  if offset >= total { return "(offset ${offset} is past the ${total} matching files)" }
+  let end = if offset + head_limit < total { offset + head_limit } else { total }
+  var out = ordered[offset..end].join("\n")
+  let order_s = if sort_by == "name" { "by name" } else { "newest first" }
+  if end < total || offset > 0 {
+    let rest = if end < total { "; pass offset=${end} for more. Where the rest are: ${dir_breakdown(ordered[end..total], 5)}" } else { "" }
+    out = "${out}\n(showing ${offset + 1}-${end} of ${total} files, ${order_s}${rest})"
+  }
+  if ign != "" && end < total { out = "${out}\n${ign.trim()}" }
   if walk_cut { out = "${out}\n${cut_note}" }
   out
 }
@@ -628,6 +745,7 @@ fn exec_grep_files(
   env_opt: Env? = None,
   allowed_dirs: List[Str] = [],
   disallowed_dirs: List[Str] = [],
+  fl: FileList? = None,
 ) -> Str uses (env, fs.read) {
   let pat = ambient.get_str(args, "pattern")
   if pat == "" {
@@ -690,8 +808,17 @@ fn exec_grep_files(
         let lit_dir = if lit == "" { "" } else { path.join(walk_root, lit) }
         let bd_slash = if base_dir.ends_with("/") { base_dir } else { "${base_dir}/" }
         let start = if lit_dir != "" && (lit_dir == base_dir || lit_dir.starts_with(bd_slash)) && fs_is_dir(fs, lit_dir) { lit_dir } else { base_dir }
-        walk_files(fs, walk_root, start, files, WALK_MAX_FILES)
-        walk_cut = files.len() >= WALK_MAX_FILES
+        let listed: List[Str]? = match fl {
+          Some(l) => listed_files_under(l, walk_root, start)
+          None => None
+        }
+        match listed {
+          Some(xs) => files = xs
+          None => {
+            walk_files(fs, walk_root, start, files, WALK_MAX_FILES)
+            walk_cut = files.len() >= WALK_MAX_FILES
+          }
+        }
       } else {
         let root_s = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
         let rel = if base_dir.starts_with(root_s) { base_dir[root_s.len()..base_dir.len()] } else { base_dir }
@@ -852,6 +979,22 @@ fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str
 }
 
 /// Format a compact unified diff block between `old_s` and `new_s` for inline TUI/Web preview.
+/// Removes the entries of `dir` last modified before `cutoff_ms`.
+pub fn prune_old_entries(fs: Fs, dir: Str, cutoff_ms: Int) uses fs {
+  let entries = fs.read_dir(dir) ?? _ => return
+  for ent in entries {
+    let full = path.join(dir, ent.name)
+    match fs.stat(full) {
+      Ok(Some(info)) => {
+        if info.modified.unix_millis() < cutoff_ms {
+          let _ = fs.remove_all(full).ignore_err("prune scratch")
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
 /// A text's lines; the newline that ends the last line does not start another.
 pub fn text_lines(txt: Str) -> List[Str] {
   let parts = txt.split("\n")
@@ -866,8 +1009,8 @@ pub fn diff_header_path(fp: Str) -> Str {
 }
 
 pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36) -> Str {
-  let old_ls = old_s.replace("\r\n", "\n").split("\n")
-  let new_ls = new_s.replace("\r\n", "\n").split("\n")
+  let old_ls = text_lines(old_s.replace("\r\n", "\n"))
+  let new_ls = text_lines(new_s.replace("\r\n", "\n"))
   var pre = 0
   while pre < old_ls.len() && pre < new_ls.len() && old_ls[pre] == new_ls[pre] {
     pre = pre + 1
@@ -878,12 +1021,14 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
     o_end = o_end - 1
     n_end = n_end - 1
   }
+  // The hunk covers up to 2 unchanged lines on each side, as its header counts.
+  let ctx_start = if pre >= 2 { pre - 2 } else { 0 }
+  let tail_n = if old_ls.len() - o_end < 2 { old_ls.len() - o_end } else { 2 }
   var out: List[Str] = [
     "--- a/${diff_header_path(fp)}",
     "+++ b/${diff_header_path(fp)}",
-    "@@ -${pre + 1},${o_end - pre} +${pre + 1},${n_end - pre} @@ (2 lines of context each side)",
+    "@@ -${ctx_start + 1},${o_end - ctx_start + tail_n} +${ctx_start + 1},${n_end - ctx_start + tail_n} @@",
   ]
-  let ctx_start = if pre >= 2 { pre - 2 } else { 0 }
   var ci = ctx_start
   while ci < pre {
     out.push(" ${old_ls[ci]}")
@@ -911,7 +1056,7 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
     ni = ni + 1
   }
   var ce = o_end
-  while ce < old_ls.len() && ce < o_end + 2 && shown < max_lines {
+  while ce < o_end + tail_n {
     out.push(" ${old_ls[ce]}")
     ce = ce + 1
   }
@@ -1908,6 +2053,12 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
   let mem_dir = project_memory_dir(cfg.state_dir)
   if mem_dir != "" { eff_allowed_mut.push(mem_dir) }
   if cfg.state_dir.trim() != "" { eff_allowed_mut.push(path.join(cfg.state_dir.trim(), "spills")) }
+  let scratch_dir = project_scratch_dir(cfg.state_dir)
+  if scratch_dir != "" {
+    let _ = os.fs.create_dir_all(scratch_dir).ignore_err("scratch dir")
+    prune_old_entries(os.fs, scratch_dir, os.clock.now().unix_millis() - 7 * 86400000)
+    eff_allowed_mut.push(scratch_dir)
+  }
   let eff_allowed = eff_allowed_mut
   scope bg_sc {
     while true {
@@ -1925,10 +2076,12 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
-            let raw_grep = exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), eff_allowed, cfg.disallowed_dirs)
+            let fl = if ambient.get_bool(args, "include_ignored", false) { None } else { git_file_list(os, search_base_dir(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)) }
+            let raw_grep = exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), eff_allowed, cfg.disallowed_dirs, fl)
             spill_or_truncate(os.fs, cfg.state_dir, sid, "grep", spill_seq.add(1), raw_grep, cfg.grep_max_bytes)
           } else if kind == "Glob" {
-            exec_glob_files(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)
+            let fl = if ambient.get_bool(args, "include_ignored", false) { None } else { git_file_list(os, search_base_dir(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)) }
+            exec_glob_files(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs, fl)
           } else if kind == "Write" {
             exec_write_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Edit" {
@@ -1981,13 +2134,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   } else {
                     spill_or_truncate(os.fs, cfg.state_dir, sid, "taskoutput", spill_seq.add(1), tailed, cfg.bash_max_bytes)
                   }
-                  let shown0 = if body.trim() == "" { "(no output yet)" } else { body }
-                  // The completion notice already carried the output: don't repeat it unless asked.
-                  let shown = if tk.status != "running" && tk.notice_sent && !ambient.get_bool(args, "full", false) {
-                    "(this task's completion notice already delivered its output; pass full=true to see it again)"
-                  } else {
-                    shown0
-                  }
+                  let shown = if body.trim() == "" { "(no output yet)" } else { body }
                   let hdr = if tk.status == "running" {
                     "task=${tk.id} status=running elapsed=${el}s"
                   } else {
@@ -2119,7 +2266,6 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                   cur.finished_ms = done_ms
                                 }
                                 cur.output = final_out
-                                if run_now && !waited { cur.notice_sent = true }
                                 tbl.put(tid, cur)
                                 (run_now, waited, bg_task_elapsed_s(cur, done_ms))
                               }
@@ -2130,9 +2276,9 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                             let cmd_short = single_line_cmd_preview(cmd_s, 64)
                             st.push_event(os.clock, owner_sid, "bg_done", 0, "${tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
                             if !had_waiter {
-                              let tail_out = truncate_head_tail(tail_lines_text(final_out, 40), 2000)
+                              let tail_out = truncate_head_tail(tail_lines_text(final_out, 5), 1000)
                               let shown = if tail_out.trim() == "" { "(No output)" } else { tail_out }
-                              let body = "task=${tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\n${shown}"
+                              let body = "task=${tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\nlast lines:\n${shown}\n(TaskOutput task_id=${tid} for the rest)"
                               let _ = st.enqueue_agent_message(owner_sid, AgentMessage{
                                 id: "bg-${tid}-${done_ms}",
                                 from_id: "bg:${tid}",
@@ -2229,7 +2375,6 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                       cur.finished_ms = done_ms
                                     }
                                     cur.output = final_out
-                                    if run_now && !waited { cur.notice_sent = true }
                                     tbl.put(promo_tid, cur)
                                     (run_now, waited, bg_task_elapsed_s(cur, done_ms))
                                   }
@@ -2240,9 +2385,9 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                 let cmd_short = single_line_cmd_preview(cmd_s, 64)
                                 st.push_event(os.clock, owner_sid, "bg_done", 0, "${promo_tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
                                 if !had_waiter {
-                                  let tail_out = truncate_head_tail(tail_lines_text(final_out, 40), 2000)
+                                  let tail_out = truncate_head_tail(tail_lines_text(final_out, 5), 1000)
                                   let shown = if tail_out.trim() == "" { "(No output)" } else { tail_out }
-                                  let body = "task=${promo_tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\n${shown}"
+                                  let body = "task=${promo_tid} status=done exit=${rc} elapsed=${elapsed_s}s\ncommand: ${cmd_short}\nlast lines:\n${shown}\n(TaskOutput task_id=${promo_tid} for the rest)"
                                   let _ = st.enqueue_agent_message(owner_sid, AgentMessage{
                                     id: "bg-${promo_tid}-${done_ms}",
                                     from_id: "bg:${promo_tid}",
@@ -2461,13 +2606,14 @@ fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Grep",
-    description: "Search file contents (literal or regex). output_mode: files_with_matches (default, file paths only), content (matching lines as path:line: text, each cut at 500 characters), or count (matches per file). head_limit caps the entries returned (default 250) and offset skips entries for paging. Narrow with path and glob (e.g. '*.md', 'tui/*.xo').",
+    description: "Search file contents (literal or regex). output_mode: files_with_matches (default, file paths only), content (matching lines as path:line: text, each cut at 500 characters), or count (matches per file). head_limit caps the entries returned (default 250) and offset skips entries for paging. Narrow with path and glob (e.g. '*.md', 'tui/*.xo'). In a git repository, files .gitignore excludes are skipped (include_ignored=true to search them).",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
         ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
         ("path", ambient.jobj([("type", ambient.jstr("string"))])),
         ("glob", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("include_ignored", ambient.jobj([("type", ambient.jstr("boolean"))])),
         ("regex", ambient.jobj([("type", ambient.jstr("boolean"))])),
         ("case_insensitive", ambient.jobj([("type", ambient.jstr("boolean"))])),
         ("files_only", ambient.jobj([("type", ambient.jstr("boolean"))])),
@@ -2482,12 +2628,17 @@ fn register_fs_read_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 
   register_tool(ctx, ToolDef{
     name: "Glob",
-    description: "List files matching a glob. A pattern without '/' matches file names anywhere ('*.xo'); with '/' it matches the path from the search root ('compiler/lexer/*.xo', '**/infrastructure/*.md'), where '*' stays within one directory and '**' spans any number. Optional path sets the search root. Returns up to 1000 paths and says when it stopped early.",
+    description: "List files matching a glob. A pattern without '/' matches file names anywhere ('*.xo'); with '/' it matches the path from the search root ('compiler/lexer/*.xo', '**/infrastructure/*.md'), where '*' stays within one directory and '**' spans any number. Optional path sets the search root. In a git repository, files .gitignore excludes are skipped (include_ignored=true to search them). Returns 100 paths by default, newest first (sort=name for A-Z), with offset for the next page; when more match, it says which directories hold the rest. output_mode=count gives the total and where they are.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
         ("pattern", ambient.jobj([("type", ambient.jstr("string"))])),
         ("path", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("output_mode", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("files"), ambient.jstr("count")]))])),
+        ("sort", ambient.jobj([("type", ambient.jstr("string")), ("enum", ambient.jlist([ambient.jstr("mtime"), ambient.jstr("name")]))])),
+        ("head_limit", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("offset", ambient.jobj([("type", ambient.jstr("integer"))])),
+        ("include_ignored", ambient.jobj([("type", ambient.jstr("boolean"))])),
       ])),
     ]),
     read_only: true,

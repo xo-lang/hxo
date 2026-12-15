@@ -1023,6 +1023,8 @@ pub fn run_cmd_bridge(
             }
             None => cmd_err("[status] session not found")
           }
+        } else if name == "version" {
+          cmd_ok(hxo_version_line())
         } else if name == "help" {
           cmd_ok(format_help_lines(collect_slash_commands(rt), pal))
         } else {
@@ -1069,6 +1071,7 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("skills", "List, inspect, or reload discovered skills (/skills [list|show <name>|reload])", false),
         ("status", "Show session ID, title, model, effort, cache %, cost, mode, and counts", false),
         ("title", "View, set, or auto-summarize the current thread title (/title [<text>|auto])", false),
+        ("version", "Show the hxo version of this terminal and of the server", false),
         ("worktree", "List, create, or remove isolated git worktrees (/worktree [list|create|remove])", false),
       ]
       for (cname, cdesc, needs_a) in entries {

@@ -13,7 +13,10 @@ fi
 
 echo "Building hxo with $XO_BIN ($("$XO_BIN" version))..."
 mkdir -p "$ROOT/bin" "$INSTALL_DIR"
-(cd "$ROOT" && "$XO_BIN" build -o "$ROOT/bin/hxo" .)
+HXO_VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
+XO_VER="$("$XO_BIN" version | head -1)"
+(cd "$ROOT" && "$XO_BIN" build --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" -o "$ROOT/bin/hxo" .)
+echo "Built $("$ROOT/bin/hxo" --version)"
 # Atomic unlink+copy so macOS arm64 code-signature vnode cache stays valid.
 rm -f "$INSTALL_DIR/hxo"
 cp "$ROOT/bin/hxo" "$INSTALL_DIR/hxo"

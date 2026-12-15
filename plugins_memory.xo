@@ -11,6 +11,14 @@ use std/path
 pub const MEMORY_DIR_SERVICE: Str = "memory:dir"
 
 /// Return `<state_dir>/memory` when disk persistence is enabled, else `""`.
+/// The project's scratch directory (`<state_dir>/scratch`): always writable
+/// by the file tools, for files that belong outside the repository.
+pub fn project_scratch_dir(state_dir: Str) -> Str {
+  let sd = state_dir.trim()
+  if sd == "" || sd == ":memory:" { return "" }
+  path.join(sd, "scratch")
+}
+
 pub fn project_memory_dir(state_dir: Str) -> Str {
   let sd = state_dir.trim()
   if sd == "" || sd == ":memory:" {

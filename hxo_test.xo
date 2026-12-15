@@ -1036,22 +1036,6 @@ test "background Bash + TaskOutput/TaskStop, WebSearch, and parallel researcher 
         ("args", ambient.jobj([("task_id", ambient.jstr("bg-1"))])),
       ]))?
       expect(bg_stop2.encode().contains("had already finished")) == true
-      // A task whose completion notice went out: TaskOutput does not repeat the output.
-      let _ = rt.call_service("tool:Bash", ambient.jobj([
-        ("workspace", ambient.jstr(ws)),
-        ("args", ambient.jobj([("command", ambient.jstr("echo quick_done")), ("background", ambient.jbool(true))])),
-      ]))?
-      o.clock.sleep(600ms)
-      let q_out = rt.call_service("tool:TaskOutput", ambient.jobj([
-        ("workspace", ambient.jstr(ws)),
-        ("args", ambient.jobj([("task_id", ambient.jstr("bg-2"))])),
-      ]))?
-      expect(q_out.encode().contains("already delivered its output")) == true
-      let q_full = rt.call_service("tool:TaskOutput", ambient.jobj([
-        ("workspace", ambient.jstr(ws)),
-        ("args", ambient.jobj([("task_id", ambient.jstr("bg-2")), ("full", ambient.jbool(true))])),
-      ]))?
-      expect(q_full.encode().contains("quick_done")) == true
 
       // 2. Parallel 2x researcher Agent fan-out runs both subagents concurrently!
       let s = st.create_session(o.clock, ws, "edit")
@@ -1126,6 +1110,12 @@ test "session rename and cross-agent peer messaging (in-process wake + durable f
         ("args", ambient.jobj([("to", ambient.jstr("backend")), ("message", ambient.jstr("hi me"))])),
       ]))?
       expect(self_v.encode().contains("is this session itself")) == true
+      // A dry run names the recipient and sends nothing.
+      let dry_v = rt.call_service("tool:SendMessage", ambient.jobj([
+        ("session_id", ambient.jstr(s_back.id)),
+        ("args", ambient.jobj([("to", ambient.jstr("frontend")), ("message", ambient.jstr("ping")), ("dry_run", ambient.jbool(true))])),
+      ]))?
+      expect(dry_v.encode().contains("Dry run: would deliver to frontend")) == true
 
       // Verify daemon job queue received the auto-wake prompt for `frontend`!
       match jobs.recv() {
@@ -2170,8 +2160,7 @@ test "background bash: no default timeout, hides exit while running, auto-notifi
         _ => ""
       }
       expect(end_s.contains("status=done exit=0")) == true
-      // The notice already carried the output, so the poll does not repeat it.
-      expect(end_s.contains("already delivered its output")) == true
+      expect(end_s.contains("bg-finished-ok")) == true
 
       bridge.stop()
     }
@@ -5010,13 +4999,13 @@ test "Glob and Grep reach files past the first thousand and say when they stop" 
   for i in 0..1600 { os.fs.write("${ws}/a/f${i}.txt", "x".bytes())? }
   os.fs.write("${ws}/kb/infra/tools.md", "Symptom to first tool\n".bytes())?
   os.fs.write("${ws}/kb/infra/deep/more.md", "x".bytes())?
-  let g = fn(p: Str) -> Str uses (env, fs.read) { exec_glob_files(os.fs, os.env, ws, ambient.jobj([("pattern", ambient.jstr(p))]), []) }
+  let g = fn(p: Str) -> Str uses (env, fs.read) { exec_glob_files(os.fs, os.env, ws, ambient.jobj([("pattern", ambient.jstr(p)), ("sort", ambient.jstr("name"))]), []) }
   expect(g("kb/infra/*.md")) == "kb/infra/tools.md"
   expect(g("**/infra/*.md")) == "kb/infra/tools.md"
   expect(g("kb/**/*.md")) == "kb/infra/deep/more.md\nkb/infra/tools.md"
   expect(g("tools.md")) == "kb/infra/tools.md"
   expect(g("*.md")) == "kb/infra/deep/more.md\nkb/infra/tools.md"
-  expect(g("a/*.txt").contains("600 more matching files not shown")) == true
+  expect(g("a/*.txt").contains("showing 1-100 of 1600 files, by name; pass offset=100 for more. Where the rest are: a/ 1500")) == true
   expect(g("nope/*.md").contains("does not exist")) == true
   let gr = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("Symptom to first"))]), 65536, Some(os.env))
   expect(gr) == "kb/infra/tools.md"
@@ -5163,13 +5152,15 @@ test "diff headers, line counts and read_only_dirs" uses (clock, env, fs) {
   expect(rd.contains("package lib")) == true
   expect(rd.contains("of 1)")) == true
   let e = exec_edit_file(os.fs, os.env, st, "", 1, ws, ambient.jobj([("file_path", ambient.jstr("a.txt")), ("old_string", ambient.jstr("three")), ("new_string", ambient.jstr("3"))]), [])
-  expect(e.contains("@@ -3")) == true
+  expect(e.contains("@@ -1,3 +1,3 @@")) == true
 }
 
 test "Edit diffs show context and near_line picks the closest match" uses (clock, env, fs) {
   let d = format_unified_diff("/a/b.txt", "1\n2\n3\n4\n5\n6\n7\n", "1\n2\n3\nX\n5\n6\n7\n", 36)
   expect(d.contains("--- a/a/b.txt")) == true
   expect(d.contains(" 2\n 3\n-4\n+X\n 5\n 6")) == true
+  expect(d.contains("@@ -2,5 +2,5 @@")) == true
+  expect(d.ends_with(" 6")) == true
   expect(nearest_match_index(["3", "10", "40"], 12)) == 2
   expect(nearest_match_index(["3", "10", "40"], 39)) == 3
   let ws = "/tmp/hxo_near_${os.clock.now().unix_millis()}"
@@ -5194,4 +5185,36 @@ test "TodoWrite updates change statuses by step number" {
   expect(got[1].title) == "b"
   let bad = apply_todo_updates(cur, [ambient.jobj([("step", ambient.jint(3)), ("status", ambient.jstr("done"))])])
   expect(bad.is_err()) == true
+}
+
+test "Glob lists what git shows, newest first, in pages, with where the rest are" uses (clock, env, fs, proc) {
+  let fl = FileList{root: "/r", files: ["a.md", "bench/results/x.md", "bench/results/y.md", "docs/z.md"]}
+  expect(listed_files_under(fl, "/r", "/r/bench") ?? []) == ["bench/results/x.md", "bench/results/y.md"]
+  expect(listed_files_under(fl, "/", "/r") ?? []) == ["r/a.md", "r/bench/results/x.md", "r/bench/results/y.md", "r/docs/z.md"]
+  expect(listed_files_under(fl, "/r", "/other").is_none()) == true
+  expect(dir_breakdown(["bench/results/x.md", "bench/results/y.md", "a.md"], 5)) == "bench/results/ 2, ./ 1"
+  expect(clip_words("one two three four", 9)) == "one two…"
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws0 = "/tmp/hxo_globgit_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${ws0}/vendor")?
+    let ws = canonicalize_path(o.fs, ws0)
+    o.fs.create_dir_all("${ws}/docs")?
+    o.fs.write("${ws}/.gitignore", "vendor/\n".bytes())?
+    o.fs.write("${ws}/vendor/v.md", "x".bytes())?
+    for i in 0..5 { o.fs.write("${ws}/docs/d${i}.md", "x".bytes())? }
+    let _ = o.proc.cmd("git", ["init", "-q", ws]).output().ignore_err("git init")
+    let fl2 = git_file_list(o, ws)
+    expect(fl2.is_some()) == true
+    let got = exec_glob_files(o.fs, o.env, ws, ambient.jobj([("pattern", ambient.jstr("*.md")), ("head_limit", ambient.jint(2)), ("sort", ambient.jstr("name"))]), [], [], fl2)
+    expect(got.contains("vendor")) == false
+    expect(got.contains("docs/d0.md\ndocs/d1.md")) == true
+    expect(got.contains("showing 1-2 of 5 files, by name; pass offset=2")) == true
+    let cnt = exec_glob_files(o.fs, o.env, ws, ambient.jobj([("pattern", ambient.jstr("*.md")), ("output_mode", ambient.jstr("count"))]), [], [], fl2)
+    expect(cnt.starts_with("5 files match *.md")) == true
+    let all = exec_glob_files(o.fs, o.env, ws, ambient.jobj([("pattern", ambient.jstr("*.md")), ("output_mode", ambient.jstr("count"))]), [], [], None)
+    expect(all.starts_with("6 files match")) == true
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup glob git ws")
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }

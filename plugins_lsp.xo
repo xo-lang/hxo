@@ -56,6 +56,8 @@ struct LspInstance {
   last_error: Str = ""
   /// The server's `initialize` capabilities (Null until it starts).
   caps: json.Value = json.Value.Null
+  /// The server's name and version from `initialize` (serverInfo), when it sends them.
+  server_info: Str = ""
 }
 
 pub enum LspOp {
@@ -707,6 +709,10 @@ fn ensure_lsp_started(os: Os, workspace: Str, var inst: LspInstance) -> Bool use
   match lsp_request(inst, os.clock, "initialize", init_params, 15s) {
     Ok(init_res) => {
       inst.caps = init_res.get("capabilities") ?? json.Value.Null
+      match init_res.get("serverInfo") {
+        Some(si) => inst.server_info = "${ambient.get_str(si, "name")} ${ambient.get_str(si, "version")}".trim()
+        None => {}
+      }
       let _ = lsp_notify(inst, "initialized", ambient.jobj([])).ignore_err("lsp initialized")
       true
     }
@@ -1177,13 +1183,24 @@ pub fn run_lsp_bridge(
           found
         }
         let res = match idx_opt {
-          None => Err("No LSP configured for '${if fp != "" { fp } else { lang_arg }}' (provide `file_path` or `language`).")
+          None => {
+            var langs: List[Str] = []
+            for ins in insts {
+              let exts = ins.spec.extensions.join(" ")
+              langs.push(if exts != "" { "${ins.spec.lang} (${exts})" } else { ins.spec.lang })
+            }
+            Err("No language server for '${if fp != "" { fp } else { lang_arg }}'. Configured: ${if langs.is_empty() { "none" } else { langs.join(", ") }}.")
+          }
           Some(idx) => {
             var ins = insts[idx]
             let abs_p = if fp != "" { lsp_resolve_abs(os.fs, eff_ws, fp) } else { "" }
             let r = exec_lsp_query_on_inst(os, eff_ws, ins, op, abs_p, line_1, col_1, query_s)
             insts[idx] = ins
-            r
+            // Diagnostics name the checker, so a reader knows which version's rules they follow.
+            match r {
+              Ok(txt) => if op == "diagnostics" && ins.server_info != "" { Ok("(checked by ${ins.server_info})\n${txt}") } else { Ok(txt) }
+              Err(e) => Err(e)
+            }
           }
         }
         let _ = rch.send(res)
@@ -1313,10 +1330,10 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
               ("description", ambient.jstr("LSP operation to execute. xo_def, xo_refs and xo_doc look a symbol up by name across the whole module (xo def|refs|doc NAME): pass `query` and optionally `path`, the directory to run in (e.g. a worktree).")),
             ])),
             ("file_path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Workspace-relative or absolute file path."))])),
-            ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
-            ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column number (default 1)."))])),
+            ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number, as Read shows it (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
+            ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column of a character inside the symbol (default 1); the first character of a line is column 1."))])),
             ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols, or the symbol name for xo_def, xo_refs and xo_doc."))])),
-            ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Directory to run xo_def, xo_refs or xo_doc in (default the workspace)."))])),
+            ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("For xo_def, xo_refs and xo_doc: only answer from this package or directory (e.g. compiler/lexer), so a common name like main is not answered from every package. Default the workspace."))])),
             ("head_limit", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("Most lines to return (default 100); the answer says how many there were."))])),
             ("language", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Optional language name (e.g. 'xo', 'go', 'rust') when omitting file_path."))])),
           ])),
