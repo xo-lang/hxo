@@ -43,8 +43,10 @@ test "ProfileController hot-reconciles plugins via Ambient and daemon /profile e
     let facs = builtin_plugin_factories(st, bridge)
     let ctrl = new_profile_controller(facs, [default_profile_layer()])
     let rep0 = ctrl.reconcile_current(rt) ?? e => fault(e)
-    expect(rep0.mounted.len()) == 16
-    expect(active_tool_defs(rt).len()) == 8
+    var tn: List[Str] = []
+    for td in active_tool_defs(rt) { tn.push(td.name) }
+    expect(rep0.mounted.sort()) == ["auto_continue", "compactor", "drift_nudge", "loop_guard", "policy", "rewind", "tools.bash", "tools.fs.edit", "tools.fs.read", "turn_meter", "ui.cli.claude", "ui.cli.tui", "ui.sidebar.files", "ui.sidebar.team", "ui.theme.claude", "ui.web", "verify_nudge"]
+    expect(tn.sort()) == ["ApplyPatch", "Bash", "Edit", "Glob", "Grep", "Read", "TaskOutput", "TaskStop", "Write"]
 
     // Disable verify_nudge and hot-reconfigure policy via daemon POST /profile!
     let jobs: Chan[WorkJob] = Chan.new(4)

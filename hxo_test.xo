@@ -679,9 +679,15 @@ test "Grep regex, AGENTS.md instructions, .hxo.json discovery, and Subagent Agen
   expect(rc) == 0
 }
 
-test "live xo mcp integration surfaces server instructions and executes explain + check" uses (clock, fs, proc) {
+test "live xo mcp integration surfaces server instructions and executes explain + check" uses (clock, env, fs, proc) {
   let rt = ambient.new_ambient({})
-  let spec = McpSpec{name: "xo", command: "xo", args: ["mcp"], workdir: "."}
+  // The toolchain's usual install path, for runs whose PATH lacks it (heavy.sh jobs).
+  let home_xo = "${os.env.get("HOME") ?? ""}/xo/bin/xo"
+  let xo_cmd = match os.fs.stat(home_xo) {
+    Ok(Some(_)) => home_xo
+    _ => "xo"
+  }
+  let spec = McpSpec{name: "xo", command: xo_cmd, args: ["mcp"], workdir: "."}
   let (child, tools, req_ch) = start_mcp_stdio(os.proc, os.clock, spec)?
   expect(tools.len() >= 5) == true
   scope sc {
@@ -1341,13 +1347,15 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
 
     scope sc {
       sc.spawn(fn() { run_cmd_bridge(o, rt, st, ctrl, cfg_box, None, cb) })
+      // drift_nudge asks the file-tools bridge for the git HEAD during a turn.
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
       let _ = ctrl.reconcile_current(rt)?
 
       // 1. Granular tool toggle: disable `tools.bash` while keeping `tools.fs.edit`!
       let _ = ctrl.apply_patch(rt, "no-bash", [ambient.PluginRow{name: "tools.bash", enabled: false}])?
       var tnames: List[Str] = []
       for td in active_tool_defs(rt) { tnames.push(td.name) }
-      expect(tnames) == ["Edit", "Glob", "Grep", "Read", "Write"]
+      expect(tnames) == ["ApplyPatch", "Edit", "Glob", "Grep", "Read", "Write"]
 
       // 2. Pluggable prompt sections (`prompt.agents_md` + `prompt.git_context`)
       let p_all = collect_prompt_sections(rt)
@@ -2489,7 +2497,9 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
     let cfg = HxoConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", compact_budget_chars: 1600000}
 
     let bd = compute_context_breakdown(o.fs, rt, s, cfg, fake_home)
-    expect(bd.system_tool_items.len()) == 3
+    var sys_names: List[Str] = []
+    for it in bd.system_tool_items { sys_names.push(it.name) }
+    expect(sys_names.sort()) == ["Glob", "Grep", "Read", "Skill"]
     expect(bd.memory_file_items.len()) == 2
     expect(bd.skill_items.len()) == 1
     expect(bd.budget_tokens) == 400000
