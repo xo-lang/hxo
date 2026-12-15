@@ -702,3 +702,17 @@ test "TUI footer displays background shell badge and renders DetailPanel overlay
   st.todos_collapsed = false
   st.todos_paused = false
 }
+
+test "composer rule shows the session name near its right end" {
+  let p = CliPalette{}
+  expect(composer_rule(20, "", p)) == repeat_str("─", 20)
+  let named = composer_rule(20, "xo-lead", p)
+  expect(named) == "───────── xo-lead ──"
+  expect(utf8_col_len(named)) == 20
+  // A long name is clipped to half the width with an ellipsis.
+  let long = composer_rule(20, "a-very-long-session-name", p)
+  expect(utf8_col_len(long)) == 20
+  expect(long.contains("…")) == true
+  // Too narrow for a name: plain rule.
+  expect(composer_rule(6, "x", p)) == repeat_str("─", 6)
+}

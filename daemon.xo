@@ -297,8 +297,8 @@ pub fn build_daemon_router(
       Some(cb) => read_cfg_box(cb)
       None => cfg
     }
-    let (in_tok, cached_tok, cost) = match st.get_session(sid) {
-      Some(s) => (s.input_tokens, s.cached_input_tokens, s.cost_usd)
+    let (in_tok, cached_tok, cost, name) = match st.get_session(sid) {
+      Some(s) => (s.input_tokens, s.cached_input_tokens, s.cost_usd, s.name)
       None => return Ok(json_err(404, "session not found: ${sid}"))
     }
     var steer: List[json.Value] = []
@@ -306,6 +306,7 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([
       ("hint", ambient.jstr(format_live_telemetry_hint(cur.effort, in_tok, cached_tok, cost))),
       ("steer", ambient.jlist(steer)),
+      ("name", ambient.jstr(name)),
     ]).encode()))
   })
 
@@ -613,7 +614,7 @@ pub fn build_daemon_router(
     let m0 = ambient.get_str(v, "mode").trim()
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()
-    var s = st.create_session(os.clock, ws, mode)
+    var s = st.create_session(os.clock, ws, mode, st.new_session_id(os.fs, os.clock))
     if init_name != "" {
       match st.rename_session(s.id, init_name) {
         Some(rs) => s = rs

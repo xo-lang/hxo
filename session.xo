@@ -241,12 +241,18 @@ pub fn (s: Session) display_label() -> Str {
   if s.name.trim() != "" { s.name.trim() } else { s.id }
 }
 
-pub fn (st: SessionStore) create_session(clock: Clock, workspace: Str, mode: Str = "edit") -> Session uses clock {
+/// Create a session. Pass `id` from new_session_id (checked against disk); without
+/// one, a friendly id unused in memory is picked.
+pub fn (st: SessionStore) create_session(clock: Clock, workspace: Str, mode: Str = "edit", id: Str = "") -> Session uses clock {
   let n = st.seq.add(1)
   let t = clock.now()
   let now = t.unix_millis()
-  let sub = t.nanosecond() % 1000000
-  let sid = "ax-${now}-${sub}-${n}"
+  var sid = id.trim()
+  var attempt = 0
+  while sid == "" || (id.trim() == "" && st.id_taken_in_memory(sid) && attempt < 64) {
+    sid = friendly_candidate(t.unix_nanos(), n, attempt)
+    attempt = attempt + 1
+  }
   let sess = Session{
     id: sid,
     workspace: workspace,

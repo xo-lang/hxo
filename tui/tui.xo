@@ -1197,6 +1197,19 @@ fn utf8_col_len(s: Str) -> Int {
   vis
 }
 
+/// The composer's top divider, `cols` wide: `──── name ──` when `name` is set and
+/// fits (at most half the width), else a plain rule.
+pub fn composer_rule(cols: Int, name: Str, pal: CliPalette) -> Str {
+  let nm = name.trim()
+  let max_name = cols / 2
+  if nm == "" || max_name < 4 {
+    return "${pal.muted}${repeat_str("─", cols)}${pal.reset}"
+  }
+  let shown = if utf8_col_len(nm) > max_name { utf8_clip_cols(nm, max_name - 1) + "…" } else { nm }
+  let left = cols - utf8_col_len(shown) - 4
+  "${pal.muted}${repeat_str("─", left)} ${shown} ──${pal.reset}"
+}
+
 fn pad_right_cols(s: Str, width: Int) -> Str {
   let clipped = utf8_clip_cols(s, width)
   let vis = utf8_col_len(clipped)
@@ -1273,6 +1286,7 @@ struct TuiState {
   picker: PickerMenu? = None
   detail: DetailPanel? = None
   bg_shell_count: Int = 0
+  session_name: Str = ""
   todos: List[TodoItem] = []
   todos_collapsed: Bool = false
   todos_paused: Bool = false
@@ -1854,12 +1868,11 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     Some(pm) => return build_picker_ansi(st, pm, pal)
     None => {}
   }
-  let rule = repeat_str("─", st.cols)
   var sb = StrBuilder.new()
   sb.write("\x1b[?7l")
   write_activity_and_todos_ansi(sb, st, pal)
-  // Top divider
-  sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
+  // Top divider, with the session name near its right end once the session is named.
+  sb.write("\r\x1b[2K${composer_rule(st.cols, st.session_name, pal)}\r\n")
   // Inline approval prompt OR multiline composer rows (or dim placeholder)
   var col = 1
   var comp_rows_below_cursor = 0
@@ -1894,7 +1907,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     }
   }
   // Bottom divider
-  sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}\r\n")
+  sb.write("\r\x1b[2K${composer_rule(st.cols, "", pal)}\r\n")
 
   // Below the bottom divider: either Claude-style interactive slash popup OR 2-line footer.
   let matches = active_slash_matches(st)
@@ -2368,6 +2381,23 @@ pub fn (tui: TuiScreen) set_detail(io: Stdio, pal: CliPalette, detail: DetailPan
 }
 
 /// Update the running background-shell count badge in the bottom footer (`· 1 shell · ↓ to manage`).
+/// Show `name` on the composer's top divider (pass "" to clear).
+pub fn (tui: TuiScreen) set_session_name(io: Stdio, pal: CliPalette, name: Str) uses (stdio, sync) {
+  let nm = name.trim()
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.session_name == nm { return 0 }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.session_name = nm
+    if !st.active { return 0 }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui session name")
+    0
+  })
+}
+
 pub fn (tui: TuiScreen) set_bg_shell_count(io: Stdio, pal: CliPalette, count: Int) uses (stdio, sync) {
   let c = if count < 0 { 0 } else { count }
   let w_now = io.width()

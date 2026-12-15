@@ -1,0 +1,101 @@
+// Friendly session ids: `adjective-noun-NN` (for example `brave-otter-42`),
+// 128 x 128 x 90 = about 1.5 million ids. New ids are checked against the
+// sessions in memory and, through SessionStore.new_session_id, against the
+// session files, presence entries and mailboxes on disk.
+use std/path
+
+const SESSION_ADJECTIVES: List[Str] = [
+  "able", "agile", "amber", "ample", "azure", "bold", "brave", "breezy",
+  "bright", "brisk", "calm", "candid", "cheery", "civil", "clean", "clear",
+  "clever", "cosmic", "cozy", "crisp", "curious", "dapper", "daring", "deft",
+  "eager", "early", "earnest", "easy", "elated", "epic", "fair", "fancy",
+  "fast", "fearless", "fine", "firm", "fleet", "fluent", "fond", "frank",
+  "fresh", "friendly", "frosty", "gentle", "giant", "gifted", "glad", "golden",
+  "good", "grand", "green", "happy", "hardy", "hearty", "helpful", "honest",
+  "humble", "ideal", "jolly", "jovial", "keen", "kind", "lively", "lucid",
+  "lucky", "lunar", "magic", "mellow", "merry", "mighty", "misty", "modest",
+  "neat", "nimble", "noble", "novel", "patient", "peppy", "plucky", "polar",
+  "polite", "proud", "quick", "quiet", "radiant", "rapid", "ready", "regal",
+  "robust", "rosy", "royal", "rustic", "sage", "salty", "savvy", "serene",
+  "sharp", "shiny", "silent", "silver", "simple", "sleek", "smart", "snowy",
+  "solar", "solid", "sonic", "spry", "steady", "stellar", "sturdy", "sunny",
+  "super", "swift", "tidy", "timely", "tranquil", "trusty", "upbeat", "valiant",
+  "vivid", "warm", "wise", "witty", "zany", "zealous", "zen", "zesty",
+]
+
+const SESSION_NOUNS: List[Str] = [
+  "otter", "falcon", "badger", "beaver", "bison", "bobcat", "condor", "cougar",
+  "coyote", "crane", "dolphin", "eagle", "egret", "ermine", "ferret", "finch",
+  "fox", "gecko", "gibbon", "gopher", "grouse", "heron", "hornet", "ibex",
+  "ibis", "jaguar", "kestrel", "koala", "lemur", "leopard", "lion", "llama",
+  "lynx", "magpie", "marmot", "marten", "meerkat", "mink", "moose", "narwhal",
+  "newt", "ocelot", "orca", "osprey", "owl", "panda", "panther", "parrot",
+  "pelican", "penguin", "puffin", "puma", "quail", "rabbit", "raven", "robin",
+  "salmon", "seal", "shark", "sparrow", "squid", "stork", "swan", "tapir",
+  "tiger", "toucan", "trout", "turtle", "walrus", "weasel", "whale", "wolf",
+  "wombat", "wren", "yak", "zebra", "acorn", "aspen", "birch", "brook",
+  "canyon", "cedar", "cliff", "cloud", "comet", "coral", "cove", "creek",
+  "delta", "dune", "ember", "fern", "fjord", "forest", "glacier", "grove",
+  "harbor", "hill", "island", "lagoon", "lake", "maple", "meadow", "mesa",
+  "moon", "nebula", "oak", "ocean", "orbit", "pebble", "pine", "planet",
+  "prairie", "quasar", "reef", "ridge", "river", "rocket", "sequoia", "spruce",
+  "star", "stone", "summit", "thunder", "tundra", "valley", "willow", "harvest",
+]
+
+/// The friendly id for a 64-bit random value `x`.
+pub fn friendly_session_id_from(x: Int) -> Str {
+  let u = UInt64.from_bits(x)
+  let a = (u % UInt64.from_bits(SESSION_ADJECTIVES.len())).to_bits()
+  let n = ((u / UInt64.from_bits(128)) % UInt64.from_bits(SESSION_NOUNS.len())).to_bits()
+  let d = ((u / UInt64.from_bits(16384)) % UInt64.from_bits(90)).to_bits() + 10
+  "${SESSION_ADJECTIVES[a]}-${SESSION_NOUNS[n]}-${d}"
+}
+
+/// splitmix64: spreads a clock reading and a counter over 64 bits.
+fn mix64(seed: Int) -> Int {
+  var z = seed.wrapping_add(-7046029254386353131)
+  z = (z ^ z.shr_logical(30)).wrapping_mul(-4658895280553007687)
+  z = (z ^ z.shr_logical(27)).wrapping_mul(-7723592293110705685)
+  z ^ z.shr_logical(31)
+}
+
+/// A friendly id candidate from the clock, a sequence number and an attempt index.
+fn friendly_candidate(nanos: Int, seq: Int, attempt: Int) -> Str {
+  friendly_session_id_from(mix64(nanos ^ mix64(seq * 1000 + attempt)))
+}
+
+/// A new session id not used in memory nor on disk: no session file in this
+/// workspace, and no presence entry or mailbox on the shared bus.
+pub fn (st: SessionStore) new_session_id(fs: Fs, clock: Clock) -> Str uses (clock, fs) {
+  let seq = st.seq.add(1)
+  let nanos = clock.now().unix_nanos()
+  var attempt = 0
+  while attempt < 64 {
+    let cand = friendly_candidate(nanos, seq, attempt)
+    if !st.id_taken_in_memory(cand) && !id_taken_on_disk(fs, st.state_dir, st.effective_bus_dir(), cand) {
+      return cand
+    }
+    attempt = attempt + 1
+  }
+  // 64 straight collisions: fall back to the long unique form.
+  "${friendly_candidate(nanos, seq, attempt)}-${nanos % 1000000}"
+}
+
+fn (st: SessionStore) id_taken_in_memory(id: Str) -> Bool {
+  st.sessions.with(fn(m: Map[Str, Session]) -> Bool { m.get(id).is_some() })
+}
+
+fn id_taken_on_disk(fs: Fs, state_dir: Str, bus_dir: Str, id: Str) -> Bool uses fs {
+  var paths: List[Str] = []
+  if state_dir != "" && state_dir != ":memory:" {
+    paths.push(path.join(path.join(state_dir, "sessions"), "${id}.json"))
+  }
+  if bus_dir != "" && bus_dir != ":memory:" {
+    paths.push(path.join(path.join(bus_dir, "active"), "${id}.json"))
+    paths.push(path.join(path.join(bus_dir, "mailboxes"), "${id}.jsonl"))
+  }
+  for p in paths {
+    if fs.exists(p) ?? _ => false { return true }
+  }
+  false
+}

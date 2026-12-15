@@ -138,7 +138,7 @@ fn execute_subagent_fork(
   child_cfg.stream = false
   child_cfg.responses_stateful = false
 
-  let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode)
+  let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode, child_st.new_session_id(os.fs, os.clock))
   var inherited_n = 0
   if psid != "" {
     match parent_st.get_session(psid) {
@@ -259,7 +259,7 @@ fn execute_subagent_once(
   child_cfg.stream = false
   child_cfg.responses_stateful = false
 
-  let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode)
+  let cs = child_st.create_session(os.clock, child_cfg.workspace, child_mode, child_st.new_session_id(os.fs, os.clock))
   if sub_name != "" {
     let _ = child_st.rename_session(cs.id, sub_name)
   }

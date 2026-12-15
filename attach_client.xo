@@ -132,6 +132,7 @@ fn att_sync_telemetry(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSh
   match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
     Some(v) => {
       scr.set_status_hint(os.stdio, pal, ambient.get_str(v, "hint"))
+      scr.set_session_name(os.stdio, pal, ambient.get_str(v, "name"))
       var items: List[Str] = []
       match v.get("steer") {
         Some(json.Value.List(xs)) => {
@@ -551,6 +552,14 @@ fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, al
     // Every ~5 s: presence heartbeat for bus peers (keeps the session listed for `ListAgents`).
     if tick % 125 == 0 {
       let _ = att_post(os, sh, "/sessions/${att_sid(sh)}/presence", ambient.jobj([]), 2000)
+    }
+    // Every ~2 s: the session name for the composer divider (renamed by /rename,
+    // the auto title, the Web UI or a peer).
+    if tick % 50 == 0 {
+      match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 2000) {
+        Some(tv) => scr.set_session_name(os.stdio, pal, ambient.get_str(tv, "name"))
+        None => {}
+      }
     }
     // Every ~1 s: background task count, and live refresh of an open task panel.
     if tick % 25 == 0 {

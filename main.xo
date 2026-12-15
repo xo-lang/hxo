@@ -859,7 +859,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
         Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
       }
     } else {
-      let s = st.create_session(os.clock, cfg.workspace, mode)
+      let s = st.create_session(os.clock, cfg.workspace, mode, st.new_session_id(os.fs, os.clock))
       st.set_session_model(s.id, run_cfg.provider, run_cfg.model)
       if cli.session_name.trim() != "" {
         let _ = st.rename_session(s.id, cli.session_name)
@@ -3076,7 +3076,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
       }
     } else {
-      let s = st.create_session(os.clock, cfg.workspace, mode)
+      let s = st.create_session(os.clock, cfg.workspace, mode, st.new_session_id(os.fs, os.clock))
       st.set_session_model(s.id, chat_cfg.provider, chat_cfg.model)
       if cli.session_name.trim() != "" {
         let _ = st.rename_session(s.id, cli.session_name)

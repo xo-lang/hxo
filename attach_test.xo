@@ -287,3 +287,40 @@ test "inbox waker: watch off adds peer messages to context, watch on runs them" 
   }, os)
   expect(rc) == 0
 }
+
+test "friendly session ids: adjective-noun-NN, unique, and checked against disk" uses (clock, env, fs) {
+  // Shape and word lists.
+  expect(SESSION_ADJECTIVES.len()) == 128
+  expect(SESSION_NOUNS.len()) == 128
+  var seen_words: List[Str] = []
+  for w in SESSION_ADJECTIVES { expect(seen_words.contains(w)) == false; seen_words.push(w) }
+  var seen_nouns: List[Str] = []
+  for w in SESSION_NOUNS { expect(seen_nouns.contains(w)) == false; seen_nouns.push(w) }
+  let id0 = friendly_session_id_from(0)
+  expect(id0) == "able-otter-10"
+  let parts = friendly_session_id_from(-1).split("-")
+  expect(parts.len()) == 3
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = create_temp_dir(o.fs, temp_dir(o.env), "hxo-ids") ?? _ => fault("temp dir")
+    let st = new_session_store(dir)
+    // 200 new sessions get 200 distinct ids of the form a-b-NN.
+    var ids: List[Str] = []
+    var i = 0
+    while i < 200 {
+      let s = st.create_session(o.clock, "/tmp/w", "edit", st.new_session_id(o.fs, o.clock))
+      expect(ids.contains(s.id)) == false
+      expect(s.id.split("-").len()) == 3
+      ids.push(s.id)
+      i = i + 1
+    }
+    // A session file on disk makes its id taken.
+    let taken = "brave-otter-42"
+    let _ = o.fs.create_dir_all(dir + "/sessions").ignore_err("test mkdir")
+    let _ = o.fs.write(dir + "/sessions/${taken}.json", b"{}").ignore_err("test write")
+    expect(id_taken_on_disk(o.fs, dir, dir, taken)) == true
+    expect(id_taken_on_disk(o.fs, dir, dir, "calm-heron-11")) == false
+    let _ = o.fs.remove_all(dir).ignore_err("test cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
