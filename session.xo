@@ -102,6 +102,7 @@ pub struct SessionStore {
   approvals: Mutex[Map[Str, ApprovalRequest]]
   questions: Mutex[Map[Str, PendingQuestion]]
   interactive_questions: Atomic[Bool]
+  disabled_compression_urls: Mutex[Map[Str, Bool]]
   bus_log: Mutex[List[AgentMessage]]
   seq: Atomic[Int]
   snap_seq: Atomic[Int]
@@ -115,6 +116,7 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
     approvals: Mutex.new({}),
     questions: Mutex.new({}),
     interactive_questions: Atomic.new(false),
+    disabled_compression_urls: Mutex.new({}),
     bus_log: Mutex.new([]),
     seq: Atomic.new(0),
     snap_seq: Atomic.new(0),
@@ -127,6 +129,21 @@ pub fn (st: SessionStore) set_interactive_questions(enabled: Bool) {
 
 pub fn (st: SessionStore) has_interactive_questions() -> Bool {
   st.interactive_questions.get()
+}
+
+pub fn (st: SessionStore) is_compression_disabled(url: Str) -> Bool {
+  let k = url.trim().to_lower()
+  if k == "" { return false }
+  st.disabled_compression_urls.with(fn(m: Map[Str, Bool]) -> Bool { m.get(k) ?? false })
+}
+
+pub fn (st: SessionStore) disable_compression_for_url(url: Str) {
+  let k = url.trim().to_lower()
+  if k == "" { return }
+  let _ = st.disabled_compression_urls.with(fn(var m: Map[Str, Bool]) -> Int {
+    m.put(k, true)
+    0
+  })
 }
 
 /// Directory holding live presence (`active/`) and cross-process mailboxes (`mailboxes/`).

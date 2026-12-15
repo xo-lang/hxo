@@ -773,9 +773,16 @@ pub fn run_hxo_turn(
     var call_res2: Result[LlmReply, Str] = Err("LLM call not started")
     while true {
       s.live_stream_chars.set(0)
-      let attempt_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, call_cfg, sys_prompt, reminder, cur_send_msgs, send_tools, cfg.seed + s.turns, cur_prev_rid)
+      var req_cfg = call_cfg
+      if st.is_compression_disabled(req_cfg.llm_url) {
+        req_cfg.request_compression = "none"
+      }
+      let attempt_res = call_llm_via_ambient(os, rt, st, sid, cur_turn, s.cancel_flag, s.live_stream_chars, req_cfg, sys_prompt, reminder, cur_send_msgs, send_tools, cfg.seed + s.turns, cur_prev_rid)
       match attempt_res {
         Ok(r) => {
+          if r.compression_fallback {
+            st.disable_compression_for_url(req_cfg.llm_url)
+          }
           call_res2 = Ok(r)
           break
         }

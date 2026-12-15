@@ -10,6 +10,7 @@ pub struct HxoConfig {
   pub api_key_env: Str = ""
   pub session_key: Str = ""
   pub responses_stateful: Bool = false
+  pub request_compression: Str = ""
   pub model: Str = "qwen4"
   pub effort: Str = "high"
   pub workspace: Str = "."
@@ -71,6 +72,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     api_key_env: c.api_key_env,
     session_key: c.session_key,
     responses_stateful: c.responses_stateful,
+    request_compression: c.request_compression,
     model: c.model,
     effort: c.effort,
     workspace: c.workspace,
@@ -126,6 +128,8 @@ pub struct LlmReply {
   pub response_id: Str = ""
   // the part of input_tokens the provider served from its prompt cache
   pub cached_input_tokens: Int = 0
+  // set when a compressed request hit 415/unsupported and succeeded uncompressed
+  pub compression_fallback: Bool = false
 }
 
 pub struct ToolDef {

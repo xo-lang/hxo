@@ -1,6 +1,7 @@
 // Unit tests for llm.xo: payload builders, response parsers, and call_llm
 // (buffered + SSE streaming) against an in-process mock HTTP server.
 use github.com/xo-lang/ambient
+use std/compress
 use std/http
 use std/json
 use std/testing
@@ -536,4 +537,100 @@ test "every parser reports the provider's cached input tokens (Anthropic, DeepSe
   let sr = p.finish()
   expect(sr.input_tokens) == 300
   expect(sr.cached_input_tokens) == 280
+}
+
+test "request_compression defaults, 16 KiB threshold, gzip round-trip, and live HTTP 415 fallback" uses (net.dial, net.listen, sync) {
+  // 1. Provider/URL resolution & explicit overrides.
+  let c_auto = HxoConfig{}
+  expect(resolve_request_compression(c_auto, "https://api.subconscious.dev/v1/responses")) == "gzip"
+  expect(resolve_request_compression(c_auto, "https://api.anthropic.com/v1/messages")) == "gzip"
+  expect(resolve_request_compression(c_auto, "https://api.openai.com/v1/responses")) == ""
+  expect(resolve_request_compression(c_auto, "http://127.0.0.1:18789/v1/messages")) == ""
+
+  let c_force_gz = HxoConfig{request_compression: "gzip"}
+  expect(resolve_request_compression(c_force_gz, "https://api.openai.com/v1/responses")) == "gzip"
+  let c_force_off = HxoConfig{request_compression: "none"}
+  expect(resolve_request_compression(c_force_off, "https://api.subconscious.dev/v1/responses")) == ""
+
+  // 2. Threshold (< 16 KiB uncompressed; >= 16 KiB gzipped & shrinks).
+  let small_raw = "{\"hello\":\"world\"}".bytes()
+  let (s_out, s_hdrs, s_comp) = encode_http_request_body(small_raw, {"Content-Type": "application/json"}, "gzip")
+  expect(s_comp) == false
+  expect(s_out.len()) == small_raw.len()
+  expect(s_hdrs.get("Content-Encoding") ?? "") == ""
+
+  var big_sb = StrBuilder.new()
+  for _ in 0..800 { big_sb.write("{\"role\":\"user\",\"content\":\"repeated context payload for gzip compression\"}\n") }
+  let big_txt = big_sb.freeze()
+  let big_raw = big_txt.bytes()
+  expect(big_raw.len() >= REQUEST_COMPRESS_MIN_BYTES) == true
+  let (b_out, b_hdrs, b_comp) = encode_http_request_body(big_raw, {"Content-Type": "application/json"}, "gzip")
+  expect(b_comp) == true
+  expect(b_out.len() < big_raw.len() / 4) == true
+  expect(b_hdrs.get("Content-Encoding") ?? "") == "gzip"
+  let unzipped = compress.gunzip(b_out) ?? e => fault(e.display())
+  expect(unzipped.to_str_lossy()) == big_txt
+
+  // 3. End-to-end HTTP test: gzip accepted AND 415 automatic uncompressed retry (buffered + streaming).
+  let seen_enc: Mutex[List[Str]] = Mutex.new([])
+  let reject_gzip = Atomic.new(false)
+  var r = http.router()
+  r.handle("POST /v1/responses", fn(req: http.Request) -> http.Response ! Str {
+    let ce = header_ci(req.headers, "content-encoding").trim().to_lower()
+    let _ = seen_enc.with(fn(var xs: List[Str]) -> Int { xs.push(ce); 0 })
+    if ce == "gzip" && reject_gzip.get() {
+      return Ok(http.text(415, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unsupported Content-Encoding\"}}").with_header("Content-Type", "application/json"))
+    }
+    let plain = if ce == "gzip" {
+      match compress.gunzip(req.body) {
+        Ok(b) => b.to_str_lossy()
+        Err(e) => return Ok(http.text(400, "{\"error\":\"${e.display()}\"}").with_header("Content-Type", "application/json"))
+      }
+    } else {
+      req.body.to_str_lossy()
+    }
+    if !plain.contains("big-marker") {
+      return Ok(http.text(400, "{\"error\":\"missing marker\"}").with_header("Content-Type", "application/json"))
+    }
+    let ok_body = "{\"id\":\"resp_gz_1\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"compressed ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}"
+    Ok(http.text(200, ok_body).with_header("Content-Type", "application/json"))
+  })
+
+  let ln = os.net.listen("127.0.0.1:0") ?? e => fault(e.display())
+  let addr = ln.addr()
+  let stopper = http.stopper()
+  let big_msg = ChatMsg{role: "user", content: ambient.jstr("big-marker " + big_txt)}
+  scope sc {
+    sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("gz mock srv") })
+    // 3a. Server accepts gzip -> single compressed POST, compression_fallback == false.
+    let cfg_ok = HxoConfig{
+      llm_url: "http://${addr}/v1",
+      api_format: "responses",
+      request_compression: "gzip",
+      stream: false,
+      model: "m1",
+    }
+    let rep1 = call_llm(os.net, cfg_ok, "sys", "", [big_msg], [], 1, fn(_k: Str, _t: Str) {}, "") ?? e => fault(e)
+    expect(rep1.text) == "compressed ok"
+    expect(rep1.compression_fallback) == false
+
+    // 3b. Server rejects gzip with 415 -> retries once uncompressed and sets compression_fallback == true (stream=true).
+    reject_gzip.set(true)
+    let cfg_fb = HxoConfig{
+      llm_url: "http://${addr}/v1",
+      api_format: "responses",
+      request_compression: "gzip",
+      stream: true,
+      model: "m1",
+    }
+    let rep2 = call_llm(os.net, cfg_fb, "sys", "", [big_msg], [], 1, fn(_k: Str, _t: Str) {}, "") ?? e => fault(e)
+    expect(rep2.text) == "compressed ok"
+    expect(rep2.compression_fallback) == true
+    stopper.stop()
+  }
+  let encs = seen_enc.with(fn(xs: List[Str]) -> List[Str] { xs })
+  expect(encs.len()) == 3
+  expect(encs[0]) == "gzip"
+  expect(encs[1]) == "gzip"
+  expect(encs[2]) == ""
 }

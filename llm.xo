@@ -2,8 +2,87 @@
 // format "claude", Anthropic's own API; OpenAI `/v1/chat/completions`,
 // and OpenAI Responses `/v1/responses`) streaming & buffered HTTP LLM client.
 use github.com/xo-lang/ambient
+use std/compress
 use std/http
 use std/json
+
+pub const REQUEST_COMPRESS_MIN_BYTES: Int = 16384
+
+fn is_local_llm_url(url: Str) -> Bool {
+  let lo = url.trim().to_lower()
+  lo.starts_with("http://127.0.0.1") ||
+    lo.starts_with("http://localhost") ||
+    lo.starts_with("http://[::1]") ||
+    lo.starts_with("https://127.0.0.1") ||
+    lo.starts_with("https://localhost")
+}
+
+/// Resolve the effective HTTP `Content-Encoding` coding (`"gzip"` or `""`)
+/// for an outbound LLM request.
+pub fn resolve_request_compression(cfg: HxoConfig, url: Str) -> Str {
+  let raw = cfg.request_compression.trim().to_lower()
+  if raw == "gzip" || raw == "x-gzip" {
+    return "gzip"
+  }
+  if raw == "none" || raw == "off" || raw == "false" || raw == "identity" {
+    return ""
+  }
+  if is_local_llm_url(url) {
+    return ""
+  }
+  let lo_url = url.trim().to_lower()
+  let lo_prov = cfg.provider.trim().to_lower()
+  let lo_fmt = cfg.api_format.trim().to_lower()
+  if lo_url.contains("api.subconscious.dev") ||
+     lo_url.contains("api.anthropic.com") ||
+     lo_prov == "subconscious" ||
+     lo_prov == "anthropic" ||
+     lo_fmt == "subconscious" ||
+     lo_fmt == "claude" {
+    return "gzip"
+  }
+  ""
+}
+
+/// Prepare request body & headers with optional gzip compression when payload
+/// meets `min_bytes` and compression actually shrinks the body.
+pub fn encode_http_request_body(
+  raw_body: Bytes,
+  base_headers: Map[Str, Str],
+  coding: Str,
+  min_bytes: Int = REQUEST_COMPRESS_MIN_BYTES,
+) -> (Bytes, Map[Str, Str], Bool) {
+  var hdrs: Map[Str, Str] = {}
+  for (k, v) in base_headers { hdrs.put(k, v) }
+  if coding == "gzip" && raw_body.len() >= min_bytes {
+    let gz = compress.gzip(raw_body)
+    if gz.len() < raw_body.len() {
+      hdrs.put("Content-Encoding", "gzip")
+      return (gz, hdrs, true)
+    }
+  }
+  (raw_body, hdrs, false)
+}
+
+/// True when an error response to a gzip-compressed request indicates the
+/// server does not support `Content-Encoding: gzip` and should be retried raw.
+pub fn should_retry_uncompressed(status: Int, body_text: Str) -> Bool {
+  if status == 415 {
+    return true
+  }
+  if status == 400 {
+    let lo = body_text.to_lower()
+    if lo.contains("content-encoding") ||
+       lo.contains("unsupported media") ||
+       lo.contains("expected value at line 1") ||
+       lo.contains("invalid character") ||
+       lo.contains("decompress") ||
+       lo.contains("gzip") {
+      return true
+    }
+  }
+  false
+}
 
 // The provider's count of input tokens served from its prompt cache, from a
 // usage object of any supported format: Anthropic cache_read_input_tokens,
@@ -1167,27 +1246,55 @@ pub fn call_llm[fx: Effects](
   if cfg.session_key != "" {
     headers.put("x-hxo-session-id", cfg.session_key)
   }
-  let req = http.new_request("POST", url, headers, body.bytes())
+  let raw_bytes = body.bytes()
+  let coding = resolve_request_compression(cfg, url)
+  let (send_bytes, send_headers, was_compressed) = encode_http_request_body(raw_bytes, headers, coding)
+  let req = http.new_request("POST", url, send_headers, send_bytes)
   let cli = http.client(net, 600s)
   if !cfg.stream {
-    let resp = cli.send(req) ?? e => return Err("HTTP call to ${url} failed: ${e}")
-    let raw = resp.body.to_str_lossy()
+    var resp = cli.send(req) ?? e => return Err("HTTP call to ${url} failed: ${e}")
+    var raw = resp.body.to_str_lossy()
+    var comp_fallback = false
+    if was_compressed && should_retry_uncompressed(resp.status, raw) {
+      let raw_req = http.new_request("POST", url, headers, raw_bytes)
+      resp = cli.send(raw_req) ?? e => return Err("HTTP call to ${url} failed: ${e}")
+      raw = resp.body.to_str_lossy()
+      comp_fallback = true
+    }
     if resp.status < 200 || resp.status >= 300 {
       let ra = header_ci(resp.headers, "retry-after").trim()
       let ra_note = if ra != "" && !raw.contains("retry_after") { " (retry-after: ${ra})" } else { "" }
       return Err("LLM HTTP ${resp.status}${ra_note}: ${truncate_head_tail(raw, 400)}")
     }
-    return if is_resp {
-      parse_responses_response(raw)
+    var parsed = if is_resp {
+      parse_responses_response(raw)?
     } else if is_oa {
-      parse_openai_response(raw)
+      parse_openai_response(raw)?
     } else {
-      parse_anthropic_response(raw)
+      parse_anthropic_response(raw)?
+    }
+    parsed.compression_fallback = comp_fallback
+    return Ok(parsed)
+  }
+  var stream = cli.open(req) ?? e => return Err("HTTP stream call to ${url} failed: ${e}")
+  var head = stream.head()
+  var comp_fallback = false
+  if was_compressed && (head.status < 200 || head.status >= 300) {
+    let raw_err = (stream.read_all(262144) ?? _ => "".bytes()).to_str_lossy()
+    if should_retry_uncompressed(head.status, raw_err) {
+      stream.close()
+      let raw_req = http.new_request("POST", url, headers, raw_bytes)
+      stream = cli.open(raw_req) ?? e => return Err("HTTP stream call to ${url} failed: ${e}")
+      head = stream.head()
+      comp_fallback = true
+    } else {
+      stream.close()
+      let ra = header_ci(head.headers, "retry-after").trim()
+      let ra_note = if ra != "" && !raw_err.contains("retry_after") { " (retry-after: ${ra})" } else { "" }
+      return Err("LLM HTTP ${head.status}${ra_note}: ${truncate_head_tail(raw_err, 400)}")
     }
   }
-  let stream = cli.open(req) ?? e => return Err("HTTP stream call to ${url} failed: ${e}")
   defer { stream.close() }
-  let head = stream.head()
   if head.status < 200 || head.status >= 300 {
     let raw = (stream.read_all(262144) ?? _ => "".bytes()).to_str_lossy()
     let ra = header_ci(head.headers, "retry-after").trim()
@@ -1197,13 +1304,15 @@ pub fn call_llm[fx: Effects](
   let ctype = header_ci(head.headers, "content-type").to_lower()
   if ctype != "" && !ctype.contains("text/event-stream") {
     let raw = (stream.read_all(33554432) ?? e => return Err("HTTP read body failed: ${e}")).to_str_lossy()
-    return if is_resp {
-      parse_responses_response(raw)
+    var parsed = if is_resp {
+      parse_responses_response(raw)?
     } else if is_oa {
-      parse_openai_response(raw)
+      parse_openai_response(raw)?
     } else {
-      parse_anthropic_response(raw)
+      parse_anthropic_response(raw)?
     }
+    parsed.compression_fallback = comp_fallback
+    return Ok(parsed)
   }
   let nl = "\n".bytes()
   var buf = "".bytes()
@@ -1234,7 +1343,9 @@ pub fn call_llm[fx: Effects](
       let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
       for d in p.feed(ln)? { on_delta(d.0, d.1) }
     }
-    return Ok(p.finish())
+    var out = p.finish()
+    out.compression_fallback = comp_fallback
+    return Ok(out)
   }
   if is_oa {
     var p = OaSseState{}
@@ -1263,7 +1374,9 @@ pub fn call_llm[fx: Effects](
       let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
       for d in p.feed(ln)? { on_delta(d.0, d.1) }
     }
-    return Ok(p.finish())
+    var out = p.finish()
+    out.compression_fallback = comp_fallback
+    return Ok(out)
   }
   var p = AnthSseState{}
   while true {
@@ -1293,7 +1406,9 @@ pub fn call_llm[fx: Effects](
     let (dk, dv) = p.feed(ln)?
     if dk != "" { on_delta(dk, dv) }
   }
-  Ok(p.finish())
+  var out = p.finish()
+  out.compression_fallback = comp_fallback
+  Ok(out)
 }
 
 fn push_unique_model(var out: List[Str], id: Str) {

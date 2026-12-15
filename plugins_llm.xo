@@ -31,6 +31,7 @@ pub struct LlmPreset {
   pub models_endpoint: Str = "/models"
   pub api_key_env: Str = ""
   pub responses_stateful: Bool = false
+  pub request_compression: Str = ""
   pub max_tokens: Int = 16384
   pub compact_budget_tokens: Int = 180000
   pub order: Int = 100
@@ -52,6 +53,7 @@ pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
     ("models_endpoint", ambient.jstr(p.models_endpoint)),
     ("api_key_env", ambient.jstr(p.api_key_env)),
     ("responses_stateful", ambient.jbool(p.responses_stateful)),
+    ("request_compression", ambient.jstr(p.request_compression)),
     ("max_tokens", ambient.jint(p.max_tokens)),
     ("compact_budget_tokens", ambient.jint(p.compact_budget_tokens)),
     ("order", ambient.jint(p.order)),
@@ -100,6 +102,7 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     models_endpoint: mep,
     api_key_env: ambient.get_str(v, "api_key_env").trim(),
     responses_stateful: ambient.get_bool(v, "responses_stateful", false),
+    request_compression: ambient.get_str(v, "request_compression").trim().to_lower(),
     max_tokens: ambient.get_int(v, "max_tokens", 16384),
     compact_budget_tokens: ambient.get_int(v, "compact_budget_tokens", 180000),
     order: ambient.get_int(v, "order", 100),
@@ -133,6 +136,7 @@ pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
     models_endpoint: "/models",
     api_key_env: "SUBCONSCIOUS_API_KEY",
     responses_stateful: false,
+    request_compression: "gzip",
     max_tokens: 32768,
     compact_budget_tokens: 0,
     order: 1,
@@ -155,6 +159,7 @@ pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
     models_endpoint: "/models",
     api_key_env: "ANTHROPIC_API_KEY",
     responses_stateful: false,
+    request_compression: "gzip",
     max_tokens: 16384,
     compact_budget_tokens: 180000,
     order: 2,
@@ -178,6 +183,7 @@ pub fn openai_preset_plugin() -> ambient.PluginSpec {
     models_endpoint: "/models",
     api_key_env: "OPENAI_API_KEY",
     responses_stateful: true,
+    request_compression: "none",
     max_tokens: 16384,
     compact_budget_tokens: 180000,
     order: 3,
@@ -196,6 +202,7 @@ pub fn local_preset_plugin() -> ambient.PluginSpec {
     models_endpoint: "/models",
     api_key_env: "",
     responses_stateful: false,
+    request_compression: "none",
     max_tokens: 8192,
     compact_budget_tokens: 44000,
     order: 4,
@@ -296,6 +303,7 @@ pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
   cfg.fetched_models = []
   cfg.api_key_env = p.api_key_env
   cfg.responses_stateful = p.responses_stateful
+  cfg.request_compression = p.request_compression
   if p.max_tokens > 0 { cfg.max_tokens = p.max_tokens }
   if p.compact_budget_tokens >= 0 { cfg.compact_budget_chars = p.compact_budget_tokens * 4 }
 }
@@ -349,6 +357,7 @@ pub fn encode_llm_reply_json(r: LlmReply) -> json.Value {
     ("output_tokens", ambient.jint(r.output_tokens)),
     ("stop_reason", ambient.jstr(r.stop_reason)),
     ("response_id", ambient.jstr(r.response_id)),
+    ("compression_fallback", ambient.jbool(r.compression_fallback)),
   ])
 }
 
@@ -375,6 +384,7 @@ pub fn decode_llm_reply_json(v: json.Value) -> LlmReply {
     stop_reason: ambient.get_str(v, "stop_reason"),
     response_id: ambient.get_str(v, "response_id"),
     cached_input_tokens: ambient.get_int(v, "cached_input_tokens", 0),
+    compression_fallback: ambient.get_bool(v, "compression_fallback", false),
   }
 }
 
@@ -391,6 +401,7 @@ fn encode_llm_req_json(req: LlmRequestPayload) -> json.Value {
     ("api_format", ambient.jstr(req.api_format)),
     ("session_id", ambient.jstr(req.sid)),
     ("turn", ambient.jint(req.turn)),
+    ("provider", ambient.jstr(req.cfg.provider)),
     ("llm_url", ambient.jstr(req.cfg.llm_url)),
     ("api_key", ambient.jstr(req.cfg.api_key)),
     ("session_key", ambient.jstr(req.cfg.session_key)),
@@ -401,6 +412,7 @@ fn encode_llm_req_json(req: LlmRequestPayload) -> json.Value {
     ("stream", ambient.jbool(req.cfg.stream)),
     ("prompt_caching", ambient.jbool(req.cfg.prompt_caching)),
     ("responses_stateful", ambient.jbool(req.cfg.responses_stateful)),
+    ("request_compression", ambient.jstr(req.cfg.request_compression)),
     ("repeat_breaker", ambient.jbool(req.cfg.repeat_breaker)),
     ("sys_prompt", ambient.jstr(req.sys_prompt)),
     ("reminder", ambient.jstr(req.reminder)),
@@ -440,6 +452,7 @@ fn decode_llm_req_json(api_fmt: Str, v: json.Value) -> LlmRequestPayload {
     _ => {}
   }
   let cfg = HxoConfig{
+    provider: ambient.get_str(v, "provider"),
     llm_url: ambient.get_str(v, "llm_url"),
     api_format: api_fmt,
     api_key: ambient.get_str(v, "api_key"),
@@ -451,6 +464,7 @@ fn decode_llm_req_json(api_fmt: Str, v: json.Value) -> LlmRequestPayload {
     stream: ambient.get_bool(v, "stream", true),
     prompt_caching: ambient.get_bool(v, "prompt_caching", true),
     responses_stateful: ambient.get_bool(v, "responses_stateful", false),
+    request_compression: ambient.get_str(v, "request_compression"),
     repeat_breaker: ambient.get_bool(v, "repeat_breaker", false),
   }
   LlmRequestPayload{
@@ -509,6 +523,10 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
               Some(s) => (s.cancel_flag, s.live_stream_chars)
               None => (Atomic.new(false), Atomic.new(0))
             }
+            var eff_cfg = req.cfg
+            if st.is_compression_disabled(eff_cfg.llm_url) {
+              eff_cfg.request_compression = "none"
+            }
             let res = call_llm_cancellable(
               os,
               st,
@@ -516,7 +534,7 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
               req.turn,
               cflag,
               lchars,
-              req.cfg,
+              eff_cfg,
               req.sys_prompt,
               req.reminder,
               req.messages,
@@ -524,6 +542,10 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
               req.seed,
               req.prev_rid,
             )
+            match res {
+              Ok(rep) => if rep.compression_fallback { st.disable_compression_for_url(eff_cfg.llm_url) }
+              Err(_) => {}
+            }
             rch.send(res)
           })
         }
