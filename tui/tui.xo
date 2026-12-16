@@ -1973,7 +1973,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     let prefix_vis_len = 2 // "❯ "
     let max_vis = if st.cols > prefix_vis_len + 2 { st.cols - prefix_vis_len - 1 } else { 16 }
     if st.editor.buf.is_empty() {
-      let ph = utf8_clip_cols("Try \"inspect tests\" or type / for commands...", max_vis)
+      let ph = utf8_clip_cols("Try \"how to troubleshoot a bug\"?", max_vis)
       sb.write("\r\x1b[2K${pal.accent}${pal.bold}❯${pal.reset} ${pal.muted}${ph}${pal.reset}\r\n")
       col = prefix_vis_len + 1
     } else {

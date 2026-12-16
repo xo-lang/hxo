@@ -79,7 +79,7 @@ test "build_footer_ansi renders bordered inline composer, placeholder, approval 
 
   var st = TuiState{rows: 24, cols: 80, mode: "edit", status_hint: "(shift+tab to cycle)", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", editor: LineEditor{}, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
   let empty_out = build_footer_ansi(st, pal)
-  expect(empty_out.contains("Try \"inspect tests\"")) == true
+  expect(empty_out.contains("Try \"how to troubleshoot a bug\"?")) == true
   expect(empty_out.contains("❯")) == true
   expect(empty_out.contains("\x1b[3A\r")) == true
   expect(empty_out.contains("Ctrl-C stop")) == true
