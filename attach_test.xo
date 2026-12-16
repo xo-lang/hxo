@@ -441,10 +441,16 @@ test "a long prompt the server cut is still recognized as the local echo" {
 
 test "the /effort picker lists every level with the current one selected" {
   let m = build_effort_picker("high")
-  expect(m.items.len()) == 7
+  expect(m.items.len()) == 8
   expect(m.items[m.selected].value) == "high"
   expect(m.items[m.selected].active) == true
   expect(build_effort_picker("").items[build_effort_picker("").selected].value) == "off"
+  // Auto is selectable and names the level it resolves to.
+  let a = build_effort_picker("auto", "medium")
+  expect(a.items[a.selected].value) == "auto"
+  expect(a.items[a.selected].description.contains("medium here")) == true
+  expect(effort_short_label("claude-opus-5-5", "auto")) == "medium (auto)"
+  expect(format_live_telemetry_hint(effort_short_label("claude-opus-5-5", "auto"), 0, 0, 0.0).starts_with("effort:medium (auto)")) == true
 }
 
 test "harness notices are not drawn as typed prompts" {

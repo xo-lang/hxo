@@ -911,8 +911,10 @@ fn att_picker_nav(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, k: tui.Key
 }
 
 /// The `/effort` picker: every level, the current one marked and selected.
-pub fn build_effort_picker(current: Str) -> tui.PickerMenu {
+pub fn build_effort_picker(current: Str, auto_level: Str = "") -> tui.PickerMenu {
+  let auto_desc = if auto_level != "" { "the model's recommended level (${auto_level} here)" } else { "the model's recommended level" }
   let levels = [
+    ("auto", auto_desc),
     ("off", "no reasoning effort sent"),
     ("minimal", "fastest, least thinking"),
     ("low", "quick answers, simple tasks"),
@@ -1497,12 +1499,12 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     let srv_line = if srv == "" { "server: version unknown (older than /version, or unreachable)" } else if srv == mine { "server: same" } else { "server: ${srv}  ${pal.muted}(restart the server to run this terminal's version)${pal.reset}" }
     emit_tui_cmd_output(io, scr, pal, "this terminal: ${mine}\n${srv_line}")
   } else if cmd == "/effort" && arg == "" {
-    let cur = match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
-      Some(tv) => ambient.get_str(tv, "effort")
-      None => ""
+    let (cur, cur_eff) = match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
+      Some(tv) => (ambient.get_str(tv, "effort"), ambient.get_str(tv, "effort_effective"))
+      None => ("", "")
     }
     att_set_overlay(sh, Some(TuiOverlay.PickEffort))
-    scr.set_picker(io, pal, Some(build_effort_picker(cur)))
+    scr.set_picker(io, pal, Some(build_effort_picker(cur, cur_eff)))
   } else if cmd == "/model" && (arg == "" || arg.to_lower() == "refresh") {
     att_open_model_picker(os, scr, pal, sh, arg != "")
   } else if cmd == "/login" && arg == "" {

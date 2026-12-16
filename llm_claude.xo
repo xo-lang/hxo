@@ -56,6 +56,12 @@ pub fn effort_label(model: Str, effort: Str) -> Str {
   if lo == "" { "off" } else { effort }
 }
 
+/// Effort for a status line: `medium (auto)` when auto picked it.
+pub fn effort_short_label(model: Str, effort: Str) -> Str {
+  let lo = effort.trim().to_lower()
+  if lo == "auto" || lo == "default" { "${default_effort_for(model)} (auto)" } else { effort }
+}
+
 /// Models whose thinking cannot be turned off: a request may only lower effort.
 pub fn claude_always_thinks(model: Str) -> Bool {
   model.starts_with("claude-opus-5-5") || model.starts_with("claude-fable-") || model.starts_with("claude-mythos-")

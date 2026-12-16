@@ -554,8 +554,9 @@ pub fn build_daemon_router(
       inbox.push(ambient.jstr("${who}: ${am.body}"))
     }
     Ok(json_resp(200, ambient.jobj([
-      ("hint", ambient.jstr(format_live_telemetry_hint(cur.effort, in_tok, cached_tok, cost))),
+      ("hint", ambient.jstr(format_live_telemetry_hint(effort_short_label(cur.model, cur.effort), in_tok, cached_tok, cost))),
       ("effort", ambient.jstr(cur.effort)),
+      ("effort_effective", ambient.jstr(effective_effort(cur.model, cur.effort))),
       ("steer", ambient.jlist(steer)),
       ("name", ambient.jstr(name)),
       ("inbox", ambient.jlist(inbox)),
