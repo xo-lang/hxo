@@ -112,6 +112,160 @@ fn export_session_markdown(s: Session) -> Str {
   sb.freeze()
 }
 
+/// Load every saved session of this store, and tie any session that has no
+/// project yet to the project of its folder (saving it).
+fn load_all_sessions(os: Os, st: SessionStore, skip_dirs: Map[Str, Bool] = {}) uses (clock, fs, sync) {
+  // With the ~/.hxo/projects layout this is every folder's sessions, each
+  // kept (and saved back) in its own folder's state dir.
+  for (d, sid) in st.all_session_files(os.fs) {
+    if skip_dirs.get(d) ?? false {
+      match st.get_session(sid) {
+        Some(s) => if s.status != "running" { st.evict_session(sid) }
+        None => {}
+      }
+      continue
+    }
+    if st.get_session(sid).is_none() {
+      st.set_session_state_dir(sid, d)
+      let _ = ensure_session_loaded(os, st, sid)
+    }
+  }
+  for sm in st.list_sessions() {
+    if sm.project_id == "" && st.bus_dir != "" {
+      let _ = st.persist_session_file(os.fs, sm.id).ignore_err("assign project")
+    }
+  }
+}
+
+/// Every folder's sessions as summaries: those this server handles from its
+/// own store, and those of folders with their own live server as that
+/// server reports them (`owned_only`: just this server's own folder).
+fn merged_session_list(os: Os, st: SessionStore, owners: OwnerCache, owned_only: Bool, tunnels: TunnelHub? = None) -> List[json.Value] uses (clock, fs, net.dial, sync) {
+  // Terminals connected by Remote Control come first: theirs is the live copy.
+  var out: List[json.Value] = []
+  var ids: Map[Str, Bool] = {}
+  if !owned_only {
+    match tunnels {
+      Some(h) => {
+        h.last_refresh.set(os.clock.now().unix_millis())
+        for v in h.refresh_owned() {
+          let id = ambient.get_str(v, "id")
+          if id == "" || (ids.get(id) ?? false) { continue }
+          ids.put(id, true)
+          out.push(v)
+          st.evict_session(id)
+        }
+      }
+      None => {}
+    }
+  }
+  var remote: Map[Str, Bool] = {}
+  var skip: Map[Str, Bool] = {}
+  if !owned_only {
+    var seen: Map[Str, Bool] = {}
+    for (d, _) in st.all_session_files(os.fs) {
+      if seen.get(d) ?? false { continue }
+      seen.put(d, true)
+      let u = folder_owner_url(os, st, owners, d)
+      if u != "" {
+        skip.put(d, true)
+        remote.put(u, true)
+      }
+    }
+  }
+  load_all_sessions(os, st, skip)
+  for sm in sessions_with_worktrees(os.fs, st) {
+    if owned_only && st.session_state_dir(sm.id) != st.state_dir { continue }
+    if ids.get(sm.id) ?? false { continue }
+    ids.put(sm.id, true)
+    out.push(json.parse_value(json.encode_str(sm)) ?? _ => ambient.jobj([]))
+  }
+  for (u, _) in remote {
+    let _ = owners.merged.add(1)
+    for v in fetch_owned_sessions(os.net, u) {
+      let id = ambient.get_str(v, "id")
+      if id == "" || (ids.get(id) ?? false) { continue }
+      ids.put(id, true)
+      out.push(v)
+    }
+  }
+  out
+}
+
+/// The `env` object of a request body as variables ({} when absent).
+fn body_env(v: json.Value) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  match v.get("env") {
+    Some(json.Value.Object(pairs)) => {
+      for (k, val) in pairs {
+        match val {
+          json.Value.Str(x) => if k != "" { out.put(k, x) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// This store's sessions, each marked with its worktree folder name when it
+/// started in a git worktree of its project.
+fn sessions_with_worktrees(fs: Fs, st: SessionStore) -> List[SessionSummary] uses fs.read {
+  let ps = load_projects(fs, projects_registry_path(st.bus_dir))
+  var canon_of: Map[Str, Str] = {}
+  var out: List[SessionSummary] = []
+  for sm0 in st.list_sessions() {
+    var sm = sm0
+    match find_project(ps, sm.project_id) {
+      Some(p) => {
+        if !p.worktrees.is_empty() {
+          let c = match canon_of.get(sm.workspace) {
+            Some(x) => x
+            None => {
+              let x = canonicalize_path(fs, sm.workspace)
+              canon_of.put(sm.workspace, x)
+              x
+            }
+          }
+          if str_list_contains(p.worktrees, c) { sm.worktree = path.base(c) }
+        }
+      }
+      None => {}
+    }
+    out.push(sm)
+  }
+  out
+}
+
+/// The subfolders of the folder `prefix` names, whose names start with the
+/// rest of `prefix` (for a path field's suggestions). `~` is the home folder.
+fn list_dir_suggestions(fs: Fs, home: Str, prefix0: Str) -> List[Str] uses fs.read {
+  var prefix = prefix0.trim()
+  if prefix == "" || prefix == "~" { prefix = "~/" }
+  if prefix.starts_with("~/") && home != "" { prefix = home + prefix[1..prefix.len()] }
+  let dir = if prefix.ends_with("/") { prefix } else { path.dir(prefix) }
+  let partial = if prefix.ends_with("/") { "" } else { path.base(prefix) }
+  var names: List[Str] = []
+  match fs.read_dir(dir) {
+    Ok(entries) => {
+      for ent in entries {
+        if !ent.is_dir { continue }
+        if ent.name.starts_with(".") && !partial.starts_with(".") { continue }
+        if !ent.name.to_lower().starts_with(partial.to_lower()) { continue }
+        names.push(ent.name)
+      }
+    }
+    Err(_) => {}
+  }
+  var out: List[Str] = []
+  for n in names.sort() {
+    if out.len() >= 50 { break }
+    out.push(path.join(dir, n))
+  }
+  out
+}
+
 fn ensure_session_loaded(os: Os, st: SessionStore, sid: Str) -> Session? uses (clock, fs.read, sync) {
   match st.get_session(sid) {
     Some(s) => Some(s)
@@ -187,9 +341,78 @@ pub fn build_daemon_router(
   server_alive: Atomic[Bool]? = None,
   os_bridge: OsBridge? = None,
   watch_flag: Atomic[Bool]? = None,
-) -> http.Router uses (clock, env, fs, sync) {
+  /// The access token (auth.xo); "" serves without one (tests, in-process callers).
+  auth_token: Str = "",
+  /// Stops the server: given, `POST /shutdown` is served (the user's daemon).
+  stopper: http.Stopper? = None,
+  /// Listening beyond this machine: any Host name is served (the token still guards every request).
+  public_listen: Bool = false,
+  /// Remote Control hub (tunnel.xo): terminals dial in and publish their sessions here.
+  tunnels: TunnelHub? = None,
+  /// A terminal publishing by Remote Control: (hub URL, tunnel id) while connected.
+  /// Before it opens a session it asks the hub to let go of it.
+  rc_connected: Mutex[(Str, Str)]? = None,
+) -> http.Router uses (clock, env, fs, net.dial, proc, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
+  let owners = new_owner_cache()
+  r.wrap(auth_middleware(auth_token, public_listen, Some(os)))
+  // Sessions someone is watching here (an open event stream): with the ones
+  // running a turn, what this process claims when a hub asks (?live=1).
+  let watched: Mutex[Map[Str, Int]] = Mutex.new({})
+
+  // relay.xo: a session whose folder has its own live server is that
+  // server's; forward its requests there (unless a turn of it is running
+  // here, which finishes first), and drop the copy held here.
+  r.wrap(fn(req: http.Request, next: http.Next) -> http.Response {
+    let sid = request_session_id(req)
+    if sid == "" { return next(req) }
+    // The hub answers a terminal's release itself.
+    if req.method == "POST" && req.path.ends_with("/release") { return next(req) }
+    // A terminal opening a session the hub may hold: the hub lets go first,
+    // or says no while a turn of it runs there (one copy runs a session).
+    match rc_connected {
+      Some(c) => if st.get_session(sid).is_none() {
+        let why = rc_release(os, tunnel_hub_url(c), sid)
+        if why != "" { return json_err(409, why) }
+      }
+      None => {}
+    }
+    // A session of a terminal connected by Remote Control is that terminal's.
+    match tunnels {
+      Some(h) => match h.owner_of(sid, os.clock.now().unix_millis()) {
+        Some(t) => {
+          let running_here = match st.get_session(sid) {
+            Some(s) => s.status == "running"
+            None => false
+          }
+          if !running_here {
+            st.evict_session(sid)
+            owners.count_relay("remote-control:${t.name}")
+            return tunnel_forward(h, t, req)
+          }
+        }
+        None => {}
+      }
+      None => {}
+    }
+    let dir = locate_session_dir(os.fs, st, sid)
+    let owner = folder_owner_url(os, st, owners, dir)
+    if owner == "" { return next(req) }
+    match st.get_session(sid) {
+      Some(s) => {
+        if s.status == "running" { return next(req) }
+        st.evict_session(sid)
+      }
+      None => {}
+    }
+    owners.count_relay(owner)
+    relay_request(os.net, req, owner)
+  })
+  match tunnels {
+    Some(h) => mount_tunnel_routes(r, h, server_alive)
+    None => {}
+  }
 
   // Client API for terminal UIs (attached and self-attached), returning data
   // that each client renders itself: models, providers, slash commands,
@@ -428,19 +651,31 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /", fn(_req: http.Request) -> http.Response ! Str {
-    let html = render_web_ui_html(rt, cfg, "")
+    let live = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let html = render_web_ui_html(rt, live, "")
     Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
   })
 
   r.handle("GET /s/{id}", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
     let _ = ensure_session_loaded(os, st, sid)
-    let html = render_web_ui_html(rt, cfg, sid)
+    let live = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let html = render_web_ui_html(rt, live, sid)
     Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
   })
 
   r.handle("GET /assets/app.css", fn(_req: http.Request) -> http.Response ! Str {
     Ok(http.text(200, WEB_APP_CSS).with_header("Content-Type", "text/css; charset=utf-8"))
+  })
+
+  r.handle("GET /assets/vendor.js", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.text(200, WEB_VENDOR_JS).with_header("Content-Type", "application/javascript; charset=utf-8"))
   })
 
   r.handle("GET /assets/app.js", fn(_req: http.Request) -> http.Response ! Str {
@@ -511,12 +746,18 @@ pub fn build_daemon_router(
     for m in merged_available_models(cur_cfg, rt) {
       model_vals.push(ambient.jstr(m))
     }
+    // Every selectable model with its provider, so the Web UI can group them.
+    var choice_vals: List[json.Value] = []
+    for mc in collect_unified_models(os.env, cur_cfg, rt) {
+      choice_vals.push(ambient.jobj([("provider", ambient.jstr(mc.provider)), ("model", ambient.jstr(mc.model))]))
+    }
     Ok(json_resp(200, ambient.jobj([
       ("ok", ambient.jbool(true)),
       ("version", ambient.jstr(hxo_version_line())),
       ("provider", ambient.jstr(cur_cfg.provider)),
       ("model", ambient.jstr(cur_cfg.model)),
       ("models", ambient.jlist(model_vals)),
+      ("model_choices", ambient.jlist(choice_vals)),
       ("api_format", ambient.jstr(cur_cfg.api_format)),
       ("effort", ambient.jstr(cur_cfg.effort)),
       ("mode", ambient.jstr(rt.get_label("mode") ?? "edit")),
@@ -524,7 +765,45 @@ pub fn build_daemon_router(
       ("workspace", ambient.jstr(cur_cfg.workspace)),
       ("active_tools", ambient.jint(tools.len())),
       ("plugins", ambient.jint(rt.status().len())),
+      ("build", ambient.jstr(hxo_build_id())),
+      ("busy", ambient.jint(running_session_count(st))),
+      ("sessions", ambient.jint(st.list_sessions().len())),
+      ("relay", owners.stats_json()),
+      ("terminals", ambient.jlist(match tunnels {
+        Some(h) => {
+          var tv: List[json.Value] = []
+          for t in h.list() { tv.push(ambient.jstr(t.name)) }
+          tv
+        }
+        None => []
+      })),
     ]).encode()))
+  })
+
+  // The user's daemon stops on request (a newer hxo replacing it, or
+  // `hxo daemon stop`): refused while a turn runs, unless `force`.
+  r.handle("POST /shutdown", fn(req: http.Request) -> http.Response ! Str {
+    let sp = match stopper {
+      Some(s) => s
+      None => return Ok(json_err(404, "this server does not stop on request"))
+    }
+    let force = (req.query("force") ?? "") == "1"
+    let busy = running_session_count(st)
+    if busy > 0 && !force {
+      return Ok(json_resp(409, ambient.jobj([("ok", ambient.jbool(false)), ("busy", ambient.jint(busy)), ("error", ambient.jstr("${busy} session(s) running a turn"))]).encode()))
+    }
+    if force {
+      for ss in st.list_sessions() {
+        if ss.status == "running" { let _ = st.cancel_session(ss.id) }
+      }
+    }
+    // Open event streams end first: the server waits for them before it returns.
+    match server_alive {
+      Some(a) => a.set(false)
+      None => {}
+    }
+    sp.stop()
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
   })
 
   r.handle("GET /plugins", fn(_req: http.Request) -> http.Response ! Str {
@@ -569,6 +848,201 @@ pub fn build_daemon_router(
     }
   })
 
+  // Web UI settings (the "Web UI" tab of /config), saved to ~/.hxo/config.json.
+  // Projects (projects.xo): the registry at ~/.hxo/projects.json, with each
+  // project's session count and last activity from this server's sessions.
+  r.handle("GET /projects", fn(_req: http.Request) -> http.Response ! Str {
+    let reg = projects_registry_path(st.bus_dir)
+    let sums = merged_session_list(os, st, owners, false, tunnels)
+    var vals: List[json.Value] = []
+    for p in load_projects(os.fs, reg) {
+      var n = 0
+      var last = 0
+      for sm in sums {
+        if ambient.get_str(sm, "project_id") == p.id {
+          n = n + 1
+          let u = ambient.get_int(sm, "updated_ms", 0)
+          if u > last { last = u }
+        }
+      }
+      let exists = os.fs.read_dir(p.path).is_ok()
+      var wts: List[json.Value] = []
+      for w in p.worktrees { wts.push(ambient.jstr(w)) }
+      let pv = ambient.jobj([
+        ("id", ambient.jstr(p.id)),
+        ("name", ambient.jstr(p.name)),
+        ("path", ambient.jstr(p.path)),
+        ("repo_url", ambient.jstr(if p.repo_url != "" { p.repo_url } else { git_remote_url(os.fs, p.path) })),
+        ("worktrees", ambient.jlist(wts)),
+        ("archived", ambient.jbool(p.archived)),
+        ("created_ms", ambient.jint(p.created_ms)),
+        ("sessions", ambient.jint(n)),
+        ("updated_ms", ambient.jint(if last > 0 { last } else { p.created_ms })),
+        ("missing", ambient.jbool(!exists)),
+      ])
+      vals.push(pv)
+    }
+    Ok(json_resp(200, ambient.jobj([("projects", ambient.jlist(vals))]).encode()))
+  })
+
+  // Create (or find) the project of a folder: {path, name?}.
+  r.handle("POST /projects", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let reg = projects_registry_path(st.bus_dir)
+    if reg == "" { return Ok(json_err(400, "projects need a global hxo folder (~/.hxo)")) }
+    var raw = ambient.get_str(v, "path").trim()
+    let home = os.env.get("HOME") ?? ""
+    if (raw == "~" || raw.starts_with("~/")) && home != "" { raw = path.join(home, raw[1..raw.len()]) }
+    if raw == "" { return Ok(json_err(400, "missing 'path'")) }
+    if os.fs.read_dir(raw).is_err() { return Ok(json_err(400, "not a folder: ${raw}")) }
+    let p0 = ensure_project(os.fs, reg, raw, os.clock.now().unix_millis()) ?? e => return Ok(json_err(500, e))
+    let name = ambient.get_str(v, "name").trim()
+    let p = if name != "" {
+      (update_project(os.fs, reg, p0.id, fn(p: Project) -> Project {
+        var q = p
+        q.name = name
+        q
+      }) ?? e => return Ok(json_err(500, e))) ?? p0
+    } else { p0 }
+    Ok(json_resp(201, project_json(p).encode()))
+  })
+
+  // Rename or (un)archive a project: {name?, archived?}.
+  r.handle("POST /projects/{id}", fn(req: http.Request) -> http.Response ! Str {
+    let id = req.param("id")
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let reg = projects_registry_path(st.bus_dir)
+    let name = ambient.get_str(v, "name").trim()
+    let set_arch = match v.get("archived") {
+      Some(json.Value.Bool(_)) => true
+      _ => false
+    }
+    let arch = ambient.get_bool(v, "archived", false)
+    let res = update_project(os.fs, reg, id, fn(p: Project) -> Project {
+      var q = p
+      if name != "" { q.name = name }
+      if set_arch { q.archived = arch }
+      q
+    }) ?? e => return Ok(json_err(500, e))
+    match res {
+      Some(p) => Ok(json_resp(200, project_json(p).encode()))
+      None => Ok(json_err(404, "project not found: ${id}"))
+    }
+  })
+
+  // Delete a project and every session of it. The folder is never touched.
+  r.handle("DELETE /projects/{id}", fn(req: http.Request) -> http.Response ! Str {
+    let id = req.param("id")
+    let reg = projects_registry_path(st.bus_dir)
+    if find_project(load_projects(os.fs, reg), id).is_none() {
+      return Ok(json_err(404, "project not found: ${id}"))
+    }
+    load_all_sessions(os, st)
+    var deleted = 0
+    for sm in st.list_sessions() {
+      if sm.project_id == id {
+        if st.delete_session(os.fs, sm.id) {
+          remove_active_presence(os.fs, st.effective_bus_dir(), sm.id)
+          deleted = deleted + 1
+        }
+      }
+    }
+    let _ = remove_project(os.fs, reg, id) ?? e => return Ok(json_err(500, e))
+    Ok(json_resp(200, ambient.jobj([("deleted", ambient.jbool(true)), ("sessions_deleted", ambient.jint(deleted))]).encode()))
+  })
+
+  // The folder browser in "New project from folder": one folder's subfolders.
+  // ?path= (default the home folder; ~ is home), ?hidden=1 lists dot folders.
+  r.handle("GET /fs/browse", fn(req: http.Request) -> http.Response ! Str {
+    let home = os.env.get("HOME") ?? ""
+    var raw = (req.query("path") ?? "").trim()
+    if raw == "" || raw == "~" { raw = if home != "" { home } else { "/" } }
+    if raw.starts_with("~/") && home != "" { raw = home + raw[1..raw.len()] }
+    let dir = canonicalize_path(os.fs, raw)
+    let show_hidden = (req.query("hidden") ?? "") != ""
+    let entries = os.fs.read_dir(dir) ?? e => return Ok(json_err(400, "cannot open ${dir}: ${e}"))
+    var names: List[Str] = []
+    for ent in entries {
+      if !ent.is_dir { continue }
+      if ent.name.starts_with(".") && !show_hidden { continue }
+      names.push(ent.name)
+    }
+    var vals: List[json.Value] = []
+    var n = 0
+    for nm in names.sort() {
+      if n >= 1000 { break }
+      let full = path.join(dir, nm)
+      let is_git = os.fs.exists(path.join(full, ".git")) ?? _ => false
+      vals.push(ambient.jobj([("name", ambient.jstr(nm)), ("path", ambient.jstr(full)), ("git", ambient.jbool(is_git))]))
+      n = n + 1
+    }
+    let parent = path.dir(dir)
+    Ok(json_resp(200, ambient.jobj([
+      ("path", ambient.jstr(dir)),
+      ("parent", ambient.jstr(if parent != dir { parent } else { "" })),
+      ("home", ambient.jstr(home)),
+      ("git", ambient.jbool(os.fs.exists(path.join(dir, ".git")) ?? _ => false)),
+      ("dirs", ambient.jlist(vals)),
+    ]).encode()))
+  })
+
+  // Folder suggestions for the "new project from folder" field.
+  r.handle("GET /fs/dirs", fn(req: http.Request) -> http.Response ! Str {
+    let home = os.env.get("HOME") ?? ""
+    var vals: List[json.Value] = []
+    for d in list_dir_suggestions(os.fs, home, req.query("prefix") ?? "") { vals.push(ambient.jstr(d)) }
+    Ok(json_resp(200, ambient.jobj([("dirs", ambient.jlist(vals))]).encode()))
+  })
+
+  r.handle("GET /web/settings", fn(_req: http.Request) -> http.Response ! Str {
+    let cur = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    var items: List[json.Value] = []
+    for s in config_settings() {
+      if s.tab != "Web UI" { continue }
+      var ch: List[json.Value] = []
+      for c in s.choices { ch.push(ambient.jstr(c)) }
+      items.push(ambient.jobj([
+        ("key", ambient.jstr(s.key)),
+        ("label", ambient.jstr(s.label)),
+        ("help", ambient.jstr(s.help)),
+        ("choices", ambient.jlist(ch)),
+        ("value", ambient.jstr(config_value(cur, s.key))),
+      ]))
+    }
+    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("collapse", ambient.jbool(cur.web_collapse))]).encode()))
+  })
+
+  r.handle("POST /web/settings", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let key = ambient.get_str(v, "key").trim()
+    let val = ambient.get_str(v, "value").trim()
+    let s = match find_config_setting(key) {
+      Some(x) => x
+      None => return Ok(json_err(400, "unknown setting '${key}'"))
+    }
+    if s.tab != "Web UI" { return Ok(json_err(400, "'${key}' is not a Web UI setting")) }
+    let base = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let next = match config_with(base, key, val) {
+      Ok(c) => c
+      Err(e) => return Ok(json_err(400, e))
+    }
+    match cfg_box {
+      Some(cb) => write_cfg_box(cb, next)
+      None => {}
+    }
+    let home = os.env.get("HOME") ?? ""
+    match save_global_config_value(os.fs, os.proc, home, key, config_json_value(key, val)) {
+      Ok(p) => Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("key", ambient.jstr(key)), ("value", ambient.jstr(val)), ("saved", ambient.jstr(p))]).encode()))
+      Err(e) => Ok(json_err(500, "applied, but saving failed: ${e}"))
+    }
+  })
+
   r.handle("POST /mode", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let mode = ambient.get_str(v, "mode").trim()
@@ -603,6 +1077,37 @@ pub fn build_daemon_router(
     if next_effort != "" && next_effort != "low" && next_effort != "medium" && next_effort != "high" {
       return Ok(json_err(400, "effort must be 'low', 'medium', or 'high'"))
     }
+    // With session_id only that session changes (its turns read it through
+    // session_run_cfg); without it the server default changes.
+    let only = ambient.get_str(v, "session_id").trim()
+    if only != "" {
+      if ensure_session_loaded(os, st, only).is_none() {
+        return Ok(json_err(404, "session not found: ${only}"))
+      }
+      if next_model != "" {
+        let base = match cfg_box {
+          Some(cb) => read_cfg_box(cb)
+          None => cfg
+        }
+        let want_prov = ambient.get_str(v, "provider").trim()
+        let prov = if want_prov != "" { want_prov } else { infer_provider_for_model(os.env, base, rt, next_model) }
+        st.set_session_model(only, prov, next_model)
+      }
+      if next_effort != "" { st.set_session_effort(only, next_effort) }
+      let _ = st.persist_session_file(os.fs, only).ignore_err("persist session model")
+      let base2 = match cfg_box {
+        Some(cb) => read_cfg_box(cb)
+        None => cfg
+      }
+      let rc = session_run_cfg(os.env, rt, st, only, base2)
+      return Ok(json_resp(200, ambient.jobj([
+        ("model", ambient.jstr(rc.model)),
+        ("effort", ambient.jstr(rc.effort)),
+        ("api_format", ambient.jstr(rc.api_format)),
+        ("provider", ambient.jstr(rc.provider)),
+        ("session_id", ambient.jstr(only)),
+      ]).encode()))
+    }
     match cfg_box {
       Some(cb) => {
         var c = read_cfg_box(cb)
@@ -619,24 +1124,25 @@ pub fn build_daemon_router(
     }
   })
 
-  r.handle("GET /sessions", fn(_req: http.Request) -> http.Response ! Str {
-    if st.state_dir != "" && st.state_dir != ":memory:" {
-      let sdir = path.join(st.state_dir, "sessions")
-      match os.fs.read_dir(sdir) {
-        Ok(entries) => {
-          for ent in entries {
-            if !ent.is_dir && ent.name.ends_with(".json") {
-              let sid = ent.name[0..ent.name.len() - 5]
-              if sid != "" && st.get_session(sid).is_none() {
-                let _ = ensure_session_loaded(os, st, sid)
-              }
-            }
-          }
+  r.handle("GET /sessions", fn(req: http.Request) -> http.Response ! Str {
+    // ?owned=1: only the sessions of this server's own folder (what another
+    // server asks for when it lists every folder's sessions).
+    if (req.query("live") ?? "") != "" {
+      let w = watched.with(fn(m: Map[Str, Int]) -> Map[Str, Int] { m })
+      var live: List[json.Value] = []
+      for sm in st.list_sessions() {
+        if (w.get(sm.id) ?? 0) > 0 || sm.status == "running" {
+          live.push(json.parse_value(json.encode_str(sm)) ?? _ => ambient.jobj([]))
         }
-        Err(_) => {}
       }
+      return Ok(json_resp(200, ambient.jlist(live).encode()))
     }
-    Ok(json_resp(200, json.encode_str(st.list_sessions())))
+    if (req.query("owned") ?? "") != "" {
+      var own: List[json.Value] = []
+      for sm in merged_session_list(os, st, owners, true) { own.push(sm) }
+      return Ok(json_resp(200, ambient.jlist(own).encode()))
+    }
+    Ok(json_resp(200, ambient.jlist(merged_session_list(os, st, owners, false, tunnels)).encode()))
   })
 
   r.handle("POST /sessions", fn(req: http.Request) -> http.Response ! Str {
@@ -648,13 +1154,29 @@ pub fn build_daemon_router(
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()
     var s = st.create_session(os.clock, ws, mode, st.new_session_id(os.fs, os.clock))
+    // A session of another folder is saved in that folder's state dir.
+    st.set_session_state_dir(s.id, st.project_state_dir_for(os.fs, ws))
+    // The terminal that asked for it: its tools run with that environment.
+    st.set_session_env(s.id, body_env(v))
     // `/new` passes `from`, its current session: the new one keeps that
     // session's model and effort, as Claude Code's /clear does. Without it a
     // session starts on the model the server started with, never on whatever
     // another session last switched to.
     let (np, nm, ne) = new_session_model(st, ambient.get_str(v, "from").trim(), cfg.provider, cfg.model, cfg.effort)
-    st.set_session_model(s.id, np, nm)
-    if ne != "" { st.set_session_effort(s.id, ne) }
+    let want_model = ambient.get_str(v, "model").trim()
+    let want_prov = ambient.get_str(v, "provider").trim()
+    let want_effort = ambient.get_str(v, "effort").trim().to_lower()
+    if want_model != "" {
+      let prov = if want_prov != "" { want_prov } else { infer_provider_for_model(os.env, cfg, rt, want_model) }
+      st.set_session_model(s.id, prov, want_model)
+    } else {
+      st.set_session_model(s.id, np, nm)
+    }
+    if want_effort == "low" || want_effort == "medium" || want_effort == "high" {
+      st.set_session_effort(s.id, want_effort)
+    } else if ne != "" {
+      st.set_session_effort(s.id, ne)
+    }
     s = st.get_session(s.id) ?? s
     if init_name != "" {
       match st.rename_session(s.id, init_name) {
@@ -663,8 +1185,22 @@ pub fn build_daemon_router(
       }
     }
     let _ = st.persist_session_file(os.fs, s.id).ignore_err("persist new session")
+    s = st.get_session(s.id) ?? s
     touch_active_presence(os.fs, os.clock, st.effective_bus_dir(), s)
     Ok(json_resp(201, json.encode_str(s.summary())))
+  })
+
+  // A terminal working in a session sends its environment (on attach and
+  // resume); the session's tools run with exactly it. Kept in memory only.
+  r.handle("POST /sessions/{id}/env", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    if ensure_session_loaded(os, st, sid).is_none() {
+      return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let vars = body_env(v)
+    st.set_session_env(sid, vars)
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("vars", ambient.jint(vars.len()))]).encode()))
   })
 
   r.handle("GET /sessions/{id}", fn(req: http.Request) -> http.Response ! Str {
@@ -711,6 +1247,8 @@ pub fn build_daemon_router(
     let ping_ms = Int.parse(req.query("ping_ms") ?? "") ?? 12000
     let ping_ticks = if ping_ms < 100 { 4 } else { ping_ms / 25 }
     Ok(http.stream(200, fn(w) -> () ! IoErr {
+      bump_count(watched, sid, 1)
+      defer { bump_count(watched, sid, -1) }
       w.set_header("Content-Type", "text/event-stream")
       w.set_header("Cache-Control", "no-cache")
       w.set_header("X-Accel-Buffering", "no")
@@ -723,6 +1261,11 @@ pub fn build_daemon_router(
       while true {
         match server_alive {
           Some(al) => if !al.get() { break }
+          None => {}
+        }
+        // A stopping server waits for its handlers: let it go.
+        match stopper {
+          Some(sp) => if sp.stopped() { break }
           None => {}
         }
         match st.events_after(sid, cursor) {
@@ -892,6 +1435,21 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("declined", ambient.jbool(declined))]).encode()))
   })
 
+  // Remote Control: a terminal is about to open this session. Refused while a
+  // turn of it runs here; otherwise this server drops its copy, and the
+  // terminal's becomes the live one.
+  r.handle("POST /sessions/{id}/release", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    match st.get_session(sid) {
+      Some(s) => if s.status == "running" {
+        return Ok(json_err(409, "a turn of this session is running here"))
+      }
+      None => {}
+    }
+    st.evict_session(sid)
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
+  })
+
   r.handle("POST /sessions/{id}/rename", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
     let _ = ensure_session_loaded(os, st, sid)
@@ -1012,26 +1570,47 @@ pub fn daemon_info_path(state_dir: Str) -> Str {
 }
 
 /// Write `<state_dir>/daemon.json` so other CLI terminals in this workspace can auto-attach.
-pub fn write_daemon_info(fs: Fs, state_dir: Str, url: Str, active_sid: Str, workspace: Str) uses fs {
+pub fn write_daemon_info(fs: Fs, state_dir: Str, url: Str, active_sid: Str, workspace: Str, token: Str = "", pin: Str = "", pid: Int = 0) uses fs {
   let p = daemon_info_path(state_dir)
   if p == "" { return }
   let _ = fs.create_dir_all(state_dir).ignore_err("mkdir daemon info dir")
-  let body = ambient.jobj([
-    ("url", ambient.jstr(url)),
+  var fields: List[(Str, json.Value)] = [
+    ("url", ambient.jstr(plain_url(url))),
     ("active_sid", ambient.jstr(active_sid)),
     ("workspace", ambient.jstr(workspace)),
-  ]).encode()
-  let _ = fs.write(p, "${body}\n".bytes()).ignore_err("write daemon.json")
+  ]
+  if token != "" { fields.push(("token", ambient.jstr(token))) }
+  if pin != "" { fields.push(("pin", ambient.jstr(pin))) }
+  if pid > 0 { fields.push(("pid", ambient.jint(pid))) }
+  // Only this user may read it: it holds the server's access token.
+  let _ = fs.write(p, "".bytes()).ignore_err("create daemon.json")
+  let _ = fs.set_mode(p, 384).ignore_err("chmod daemon.json")
+  let _ = fs.write(p, "${ambient.jobj(fields).encode()}\n".bytes()).ignore_err("write daemon.json")
+}
+
+/// The server named in `<dir>/daemon.json` as a URL carrying its token ("" when none).
+pub fn daemon_info_url(fs: Fs, dir: Str) -> Str uses fs.read {
+  let p = daemon_info_path(dir)
+  if p == "" { return "" }
+  let raw = fs.read_text(p) ?? _ => return ""
+  let v = json.parse_value(raw) ?? _ => return ""
+  let u = ambient.get_str(v, "url").trim()
+  if u == "" { return "" }
+  url_with_access(u, ambient.get_str(v, "token").trim(), ambient.get_str(v, "pin").trim())
 }
 
 /// Remove `<state_dir>/daemon.json` on clean exit only if it still points to `my_url`.
-pub fn remove_daemon_info_if_owner(fs: Fs, state_dir: Str, my_url: Str) uses fs {
+/// Removes `daemon.json` when it names this server: by process id when both
+/// have one (a successor on the same address must keep its file), else by URL.
+pub fn remove_daemon_info_if_owner(fs: Fs, state_dir: Str, my_url: Str, my_pid: Int = 0) uses fs {
   let p = daemon_info_path(state_dir)
   if p == "" { return }
   match fs.read_text(p) {
     Ok(raw) => match json.parse_value(raw) {
       Ok(v) => {
-        if ambient.get_str(v, "url").trim() == my_url.trim() {
+        let their_pid = ambient.get_int(v, "pid", 0)
+        let mine = if their_pid > 0 && my_pid > 0 { their_pid == my_pid } else { ambient.get_str(v, "url").trim() == plain_url(my_url.trim()) }
+        if mine {
           let _ = fs.remove(p).ignore_err("remove daemon.json")
         }
       }
@@ -1046,8 +1625,9 @@ pub fn probe_daemon_health(net: Net, base_url: Str) -> json.Value? uses net.dial
   var u = base_url.trim()
   while u.ends_with("/") { u = u[0..u.len() - 1] }
   if u == "" { return None }
-  let c = http.client(net, Duration.from_millis(500))
-  let req = http.new_request("GET", "${u}/health", {"Accept": "application/json"}, b"")
+  // A server on another machine gets time for the network and a TLS handshake.
+  let c = hxo_client(net, Duration.from_millis(if is_remote_url(u) { 8000 } else { 500 }), u)
+  let req = authed_request(http.new_request("GET", "${u}/health", {"Accept": "application/json"}, b""))
   match c.send(req) {
     Ok(resp) => {
       if resp.status == 200 {
@@ -1076,8 +1656,10 @@ pub fn discover_live_daemon(net: Net, fs: Fs, state_dir: Str) -> (Str, json.Valu
     Ok(x) => x
     Err(_) => return None
   }
-  let url = ambient.get_str(v, "url").trim()
-  if url == "" { return None }
+  let url0 = ambient.get_str(v, "url").trim()
+  if url0 == "" { return None }
+  // The URL carries the server's token (auth.xo), so every request through it is let in.
+  let url = url_with_access(url0, ambient.get_str(v, "token").trim(), ambient.get_str(v, "pin").trim())
   match probe_daemon_health(net, url) {
     Some(hv) => Some((url, hv))
     None => {
@@ -1085,4 +1667,16 @@ pub fn discover_live_daemon(net: Net, fs: Fs, state_dir: Str) -> (Str, json.Valu
       None
     }
   }
+}
+
+/// How many sessions are running a turn now.
+pub fn running_session_count(st: SessionStore) -> Int uses sync {
+  var n = 0
+  for ss in st.list_sessions() { if ss.status == "running" { n = n + 1 } }
+  n
+}
+
+/// Adds `d` to the count of `k`.
+fn bump_count(m: Mutex[Map[Str, Int]], k: Str, d: Int) uses sync {
+  m.with(fn(var x: Map[Str, Int]) { x.put(k, (x.get(k) ?? 0) + d) })
 }

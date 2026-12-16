@@ -4,6 +4,7 @@
 // URL bar sync (/s/<id>), draft persistence, live SSE streaming, and hot plugin swaps.
 
 const state = {
+  collapse: true,
   sid: null,
   after: 0,
   es: null,
@@ -11,12 +12,11 @@ const state = {
   palette: (document.body && document.body.dataset.palette) || 'dark',
   manifest: null,
   rightTab: 'files',
-  liveNode: null,
+  liveId: null,
   liveTurn: 0,
   liveRaw: '',
   pendingUser: null,
-  pendingBar: null,
-  thinkEl: null,
+  pendingId: null,
   streamedTurns: {},
   creatingSession: null,
   serverModel: '',
@@ -306,7 +306,7 @@ function renderEditDiff(msg) {
       ...oldLines.map((l) => `<div class="diff-line diff-del">- ${esc(l)}</div>`),
       ...newLines.map((l) => `<div class="diff-line diff-add">+ ${esc(l)}</div>`),
     ].join('');
-    return `<div class="diff-box">${html}</div>`;
+    return html;
   } catch (_) {
     return null;
   }
@@ -320,36 +320,11 @@ function fmtTokens(n) {
 }
 
 function updateTokenPill(s) {
-  const tp = el('tok-pill');
-  if (!tp) return;
-  if (!s) {
-    tp.textContent = '0 in · 0 out tok';
-    return;
-  }
-  tp.textContent = `${fmtTokens(s.input_tokens)} in · ${fmtTokens(s.output_tokens)} out tok`;
+  usageSig.value = { ...usageSig.value, input: s ? Number(s.input_tokens || 0) : 0, output: s ? Number(s.output_tokens || 0) : 0 };
 }
 
 const THINK_ICONS = ['⋆', '✴', '✺', '✻'];
 const TODO_BRAILLE = ['⠾', '⠷', '⠯', '⠟', '⠻', '⠽'];
-let todoBrailleTimer = null;
-let todoBrailleFrame = 0;
-
-function ensureTodoBrailleTimer() {
-  if (todoBrailleTimer) return;
-  todoBrailleTimer = setInterval(() => {
-    const els = document.querySelectorAll('.todo-braille');
-    if (!els.length) {
-      clearInterval(todoBrailleTimer);
-      todoBrailleTimer = null;
-      return;
-    }
-    todoBrailleFrame = (todoBrailleFrame + 1) % TODO_BRAILLE.length;
-    const glyph = TODO_BRAILLE[todoBrailleFrame];
-    els.forEach((el) => {
-      el.textContent = glyph;
-    });
-  }, 160);
-}
 const THINK_WORDS = [
   'Accomplishing', 'Architecting', 'Brewing', 'Calculating', 'Cerebrating',
   'Cogitating', 'Combobulating', 'Composing', 'Concocting', 'Contemplating',
@@ -362,7 +337,6 @@ const THINK_WORDS = [
   'Thinking', 'Tinkering', 'Transmuting', 'Unfurling', 'Vibing',
   'Warping', 'Whirring', 'Wrangling', 'Zesting', 'Zigzagging',
 ];
-let thinkTimer = null;
 let thinkWordCur = 'Working';
 let thinkStartMs = 0;
 
@@ -380,40 +354,20 @@ function pastTenseWord(w) {
 
 let thinkLiveTok = 0;
 
+// Stop shows only while a turn of the open session runs.
+function setTurnRunning(on) { document.body.classList.toggle('turn-running', !!on); }
+
 function showThinking() {
+  setTurnRunning(true);
   hideThinking();
   thinkWordCur = THINK_WORDS[Math.floor(Math.random() * THINK_WORDS.length)];
   thinkStartMs = Date.now();
   thinkLiveTok = 0;
-  let frame = 0;
-  const d = document.createElement('div');
-  d.className = 'pending-think';
-  const renderFrame = () => {
-    const icon = THINK_ICONS[frame % THINK_ICONS.length];
-    const secs = Math.floor((Date.now() - thinkStartMs) / 1000);
-    const parts = [];
-    if (secs >= 1) parts.push(`${secs}s`);
-    if (thinkLiveTok > 0) parts.push(`↓ ${fmtTokens(thinkLiveTok)} tokens`);
-    const meta = parts.length ? ` <span style="color:var(--muted)">(${parts.join(' · ')})</span>` : '';
-    d.innerHTML = `<span class="shimmer-text">${icon} ${esc(thinkWordCur)}...</span>${meta}`;
-    frame++;
-  };
-  renderFrame();
-  el('chat').appendChild(d);
-  state.thinkEl = d;
-  thinkTimer = setInterval(renderFrame, 250);
-  el('chat').scrollTop = el('chat').scrollHeight;
+  chatAdd({ type: 'pending' });
 }
 
 function hideThinking() {
-  if (thinkTimer) {
-    clearInterval(thinkTimer);
-    thinkTimer = null;
-  }
-  if (state.thinkEl && state.thinkEl.parentNode) {
-    state.thinkEl.parentNode.removeChild(state.thinkEl);
-  }
-  state.thinkEl = null;
+  if (chatSig.value.some((i) => i.type === 'pending')) chatRemove((i) => i.type === 'pending');
 }
 
 async function api(path, opts) {
@@ -520,116 +474,57 @@ function populateNewSessionOptions(health, resetDrafts) {
     } else if (health.model && !state.availableModels.includes(health.model)) {
       state.availableModels = [health.model];
     }
-    const lm = el('left-model');
-    if (lm && health.model) lm.textContent = health.model;
-    const la = el('left-api');
-    if (la && health.api_format) la.textContent = health.api_format;
+    if (health.provider) state.serverProvider = health.provider;
+    setServerModel(health.model, health.effort);
+    modelsSig.value = state.availableModels.slice();
+    choicesSig.value = Array.isArray(health.model_choices) && health.model_choices.length
+      ? health.model_choices
+      : state.availableModels.map((m) => ({ provider: health.provider || '', model: m }));
   }
   if (resetDrafts || !state.draftTouched) {
     state.draftModel = state.serverModel || state.draftModel || '';
     state.draftEffort = state.serverEffort || 'high';
-    state.draftMode = state.mode || 'edit';
+    state.draftMode = state.serverMode || 'edit';
     state.draftWorkspace = state.serverWorkspace || '.';
-    if (resetDrafts) state.draftTouched = false;
-  }
-  const msel = el('opt-model');
-  if (msel) {
-    const list = [];
-    const seen = new Set();
-    for (const m of [state.draftModel, state.serverModel, ...state.availableModels]) {
-      const v = String(m || '').trim();
-      if (v && !seen.has(v)) {
-        seen.add(v);
-        list.push(v);
-      }
-    }
-    msel.innerHTML = list.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-    if (state.draftModel) msel.value = state.draftModel;
-  }
-  const esel = el('opt-effort');
-  if (esel) {
-    const eff = ['low', 'medium', 'high'].includes(state.draftEffort) ? state.draftEffort : 'high';
-    esel.value = eff;
-  }
-  const modesel = el('opt-mode');
-  if (modesel) {
-    const md = ['edit', 'ask', 'plan'].includes(state.draftMode) ? state.draftMode : 'edit';
-    modesel.value = md;
-  }
-  const wlbl = el('opt-workspace-label');
-  const wbtn = el('opt-workspace-btn');
-  const ws = state.draftWorkspace || state.serverWorkspace || '.';
-  if (wlbl) wlbl.textContent = workspaceDisplayLabel(ws);
-  if (wbtn) wbtn.title = `Workspace: ${ws} (click to change)`;
-}
-
-function onDraftOptChange() {
-  state.draftTouched = true;
-  const msel = el('opt-model');
-  const esel = el('opt-effort');
-  const modesel = el('opt-mode');
-  if (msel && msel.value) state.draftModel = msel.value;
-  if (esel && esel.value) state.draftEffort = esel.value;
-  if (modesel && modesel.value) state.draftMode = modesel.value;
-}
-
-function editDraftWorkspace() {
-  const cur = state.draftWorkspace || state.serverWorkspace || '.';
-  const next = window.prompt('Workspace directory for this new session:', cur);
-  if (next === null) return;
-  const tr = next.trim();
-  if (!tr) return;
-  state.draftWorkspace = tr;
-  state.draftTouched = true;
-  populateNewSessionOptions(null, false);
-}
-
-async function applyDraftOptionsBeforeSession() {
-  const wantModel = state.draftModel || state.serverModel;
-  const wantEffort = state.draftEffort || state.serverEffort;
-  const wantMode = state.draftMode || state.mode;
-  if ((wantModel && wantModel !== state.serverModel) || (wantEffort && wantEffort !== state.serverEffort)) {
-    const r = await api('/model', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: wantModel, effort: wantEffort }),
-    });
-    if (r.ok && r.data) {
-      if (r.data.model) state.serverModel = r.data.model;
-      if (r.data.effort) state.serverEffort = r.data.effort;
-      const lm = el('left-model');
-      if (lm && r.data.model) lm.textContent = r.data.model;
+    if (resetDrafts) {
+      state.draftTouched = false;
+      draftProjectSig.value = projectFilterSig.value;
     }
   }
-  if (wantMode && wantMode !== state.mode) {
-    const r = await api('/mode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: wantMode }),
-    });
-    if (r.ok && r.data && r.data.mode) {
-      setModeBadge(r.data.mode);
-    }
-  }
+  serverWsSig.value = state.serverWorkspace || '';
+  syncComposerOpts();
 }
 
 function setModeBadge(mode) {
   state.mode = mode;
   const b = el('mode-btn');
-  b.textContent = `mode: ${mode}`;
+  b.textContent = mode;
   const cls = mode === 'plan' ? 'mode-plan' : mode === 'ask' ? 'mode-ask' : 'mode-edit';
-  b.className = `pill ${cls} active-only`;
+  b.className = `composer-chip ${cls}`;
 }
 
 async function toggleMode() {
   const next = state.mode === 'ask' ? 'edit' : state.mode === 'edit' ? 'plan' : 'ask';
+  await setSessionMode(next);
+}
+
+// Mode belongs to one session: a new chat keeps it as a draft until the
+// session exists, an open session changes only itself.
+async function setSessionMode(mode) {
+  if (!state.sid) {
+    state.draftMode = mode;
+    state.draftTouched = true;
+    syncComposerOpts();
+    return;
+  }
   const r = await api('/mode', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: next }),
+    body: JSON.stringify({ mode, session_id: state.sid }),
   });
   if (r.ok) {
-    setModeBadge(r.data.mode);
+    state.sessMeta = { ...(state.sessMeta || {}), mode: r.data.mode };
+    syncComposerOpts();
     refreshHealth();
   }
 }
@@ -643,8 +538,8 @@ function togglePalette() {
 async function refreshHealth() {
   const r = await api('/health');
   if (r.ok) {
-    el('health-pill').textContent = `${r.data.active_tools} tools · ${r.data.plugins} plugins`;
-    setModeBadge(r.data.mode);
+    usageSig.value = { ...usageSig.value, tools: Number(r.data.active_tools || 0), plugins: Number(r.data.plugins || 0) };
+    state.serverMode = r.data.mode;
     state.activeCliSid = r.data.active_sid || null;
     populateNewSessionOptions(r.data, false);
     return r.data;
@@ -849,25 +744,513 @@ async function saveOpenFile() {
   renderFilePreview(false, 'Saved');
 }
 
+function fmtAge(ms) {
+  if (!ms) return '';
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return 'now';
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  if (s < 86400 * 7) return `${Math.floor(s / 86400)}d`;
+  return `${Math.floor(s / 604800)}w`;
+}
+
+// Sessions sidebar: a Preact component fed by signals (vendor.js bundles
+// Preact, htm and signals; no build step).
+const { html, render: renderUI, signal, useState, useEffect } = HxoUI;
+
+// ---- Composer model picker (model, effort, usage) --------------------------
+const modelSig = signal(document.body.dataset.model || '');
+const effortSig = signal('');
+const modelsSig = signal([]);
+const providerSig = signal('');
+// [{provider, model}] from /health, grouped by provider in the picker.
+const choicesSig = signal([]);
+const usageSig = signal({ input: 0, output: 0, tools: 0, plugins: 0 });
+
+function setServerModel(model, effort) {
+  if (model) state.serverModel = model;
+  if (effort) state.serverEffort = effort;
+  syncComposerOpts();
+}
+
+// The composer shows the open session's model, effort and mode, or the
+// new chat's draft ones (server defaults until changed).
+function syncComposerOpts() {
+  let m, e, md, p;
+  if (!state.sid) {
+    p = state.draftModel ? state.draftProvider || '' : state.serverProvider || '';
+    m = state.draftModel || state.serverModel;
+    e = state.draftEffort || state.serverEffort;
+    md = state.draftMode || state.serverMode || 'edit';
+  } else {
+    const sm = state.sessMeta || {};
+    p = sm.model ? sm.provider || '' : state.serverProvider || '';
+    m = sm.model || state.serverModel;
+    e = sm.effort || state.serverEffort;
+    md = sm.mode || 'edit';
+  }
+  modelSig.value = m || '';
+  providerSig.value = p || '';
+  effortSig.value = e || '';
+  setModeBadge(md);
+}
+
+async function pickModel(model, effort, provider) {
+  if (!state.sid) {
+    if (model) { state.draftModel = model; state.draftProvider = provider || ''; }
+    if (effort) state.draftEffort = effort;
+    state.draftTouched = true;
+    syncComposerOpts();
+    return true;
+  }
+  const body = { session_id: state.sid };
+  if (model) body.model = model;
+  if (model && provider) body.provider = provider;
+  if (effort) body.effort = effort;
+  const r = await api('/model', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (r.ok && r.data) {
+    state.sessMeta = { ...(state.sessMeta || {}), model: r.data.model, effort: r.data.effort, provider: r.data.provider };
+    syncComposerOpts();
+    return true;
+  }
+  chatNote(`✕ ${(r.data && r.data.error) || 'Model switch failed'}`);
+  return false;
+}
+
+function ModelPicker() {
+  const [open, setOpen] = useState(false);
+  const [usage, setUsage] = useState(false);
+  const ref = HxoUI.useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setUsage(false); } };
+    const onKey = (e) => { if (e.key === 'Escape') { setOpen(false); setUsage(false); } };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+  const cur = modelSig.value;
+  const eff = effortSig.value;
+  const curProv = providerSig.value;
+  // Group the choices by provider, keeping server order; make sure the
+  // current model shows even if the list does not have it.
+  const groups = [];
+  const byProv = {};
+  const choices = choicesSig.value.length ? choicesSig.value : modelsSig.value.map((m) => ({ provider: '', model: m }));
+  const all = choices.some((c) => c.model === cur) || !cur ? choices : [{ provider: curProv, model: cur }, ...choices];
+  for (const c of all) {
+    const k = c.provider || '';
+    if (!byProv[k]) { byProv[k] = { provider: k, models: [] }; groups.push(byProv[k]); }
+    if (!byProv[k].models.includes(c.model)) byProv[k].models.push(c.model);
+  }
+  const u = usageSig.value;
+  const effLabel = eff ? eff[0].toUpperCase() + eff.slice(1) : '';
+  return html`<span class="model-picker" ref=${ref}>
+    <button class="composer-chip" title="Model, effort and usage" onClick=${() => { setOpen(!open); setUsage(false); }}>
+      <span>${cur || 'model'}</span>${effLabel ? html`<span class="chip-sub">${effLabel}</span>` : null}<span class="chip-sub">▾</span>
+    </button>
+    ${open ? html`<div class="pop-menu">
+      <div class="pop-head"><span>Model</span><span>${state.sid ? 'this session' : 'new session'}</span></div>
+      <div class="pop-list">${groups.map((g) => html`<div key=${g.provider}>
+        ${groups.length > 1 ? html`<div class="pop-group">${g.provider || 'default'}</div>` : null}
+        ${g.models.map((m) => {
+          const on = m === cur && (!curProv || !g.provider || g.provider === curProv);
+          return html`<button key=${m} class="pop-item" onClick=${() => { pickModel(m, '', g.provider); setOpen(false); }}>
+            <span>${m}${on && effLabel ? html` <span class="pop-sub-label">${effLabel}</span>` : null}</span>${on ? html`<span class="pop-check">✓</span>` : null}
+          </button>`;
+        })}
+      </div>`)}</div>
+      <div class="pop-head"><span>Effort</span></div>
+      <div class="pop-row">${['low', 'medium', 'high'].map((e) => html`<button key=${e} class=${'btn btn-sm' + (e === eff ? ' btn-accent' : '')} onClick=${() => pickModel('', e)}>${e}</button>`)}</div>
+      <div class="pop-sep"></div>
+      <div style="position:relative;" onMouseEnter=${() => setUsage(true)} onMouseLeave=${() => setUsage(false)}>
+        <button class=${'pop-item' + (usage ? ' open' : '')} onClick=${() => setUsage(!usage)}><span>◔ View usage</span><span class="pop-arrow">›</span></button>
+        ${usage ? html`<div class="pop-menu pop-sub">
+          <div class="pop-head"><span>Usage</span></div>
+          <div class="usage-row"><span class="usage-k">Input tokens</span><span>${fmtTokens(u.input)}</span></div>
+          <div class="usage-row"><span class="usage-k">Output tokens</span><span>${fmtTokens(u.output)}</span></div>
+          <div class="pop-sep"></div>
+          <div class="usage-row"><span class="usage-k">Active tools</span><span>${u.tools}</span></div>
+          <div class="usage-row"><span class="usage-k">Plugins</span><span>${u.plugins}</span></div>
+        </div>` : null}
+      </div>
+    </div>` : null}
+  </span>`;
+}
+
+renderUI(html`<${ModelPicker} />`, el('model-picker'));
+
+function toggleSidebar() {
+  const app = el('app-root');
+  if (window.matchMedia('(max-width: 860px)').matches) {
+    app.classList.toggle('show-left');
+    return;
+  }
+  const hidden = app.classList.toggle('left-hidden');
+  try { localStorage.setItem('hxo_left_hidden', hidden ? '1' : '0'); } catch (_) {}
+}
+try { if (localStorage.getItem('hxo_left_hidden') === '1') el('app-root').classList.add('left-hidden'); } catch (_) {}
+
+function autoGrow() {
+  const ta = el('prompt-input');
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(ta.scrollHeight, 240)}px`;
+}
+const sessionsSig = signal([]);
+
+// A Remote Control terminal's name ("hxo (pid 123)") without the process id.
+function rcShort(name) { return String(name || '').replace(/\s*\(pid \d+\)$/, ''); }
+
+// The top pill: the session's name, and the terminal it runs in.
+function setSessPill(name, rc) {
+  const p = el('sess-pill');
+  p.textContent = name || '';
+  if (rc) {
+    const b = document.createElement('span');
+    b.className = 'sess-rc';
+    b.textContent = ` ▣ ${rcShort(rc)}`;
+    b.title = `Running in the terminal ${rc} (Remote Control)`;
+    p.appendChild(b);
+  }
+}
+const activeSidSig = signal(null);
+
+function SessionList() {
+  const active = activeSidSig.value;
+  const filter = projectFilterSig.value;
+  const visible = sessionsSig.value.filter((s) => {
+    if (filter) return s.project_id === filter;
+    const p = projectById(s.project_id);
+    return !p || !p.archived;
+  });
+  if (!visible.length) return html`<div class="sess-empty">No sessions${filter ? ' in this project' : ''} yet.</div>`;
+  return visible.map((s) => html`
+    <div key=${s.id} class=${'sess-item' + (s.id === active ? ' active' : '')} onClick=${() => selectSession(s.id, true)}>
+      <span class="sess-title-cell" title=${s.worktree ? `${s.id} (worktree ${s.worktree})` : s.id}>${s.name || s.id}${s.worktree ? html` <span class="sess-wt" title=${'Worktree: ' + s.worktree}>⑂ ${s.worktree}</span>` : null}${s.remote_control ? html` <span class="sess-rc" title=${'Running in the terminal ' + s.remote_control + ' (Remote Control)'}>▣ ${rcShort(s.remote_control)}</span>` : null}</span>
+      <span class="sess-meta">
+        <span class="sess-age">${fmtAge(s.updated_ms)}</span>
+        <span class="sess-actions">
+          <button class="sess-del" title="Rename session" onClick=${(e) => renameSessionPrompt(s.id, s.name || '', e)}>✎</button>
+          <button class="sess-del" title="Delete session" onClick=${(e) => deleteSession(s.id, e)}>×</button>
+        </span>
+      </span>
+    </div>`);
+}
+
+
+// ---- Projects ---------------------------------------------------------------
+// One project per folder (server: projects.xo). The sidebar dropdown filters
+// the session list; the new chat's chip picks the folder a new session uses.
+const projectsSig = signal([]);
+const projectFilterSig = signal((() => { try { return localStorage.getItem('hxo_project') || ''; } catch (_) { return ''; } })());
+const draftProjectSig = signal(projectFilterSig.value);
+const serverWsSig = signal('');
+
+async function loadProjects() {
+  const r = await api('/projects');
+  if (!r.ok || !r.data) return;
+  projectsSig.value = (r.data.projects || []).slice().sort((a, b) => (b.updated_ms || 0) - (a.updated_ms || 0));
+  if (projectFilterSig.value && !projectsSig.value.some((p) => p.id === projectFilterSig.value)) setProjectFilter('');
+}
+
+function projectById(id) {
+  return projectsSig.value.find((p) => p.id === id) || null;
+}
+
+function parentName(p) {
+  const parts = String(p.path || '').replace(/\/+$/, '').split('/');
+  return parts.length > 1 ? parts[parts.length - 2] : '';
+}
+
+// Names shared by two or more projects get their parent folder alongside.
+function projectLabel(p, all) {
+  const dup = (all || projectsSig.value).filter((q) => q.name === p.name).length > 1;
+  return dup ? html`${p.name} <span class="proj-parent">· ${parentName(p)}</span>` : p.name;
+}
+
+function setProjectFilter(id) {
+  projectFilterSig.value = id || '';
+  try { localStorage.setItem('hxo_project', projectFilterSig.value); } catch (_) {}
+  if (!state.sid) draftProjectSig.value = projectFilterSig.value;
+}
+
+// In-page dialogs (no native prompt/confirm/alert). Each returns a promise:
+// uiPrompt the trimmed text or null, uiConfirm true or false.
+function uiDialog({ title, message = '', input = null, okLabel = 'OK', cancelLabel = 'Cancel', danger = false }) {
+  return new Promise((resolve) => {
+    const prev = document.activeElement;
+    const wrap = document.createElement('div');
+    wrap.className = 'ui-dialog-wrap';
+    wrap.innerHTML = '<form class="ui-dialog" role="dialog" aria-modal="true">' +
+      `<h3 class="ui-dialog-title">${esc(title)}</h3>` +
+      (message ? `<p class="ui-dialog-msg">${esc(message).replace(/\n/g, '<br>')}</p>` : '') +
+      (input ? `<input class="ui-dialog-input" name="v" autocomplete="off" spellcheck="false" placeholder="${esc(input.placeholder || '')}"/>` : '') +
+      '<div class="ui-dialog-btns">' +
+      (cancelLabel ? `<button type="button" class="btn ui-dialog-cancel">${esc(cancelLabel)}</button>` : '') +
+      `<button type="submit" class="btn ${danger ? 'btn-danger' : 'btn-accent'}">${esc(okLabel)}</button></div></form>`;
+    const form = wrap.querySelector('form');
+    const field = form.elements.v;
+    if (field) field.value = input.value || '';
+    const done = (val) => {
+      document.removeEventListener('keydown', onKey, true);
+      wrap.remove();
+      if (prev && prev.focus) prev.focus();
+      resolve(val);
+    };
+    const cancel = () => done(input ? null : false);
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); cancel(); } };
+    document.addEventListener('keydown', onKey, true);
+    wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) cancel(); });
+    const cb = form.querySelector('.ui-dialog-cancel');
+    if (cb) cb.addEventListener('click', cancel);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!input) return done(true);
+      const v = field.value.trim();
+      if (!v) { field.focus(); return; }
+      done(v);
+    });
+    document.body.appendChild(wrap);
+    if (field) { field.focus(); field.select(); } else form.querySelector('[type=submit]').focus();
+  });
+}
+function uiPrompt(title, value, opts = {}) { return uiDialog({ title, input: { value, placeholder: opts.placeholder }, okLabel: opts.okLabel || 'Save', message: opts.message || '' }); }
+function uiConfirm(title, message, opts = {}) { return uiDialog({ title, message, okLabel: opts.okLabel || 'OK', danger: !!opts.danger }); }
+function uiAlert(title, message) { return uiDialog({ title, message, cancelLabel: '' }); }
+
+async function renameProject(p) {
+  const next = await uiPrompt('Rename project', p.name, { okLabel: 'Rename', placeholder: 'Project name' });
+  if (!next) return;
+  await api(`/projects/${encodeURIComponent(p.id)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: next.trim() }),
+  });
+  await loadProjects();
+}
+
+async function archiveProject(p, archived) {
+  await api(`/projects/${encodeURIComponent(p.id)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ archived }),
+  });
+  if (archived && projectFilterSig.value === p.id) setProjectFilter('');
+  if (archived && draftProjectSig.value === p.id) draftProjectSig.value = '';
+  await loadProjects();
+}
+
+async function deleteProject(p) {
+  const n = p.sessions || 0;
+  const msg = `Its ${n} session${n === 1 ? '' : 's'} are deleted too. The folder ${p.path} is not touched. This cannot be undone.`;
+  if (!(await uiConfirm(`Delete project "${p.name}"?`, msg, { okLabel: 'Delete', danger: true }))) return;
+  const r = await api(`/projects/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+  if (!r.ok) return;
+  if (projectFilterSig.value === p.id) setProjectFilter('');
+  if (draftProjectSig.value === p.id) draftProjectSig.value = '';
+  const cur = sessionsSig.value.find((s) => s.id === state.sid);
+  if (cur && cur.project_id === p.id) await newSession();
+  await loadSessions();
+}
+
+// Close a popup on an outside click or Escape.
+function useDismiss(open, close) {
+  const ref = HxoUI.useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) close(); };
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+  return ref;
+}
+
+function ProjectRow({ p, all, selected, onPick, actions }) {
+  const [menu, setMenu] = useState(false);
+  return html`<div class=${'proj-row' + (selected ? ' selected' : '')} title=${p.path + (p.repo_url ? '\n' + p.repo_url : '')} onClick=${() => onPick(p)}>
+    <span class="proj-name">${projectLabel(p, all)}${p.missing ? html` <span class="proj-parent">(missing)</span>` : null}</span>
+    <span class="proj-meta">
+      ${selected ? html`<span class="pop-check">✓</span>` : html`<span class="proj-count">${p.sessions || ''}</span>`}
+      ${actions ? html`<span class="proj-actions">
+        <button class="sess-del" title="Rename project" onClick=${(e) => { e.stopPropagation(); renameProject(p); }}>✎</button>
+        <button class="sess-del" title="More" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}>⋯</button>
+      </span>` : null}
+    </span>
+  </div>
+  ${menu ? html`<div class="proj-more">
+    <button class="pop-item" onClick=${() => { setMenu(false); archiveProject(p, !p.archived); }}><span>${p.archived ? 'Unarchive' : 'Archive'}</span></button>
+    <button class="pop-item pop-danger" onClick=${() => { setMenu(false); deleteProject(p); }}><span>Delete project and sessions</span></button>
+  </div>` : null}`;
+}
+
+function ProjectPicker() {
+  const [open, setOpen] = useState(false);
+  const [showArch, setShowArch] = useState(false);
+  const ref = useDismiss(open, () => setOpen(false));
+  const all = projectsSig.value;
+  const live = all.filter((p) => !p.archived);
+  const arch = all.filter((p) => p.archived);
+  const cur = projectById(projectFilterSig.value);
+  const total = sessionsSig.value.filter((s) => { const p = projectById(s.project_id); return !p || !p.archived; }).length;
+  const pick = (p) => { setProjectFilter(p ? p.id : ''); setOpen(false); };
+  return html`<div class="proj-picker" ref=${ref}>
+    <button class="proj-btn" onClick=${() => setOpen(!open)} title=${cur ? cur.path : 'Sessions from every project'}>
+      <span class="proj-icon">${FOLDER_ICON}</span>
+      <span class="proj-name">${cur ? projectLabel(cur, all) : 'All projects'}</span>
+      <span class="chip-sub">▾</span>
+    </button>
+    ${open ? html`<div class="pop-menu proj-menu">
+      <div class=${'proj-row' + (!cur ? ' selected' : '')} onClick=${() => pick(null)}>
+        <span class="proj-name">All projects</span>
+        <span class="proj-meta">${!cur ? html`<span class="pop-check">✓</span>` : html`<span class="proj-count">${total}</span>`}</span>
+      </div>
+      <div class="pop-sep"></div>
+      <div class="pop-list">
+        ${live.map((p) => html`<${ProjectRow} key=${p.id} p=${p} all=${all} selected=${cur && cur.id === p.id} onPick=${pick} actions=${true} />`)}
+        ${showArch ? arch.map((p) => html`<${ProjectRow} key=${p.id} p=${p} all=${all} selected=${cur && cur.id === p.id} onPick=${pick} actions=${true} />`) : null}
+      </div>
+      ${arch.length ? html`<button class="pop-item" onClick=${() => setShowArch(!showArch)}><span class="proj-parent">${showArch ? 'Hide' : 'Show'} archived (${arch.length})</span></button>` : null}
+      <div class="pop-sep"></div>
+      <button class="pop-item" onClick=${() => { setOpen(false); openNewProjectDrawer(); }}><span>+ New project from folder…</span></button>
+    </div>` : null}
+  </div>`;
+}
+
+const FOLDER_ICON = html`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></svg>`;
+
+// The new chat's project: where the next session starts.
+function ProjectChip() {
+  const [open, setOpen] = useState(false);
+  const ref = useDismiss(open, () => setOpen(false));
+  const all = projectsSig.value;
+  const live = all.filter((p) => !p.archived && !p.missing);
+  const cur = projectById(draftProjectSig.value);
+  const label = cur ? projectLabel(cur, all) : workspaceDisplayLabel(serverWsSig.value);
+  return html`<span class="model-picker" ref=${ref}>
+    <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? cur.path : serverWsSig.value}>
+      <span class="opt-icon">${FOLDER_ICON}</span><span>${label}</span><span class="chip-sub">▾</span>
+    </button>
+    ${open ? html`<div class="pop-menu pop-down">
+      <div class="pop-head"><span>Start in project</span></div>
+      <div class="pop-list">
+        <button class=${'pop-item'} onClick=${() => { draftProjectSig.value = ''; setOpen(false); }}>
+          <span>${workspaceDisplayLabel(serverWsSig.value)} <span class="proj-parent">· server folder</span></span>${!cur ? html`<span class="pop-check">✓</span>` : null}
+        </button>
+        ${live.map((p) => html`<button key=${p.id} class="pop-item" title=${p.path} onClick=${() => { draftProjectSig.value = p.id; setOpen(false); }}>
+          <span>${projectLabel(p, all)}</span>${cur && cur.id === p.id ? html`<span class="pop-check">✓</span>` : null}
+        </button>`)}
+      </div>
+      <div class="pop-sep"></div>
+      <button class="pop-item" onClick=${() => { setOpen(false); openNewProjectDrawer(); }}><span>+ New project from folder…</span></button>
+    </div>` : null}
+  </span>`;
+}
+
+// Built-in folder browser: walk folders on the server's disk and pick one.
+function FolderBrowser({ value, onChange }) {
+  const [view, setView] = useState(null);
+  const [hidden, setHidden] = useState(false);
+  const [err, setErr] = useState('');
+  async function go(p, hid) {
+    const h = hid === undefined ? hidden : hid;
+    const r = await api(`/fs/browse?path=${encodeURIComponent(p || '')}${h ? '&hidden=1' : ''}`);
+    if (!r.ok || !r.data) { setErr((r.data && r.data.error) || 'Cannot open that folder'); return; }
+    setErr('');
+    setView(r.data);
+    onChange(r.data.path);
+  }
+  useEffect(() => { go(value || ''); }, []);
+  if (!view) return html`<div class="fb"><div class="fb-empty">${err || 'Loading…'}</div></div>`;
+  const parts = view.path.split('/').filter(Boolean);
+  const crumbs = [{ name: '/', path: '/' }, ...parts.map((nm, i) => ({ name: nm, path: '/' + parts.slice(0, i + 1).join('/') }))];
+  return html`<div class="fb">
+    <div class="fb-bar">
+      <button class="icon-btn" title="Up one folder" disabled=${!view.parent} onClick=${() => go(view.parent)}>↑</button>
+      <button class="icon-btn" title="Home folder" onClick=${() => go('~')}>⌂</button>
+      <div class="fb-crumbs">${crumbs.map((c, i) => html`<span key=${c.path}>${i > 1 ? html`<span class="fb-sep">/</span>` : null}<button class="fb-crumb" onClick=${() => go(c.path)}>${c.name}</button></span>`)}</div>
+      <label class="fb-hidden"><input type="checkbox" checked=${hidden} onChange=${(e) => { setHidden(e.currentTarget.checked); go(view.path, e.currentTarget.checked); }} /> hidden</label>
+    </div>
+    ${err ? html`<div class="fb-err">${err}</div>` : null}
+    <div class="fb-list">
+      ${view.dirs.length ? view.dirs.map((d) => html`<button key=${d.path} class="fb-item" onClick=${() => go(d.path)} title=${d.path}>
+        <span class="proj-icon">${FOLDER_ICON}</span><span class="fb-name">${d.name}</span>${d.git ? html`<span class="fb-git">git</span>` : null}<span class="pop-arrow">›</span>
+      </button>`) : html`<div class="fb-empty">No subfolders</div>`}
+    </div>
+  </div>`;
+}
+
+function NewProjectForm() {
+  const [p, setP] = useState('');
+  const [name, setName] = useState('');
+  const [err, setErr] = useState('');
+  const [key, setKey] = useState(0);
+  async function create() {
+    setErr('');
+    const r = await api('/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: p.trim(), name: name.trim() }),
+    });
+    if (!r.ok) { setErr((r.data && r.data.error) || 'Could not create the project'); return; }
+    await loadProjects();
+    setProjectFilter(r.data.id);
+    draftProjectSig.value = r.data.id;
+    closeDrawer();
+  }
+  const base = p.replace(/\/+$/, '').split('/').pop() || p;
+  return html`<div class="np-form">
+    <div style="color:var(--muted);font-size:12px;">A project is one folder. Sessions started in it belong to it; a subfolder is its own project.</div>
+    <${FolderBrowser} key=${key} value=${p} onChange=${setP} />
+    <label class="np-label">Folder</label>
+    <input class="np-input" value=${p} placeholder="~/code/my-app" onInput=${(e) => setP(e.currentTarget.value)}
+      onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); setKey(key + 1); } }} title="Type a path and press Enter to browse it" />
+    <label class="np-label">Name <span class="proj-parent">(optional, defaults to "${base}")</span></label>
+    <input class="np-input" value=${name} onInput=${(e) => setName(e.currentTarget.value)} onKeyDown=${(e) => { if (e.key === 'Enter') create(); }} />
+    ${err ? html`<div style="color:var(--err);font-size:12px;">${err}</div>` : null}
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button class="btn" onClick=${closeDrawer}>Cancel</button>
+      <button class="btn btn-accent" onClick=${create} disabled=${!p.trim()}>Create project from this folder</button>
+    </div>
+  </div>`;
+}
+
+function openNewProjectDrawer() {
+  el('drawer').classList.add('open');
+  el('drawer-title').textContent = 'New project from folder';
+  const body = el('drawer-body');
+  body.innerHTML = '';
+  const host = document.createElement('div');
+  body.appendChild(host);
+  renderUI(html`<${NewProjectForm} />`, host);
+}
+
+let sessionListMounted = false;
 async function loadSessions() {
   const r = await api('/sessions');
   if (!r.ok) return [];
-  const list = r.data || [];
-  el('sess-list').innerHTML = list
-    .map(
-      (s) =>
-        `<div class="sess-item ${s.id === state.sid ? 'active' : ''}" onclick="selectSession('${esc(s.id)}', true)">` +
-        `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(s.id)}">${esc(s.name || s.id)}</span>` +
-        `<span style="display:flex;align-items:center;gap:4px;">` +
-        `<span style="color:var(--muted);font-size:11px;">t${s.turns}</span>` +
-        `<button class="sess-del" title="Rename session" onclick="renameSessionPrompt('${esc(s.id)}','${esc(s.name || '')}',event)">✎</button>` +
-        `<button class="sess-del" title="Delete session" onclick="deleteSession('${esc(s.id)}', event)">×</button>` +
-        `</span></div>`
-    )
-    .join('');
+  const list = (r.data || []).slice().sort((a, b) => (b.updated_ms || 0) - (a.updated_ms || 0));
+  if (!sessionListMounted) {
+    sessionListMounted = true;
+    renderUI(html`<${SessionList}/>`, el('sess-list'));
+    renderUI(html`<${ProjectPicker}/>`, el('project-picker'));
+    renderUI(html`<${ProjectChip}/>`, el('project-chip'));
+  }
+  loadProjects();
+  activeSidSig.value = state.sid;
+  sessionsSig.value = list;
   const cur = list.find((s) => s.id === state.sid);
   if (cur) {
-    el('sess-pill').textContent = cur.name ? `${cur.name} · ${cur.id}` : cur.id;
+    setSessPill(cur.name || cur.id, cur.remote_control);
+    if (cur.status === 'running') setTurnRunning(true);
+    state.sessMeta = { model: cur.model, effort: cur.effort, mode: cur.mode, provider: cur.provider };
+    syncComposerOpts();
     updateTokenPill(cur);
   }
   return list;
@@ -875,8 +1258,8 @@ async function loadSessions() {
 
 async function renameSessionPrompt(sid, curName, ev) {
   if (ev) ev.stopPropagation();
-  const next = window.prompt('Rename session:', curName || '');
-  if (!next || !next.trim()) return;
+  const next = await uiPrompt('Rename session', curName || '', { okLabel: 'Rename', placeholder: 'Session name' });
+  if (!next) return;
   const r = await api(`/sessions/${encodeURIComponent(sid)}/rename`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -891,9 +1274,9 @@ async function deleteSession(sid, ev) {
   if (ev) ev.stopPropagation();
   const isCliActive = state.activeCliSid && state.activeCliSid === sid;
   const promptMsg = isCliActive
-    ? `Session "${sid}" is currently active in the CLI.\n\nPermanently delete it? (The CLI will roll over to a new session on its next message.)`
-    : `Permanently delete session "${sid}"?`;
-  if (!window.confirm(promptMsg)) return;
+    ? 'It is open in a terminal; the terminal starts a new session on its next message. This cannot be undone.'
+    : 'This cannot be undone.';
+  if (!(await uiConfirm(`Delete session "${sid}"?`, promptMsg, { okLabel: 'Delete', danger: true }))) return;
   const r = await api(`/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
   if (!r.ok) return;
   if (isCliActive) state.activeCliSid = null;
@@ -908,9 +1291,16 @@ async function ensureSession(pushUrl) {
   if (state.sid) return state.sid;
   if (state.creatingSession) return state.creatingSession;
   state.creatingSession = (async () => {
-    await applyDraftOptionsBeforeSession();
-    const payload = { mode: state.draftMode || state.mode };
-    if (state.draftWorkspace && state.draftWorkspace !== '.') {
+    const payload = {
+      mode: state.draftMode || 'edit',
+      model: state.draftModel || state.serverModel || '',
+      effort: state.draftEffort || state.serverEffort || '',
+      provider: state.draftModel ? state.draftProvider || '' : '',
+    };
+    const dp = projectById(draftProjectSig.value);
+    if (dp) {
+      payload.workspace = dp.path;
+    } else if (state.draftWorkspace && state.draftWorkspace !== '.') {
       payload.workspace = state.draftWorkspace;
     }
     const r = await api('/sessions', {
@@ -935,17 +1325,19 @@ async function newSession(pushUrl) {
   }
   state.sid = null;
   state.after = 0;
-  state.liveNode = null;
+  state.liveId = null;
   state.liveTurn = 0;
   state.liveRaw = '';
   state.pendingUser = null;
-  state.pendingBar = null;
+  state.pendingId = null;
   state.streamedTurns = {};
   hideThinking();
-  el('chat').innerHTML = '';
-  el('sess-pill').textContent = 'new chat';
+  chatClear();
+  el('sess-pill').textContent = '';
+  state.sessMeta = null;
   updateTokenPill(null);
   el('prompt-input').value = '';
+  autoGrow();
   pendingImages = [];
   renderAttachBar();
   updateSlashMenu();
@@ -963,20 +1355,25 @@ async function selectSession(sid, pushUrl, keepDraft) {
   }
   state.sid = sid;
   state.after = 0;
-  state.liveNode = null;
+  state.liveId = null;
   state.liveTurn = 0;
   state.liveRaw = '';
   state.pendingUser = null;
-  state.pendingBar = null;
+  state.pendingId = null;
   state.streamedTurns = {};
   hideThinking();
   updateNewChatView();
-  el('chat').innerHTML = '';
-  el('sess-pill').textContent = sid;
+  chatClear();
+  const known = sessionsSig.value.find((x) => x.id === sid);
+  setTurnRunning(known && known.status === 'running');
+  setSessPill(known ? (known.name || sid) : sid, known && known.remote_control);
+  state.sessMeta = known ? { model: known.model, effort: known.effort, mode: known.mode, provider: known.provider } : null;
+  syncComposerOpts();
   syncUrl(sid, !!pushUrl);
   if (!keepDraft) {
     el('prompt-input').value = '';
     restoreDraft(sid);
+    autoGrow();
   } else {
     saveDraft();
   }
@@ -1014,278 +1411,354 @@ function connectStream(sid) {
   });
 }
 
-function ensureLiveNode(turn) {
-  if (state.liveNode && state.liveTurn === turn) return state.liveNode;
-  const wrap = document.createElement('div');
-  wrap.className = 'msg msg-assistant';
-  const prose = document.createElement('div');
-  prose.className = 'msg-prose';
-  wrap.appendChild(prose);
-  el('chat').appendChild(wrap);
-  state.liveNode = prose;
-  state.liveTurn = turn;
-  state.liveRaw = '';
-  return prose;
+// ---- Chat transcript -------------------------------------------------------
+// The transcript is a signal of items rendered by <Chat>. Event handlers add
+// or replace items; Preact keeps the DOM in step (no manual DOM building).
+const chatSig = signal([]);
+let chatSeq = 0;
+function chatAdd(item) {
+  item.id = ++chatSeq;
+  chatSig.value = [...chatSig.value, item];
+  return item.id;
+}
+function chatUpdate(id, fn) {
+  chatSig.value = chatSig.value.map((i) => (i.id === id ? fn(i) : i));
+}
+function chatRemove(pred) {
+  chatSig.value = chatSig.value.filter((i) => !pred(i));
+}
+function chatClear() {
+  chatSig.value = [];
+  state.workId = null;
+}
+function chatNote(text, cls) {
+  chatAdd({ type: 'card', cls: cls || '', text });
+}
+function chatNoteHtml(h, cls) {
+  chatAdd({ type: 'card', cls: cls || '', html: h });
+}
+
+function Pending() {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 250);
+    return () => clearInterval(t);
+  }, []);
+  const ms = Date.now() - thinkStartMs;
+  const icon = THINK_ICONS[Math.floor(ms / 250) % THINK_ICONS.length];
+  const secs = Math.floor(ms / 1000);
+  const parts = [];
+  if (secs >= 1) parts.push(`${secs}s`);
+  if (thinkLiveTok > 0) parts.push(`↓ ${fmtTokens(thinkLiveTok)} tokens`);
+  return html`<div class="pending-think"><span class="shimmer-text">${icon} ${thinkWordCur}...</span>${parts.length ? html` <span style="color:var(--muted)">(${parts.join(' · ')})</span>` : null}</div>`;
+}
+
+function Braille() {
+  const [f, setF] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setF((x) => (x + 1) % TODO_BRAILLE.length), 160);
+    return () => clearInterval(t);
+  }, []);
+  return html`<span class="todo-braille">${TODO_BRAILLE[f]}</span>`;
+}
+
+function Step({ s }) {
+  return html`<details class=${'card ' + s.cls} open=${s.open}>
+    <summary dangerouslySetInnerHTML=${{ __html: s.summary }}></summary>
+    ${s.diff != null ? html`<div class="diff-box" dangerouslySetInnerHTML=${{ __html: s.diff }}></div>` : html`<pre>${s.pre}</pre>`}
+  </details>`;
+}
+
+function fmtDur(ms) {
+  const s = Math.max(1, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  return `${Math.floor(s / 3600)}h`;
+}
+
+function Work({ item }) {
+  const n = item.steps.length;
+  const label = `Worked for ${fmtDur(item.t1 - item.t0)} (${n} step${n === 1 ? '' : 's'})`;
+  return html`<details class="work-group">
+    <summary>${label}</summary>
+    <div class="work-body">${item.steps.map((s) => html`<${Step} key=${s.key} s=${s} />`)}</div>
+  </details>`;
+}
+
+function Bar({ b }) {
+  if (!b) return null;
+  if (b.kind === 'sending') return html`<div class="turn-bar"><span>Sending…</span></div>`;
+  if (b.kind === 'failed') return html`<div class="turn-bar"><span style="color:var(--err)">Send failed</span></div>`;
+  if (b.kind === 'steer') return html`<div class="turn-bar"><span>↳ Steered at turn ${b.turn}</span></div>`;
+  return html`<div class="turn-bar"><button class="btn btn-sm" onClick=${() => rewindTurn(b.turn)}>↺ Rewind</button></div>`;
+}
+
+function Approval({ item }) {
+  const ap = item.ap;
+  return html`<div class="approval-card">
+    <div><strong>Approval required:</strong> ${ap.summary || item.raw}</div>
+    ${item.result != null
+      ? html`<div><span style="color:var(--muted)">${item.result}</span></div>`
+      : html`<div style="display:flex;gap:8px;">
+          <button class="btn btn-accent" onClick=${() => decideApproval(item.id, ap, true, false)}>Allow</button>
+          <button class="btn" onClick=${() => decideApproval(item.id, ap, true, true)}>Always</button>
+          <button class="btn" onClick=${() => decideApproval(item.id, ap, false, false)}>Deny</button>
+        </div>`}
+  </div>`;
+}
+
+function Question({ item }) {
+  const qr = item.qr;
+  const qs = Array.isArray(qr.questions) ? qr.questions : [];
+  return html`<div class="approval-card" data-qid=${qr.id || ''}>
+    <div><strong>Question${qs.length > 1 ? 's' : ''} from agent</strong></div>
+    ${qs.map((q, qi) => html`<div key=${qi} style="margin-top:8px;" data-qi=${qi} data-multi=${q.multi_select ? '1' : '0'}>
+      <div style="font-weight:600;margin-bottom:4px;">${q.header ? html`<span style="color:var(--accent);margin-right:6px;">[${q.header}]</span>` : null}${q.question || ''}</div>
+      ${(q.options || []).map((opt, oi) => html`<label key=${oi} style="display:block;margin:3px 0;cursor:pointer;">
+        <input type=${q.multi_select ? 'checkbox' : 'radio'} name=${`ask_${qr.id}_${qi}`} value=${opt.label} defaultChecked=${!q.multi_select && oi === 0} />
+        ${' '}${opt.label}${opt.description ? html` <span style="color:var(--muted)">— ${opt.description}</span>` : null}
+      </label>`)}
+      <div style="margin-top:4px;"><input type="text" class="ask-other-input" placeholder="Or type a custom answer..." style="width:100%;padding:4px 6px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;" /></div>
+    </div>`)}
+    ${item.result != null
+      ? html`<div style="margin-top:10px;"><span style="color:var(--muted)">${item.result}</span></div>`
+      : html`<div style="display:flex;gap:8px;margin-top:10px;">
+          <button class="btn btn-accent" onClick=${(e) => submitQuestionCard(item.id, qr.id, false, e.currentTarget)}>Submit</button>
+          <button class="btn" onClick=${(e) => submitQuestionCard(item.id, qr.id, true, e.currentTarget)}>Decline</button>
+        </div>`}
+  </div>`;
+}
+
+function Card({ item }) {
+  const cls = 'card' + (item.cls ? ' ' + item.cls : '');
+  if (item.html != null) return html`<div class=${cls} dangerouslySetInnerHTML=${{ __html: item.html }}></div>`;
+  return html`<div class=${cls}>${item.label ? html`<span style=${'color:' + (item.color || 'var(--accent)') + ';font-weight:600;'}>${item.label}</span>${' '}` : null}${item.text}</div>`;
+}
+
+function Todo({ item }) {
+  const steps = item.steps;
+  const doneN = steps.filter((s) => s.status === 'done').length;
+  return html`<details class="card todo-live-card" style="padding:10px 14px;">
+    <summary>⠿ ${doneN}/${steps.length} steps</summary>
+    <div style="margin-top:4px;">${steps.map((s, i) => {
+      const st = String(s.status || 'pending');
+      let icon = html`<span style="color:var(--muted)">○</span>`;
+      let label = html`<span style="color:var(--muted)">${s.title || ''}</span>`;
+      if (st === 'in_progress') {
+        icon = html`<${Braille} />`;
+        label = html`<span class="todo-sweep-text">${s.title || ''}</span>`;
+      } else if (st === 'done') {
+        icon = html`<span style="color:var(--ok,#6bbf8a)">✓</span>`;
+        label = html`<span style="color:var(--muted);text-decoration:line-through;opacity:0.8">${s.title || ''}</span>`;
+      } else if (st === 'failed') {
+        icon = html`<span style="color:var(--err,#e06c65)">✕</span>`;
+        label = html`<span style="color:var(--err,#e06c65)">${s.title || ''}</span>`;
+      } else if (st === 'skipped') {
+        icon = html`<span style="color:var(--muted)">–</span>`;
+      }
+      return html`<div key=${i} style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}${label}</div>`;
+    })}</div>
+  </details>`;
+}
+
+function ChatItem({ item }) {
+  switch (item.type) {
+    case 'user': return html`<div class="msg msg-user">${item.text}</div><${Bar} b=${item.bar} />`;
+    case 'assistant': return html`<div class="msg msg-assistant"><div class="msg-prose" dangerouslySetInnerHTML=${{ __html: item.html }}></div></div>`;
+    case 'work': return html`<${Work} item=${item} />`;
+    case 'step': return html`<${Step} s=${item.step} />`;
+    case 'todo': return html`<${Todo} item=${item} />`;
+    case 'approval': return html`<${Approval} item=${item} />`;
+    case 'question': return html`<${Question} item=${item} />`;
+    case 'bar': return html`<div class="turn-bar">${item.text}</div>`;
+    case 'pending': return html`<${Pending} />`;
+    default: return html`<${Card} item=${item} />`;
+  }
+}
+
+function Chat() {
+  const items = chatSig.value;
+  useEffect(() => {
+    const c = el('chat');
+    c.scrollTop = c.scrollHeight;
+    renderMermaidBlocks(c);
+  });
+  return items.map((item) => html`<${ChatItem} key=${item.id} item=${item} />`);
+}
+
+renderUI(html`<${Chat} />`, el('chat'));
+
+// Thinking and tool calls: one collapsed "Worked" group per run of steps
+// (Web UI setting web_collapse, on by default).
+function addWork(step, ts) {
+  step.key = ++chatSeq;
+  if (!state.collapse) {
+    chatAdd({ type: 'step', step });
+    return;
+  }
+  const t = ts || Date.now();
+  const cur = state.workId && chatSig.value.find((i) => i.id === state.workId);
+  if (!cur) {
+    state.workId = chatAdd({ type: 'work', steps: [step], t0: t, t1: t });
+  } else {
+    chatUpdate(cur.id, (i) => ({ ...i, steps: [...i.steps, step], t1: t }));
+  }
+}
+function closeWork() {
+  state.workId = null;
+}
+
+function doneDiffHtml(body) {
+  return body.split('\n').map((l) => {
+    if (l.startsWith('+++') || l.startsWith('---') || l.startsWith('@@')) return `<div class="diff-line" style="font-weight:600;opacity:0.85;">${esc(l)}</div>`;
+    if (l.startsWith('+')) return `<div class="diff-line diff-add">${esc(l)}</div>`;
+    if (l.startsWith('-')) return `<div class="diff-line diff-del">${esc(l)}</div>`;
+    return `<div class="diff-line">${esc(l)}</div>`;
+  }).join('');
 }
 
 function renderEvent(ev) {
-  const chat = el('chat');
   if (ev.kind === 'text_delta') {
     hideThinking();
-    const n = ensureLiveNode(ev.turn);
-    state.liveRaw += ev.message;
     state.streamedTurns[ev.turn] = true;
-    n.innerHTML = renderMarkdown(state.liveRaw);
-    chat.scrollTop = chat.scrollHeight;
+    if (state.liveId && state.liveTurn === ev.turn) {
+      state.liveRaw += ev.message;
+    } else {
+      state.liveRaw = ev.message;
+      state.liveTurn = ev.turn;
+      state.liveId = chatAdd({ type: 'assistant', turn: ev.turn, html: '' });
+    }
+    const raw = state.liveRaw;
+    chatUpdate(state.liveId, (i) => ({ ...i, html: renderMarkdown(raw) }));
     return;
   }
   if (ev.kind === 'text') {
     hideThinking();
+    closeWork();
     if (!state.streamedTurns[ev.turn]) {
-      const n = ensureLiveNode(ev.turn);
-      state.liveRaw = ev.message;
-      n.innerHTML = renderMarkdown(ev.message);
+      chatAdd({ type: 'assistant', turn: ev.turn, html: renderMarkdown(ev.message) });
     }
-    state.liveNode = null;
+    state.liveId = null;
     state.liveRaw = '';
-    renderMermaidBlocks(chat);
-    chat.scrollTop = chat.scrollHeight;
     return;
   }
-  state.liveNode = null;
+  state.liveId = null;
   state.liveRaw = '';
   if (ev.kind === 'user') {
+    closeWork();
     if (state.pendingUser !== null) {
-      if (state.pendingBar) {
-        state.pendingBar.innerHTML =
-          `<span>Turn ${ev.turn}</span>` +
-          `<button class="btn btn-sm" onclick="rewindTurn(${ev.turn})">↺ Rewind</button>`;
-      }
+      if (state.pendingId) chatUpdate(state.pendingId, (i) => ({ ...i, bar: { kind: 'rewind', turn: ev.turn } }));
       state.pendingUser = null;
-      state.pendingBar = null;
+      state.pendingId = null;
     } else {
-      const d = document.createElement('div');
-      d.className = 'msg msg-user';
-      d.textContent = ev.message;
-      const bar = document.createElement('div');
-      bar.className = 'turn-bar';
-      bar.innerHTML =
-        `<span>Turn ${ev.turn}</span>` +
-        `<button class="btn btn-sm" onclick="rewindTurn(${ev.turn})">↺ Rewind</button>`;
-      chat.appendChild(d);
-      chat.appendChild(bar);
+      chatAdd({ type: 'user', text: ev.message, bar: { kind: 'rewind', turn: ev.turn } });
       // Prompt originated from CLI or another connected client: start live thinking indicator.
       showThinking();
     }
   } else if (ev.kind === 'mode_changed') {
-    if (ev.message) setModeBadge(ev.message);
-    return;
+    if (ev.message) {
+      state.sessMeta = { ...(state.sessMeta || {}), mode: ev.message };
+      syncComposerOpts();
+    }
   } else if (ev.kind === 'thinking') {
     hideThinking();
-    const det = document.createElement('details');
-    det.className = 'card';
-    det.innerHTML = `<summary><span class="thinking-spin">✳</span> Thinking (turn ${ev.turn})</summary><pre>${esc(ev.message)}</pre>`;
-    chat.appendChild(det);
+    addWork({ cls: '', open: false, summary: 'Thinking', pre: ev.message }, ev.ts_ms);
   } else if (ev.kind === 'tool_start') {
     hideThinking();
-    const det = document.createElement('details');
-    det.className = 'card tool-card';
-    const diffHtml = renderEditDiff(ev.message);
-    if (diffHtml) {
-      det.open = true;
-      det.innerHTML = `<summary>${toolSummary(ev.message, '✎')}</summary>${diffHtml}`;
+    const diff = renderEditDiff(ev.message);
+    if (diff) {
+      addWork({ cls: 'tool-card', open: true, summary: toolSummary(ev.message, '✎'), diff }, ev.ts_ms);
     } else {
-      det.innerHTML = `<summary>${toolSummary(ev.message, '⚙')}</summary><pre>${esc(ev.message)}</pre>`;
+      addWork({ cls: 'tool-card', open: false, summary: toolSummary(ev.message, '⚙'), pre: ev.message }, ev.ts_ms);
     }
-    chat.appendChild(det);
   } else if (ev.kind === 'tool_done') {
     const rawMsg = String(ev.message || '');
     const isErr = rawMsg.includes('error:') || rawMsg.includes('exit ');
-    const det = document.createElement('details');
-    det.className = `card tool-card ${isErr ? 'tool-err' : 'tool-ok'}`;
-    const hasDiff = rawMsg.includes('\n--- a/') || rawMsg.includes('\n+++ b/');
-    if (hasDiff) {
+    const cls = `tool-card ${isErr ? 'tool-err' : 'tool-ok'}`;
+    const summary = toolSummary(rawMsg, isErr ? '✕' : '✓');
+    if (rawMsg.includes('\n--- a/') || rawMsg.includes('\n+++ b/')) {
       const idx = rawMsg.indexOf(' -> ');
-      const body = idx >= 0 ? rawMsg.slice(idx + 4) : rawMsg;
-      const dhtml = body.split('\n').map((l) => {
-        if (l.startsWith('+++') || l.startsWith('---') || l.startsWith('@@')) return `<div class="diff-line" style="font-weight:600;opacity:0.85;">${esc(l)}</div>`;
-        if (l.startsWith('+')) return `<div class="diff-line diff-add">${esc(l)}</div>`;
-        if (l.startsWith('-')) return `<div class="diff-line diff-del">${esc(l)}</div>`;
-        return `<div class="diff-line">${esc(l)}</div>`;
-      }).join('');
-      det.open = true;
-      det.innerHTML = `<summary>${toolSummary(rawMsg, isErr ? '✕' : '✓')}</summary><div class="diff-box">${dhtml}</div>`;
+      addWork({ cls, open: true, summary, diff: doneDiffHtml(idx >= 0 ? rawMsg.slice(idx + 4) : rawMsg) }, ev.ts_ms);
     } else {
-      det.innerHTML = `<summary>${toolSummary(rawMsg, isErr ? '✕' : '✓')}</summary><pre>${esc(rawMsg)}</pre>`;
+      addWork({ cls, open: false, summary, pre: rawMsg }, ev.ts_ms);
     }
-    chat.appendChild(det);
   } else if (ev.kind === 'approval_required') {
     hideThinking();
     let ap = {};
     try { ap = JSON.parse(ev.message); } catch (_) {}
-    const box = document.createElement('div');
-    box.className = 'approval-card';
-    box.innerHTML =
-      `<div><strong>Approval required:</strong> ${esc(ap.summary || ev.message)}</div>` +
-      `<div style="display:flex;gap:8px;">` +
-      `<button class="btn btn-accent" onclick="decideApproval('${esc(ap.id)}',true,false,'${esc(ap.tool || '')}',this)">Allow</button>` +
-      `<button class="btn" onclick="decideApproval('${esc(ap.id)}',true,true,'${esc(ap.tool || '')}',this)">Always</button>` +
-      `<button class="btn" onclick="decideApproval('${esc(ap.id)}',false,false,'${esc(ap.tool || '')}',this)">Deny</button>` +
-      `</div>`;
-    chat.appendChild(box);
+    chatAdd({ type: 'approval', ap, raw: ev.message, result: null });
   } else if (ev.kind === 'question_required') {
     hideThinking();
     let qr = {};
     try { qr = JSON.parse(ev.message); } catch (_) {}
-    const qs = Array.isArray(qr.questions) ? qr.questions : [];
-    const box = document.createElement('div');
-    box.className = 'approval-card';
-    box.dataset.qid = qr.id || '';
-    let html = `<div><strong>Question${qs.length > 1 ? 's' : ''} from agent</strong></div>`;
-    qs.forEach((q, qi) => {
-      const hdr = q.header ? `<span style="color:var(--accent);margin-right:6px;">[${esc(q.header)}]</span>` : '';
-      const itype = q.multi_select ? 'checkbox' : 'radio';
-      html += `<div style="margin-top:8px;" data-qi="${qi}" data-multi="${q.multi_select ? '1' : '0'}">` +
-        `<div style="font-weight:600;margin-bottom:4px;">${hdr}${esc(q.question || '')}</div>`;
-      (q.options || []).forEach((opt, oi) => {
-        const name = `ask_${esc(qr.id)}_${qi}`;
-        const desc = opt.description ? ` <span style="color:var(--muted)">— ${esc(opt.description)}</span>` : '';
-        html += `<label style="display:block;margin:3px 0;cursor:pointer;">` +
-          `<input type="${itype}" name="${name}" value="${esc(opt.label)}" ${!q.multi_select && oi === 0 ? 'checked' : ''} /> ` +
-          `${esc(opt.label)}${desc}</label>`;
-      });
-      html += `<div style="margin-top:4px;"><input type="text" class="ask-other-input" placeholder="Or type a custom answer..." style="width:100%;padding:4px 6px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:4px;" /></div></div>`;
-    });
-    html += `<div style="display:flex;gap:8px;margin-top:10px;">` +
-      `<button class="btn btn-accent" onclick="submitQuestionCard('${esc(qr.id)}',false,this)">Submit</button>` +
-      `<button class="btn" onclick="submitQuestionCard('${esc(qr.id)}',true,this)">Decline</button>` +
-      `</div>`;
-    box.innerHTML = html;
-    chat.appendChild(box);
+    chatAdd({ type: 'question', qr, result: null });
   } else if (ev.kind === 'error' || ev.kind === 'policy_denied') {
     hideThinking();
-    const d = document.createElement('div');
-    d.className = 'card tool-err';
-    d.textContent = `[${ev.kind}] ${ev.message}`;
-    chat.appendChild(d);
+    chatNote(`[${ev.kind}] ${ev.message}`, 'card-err');
   } else if (ev.kind === 'policy_hint') {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.style.borderColor = 'var(--warn)';
-    d.innerHTML = `<span style="color:var(--warn);font-weight:600;">◆ Tool Hint:</span> ${esc(ev.message)}`;
-    chat.appendChild(d);
+    chatAdd({ type: 'card', label: '◆ Tool Hint:', color: 'var(--warn)', text: ev.message });
   } else if (ev.kind === 'user_steer') {
     if (state.pendingUser !== null) {
-      if (state.pendingBar) {
-        state.pendingBar.innerHTML = `<span>↳ Steered at turn ${ev.turn}</span>`;
-      }
+      if (state.pendingId) chatUpdate(state.pendingId, (i) => ({ ...i, bar: { kind: 'steer', turn: ev.turn } }));
       state.pendingUser = null;
-      state.pendingBar = null;
+      state.pendingId = null;
     } else {
-      const d = document.createElement('div');
-      d.className = 'msg msg-user';
-      d.textContent = ev.message;
-      const bar = document.createElement('div');
-      bar.className = 'turn-bar';
-      bar.innerHTML = `<span>↳ Steered at turn ${ev.turn}</span>`;
-      chat.appendChild(d);
-      chat.appendChild(bar);
+      chatAdd({ type: 'user', text: ev.message, bar: { kind: 'steer', turn: ev.turn } });
     }
   } else if (ev.kind === 'subagent_start' || ev.kind === 'subagent_done') {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">◎ Subagent:</span> ${esc(ev.message)}`;
-    chat.appendChild(d);
+    chatAdd({ type: 'card', label: '◎ Subagent:', text: ev.message });
   } else if (ev.kind === 'agent_msg') {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">⇄ Agent Message:</span> ${esc(ev.message)}`;
-    chat.appendChild(d);
+    chatAdd({ type: 'card', label: '⇄ Agent Message:', text: ev.message });
     if (state.rightTab === 'team') loadTeamPanel();
   } else if (ev.kind === 'bg_done') {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.innerHTML = `<span style="color:var(--accent);font-weight:600;">⚙ Background Task:</span> ${esc(ev.message)}`;
-    chat.appendChild(d);
+    chatAdd({ type: 'card', label: '⚙ Background Task:', text: ev.message });
   } else if (ev.kind === 'tool_progress') {
-    showThinking(ev.message);
+    showThinking();
   } else if (ev.kind === 'llm_retry') {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.innerHTML = `<span style="color:#f2cc60;font-weight:600;">↻ Retry:</span> ${esc(ev.message)}`;
-    chat.appendChild(d);
-    showThinking(ev.message);
+    chatAdd({ type: 'card', label: '↻ Retry:', color: '#f2cc60', text: ev.message });
+    showThinking();
   } else if (ev.kind === 'todo_update') {
     let steps = [];
     try { steps = JSON.parse(ev.message || '[]'); } catch (_) {}
-    let card = chat.querySelector('.todo-live-card');
+    const ex = chatSig.value.find((i) => i.type === 'todo');
     if (!Array.isArray(steps) || !steps.length) {
-      if (card) card.remove();
+      if (ex) chatRemove((i) => i === ex);
+    } else if (ex) {
+      // Keep the card's id (and open state) and move it to the end.
+      chatSig.value = [...chatSig.value.filter((i) => i !== ex), { ...ex, steps }];
     } else {
-      if (!card) {
-        card = document.createElement('div');
-        card.className = 'card todo-live-card';
-        card.style.padding = '10px 14px';
-        chat.appendChild(card);
-      } else {
-        chat.appendChild(card);
-      }
-      const doneN = steps.filter((s) => s.status === 'done').length;
-      const anyActive = steps.some((s) => s.status === 'in_progress');
-      const rows = steps.map((s, idx) => {
-        const st = String(s.status || 'pending');
-        let icon = '<span style="color:var(--muted)">○</span>';
-        let label = `<span style="color:var(--muted)">${esc(s.title || '')}</span>`;
-        if (st === 'in_progress') {
-          icon = `<span class="todo-braille">${TODO_BRAILLE[todoBrailleFrame]}</span>`;
-          label = `<span class="todo-sweep-text">${esc(s.title || '')}</span>`;
-        } else if (st === 'done') {
-          icon = '<span style="color:var(--ok,#6bbf8a)">✓</span>';
-          label = `<span style="color:var(--muted);text-decoration:line-through;opacity:0.8">${esc(s.title || '')}</span>`;
-        } else if (st === 'failed') {
-          icon = '<span style="color:var(--err,#e06c65)">✕</span>';
-          label = `<span style="color:var(--err,#e06c65)">${esc(s.title || '')}</span>`;
-        } else if (st === 'skipped') {
-          icon = '<span style="color:var(--muted)">–</span>';
-        }
-        return `<div style="display:flex;gap:8px;align-items:baseline;padding:2px 0;">${icon}${label}</div>`;
-      }).join('');
-      card.innerHTML = `<div style="font-size:12px;color:var(--muted);margin-bottom:4px;">⠿ ${doneN}/${steps.length} steps</div>${rows}`;
-      if (anyActive) ensureTodoBrailleTimer();
+      chatAdd({ type: 'todo', steps });
     }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
     hideThinking();
+    setTurnRunning(false);
     if (ev.kind !== 'done' && thinkStartMs > 0) {
       const secs = Math.max(1, Math.floor((Date.now() - thinkStartMs) / 1000));
       const doneAt = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
       const label = ev.kind === 'canceled' ? `Canceled after ${secs}s` : `${pastTenseWord(thinkWordCur)} for ${secs}s`;
-      const doneEl = document.createElement('div');
-      doneEl.className = 'turn-bar';
-      doneEl.textContent = `✻ ${label} · done ${doneAt}`;
-      chat.appendChild(doneEl);
+      chatAdd({ type: 'bar', text: `✻ ${label} · done ${doneAt}` });
       thinkStartMs = 0;
     } else if (ev.kind === 'done') {
       thinkStartMs = 0;
     }
-    renderMermaidBlocks(chat);
+    closeWork();
     loadSessions();
   }
-  chat.scrollTop = chat.scrollHeight;
 }
 
-async function decideApproval(aid, allow, always, tool, btn) {
+async function decideApproval(itemId, ap, allow, always) {
   const r = await api(`/sessions/${encodeURIComponent(state.sid)}/approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: aid, allow, always, tool }),
+    body: JSON.stringify({ id: ap.id, allow, always, tool: ap.tool || '' }),
   });
-  if (r.ok && btn && btn.parentNode) {
-    btn.parentNode.innerHTML =
-      `<span style="color:var(--muted)">${allow ? (always ? 'Allowed for session' : 'Allowed') : 'Denied'}</span>`;
+  if (r.ok) {
+    const result = allow ? (always ? 'Allowed for session' : 'Allowed') : 'Denied';
+    chatUpdate(itemId, (i) => ({ ...i, result }));
   }
 }
 
-async function submitQuestionCard(qid, declined, btn) {
+async function submitQuestionCard(itemId, qid, declined, btn) {
   const card = btn ? btn.closest('.approval-card') : null;
   const answers = {};
   if (!declined && card) {
@@ -1296,7 +1769,7 @@ async function submitQuestionCard(qid, declined, btn) {
       if (otherVal) {
         answers[qi] = otherVal;
       } else {
-        const checked = Array.from(block.querySelectorAll('input:checked')).map((el) => el.value);
+        const checked = Array.from(block.querySelectorAll('input:checked')).map((e) => e.value);
         if (checked.length > 0) answers[qi] = checked.join(', ');
       }
     });
@@ -1306,9 +1779,9 @@ async function submitQuestionCard(qid, declined, btn) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: qid, declined, answers }),
   });
-  if (r.ok && btn && btn.parentNode) {
-    const summary = declined ? 'Declined' : Object.values(answers).join(' · ') || 'Submitted';
-    btn.parentNode.innerHTML = `<span style="color:var(--muted)">${esc(summary)}</span>`;
+  if (r.ok) {
+    const result = declined ? 'Declined' : Object.values(answers).join(' · ') || 'Submitted';
+    chatUpdate(itemId, (i) => ({ ...i, result }));
   }
 }
 
@@ -1320,10 +1793,7 @@ async function rewindTurn(turn) {
     body: JSON.stringify({ target_turn: turn, restore_files: true }),
   });
   if (r.ok) {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.textContent = `↺ Rewound to turn ${turn} (files restored: ${r.data.files_restored})`;
-    el('chat').appendChild(d);
+    chatNote(`↺ Rewound to turn ${turn} (files restored: ${r.data.files_restored})`);
     loadWorkspaceFiles();
   }
 }
@@ -1333,6 +1803,7 @@ const WEB_SLASH_CMDS = [
   { name: '/plan', desc: 'Switch to read-only plan mode' },
   { name: '/edit', desc: 'Switch to edit mode (allows edits and shell)' },
   { name: '/rename', desc: 'Rename this session (/rename <name>)', needsArg: true },
+  { name: '/project', desc: "Show this session's project, or rename it (/project rename <name>)" },
   { name: '/msg', desc: 'Message another agent session (/msg <name|id|*> <text>)', needsArg: true },
   { name: '/compact', desc: 'Compact conversation context now (/compact [focus])' },
   { name: '/context', desc: 'Show context window token breakdown vs budget' },
@@ -1341,7 +1812,7 @@ const WEB_SLASH_CMDS = [
   { name: '/clear', desc: 'Start a new session with empty context (alias: /new)' },
   { name: '/new', desc: 'Start a new session with empty context (alias for /clear)' },
   { name: '/rewind', desc: 'Rewind to an earlier turn (/rewind <turn>)', needsArg: true },
-  { name: '/plugins', desc: 'Open Ambient plugins and theme drawer' },
+  { name: '/plugins', desc: 'Open Settings at Plugins' },
   { name: '/export', desc: 'Download this conversation as Markdown' },
   { name: '/help', desc: 'Show slash commands and shortcuts' },
 ];
@@ -1448,6 +1919,7 @@ function pickSlashCmd(idx) {
   if (!c || !ta) return;
   if (c.needsArg) {
     ta.value = `${c.name} `;
+    autoGrow();
     updateSlashMenu();
     ta.focus();
   } else {
@@ -1464,22 +1936,7 @@ async function exportSession() {
 
 async function handleWebSlash(txt) {
   if (txt === '/plan' || txt === '/edit' || txt === '/ask') {
-    const mode = txt.slice(1);
-    if (!state.sid) {
-      state.draftMode = mode;
-      state.draftTouched = true;
-      populateNewSessionOptions(null, false);
-      return true;
-    }
-    const r = await api('/mode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode }),
-    });
-    if (r.ok) {
-      setModeBadge(r.data.mode);
-      await refreshHealth();
-    }
+    await setSessionMode(txt.slice(1));
     return true;
   }
   if (txt.startsWith('/rename ')) {
@@ -1491,10 +1948,7 @@ async function handleWebSlash(txt) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name }),
       });
-      const d = document.createElement('div');
-      d.className = 'card';
-      d.textContent = r.ok ? `✓ Renamed session to "${name}".` : `✕ Rename failed: ${(r.data && r.data.error) || ''}`;
-      el('chat').appendChild(d);
+      chatNote(r.ok ? `✓ Renamed session to "${name}".` : `✕ Rename failed: ${(r.data && r.data.error) || ''}`);
       if (r.ok) await loadSessions();
     }
     return true;
@@ -1511,10 +1965,7 @@ async function handleWebSlash(txt) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ to, message, wake: true }),
       });
-      const d = document.createElement('div');
-      d.className = 'card';
-      d.textContent = r.ok ? `⇄ ${(r.data && r.data.result) || 'Message delivered'}` : `✕ ${(r.data && r.data.error) || 'Delivery failed'}`;
-      el('chat').appendChild(d);
+      chatNote(r.ok ? `⇄ ${(r.data && r.data.result) || 'Message delivered'}` : `✕ ${(r.data && r.data.error) || 'Delivery failed'}`);
     }
     return true;
   }
@@ -1526,20 +1977,16 @@ async function handleWebSlash(txt) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ instructions }),
       });
-      const d = document.createElement('div');
-      d.className = 'card';
-      d.textContent = r.ok
+      chatNote(r.ok
         ? `✓ Compacted context: ${r.data.before_tokens}t → ${r.data.after_tokens}t (${r.data.messages_before} → ${r.data.messages_after} msgs)`
-        : `✕ Compact failed: ${(r.data && r.data.error) || ''}`;
-      el('chat').appendChild(d);
+        : `✕ Compact failed: ${(r.data && r.data.error) || ''}`);
     }
     return true;
   }
   if (txt === '/context') {
     if (state.sid) {
       const r = await api(`/sessions/${encodeURIComponent(state.sid)}/context`);
-      const d = document.createElement('div');
-      d.className = 'card';
+      const d = {};
       if (r.ok) {
         const c = r.data;
         const fmtK = (n) => {
@@ -1600,7 +2047,7 @@ async function handleWebSlash(txt) {
           ).join('');
           return `<div style="margin-top:8px"><strong>${esc(title)}</strong><div style="font-family:var(--mono);font-size:12px;margin-top:2px">${rows}</div></div>`;
         };
-        d.innerHTML =
+        d.html =
           `<div style="font-weight:600;margin-bottom:6px">Context usage</div>` +
           `<div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap;font-family:var(--mono);font-size:12px;line-height:1.45">` +
           `<div style="white-space:pre">${gridRows.join('\n')}</div>` +
@@ -1612,36 +2059,17 @@ async function handleWebSlash(txt) {
           treeHtml('Memory files', c.memory_file_items, true) +
           treeHtml('Skills', c.skill_items, true);
       } else {
-        d.textContent = '✕ Failed to read context breakdown';
+        d.text = '✕ Failed to read context breakdown';
       }
-      el('chat').appendChild(d);
-      el('chat').scrollTop = el('chat').scrollHeight;
+      chatAdd({ type: 'card', cls: '', html: d.html, text: d.text });
     }
     return true;
   }
   if (txt.startsWith('/model ')) {
     const model = txt.slice(7).trim();
     if (model) {
-      if (!state.sid) {
-        state.draftModel = model;
-        state.draftTouched = true;
-        populateNewSessionOptions(null, false);
-        return true;
-      }
-      const r = await api('/model', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model }),
-      });
-      const d = document.createElement('div');
-      d.className = 'card';
-      d.textContent = r.ok ? `✓ Switched model to ${r.data.model}` : `✕ ${(r.data && r.data.error) || 'Model switch failed'}`;
-      el('chat').appendChild(d);
-      if (r.ok && r.data && r.data.model) {
-        state.serverModel = r.data.model;
-        const lm = el('left-model');
-        if (lm) lm.textContent = r.data.model;
-      }
+      const ok = await pickModel(model, '');
+      if (ok && state.sid) chatNote(`✓ Switched this session to ${modelSig.value}`);
     }
     return true;
   }
@@ -1669,11 +2097,7 @@ async function handleWebSlash(txt) {
       el('drawer-body').innerHTML = html;
       return true;
     }
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.innerHTML = html;
-    el('chat').appendChild(d);
-    el('chat').scrollTop = el('chat').scrollHeight;
+    chatNoteHtml(html);
     return true;
   }
   // Fall back to unified Ambient `cmd:*` dispatch (covers `/diff`, `/status`, and any plugin `/command`).
@@ -1687,14 +2111,11 @@ async function handleWebSlash(txt) {
     if (r.ok && r.data && r.data.handled) {
       const res = r.data.result || {};
       if (res.output) {
-        const d = document.createElement('div');
-        d.className = `card ${res.ok === false ? 'tool-err' : ''}`;
-        d.innerHTML = `<pre style="margin:0;white-space:pre-wrap;">${esc(res.output)}</pre>`;
-        el('chat').appendChild(d);
-        el('chat').scrollTop = el('chat').scrollHeight;
+        chatNoteHtml(`<pre style="margin:0;white-space:pre-wrap;">${esc(res.output)}</pre>`, res.ok === false ? 'card-err' : '');
       }
       if (res.mode) setModeBadge(res.mode);
-      if (res.clear_chat) el('chat').innerHTML = '';
+      if (res.clear_chat) chatClear();
+      if (txt.startsWith('/project')) loadProjects();
       await refreshHealth();
       return true;
     }
@@ -1717,6 +2138,7 @@ async function sendPrompt() {
   const imgs = pendingImages.slice();
   if (!txt && !imgs.length) return;
   ta.value = '';
+  autoGrow();
   pendingImages = [];
   renderAttachBar();
   updateSlashMenu();
@@ -1732,18 +2154,11 @@ async function sendPrompt() {
     sessionStorage.removeItem(draftKey(sid));
   } catch (_) {}
 
-  const chat = el('chat');
-  const d = document.createElement('div');
-  d.className = 'msg msg-user';
   const imgTags = imgs.map((_, i) => `[Image #${i + 1}]`).join(' ');
-  d.textContent = [imgTags, txt].filter(Boolean).join(' ');
-  const bar = document.createElement('div');
-  bar.className = 'turn-bar';
-  bar.innerHTML = '<span>Sending…</span>';
-  chat.appendChild(d);
-  chat.appendChild(bar);
-  state.pendingUser = d.textContent;
-  state.pendingBar = bar;
+  const userText = [imgTags, txt].filter(Boolean).join(' ');
+  const userId = chatAdd({ type: 'user', text: userText, bar: { kind: 'sending' } });
+  state.pendingUser = userText;
+  state.pendingId = userId;
   showThinking();
 
   const payload = {
@@ -1757,9 +2172,9 @@ async function sendPrompt() {
   });
   if (!res.ok) {
     hideThinking();
-    bar.innerHTML = '<span style="color:var(--err)">Send failed</span>';
+    chatUpdate(userId, (i) => ({ ...i, bar: { kind: 'failed' } }));
     state.pendingUser = null;
-    state.pendingBar = null;
+    state.pendingId = null;
   }
 }
 
@@ -1769,28 +2184,187 @@ async function cancelRun() {
   }
 }
 
-async function openPluginsDrawer() {
-  el('drawer').classList.add('open');
+// Settings: a large dialog with a page list on the left and, on the right,
+// the page's settings in grouped cards. Values come from the server
+// (GET /web/settings: the "Web UI" tab of /config) and are saved to
+// ~/.hxo/config.json.
+const SETTINGS_PAGES = [
+  { id: 'general', label: 'General', sub: 'How conversations are shown, and where terminals publish their sessions.' },
+  { id: 'appearance', label: 'Appearance', sub: 'Colors of the Web UI.' },
+  { id: 'plugins', label: 'Plugins', sub: 'Ambient plugins of this server. A change applies at once, with no restart.' },
+  { id: 'access', label: 'Access', sub: 'How this browser is signed in to the server.' },
+  { id: 'conversation', label: 'This conversation', sub: 'Actions for the open conversation.', needsSession: true },
+];
+// Words for the stored values, per setting.
+const SETTING_CHOICE_LABELS = {
+  web_collapse: { true: 'Grouped', false: 'Inline' },
+  remote_control: { off: 'Off', local: 'This computer' },
+};
+const SETTING_TITLES = { remote_control: 'Publish to' };
+const SETTING_HELP = {
+  web_collapse: 'Grouped folds thinking and tool calls under one "Worked" line per turn; Inline shows each one. Reload to regroup the open conversation.',
+  remote_control: 'Off: each terminal serves its own Web UI. This computer: terminals publish their sessions to the daemon here, so one Web UI shows them all. Applies to terminals started after the change.',
+};
+let settingsPage = 'general';
+let settingsData = null;
+
+function ensureSettingsModal() {
+  let m = el('settings-modal');
+  if (m) return m;
+  m = document.createElement('div');
+  m.id = 'settings-modal';
+  m.className = 'settings-modal';
+  m.addEventListener('click', (e) => { if (e.target === m) closeSettings(); });
+  m.innerHTML = '<div class="settings-card" role="dialog" aria-modal="true" aria-label="Settings">' +
+    '<nav class="settings-nav" id="settings-nav"></nav>' +
+    '<section class="settings-main"><button class="icon-btn settings-x" title="Close (Esc)" aria-label="Close" onclick="closeSettings()"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button><div id="settings-page"></div></section></div>';
+  document.body.appendChild(m);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && m.classList.contains('open')) closeSettings(); });
+  return m;
+}
+
+function closeSettings() { const m = el('settings-modal'); if (m) m.classList.remove('open'); }
+
+async function openSettings(page) {
+  const m = ensureSettingsModal();
+  if (page) settingsPage = page;
+  m.classList.add('open');
+  const r = await api('/web/settings');
+  settingsData = r.ok ? r.data : null;
+  renderSettings();
+}
+
+async function openSettingsDrawer() { await openSettings('general'); }
+async function openPluginsDrawer() { await openSettings('plugins'); }
+
+function settingsSeg(key, choices, value) {
+  const labels = SETTING_CHOICE_LABELS[key] || {};
+  const opts = choices.slice();
+  if (value && !opts.includes(value)) opts.push(value);
+  return '<div class="seg">' + opts.map((c) =>
+    `<button class="${c === value ? 'on' : ''}" onclick="setWebSetting('${esc(key)}','${esc(c)}')">${esc(labels[c] || c)}</button>`
+  ).join('') + '</div>';
+}
+
+function settingsRow(title, help, control) {
+  return `<div class="set-row"><div class="set-text"><div class="set-title">${title}</div>${help ? `<div class="set-help">${help}</div>` : ''}</div><div class="set-ctl">${control}</div></div>`;
+}
+
+function settingsGroup(title, rows, note) {
+  return `<h3 class="set-group-title">${title}</h3>${note ? `<p class="set-group-note">${note}</p>` : ''}<div class="set-group">${rows}</div>`;
+}
+
+function renderSettings() {
+  const pages = SETTINGS_PAGES.filter((p) => !p.needsSession || state.sid);
+  if (!pages.find((p) => p.id === settingsPage)) settingsPage = 'general';
+  el('settings-nav').innerHTML = '<div class="settings-nav-label">Settings</div>' +
+    pages.map((p) => `<button class="${p.id === settingsPage ? 'on' : ''}" onclick="openSettings('${p.id}')">${esc(p.label)}</button>`).join('') +
+    '<div class="settings-nav-foot">Saved to ~/.hxo/config.json</div>';
+  const pg = pages.find((p) => p.id === settingsPage);
+  let body = `<h2 class="set-h">${esc(pg.label)}</h2><p class="set-sub">${esc(pg.sub)}</p>`;
+  const byKey = {};
+  for (const s of (settingsData && settingsData.settings) || []) byKey[s.key] = s;
+  const row = (key) => {
+    const s = byKey[key];
+    if (!s) return '';
+    return settingsRow(esc(SETTING_TITLES[key] || s.label), esc(SETTING_HELP[key] || s.help), settingsSeg(key, s.choices, s.value));
+  };
+  if (!settingsData && settingsPage !== 'appearance') body += '<p class="set-sub">Could not load settings from the server.</p>';
+  if (settingsPage === 'general') {
+    body += settingsGroup('Conversation display', row('web_collapse'));
+    const rc = byKey.remote_control;
+    if (rc) {
+      const cur = rc.value && rc.value !== 'off' && rc.value !== 'local' ? rc.value : '';
+      body += settingsGroup('Remote Control', row('remote_control') +
+        settingsRow('A saved remote', 'Publish to a hub elsewhere instead, by the name you gave it with <code>hxo remote add</code>.',
+          `<form class="set-inline" onsubmit="event.preventDefault(); const v=this.elements.rc.value.trim(); if (v) setWebSetting('remote_control', v);">` +
+          `<input name="rc" class="set-input" placeholder="name" value="${esc(cur)}"/><button class="btn btn-sm">Use</button></form>`),
+        'Each terminal runs its own sessions; with Remote Control on it also shows them in a hub\'s Web UI.');
+    }
+    // Any other Web UI setting the server adds.
+    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'remote_control' && k !== 'web_palette');
+    if (rest.length) body += settingsGroup('Other', rest.map(row).join(''));
+  } else if (settingsPage === 'appearance') {
+    const pal = state.palette === 'light' ? 'light' : 'dark';
+    body += settingsGroup('Palette', settingsRow('Light or dark', 'Saved for every window of this Web UI.',
+      `<div class="seg"><button class="${pal === 'light' ? 'on' : ''}" onclick="setPalette('light')">Light</button><button class="${pal === 'dark' ? 'on' : ''}" onclick="setPalette('dark')">Dark</button></div>`));
+    body += settingsGroup('Theme', settingsRow('Theme plugin', 'The theme comes from a theme plugin; turn one on under Plugins.',
+      '<button class="btn btn-sm" onclick="openSettings(\'plugins\')">Plugins</button>'));
+  } else if (settingsPage === 'plugins') {
+    body += '<div id="set-plugins"><p class="set-sub">Loading…</p></div>';
+    loadSettingsPlugins();
+  } else if (settingsPage === 'access') {
+    body += settingsGroup('This browser', settingsRow('Sign out', 'Forget the access token in this browser. To come back, sign in with the token again (hxo daemon token on the machine running the server).',
+      '<button class="btn btn-sm btn-danger" onclick="signOut()">Sign out</button>'));
+  } else if (settingsPage === 'conversation') {
+    body += settingsGroup('Export', settingsRow('Markdown', 'Download this conversation as a .md file.',
+      '<button class="btn btn-sm" onclick="exportSession()">Export .md</button>'));
+  }
+  el('settings-page').innerHTML = body;
+}
+
+async function loadSettingsPlugins() {
   const [pr, st] = await Promise.all([api('/profile'), api('/plugins')]);
+  const host = el('set-plugins');
+  if (!host || settingsPage !== 'plugins') return;
   const rows = (pr.ok && pr.data.plugins) || [];
   const mounted = (st.ok && st.data) || [];
-  let html = '<div style="color:var(--muted);font-size:12px;margin-bottom:8px;">Toggle Ambient plugins live (zero restart):</div>';
-  html += rows
-    .map(
-      (row) =>
-        `<div class="plugin-row"><span><strong>${esc(row.name)}</strong></span>` +
-        `<button class="btn btn-sm ${row.enabled ? 'btn-accent' : ''}" onclick="togglePlugin('${esc(row.name)}',${!row.enabled})">${row.enabled ? 'Enabled' : 'Disabled'}</button></div>`
-    )
-    .join('');
-  html += `<div style="color:var(--muted);font-size:12px;margin:14px 0 6px;">Mounted runtime status (${mounted.length}):</div>`;
-  html += mounted
-    .map(
-      (p) =>
-        `<div class="plugin-row"><span>#${p.id} ${esc(p.name)}</span>` +
-        `<span style="color:var(--muted);font-size:11.5px;">${esc(p.state)} · ${p.active_effects} fx</span></div>`
-    )
-    .join('');
-  el('drawer-body').innerHTML = html;
+  const on = rows.filter((r) => r.enabled).length;
+  let html = settingsGroup(`Ambient plugins <span class="set-count">${on} of ${rows.length} on</span>`, rows.map((r) =>
+    settingsRow(esc(r.name), '',
+      `<button class="switch ${r.enabled ? 'on' : ''}" role="switch" aria-checked="${r.enabled}" title="${r.enabled ? 'Turn off' : 'Turn on'}" onclick="togglePlugin('${esc(r.name)}',${!r.enabled})"><span></span></button>`)
+  ).join('') || settingsRow('No plugins', '', ''));
+  html += `<details class="set-details"><summary>Runtime status (${mounted.length} mounted)</summary><div class="set-group">` +
+    mounted.map((p) => settingsRow(`#${p.id} ${esc(p.name)}`, '', `<span class="set-muted">${esc(p.state)} · ${p.active_effects} fx</span>`)).join('') +
+    '</div></details>';
+  host.innerHTML = html;
+}
+
+async function signOut() {
+  if (!(await uiConfirm('Sign out of this browser?', 'You will need the access token to sign in again.', { okLabel: 'Sign out', danger: true }))) return;
+  const f = document.createElement('form');
+  f.method = 'POST';
+  f.action = '/signout';
+  document.body.appendChild(f);
+  f.submit();
+}
+
+// A link to a session this server does not have: say so on the new-chat page.
+function showMissingSessionNotice(sid) {
+  const hero = el('landing-hero');
+  if (!hero) return;
+  const old = el('missing-sess');
+  if (old) old.remove();
+  const n = document.createElement('div');
+  n.id = 'missing-sess';
+  n.className = 'notice';
+  n.innerHTML = `<div><strong>Session ${esc(sid)} is not on this server.</strong><br>` +
+    'It may have belonged to a terminal that has closed (its sessions live on that computer), or it was deleted.</div>' +
+    '<button class="icon-btn" title="Dismiss" aria-label="Dismiss">✕</button>';
+  n.querySelector('button').addEventListener('click', () => n.remove());
+  hero.prepend(n);
+}
+
+// Saved (web_palette in ~/.hxo/config.json), so every page load uses it.
+async function setPalette(p) {
+  if (state.palette !== p) togglePalette();
+  await setWebSetting('web_palette', p);
+}
+
+async function loadWebSettings() {
+  const r = await api('/web/settings');
+  if (r.ok) state.collapse = !!r.data.collapse;
+}
+
+async function setWebSetting(key, value) {
+  const r = await api('/web/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, value }),
+  });
+  if (!r.ok) await uiAlert('Could not save the setting', (r.data && r.data.error) || '');
+  await loadWebSettings();
+  await openSettings();
 }
 
 async function togglePlugin(name, enabled) {
@@ -1801,12 +2375,15 @@ async function togglePlugin(name, enabled) {
   });
   await refreshManifest();
   await refreshHealth();
-  await openPluginsDrawer();
+  await openSettings('plugins');
 }
 
 function closeDrawer() {
   el('drawer').classList.remove('open');
 }
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && el('drawer') && el('drawer').classList.contains('open') && !document.querySelector('.ui-dialog-wrap')) closeDrawer();
+});
 
 window.addEventListener('popstate', () => {
   const sid = readSidFromUrl();
@@ -1854,6 +2431,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   // Keep session creation deferred until options are chosen and the user submits.
   ta.addEventListener('input', () => {
+    autoGrow();
     updateSlashMenu();
     saveDraft();
   });
@@ -1894,8 +2472,10 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 
   await refreshManifest();
+  await loadWebSettings();
   const health = await refreshHealth();
   await loadSessions();
+  setInterval(loadSessions, 60000);
 
   const urlSid = readSidFromUrl();
   if (urlSid) {
@@ -1905,6 +2485,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     syncUrl(null, false);
+    if (check.status === 404) showMissingSessionNotice(urlSid);
   }
   // When hosted by a live `hxo` CLI session, open that session directly at `/`.
   if (health && health.active_sid) {
@@ -1916,5 +2497,6 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
   updateNewChatView();
   restoreDraft('new');
+  autoGrow();
   ta.focus();
 });

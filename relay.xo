@@ -1,0 +1,178 @@
+// One owner per session, every other server relays.
+//
+// A session is owned by the live hxo server of its folder: the one named in
+// `<folder state dir>/daemon.json` (a CLI in that folder runs it, and a
+// second CLI there attaches to it). With no live server in its folder, the
+// server that opens it owns it. A server that is not the owner forwards the
+// session's requests, its event stream included, to the owner, so the Web
+// UI and every terminal show the same events from one process, and only
+// that process writes the session's file.
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/path
+use std/url
+
+struct OwnerEntry {
+  url: Str
+  at_ms: Int
+}
+
+/// The live owner of each folder state dir, checked at most every few seconds.
+pub struct OwnerCache {
+  m: Mutex[Map[Str, OwnerEntry]]
+  /// How much the relay is used (GET /health "relay"): requests forwarded,
+  /// session lists merged from another server, and by which servers.
+  relayed: Atomic[Int]
+  merged: Atomic[Int]
+  by_owner: Mutex[Map[Str, Int]]
+}
+
+pub fn new_owner_cache() -> OwnerCache {
+  OwnerCache{m: Mutex.new({}), relayed: Atomic.new(0), merged: Atomic.new(0), by_owner: Mutex.new({})}
+}
+
+/// Counts one relayed request to `owner`.
+pub fn (oc: OwnerCache) count_relay(owner: Str) uses sync {
+  let _ = oc.relayed.add(1)
+  let key = plain_url(owner)
+  oc.by_owner.with(fn(var m: Map[Str, Int]) { m.put(key, (m.get(key) ?? 0) + 1) })
+}
+
+/// The relay counters as JSON.
+pub fn (oc: OwnerCache) stats_json() -> json.Value uses sync {
+  var owners: List[(Str, json.Value)] = []
+  for (k, v) in oc.by_owner.with(fn(m: Map[Str, Int]) -> Map[Str, Int] { m }) { owners.push((k, ambient.jint(v))) }
+  ambient.jobj([
+    ("relayed", ambient.jint(oc.relayed.get())),
+    ("merged_lists", ambient.jint(oc.merged.get())),
+    ("owners", ambient.jobj(owners)),
+  ])
+}
+
+const OWNER_TTL_MS: Int = 3000
+
+fn daemon_url_in(fs: Fs, dir: Str) -> Str uses fs.read {
+  daemon_info_url(fs, dir)
+}
+
+/// The URL of the live server, other than this one, that owns the sessions
+/// of folder state dir `dir`; "" when this server handles them.
+pub fn folder_owner_url(os: Os, st: SessionStore, oc: OwnerCache, dir: Str) -> Str uses (clock, fs.read, net.dial, sync) {
+  if dir == "" || dir == ":memory:" || dir == st.state_dir { return "" }
+  let now = os.clock.now().unix_millis()
+  let cached = oc.m.with(fn(m: Map[Str, OwnerEntry]) -> OwnerEntry? { m.get(dir) })
+  match cached {
+    Some(e) => if now - e.at_ms < OWNER_TTL_MS { return e.url }
+    None => {}
+  }
+  let theirs = daemon_url_in(os.fs, dir)
+  let mine = daemon_url_in(os.fs, st.state_dir)
+  var live = ""
+  if theirs != "" && plain_url(theirs) != plain_url(mine) {
+    if probe_daemon_health(os.net, theirs).is_some() { live = theirs }
+  }
+  let _ = oc.m.with(fn(var m: Map[Str, OwnerEntry]) -> Int {
+    m.put(dir, OwnerEntry{url: live, at_ms: now})
+    0
+  })
+  live
+}
+
+/// The state dir holding session `sid`'s file, found on disk when this
+/// server has not seen the session yet; "" when there is no such file.
+pub fn locate_session_dir(fs: Fs, st: SessionStore, sid: Str) -> Str uses fs.read {
+  if st.get_session(sid).is_some() { return st.session_state_dir(sid) }
+  let mapped = st.session_state_dir(sid)
+  if mapped != st.state_dir { return mapped }
+  if st.state_dir != "" && st.state_dir != ":memory:" {
+    if fs.exists(path.join(path.join(st.state_dir, "sessions"), "${sid}.json")) ?? _ => false { return st.state_dir }
+  }
+  for (d, id) in st.all_session_files(fs) {
+    if id == sid {
+      st.set_session_state_dir(sid, d)
+      return d
+    }
+  }
+  ""
+}
+
+/// The session a request is about: `/sessions/{id}...`, or the
+/// `session_id` of a `POST /mode` or `POST /model` body.
+pub fn request_session_id(req: http.Request) -> Str {
+  let p = req.path
+  if p.starts_with("/sessions/") {
+    let rest = p[10..p.len()]
+    let sid = match rest.find("/") {
+      Some(i) => rest[0..i]
+      None => rest
+    }
+    return sid
+  }
+  if req.method == "POST" && (p == "/mode" || p == "/model") {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? _ => return ""
+    return ambient.get_str(v, "session_id").trim()
+  }
+  ""
+}
+
+fn relay_query(req: http.Request) -> Str {
+  var parts: List[Str] = []
+  for (k, v) in req.url.query {
+    parts.push("${url.query_escape(k)}=${url.query_escape(v)}")
+  }
+  if parts.is_empty() { "" } else { "?" + parts.join("&") }
+}
+
+/// Forward `req` to the owner at `base`: the event stream as a stream, any
+/// other request whole.
+pub fn relay_request(net: Net, req: http.Request, base: Str) -> http.Response uses net.dial {
+  let target = "${base}${req.path}${relay_query(req)}"
+  if req.method == "GET" && req.path.ends_with("/stream") {
+    let c = hxo_client(net, Duration.from_secs(86400.0), base)
+    let rs = c.open(authed_request(http.new_request("GET", target, {"Accept": "text/event-stream"}))) ?? e => return json_err(502, "relay to ${plain_url(base)} failed: ${e}")
+    return http.stream(200, fn(w) -> () ! IoErr {
+      w.set_header("Content-Type", "text/event-stream")
+      w.set_header("Cache-Control", "no-cache")
+      w.set_header("X-Accel-Buffering", "no")
+      while true {
+        match rs.read(8192) {
+          Ok(Some(b)) => {
+            let _ = w.write(b)?
+            w.flush()?
+          }
+          _ => break
+        }
+      }
+      rs.close()
+      Ok(())
+    })
+  }
+  var hdrs: Map[Str, Str] = {}
+  match req.header("Content-Type") {
+    Some(ct) => hdrs.put("Content-Type", ct)
+    None => {}
+  }
+  let c = hxo_client(net, Duration.from_secs(600.0), base)
+  let resp = c.send(authed_request(http.new_request(req.method, target, hdrs, req.body))) ?? e => return json_err(502, "relay to ${plain_url(base)} failed: ${e}")
+  var out = http.Response{status: resp.status, headers: {}, body: resp.body}
+  for name in ["Content-Type", "Content-Disposition", "Cache-Control"] {
+    match resp.header(name) {
+      Some(v) => out = out.with_header(name, v)
+      None => {}
+    }
+  }
+  out
+}
+
+/// The sessions another server owns in its own folder (`GET /sessions?owned=1`).
+pub fn fetch_owned_sessions(net: Net, base: Str) -> List[json.Value] uses net.dial {
+  let c = hxo_client(net, Duration.from_millis(3000), base)
+  let resp = c.get("${base}/sessions?owned=1") ?? _ => return []
+  if resp.status != 200 { return [] }
+  let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => return []
+  match v {
+    json.Value.List(xs) => xs
+    _ => []
+  }
+}

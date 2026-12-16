@@ -1,0 +1,943 @@
+// Tests for projects.xo and the /projects routes in daemon.xo.
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+test "projects: one per folder, subfolders apart, worktree roots join the main repo, repo URL from origin" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_projects_test_${o.clock.now().unix_millis()}"
+    let home = "${base}/hxo_home"
+    let reg = projects_registry_path(home)
+    let repo = "${base}/work/app"
+    let sub = "${repo}/web"
+    let other = "${base}/other/app"
+    let wt = "${base}/wt/app-feature"
+    o.fs.create_dir_all("${repo}/.git/worktrees/app-feature")?
+    o.fs.create_dir_all(sub)?
+    o.fs.create_dir_all(other)?
+    o.fs.create_dir_all(wt)?
+    o.fs.write("${repo}/.git/config", "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://example.com/up.git\n[remote \"origin\"]\n\turl = git@example.com:me/app.git\n".bytes())?
+    o.fs.write("${wt}/.git", "gitdir: ${repo}/.git/worktrees/app-feature\n".bytes())?
+
+    let p1 = ensure_project(o.fs, reg, repo, 1000)?
+    expect(p1.id.starts_with("p-")) == true
+    expect(p1.id.len()) == 8
+    expect(p1.name) == "app"
+    expect(p1.path) == repo
+    expect(p1.repo_url) == "git@example.com:me/app.git"
+    // Same folder, same project.
+    expect(ensure_project(o.fs, reg, repo + "/", 2000)?.id) == p1.id
+    // A subfolder is a project of its own.
+    let ps = ensure_project(o.fs, reg, sub, 3000)?
+    expect(ps.id != p1.id) == true
+    expect(ps.name) == "web"
+    // Same base name elsewhere: a different id, same default name.
+    let po = ensure_project(o.fs, reg, other, 4000)?
+    expect(po.id != p1.id) == true
+    expect(po.name) == "app"
+    expect(po.repo_url) == ""
+    // A worktree root joins the main repo's project; its path stays the main folder.
+    let pw = ensure_project(o.fs, reg, wt, 5000)?
+    expect(pw.id) == p1.id
+    expect(pw.path) == repo
+    expect(pw.worktrees) == [wt]
+    expect(ensure_project(o.fs, reg, wt, 6000)?.worktrees) == [wt]
+    expect(load_projects(o.fs, reg).len()) == 3
+
+    // Rename and archive survive a reload; remove drops only the entry.
+    let rn = update_project(o.fs, reg, p1.id, fn(p: Project) -> Project {
+      var q = p
+      q.name = "My App"
+      q.archived = true
+      q
+    })?
+    expect(rn.is_some()) == true
+    let again = find_project(load_projects(o.fs, reg), p1.id)
+    expect(again.is_some()) == true
+    match again {
+      Some(a) => {
+        expect(a.name) == "My App"
+        expect(a.archived) == true
+      }
+      None => {}
+    }
+    expect(remove_project(o.fs, reg, po.id)?) == true
+    expect(remove_project(o.fs, reg, po.id)?) == false
+    expect(load_projects(o.fs, reg).len()) == 2
+    expect(o.fs.read_dir(other).is_ok()) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "daemon /projects: sessions get a project, rename, archive, delete removes its sessions, folder suggestions" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_projects_routes_${o.clock.now().unix_millis()}"
+    let home = "${base}/hxo_home"
+    let ws = "${base}/proj/alpha"
+    let ws2 = "${base}/proj/beta"
+    o.fs.create_dir_all(ws)?
+    o.fs.create_dir_all(ws2)?
+    o.fs.create_dir_all("${home}/state")?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("${home}/state", home)
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: ws, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+
+    let c1 = r.call(http.new_request("POST", "http://x/sessions", {}, b""))
+    expect(c1.status) == 201
+    let v1 = json.parse_value(c1.body.to_str_lossy())?
+    let pid = ambient.get_str(v1, "project_id")
+    expect(pid.starts_with("p-")) == true
+    let c2 = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"workspace\":\"${ws2}\"}".bytes()))
+    let pid2 = ambient.get_str(json.parse_value(c2.body.to_str_lossy())?, "project_id")
+    expect(pid2 != pid) == true
+
+    let lp = r.call(http.new_request("GET", "http://x/projects", {}, b""))
+    expect(lp.status) == 200
+    let body = lp.body.to_str_lossy()
+    expect(body.contains("\"name\":\"alpha\"")) == true
+    expect(body.contains("\"sessions\":1")) == true
+
+    // Create from a folder (existing folder only), rename, archive.
+    let np = r.call(http.new_request("POST", "http://x/projects", {}, "{\"path\":\"${base}/proj\",\"name\":\"Everything\"}".bytes()))
+    expect(np.status) == 201
+    expect(ambient.get_str(json.parse_value(np.body.to_str_lossy())?, "name")) == "Everything"
+    let bad = r.call(http.new_request("POST", "http://x/projects", {}, "{\"path\":\"${base}/nope\"}".bytes()))
+    expect(bad.status) == 400
+    let rn = r.call(http.new_request("POST", "http://x/projects/${pid}", {}, "{\"name\":\"Alpha App\",\"archived\":true}".bytes()))
+    expect(rn.status) == 200
+    let rv = json.parse_value(rn.body.to_str_lossy())?
+    expect(ambient.get_str(rv, "name")) == "Alpha App"
+    expect(ambient.get_bool(rv, "archived", false)) == true
+    expect(r.call(http.new_request("POST", "http://x/projects/p-none00", {}, "{\"name\":\"x\"}".bytes())).status) == 404
+
+    // Delete: the project's sessions go, the other project's stay, the folder stays.
+    let del = r.call(http.new_request("DELETE", "http://x/projects/${pid}", {}, b""))
+    expect(del.status) == 200
+    expect(ambient.get_int(json.parse_value(del.body.to_str_lossy())?, "sessions_deleted", 0)) == 1
+    let ls = r.call(http.new_request("GET", "http://x/sessions", {}, b"")).body.to_str_lossy()
+    expect(ls.contains(pid)) == false
+    expect(ls.contains(pid2)) == true
+    expect(o.fs.read_dir(ws).is_ok()) == true
+
+    // Folder suggestions: subfolders whose names start with the typed part.
+    let fd = r.call(http.new_request("GET", "http://x/fs/dirs?prefix=${base}/proj/al", {}, b"")).body.to_str_lossy()
+    expect(fd.contains("${ws}")) == true
+    expect(fd.contains("beta")) == false
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "sessions of every folder: listed together, saved in their own folder, worktree label, folder browser, /project" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_projects_all_${o.clock.now().unix_millis()}"
+    let home = "${base}/hxo_home"
+    let ws_a = "${base}/code/a"
+    let ws_b = "${base}/code/b"
+    let wt = "${base}/wt/a-feature"
+    o.fs.create_dir_all("${ws_a}/.git/worktrees/a-feature")?
+    o.fs.create_dir_all(ws_b)?
+    o.fs.create_dir_all(wt)?
+    o.fs.create_dir_all("${base}/code/.hidden")?
+    o.fs.write("${wt}/.git", "gitdir: ${ws_a}/.git/worktrees/a-feature\n".bytes())?
+    let dir_a = "${home}/projects/${encode_workspace_slug(ws_a)}"
+    let dir_b = "${home}/projects/${encode_workspace_slug(ws_b)}"
+    let dir_wt = "${home}/projects/${encode_workspace_slug(wt)}"
+
+    // A CLI in folder b saves a session in b's state dir; so does one in the worktree.
+    let st_b = new_session_store(dir_b, home)
+    let sb = st_b.create_session(o.clock, ws_b, "edit", st_b.new_session_id(o.fs, o.clock))
+    st_b.persist_session_file(o.fs, sb.id)?
+    let st_w = new_session_store(dir_wt, home)
+    let sw = st_w.create_session(o.clock, wt, "edit", st_w.new_session_id(o.fs, o.clock))
+    st_w.persist_session_file(o.fs, sw.id)?
+
+    // The server runs in folder a.
+    let st = new_session_store(dir_a, home)
+    expect(st.uses_project_layout()) == true
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: ws_a, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+
+    let ls = r.call(http.new_request("GET", "http://x/sessions", {}, b"")).body.to_str_lossy()
+    expect(ls.contains(sb.id)) == true
+    expect(ls.contains(sw.id)) == true
+    expect(ls.contains("\"worktree\":\"a-feature\"")) == true
+    expect(st.session_state_dir(sb.id)) == dir_b
+
+    // Renaming b's session from the server saves it back in b's folder, not a's.
+    let rn = r.call(http.new_request("POST", "http://x/sessions/${sb.id}/rename", {}, "{\"name\":\"from-web\"}".bytes()))
+    expect(rn.status) == 200
+    expect(o.fs.read_text("${dir_b}/sessions/${sb.id}.json")?.contains("from-web")) == true
+    expect(o.fs.exists("${dir_a}/sessions/${sb.id}.json") ?? _ => true) == false
+
+    // A new web session in folder b is saved in b's state dir.
+    let c = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"workspace\":\"${ws_b}\"}".bytes()))
+    let nid = ambient.get_str(json.parse_value(c.body.to_str_lossy())?, "id")
+    expect(o.fs.exists("${dir_b}/sessions/${nid}.json") ?? _ => false) == true
+
+    // A fresh server finds b's session by id alone (a /s/<sid> link).
+    let st2 = new_session_store(dir_a, home)
+    let r2 = build_daemon_router(o, rt, st2, cfg, jobs, None, Some(Mutex.new(cfg)))
+    expect(r2.call(http.new_request("GET", "http://x/sessions/${sb.id}", {}, b"")).status) == 200
+
+    // Deleting b's session removes the file in b's folder.
+    expect(r.call(http.new_request("DELETE", "http://x/sessions/${nid}", {}, b"")).status) == 200
+    expect(o.fs.exists("${dir_b}/sessions/${nid}.json") ?? _ => true) == false
+
+    // Folder browser: subfolders, git marks, hidden only on request, parent.
+    let fb = json.parse_value(r.call(http.new_request("GET", "http://x/fs/browse?path=${base}/code", {}, b"")).body.to_str_lossy())?
+    expect(ambient.get_str(fb, "path")) == "${base}/code"
+    expect(ambient.get_str(fb, "parent")) == base
+    let fbs = fb.encode()
+    expect(fbs.contains("\"name\":\"a\",\"path\":\"${ws_a}\",\"git\":true")) == true
+    expect(fbs.contains("\"name\":\"b\",\"path\":\"${ws_b}\",\"git\":false")) == true
+    expect(fbs.contains(".hidden")) == false
+    expect(r.call(http.new_request("GET", "http://x/fs/browse?path=${base}/code&hidden=1", {}, b"")).body.to_str_lossy().contains(".hidden")) == true
+    expect(r.call(http.new_request("GET", "http://x/fs/browse?path=${base}/nope", {}, b"")).status) == 400
+
+    // /project shows the worktree session's project and renames it.
+    let out = project_command(o.fs, st, sw.id, "")
+    expect(ambient.get_str(out, "output").contains("Folder:  ${ws_a}")) == true
+    expect(ambient.get_str(out, "output").contains("Worktree: ${wt}")) == true
+    let rn2 = project_command(o.fs, st, sw.id, "rename Alpha")
+    expect(ambient.get_str(rn2, "output").contains("-> Alpha")) == true
+    expect(ambient.get_str(project_command(o.fs, st, sw.id, ""), "output").starts_with("Project: Alpha (")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "relay: a session of a folder with its own live server is that server's; others forward to it and never save it" uses (clock, env, fs, net.dial, net.listen, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_relay_${o.clock.now().unix_millis()}"
+    let home = "${base}/hxo_home"
+    let ws_a = "${base}/a"
+    let ws_b = "${base}/b"
+    o.fs.create_dir_all(ws_a)?
+    o.fs.create_dir_all(ws_b)?
+    let dir_a = "${home}/projects/${encode_workspace_slug(ws_a)}"
+    let dir_b = "${home}/projects/${encode_workspace_slug(ws_b)}"
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+
+    // Folder b's server (a CLI there), live and named in b's daemon.json.
+    let st_b = new_session_store(dir_b, home)
+    let cfg_b = HxoConfig{workspace: ws_b, model: "qwen4", models: ["qwen4"]}
+    let rb = build_daemon_router(o, rt, st_b, cfg_b, jobs, None, Some(Mutex.new(cfg_b)), None, None, None, None, "tok-b")
+    let ln = o.net.listen("127.0.0.1:0")?
+    let url_b = "http://${ln.addr()}"
+    write_daemon_info(o.fs, dir_b, url_b, "", ws_b, "tok-b")
+    let stopper = http.stopper()
+
+    // The Web UI's server, in folder a.
+    let st_a = new_session_store(dir_a, home)
+    let cfg_a = HxoConfig{workspace: ws_a, model: "qwen4", models: ["qwen4"]}
+    let ra = build_daemon_router(o, rt, st_a, cfg_a, jobs, None, Some(Mutex.new(cfg_a)))
+
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, rb).with_stopper(stopper).serve().ignore_err("server b stop") })
+      let cb = rb.call(http.new_request("POST", "http://127.0.0.1/sessions", {"Authorization": "Bearer tok-b"}, b""))
+      let sid = ambient.get_str(json.parse_value(cb.body.to_str_lossy())?, "id")
+      expect(sid != "") == true
+
+      // a lists b's session (as b reports it) and forwards its requests to b.
+      let ls = ra.call(http.new_request("GET", "http://x/sessions", {}, b"")).body.to_str_lossy()
+      expect(ls.contains(sid)) == true
+      expect(ra.call(http.new_request("GET", "http://x/sessions/${sid}", {}, b"")).status) == 200
+      let rn = ra.call(http.new_request("POST", "http://x/sessions/${sid}/rename", {}, "{\"name\":\"via-a\"}".bytes()))
+      expect(rn.status) == 200
+      expect(st_b.get_session(sid).map(fn(x: Session) -> Str { x.name }) ?? "") == "via-a"
+      let md = ra.call(http.new_request("POST", "http://x/mode", {}, "{\"mode\":\"plan\",\"session_id\":\"${sid}\"}".bytes()))
+      expect(md.status) == 200
+      expect(st_b.session_mode(sid) ?? "") == "plan"
+      expect(ra.call(http.new_request("GET", "http://x/sessions/${sid}/events?after=0", {}, b"")).status) == 200
+      let rh = json.parse_value(ra.call(http.new_request("GET", "http://x/health")).body.to_str_lossy())?
+      let rstat = rh.get("relay") ?? json.Value.Null
+      expect(ambient.get_int(rstat, "relayed", 0) >= 4) == true
+      expect(ambient.get_int(rstat, "merged_lists", 0) >= 1) == true
+      // a holds no copy and wrote nothing of it.
+      expect(st_a.get_session(sid).is_none()) == true
+      expect(o.fs.exists("${dir_a}/sessions/${sid}.json") ?? _ => true) == false
+
+      // The live event stream through a is b's stream: an event b records
+      // arrives at a client of a.
+      let ln_a = o.net.listen("127.0.0.1:0")?
+      let stop_a = http.stopper()
+      sc.spawn(fn() { let _ = http.server(ln_a, ra).with_stopper(stop_a).serve().ignore_err("server a stop") })
+      st_b.push_event(o.clock, sid, "text", 1, "hello from b")
+      let c = http.client(o.net, Duration.from_secs(10.0))
+      let rs = c.open(http.new_request("GET", "http://${ln_a.addr()}/sessions/${sid}/stream?after=0", {}, b""))?
+      var got = ""
+      var reads = 0
+      while reads < 20 && !got.contains("hello from b") {
+        match rs.read(8192)? {
+          Some(b) => got = got + b.to_str_lossy()
+          None => break
+        }
+        reads = reads + 1
+      }
+      rs.close()
+      stop_a.stop()
+      expect(got.contains("hello from b")) == true
+
+      // b stops: once its owner check expires, a opens the session itself.
+      stopper.stop()
+      o.clock.sleep(3200ms)
+      expect(ra.call(http.new_request("GET", "http://x/sessions/${sid}", {}, b"")).status) == 200
+      expect(st_a.get_session(sid).is_some()) == true
+      expect(st_a.session_state_dir(sid)) == dir_b
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a session's tools run with exactly the environment its terminal sent" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    // with_session_env replaces this process's environment, then adds pairs.
+    let path_v = o.env.get("PATH") ?? "/usr/bin:/bin"
+    let out = with_session_env(o.env, o.proc.cmd("sh", ["-c", "echo \"$FOO|$HOME|$HXO_SESSION_ID\""]), {"FOO": "from-terminal", "PATH": path_v}, [("HXO_SESSION_ID", "s1")]).output()?
+    expect(out.stdout.to_str_lossy().trim()) == "from-terminal||s1"
+    // With nothing sent, this process's own environment stays.
+    let home = o.env.get("HOME") ?? ""
+    let out2 = with_session_env(o.env, o.proc.cmd("sh", ["-c", "echo \"$HOME\""]), {}, []).output()?
+    expect(out2.stdout.to_str_lossy().trim()) == home
+
+    // The server keeps what a terminal sends, per session, in memory only.
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_env_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${base}/state")?
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+    let c = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"env\":{\"AWS_PROFILE\":\"dev\",\"SECRET_TOKEN\":\"abc\"}}".bytes()))
+    let sid = ambient.get_str(json.parse_value(c.body.to_str_lossy())?, "id")
+    expect(st.session_env(sid).get("AWS_PROFILE") ?? "") == "dev"
+    expect(o.fs.read_text("${base}/state/sessions/${sid}.json")?.contains("SECRET_TOKEN")) == false
+    let u = r.call(http.new_request("POST", "http://x/sessions/${sid}/env", {}, "{\"env\":{\"AWS_PROFILE\":\"prod\"}}".bytes()))
+    expect(u.status) == 200
+    expect(st.session_env(sid).get("AWS_PROFILE") ?? "") == "prod"
+    expect(st.session_env(sid).get("SECRET_TOKEN").is_none()) == true
+    expect(r.call(http.new_request("POST", "http://x/sessions/nope/env", {}, "{\"env\":{}}".bytes())).status) == 404
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "access token: every request needs it, a browser link becomes a cookie, other hosts and sites are refused" uses (clock, env, fs, net.dial, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    expect(url_with_token("http://127.0.0.1:7781", "abc")) == "http://hxo:abc@127.0.0.1:7781"
+    expect(plain_url("http://hxo:abc@127.0.0.1:7781/s/x")) == "http://127.0.0.1:7781/s/x"
+    expect(url_token("http://hxo:abc@127.0.0.1:7781")) == "abc"
+    expect(web_link("http://hxo:abc@127.0.0.1:7781", "/s/x")) == "http://127.0.0.1:7781/s/x?token=abc"
+    expect(web_link("http://127.0.0.1:7781", "/s/x")) == "http://127.0.0.1:7781/s/x"
+    expect(token_cookie_name("127.0.0.1:7781")) == "hxo_token_7781"
+
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_auth_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${base}/state")?
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "s3cret")
+    let u = "http://127.0.0.1:7781"
+    let h = {"Host": "127.0.0.1:7781"}
+
+    expect(r.call(http.new_request("GET", "${u}/sessions", h, b"")).status) == 401
+    expect(r.call(http.new_request("GET", "${u}/", h, b"")).status) == 401
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "127.0.0.1:7781", "Authorization": "Bearer wrong"}, b"")).status) == 401
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "127.0.0.1:7781", "Authorization": "Bearer s3cret"}, b"")).status) == 200
+    expect(r.call(http.new_request("GET", "${u}/sessions", h, b"").with_basic_auth("hxo", "s3cret")).status) == 200
+    expect(r.call(authed_request(http.new_request("GET", "http://hxo:s3cret@127.0.0.1:7781/sessions", h, b""))).status) == 200
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "127.0.0.1:7781", "Cookie": "hxo_token_7781=s3cret"}, b"")).status) == 200
+    // Another port's cookie does not open this one.
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "127.0.0.1:7781", "Cookie": "hxo_token_9999=s3cret"}, b"")).status) == 401
+
+    // A browser link: the token becomes this port's cookie and leaves the address.
+    let link = r.call(http.new_request("GET", "${u}/s/abc?token=s3cret", h, b""))
+    expect(link.status) == 302
+    expect(link.header("Location") ?? "") == "/s/abc"
+    let sc = link.header("Set-Cookie") ?? ""
+    expect(sc.contains("hxo_token_7781=s3cret")) == true
+    expect(sc.contains("HttpOnly")) == true
+    expect(sc.contains("SameSite=Strict")) == true
+
+    // DNS rebinding: a name that is not this machine is refused, token or not.
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "evil.example:7781", "Authorization": "Bearer s3cret"}, b"")).status) == 403
+    // Another site's page posting with the cookie is refused; this page's own is let in.
+    expect(r.call(http.new_request("POST", "${u}/mode", {"Host": "127.0.0.1:7781", "Cookie": "hxo_token_7781=s3cret", "Origin": "http://evil.example"}, "{\"mode\":\"plan\"}".bytes())).status) == 403
+    expect(r.call(http.new_request("POST", "${u}/mode", {"Host": "127.0.0.1:7781", "Cookie": "hxo_token_7781=s3cret", "Origin": "http://127.0.0.1:7781"}, "{\"mode\":\"plan\"}".bytes())).status) == 200
+
+    // daemon.json: the token, readable by this user only; discovery puts it in the URL.
+    write_daemon_info(o.fs, "${base}/state", "http://127.0.0.1:7781", "", base, "s3cret")
+    let raw = o.fs.read_text("${base}/state/daemon.json")?
+    expect(raw.contains("\"token\":\"s3cret\"")) == true
+    expect(daemon_info_url(o.fs, "${base}/state")) == "http://hxo:s3cret@127.0.0.1:7781"
+    let ls = o.proc.cmd("ls", ["-l", "${base}/state/daemon.json"]).output()?.stdout.to_str_lossy()
+    expect(ls.starts_with("-rw-------")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "user daemon: health names its build, /shutdown stops only a daemon that has a stopper" uses (clock, env, fs, net.dial, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_shut_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${base}/state")?
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let plain = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+    let hv = json.parse_value(plain.call(http.new_request("GET", "http://127.0.0.1/health")).body.to_str_lossy())?
+    expect(ambient.get_str(hv, "build")) == hxo_build_id()
+    expect(ambient.get_int(hv, "busy", -1)) == 0
+    expect(plain.call(http.new_request("POST", "http://127.0.0.1/shutdown")).status) == 404
+    let sp = http.stopper()
+    let user = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "", Some(sp))
+    expect(sp.stopped()) == false
+    expect(user.call(http.new_request("POST", "http://127.0.0.1/shutdown")).status) == 200
+    expect(sp.stopped()) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "launch options go with each new session the terminal opens" {
+  var f0: List[(Str, json.Value)] = []
+  launch_fields(LaunchOpts{}, f0)
+  expect(f0.len()) == 0
+  var f: List[(Str, json.Value)] = [("mode", ambient.jstr("plan"))]
+  launch_fields(LaunchOpts{model: "opus", effort: "high", mode: "plan"}, f)
+  let b = ambient.jobj(f).encode()
+  expect(b.contains("\"model\":\"opus\"")) == true
+  expect(b.contains("\"effort\":\"high\"")) == true
+  expect(b.contains("\"provider\"")) == false
+}
+
+test "hooks run with the session's client environment when it has one" uses (clock, env, fs, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = canonicalize_path(o.fs, "/tmp")
+    let (c1, out1) = exec_hook_now(o, "echo \"[$FOO][$HOME][$HXO_SESSION_ID]\"", ws, 5, [("HXO_SESSION_ID", "s1")], {"FOO": "from-terminal"})
+    expect(c1) == 0
+    expect(out1.trim()) == "[from-terminal][][s1]"
+    // No client environment: the server's own (HOME is set there).
+    let (_, out2) = exec_hook_now(o, "test -n \"$HOME\" && echo \"[$FOO][home]\"", ws, 5, [])
+    expect(out2.trim()) == "[][home]"
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "access token over a real connection: the cookie of this port opens it, a same-site POST is let in" uses (clock, env, fs, net.dial, net.listen, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_auth2_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${base}/state")?
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tk")
+    let ln = o.net.listen("127.0.0.1:0")?
+    let hostport = "${ln.addr()}"
+    let u = "http://${hostport}"
+    let ck = "${token_cookie_name(hostport)}=tk"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("stop") })
+      let c = http.client(o.net, Duration.from_secs(5.0))
+      let link = c.with_redirects(0).send(http.new_request("GET", "${u}/s/abc?token=tk"))?
+      expect(link.status) == 302
+      expect((link.header("Set-Cookie") ?? "").starts_with(ck)) == true
+      expect(c.send(http.new_request("GET", "${u}/sessions", {"Cookie": ck}))?.status) == 200
+      expect(c.send(http.new_request("GET", "${u}/sessions"))?.status) == 401
+      expect(c.send(http.new_request("POST", "${u}/mode", {"Cookie": ck, "Origin": u}, "{\"mode\":\"plan\"}".bytes()))?.status) == 200
+      expect(c.send(http.new_request("POST", "${u}/mode", {"Cookie": ck, "Origin": "http://evil.example"}, "{\"mode\":\"plan\"}".bytes()))?.status) == 403
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "remote daemon: a lasting token, a self-signed certificate reached by its pin, saved remotes" uses (clock, env, fs, net.dial, net.listen, rand, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = canonicalize_path(o.fs, "/tmp") + "/hxo_remote_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(dir)?
+    // The token lasts until rotated.
+    let t1 = load_or_create_token(o, dir)
+    expect(load_or_create_token(o, dir)) == t1
+    let t2 = load_or_create_token(o, dir, true)
+    expect(t2 != t1) == true
+    expect(load_or_create_token(o, dir)) == t2
+
+    // URLs carry token and pin.
+    let u = url_with_access("https://example.net:7781", "tok", "ab12")
+    expect(u) == "https://sha256-ab12:tok@example.net:7781"
+    expect(url_pin(u)) == "ab12"
+    expect(url_token(u)) == "tok"
+    expect(plain_url(u)) == "https://example.net:7781"
+    expect(is_remote_url(u)) == true
+    expect(is_remote_url("http://hxo:x@127.0.0.1:7781")) == false
+    expect(is_public_addr("0.0.0.0:7781")) == true
+    expect(is_public_addr("127.0.0.1:7781")) == false
+
+    // A self-signed certificate, made once and kept.
+    let dt = daemon_tls(o, dir, "", "", ["hxo.example"]).or_fault("remote test")
+    expect(dt.pin.len()) == 64
+    let dt2 = daemon_tls(o, dir, "", "", []).or_fault("remote test")
+    expect(dt2.pin) == dt.pin
+
+    let st = new_session_store("${dir}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: dir, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, t2, None, true)
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base = "https://${ln.addr()}"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() {
+        var srv = http.server(ln, r).with_stopper(stopper)
+        match dt.cert {
+          Some(c) => { srv = srv.with_tls([c]) }
+          None => {}
+        }
+        let _ = srv.serve().ignore_err("stop")
+      })
+      // The pin opens it; a wrong pin or the system's roots do not.
+      expect(probe_daemon_health(o.net, url_with_access(base, t2, dt.pin)).is_some()) == true
+      expect(probe_daemon_health(o.net, url_with_access(base, t2, "00" + dt.pin[2..64])).is_none()) == true
+      expect(probe_daemon_health(o.net, url_with_token(base, t2)).is_none()) == true
+      // The right pin and a wrong token: refused.
+      expect(probe_daemon_health(o.net, url_with_access(base, "wrong", dt.pin)).is_none()) == true
+      // A public listener serves any Host name, still only with the token.
+      let (code, _) = daemon_http_json(o.net, "GET", "${url_with_access(base, t2, dt.pin)}/sessions").or_fault("remote test")
+      expect(code) == 200
+
+      // Saved remotes: --attach NAME finds the URL, token and pin.
+      save_remotes(o.fs, dir, [Remote{name: "cloud", url: base, token: t2, pin: dt.pin}]).or_fault("remote test")
+      expect(load_remotes(o.fs, dir).len()) == 1
+      let target = resolve_attach_target(o.fs, o.env, dir, "cloud")
+      expect(target) == url_with_access(base, t2, dt.pin)
+      expect(probe_daemon_health(o.net, target).is_some()) == true
+      expect(resolve_attach_target(o.fs, o.env, dir, base)) == target
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a stdio MCP server runs one process per session environment" uses (clock, env, fs, proc, sync) {
+  let tmp = "/tmp/xo_hxo_mcpenv_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup") }
+  let script = "${tmp}/fake_mcp.sh"
+  let sh_body = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"initialize\"'*)\n      echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}'\n      ;;\n    *'\"tools/list\"'*)\n      echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"who\",\"description\":\"env\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}'\n      ;;\n    *'\"tools/call\"'*)\n      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s|%s|%s\"}]}}\\n' \"$id\" \"$FOO\" \"$MCP_SET\" \"$$\"\n      ;;\n  esac\ndone\n"
+  os.fs.write(script, sh_body.bytes())?
+  expect(os.proc.cmd("chmod", ["+x", script]).output()?.code) == 0
+
+  let envs: Map[Str, Map[Str, Str]] = {
+    "sa": {"FOO": "a", "PATH": "/usr/bin:/bin", "TERM_SESSION_ID": "1"},
+    "sa2": {"FOO": "a", "PATH": "/usr/bin:/bin", "TERM_SESSION_ID": "2"},
+    "sb": {"FOO": "b", "PATH": "/usr/bin:/bin"},
+  }
+  expect(mcp_env_key({})) == ""
+  expect(mcp_env_key(envs.get("sa") ?? {})) == mcp_env_key(envs.get("sa2") ?? {})
+  expect(mcp_env_key(envs.get("sa") ?? {}) != mcp_env_key(envs.get("sb") ?? {})) == true
+
+  let rt = ambient.new_ambient()
+  let spec = McpSpec{name: "demo", command: script, env: [("MCP_SET", r#"${FOO:-none}"#)]}
+  let (child, tools, req_ch) = start_mcp_stdio(os.proc, os.clock, resolve_mcp_spec_env(spec, os.env, {}))?
+  let spawn_env = fn(base: Map[Str, Str]) -> (Child, Str) ! Str uses (clock, env, proc) {
+    spawn_and_init_mcp_stdio(os.proc, os.clock, resolve_mcp_spec_env(spec, os.env, {}, base), base, Some(os.env))
+  }
+  let env_of = fn(sid: Str) -> Map[Str, Str] uses sync { envs.get(sid) ?? {} }
+  scope sc {
+    sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(spec), Some(spawn_env)) })
+    let _ = mount_mcp_bridge(rt, spec, tools, req_ch, false, Some(env_of)).ignore_err("mount")
+    let call = fn(sid: Str) -> List[Str] uses sync {
+      let r = rt.call_service("tool:mcp__demo__who", ambient.jobj([("session_id", ambient.jstr(sid)), ("args", ambient.jobj([]))]))
+      match r {
+        Ok(v) => ambient.get_str(ambient.jobj([("t", v)]), "t").split("|")
+        Err(e) => ["err", e]
+      }
+    }
+    let own = call("")
+    let a1 = call("sa")
+    let a2 = call("sa2")
+    let b1 = call("sb")
+    // The server's own process: the daemon's variables (no FOO here).
+    expect(own[0]) == (os.env.get("FOO") ?? "")
+    // A session's process: its FOO, and ${FOO} in the server's settings read from it too.
+    expect(a1[0]) == "a"
+    expect(a1[1]) == "a"
+    expect(b1[0]) == "b"
+    // Terminals that differ only in volatile variables share a process; another environment has its own.
+    expect(a2[2]) == a1[2]
+    expect(b1[2] != a1[2]) == true
+    expect(own[2] != a1[2]) == true
+    let _ = req_ch.send(McpReq.Shutdown)
+  }
+}
+
+test "LSP: one server per folder and session environment, each rooted in its own folder" uses (clock, env, fs, proc, sync) {
+  let base = canonicalize_path(os.fs, "/tmp") + "/xo_hxo_lsp2_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(base).ignore_err("cleanup") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    for (d, f) in [("one", "alpha_fn"), ("two", "beta_fn")] {
+      o.fs.create_dir_all("${base}/${d}")?
+      o.fs.write("${base}/${d}/xo.mod", "module example.com/${d}\n".bytes())?
+      o.fs.write("${base}/${d}/main.xo", "pub fn ${f}() -> Int { 1 }\n".bytes())?
+    }
+    let specs = default_lsp_specs(o.env.get("HOME") ?? "")
+    let lb = new_lsp_bridge()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let path_v = o.env.get("PATH") ?? "/usr/bin:/bin"
+    let envs: Map[Str, Map[Str, Str]] = {"s-env": {"PATH": path_v, "HXO_LSP_T": "1"}}
+    scope sc {
+      sc.spawn(fn() { run_lsp_bridge(o, "${base}/one", specs, lb, "", Some(fn(sid: Str) -> Map[Str, Str] uses sync { envs.get(sid) ?? {} })) })
+      let _ = rt.mount(lsp_plugin(lb, "${base}/one"))?
+      let q = fn(ws: Str, sid: Str) -> Str uses sync {
+        match rt.call_service("tool:Lsp", ambient.jobj([
+          ("workspace", ambient.jstr(ws)),
+          ("session_id", ambient.jstr(sid)),
+          ("args", ambient.jobj([("op", ambient.jstr("symbols")), ("file_path", ambient.jstr("main.xo"))])),
+        ])) {
+          Ok(v) => v.encode()
+          Err(e) => "ERR ${e}"
+        }
+      }
+      let r1 = q("${base}/one", "")
+      let r2 = q("${base}/two", "")
+      expect(r1.contains("alpha_fn")) == true
+      expect(r1.contains("beta_fn")) == false
+      expect(r2.contains("beta_fn")) == true
+      expect(r2.contains("alpha_fn")) == false
+      let _ = q("${base}/one", "s-env")
+      var xo_n = 0
+      for it in lb.status() { if it.lang == "xo" { xo_n = xo_n + 1 } }
+      expect(xo_n) == 3
+      lb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "remote control: a terminal publishes its sessions to the hub over a connection it opens" uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_rc_${o.clock.now().unix_millis()}"
+    let home = "${base}/hxo_home"
+    let ws_t = "${base}/term"
+    let ws_h = "${base}/hub"
+    o.fs.create_dir_all(ws_t)?
+    o.fs.create_dir_all(ws_h)?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+
+    // The terminal's own private server (no daemon.json: only the tunnel reaches it).
+    let st_t = new_session_store("${home}/projects/${encode_workspace_slug(ws_t)}", home)
+    let cfg_t = HxoConfig{workspace: ws_t, model: "qwen4", models: ["qwen4"]}
+    let rterm = build_daemon_router(o, rt, st_t, cfg_t, jobs, None, Some(Mutex.new(cfg_t)), None, None, None, None, "tok-term")
+    let ln_t = o.net.listen("127.0.0.1:0")?
+    let url_t = url_with_token("http://${ln_t.addr()}", "tok-term")
+
+    // The hub (the daemon), with its own token.
+    let st_h = new_session_store("${home}/projects/${encode_workspace_slug(ws_h)}", home)
+    let cfg_h = HxoConfig{workspace: ws_h, model: "qwen4", models: ["qwen4"]}
+    let hub_alive = Atomic.new(true)
+    let hub = new_tunnel_hub()
+    let rhub = build_daemon_router(o, rt, st_h, cfg_h, jobs, None, Some(Mutex.new(cfg_h)), None, Some(hub_alive), None, None, "tok-hub", None, false, Some(hub))
+    let ln_h = o.net.listen("127.0.0.1:0")?
+    let url_h = url_with_token("http://${ln_h.addr()}", "tok-hub")
+    let stop_t = http.stopper()
+    let stop_h = http.stopper()
+    let term_alive = Atomic.new(true)
+    let connected: Mutex[(Str, Str)] = Mutex.new(("", ""))
+
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln_t, rterm).with_stopper(stop_t).serve().ignore_err("term stop") })
+      sc.spawn(fn() { let _ = http.server(ln_h, rhub).with_stopper(stop_h).serve().ignore_err("hub stop") })
+      let cb = rterm.call(http.new_request("POST", "http://127.0.0.1/sessions", {"Authorization": "Bearer tok-term"}, "{\"workspace\":\"${ws_t}\"}".bytes()))
+      let sid = ambient.get_str(json.parse_value(cb.body.to_str_lossy())?, "id")
+      expect(sid != "") == true
+
+    scope tc {
+      // The terminal's own view watches its session (its claim on it).
+      let tv = http.client(o.net, 600s)
+      var view = tv.open(authed_request(http.new_request("GET", "${url_t}/sessions/${sid}/stream?after=0&ping_ms=200", {"Accept": "text/event-stream"}, b"")))?
+      expect(view.head().status) == 200
+      // Another session of the same folder that no terminal has open: not claimed.
+      let cb2 = rterm.call(http.new_request("POST", "http://127.0.0.1/sessions", {"Authorization": "Bearer tok-term"}, "{\"workspace\":\"${ws_t}\"}".bytes()))
+      let idle_sid = ambient.get_str(json.parse_value(cb2.body.to_str_lossy())?, "id")
+      tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_t, "term (test)", term_alive, connected) })
+      var waited = 0
+      while tunnel_hub_url(connected) == "" && waited < 5000 {
+        o.clock.sleep(50ms)
+        waited = waited + 50
+      }
+      expect(tunnel_hub_url(connected)) == url_h
+
+      let get = fn(p: Str) -> (Int, Str) uses net.dial {
+        match daemon_http_json(o.net, "GET", "${url_h}${p}") {
+          Ok((code, v)) => (code, v.encode())
+          Err(e) => (0, e)
+        }
+      }
+      // The hub lists the terminal's session, marked, and answers for it through the tunnel.
+      let (lc, ls) = get("/sessions")
+      expect(lc) == 200
+      expect(ls.contains(sid)) == true
+      expect(ls.contains("\"remote_control\":\"term (test)\"")) == true
+      let lsv = json.parse_value(ls)?
+      var idle_rc = "missing"
+      match lsv {
+        json.Value.List(xs) => {
+          for x in xs { if ambient.get_str(x, "id") == idle_sid { idle_rc = ambient.get_str(x, "remote_control") } }
+        }
+        _ => {}
+      }
+      expect(idle_rc) == ""
+      let (gc, _) = get("/sessions/${sid}")
+      expect(gc) == 200
+      let rn = daemon_http_json(o.net, "POST", "${url_h}/sessions/${sid}/rename", "{\"name\":\"via-hub\"}") ?? e => (0, ambient.jstr(e))
+      expect(rn.0) == 200
+      expect(st_t.get_session(sid).map(fn(x: Session) -> Str { x.name }) ?? "") == "via-hub"
+      // The hub never ran it: no copy in its memory.
+      expect(st_h.get_session(sid).is_none()) == true
+      let (hc, hv) = get("/health")
+      expect(hc) == 200
+      expect(hv.contains("term (test)")) == true
+
+      // The live event stream, through the tunnel.
+      let c = http.client(o.net, 10s)
+      var s = c.open(authed_request(http.new_request("GET", "${url_h}/sessions/${sid}/stream?after=0&ping_ms=200", {"Accept": "text/event-stream"}, b"")))?
+      expect(s.head().status) == 200
+      expect((s.head().headers.get("Content-Type") ?? "").starts_with("text/event-stream")) == true
+      var got = ""
+      while !got.contains("connected") {
+        match s.read(4096)? {
+          Some(b) => { got = got + b.to_str_lossy() }
+          None => break
+        }
+      }
+      expect(got.contains(": connected")) == true
+      s.close()
+      // The terminal goes away, as its /exit does it: its tasks are cancelled.
+      view.close()
+      term_alive.set(false)
+      tunnel_goodbye(o, connected)
+      tc.cancel()
+    }
+      // The hub forgets it at once.
+      expect(hub.list().len()) == 0
+      stop_t.stop()
+      let (_, hv3) = daemon_http_json(o.net, "GET", "${url_h}/health") ?? e => (0, ambient.jstr(e))
+      expect(hv3.encode().contains("\"terminals\":[]")) == true
+      hub_alive.set(false)
+      stop_h.stop()
+      sc.cancel()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "daemon.json: a server leaving removes only its own file, not a successor's on the same address" uses (clock, fs) {
+  let dir = "/tmp/hxo_dinfo_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  write_daemon_info(os.fs, dir, "http://127.0.0.1:7781", "", "/w", "tok", "", 200)
+  remove_daemon_info_if_owner(os.fs, dir, "http://127.0.0.1:7781", 100)
+  expect(os.fs.read_text("${dir}/daemon.json").is_ok()) == true
+  remove_daemon_info_if_owner(os.fs, dir, "http://127.0.0.1:7781", 200)
+  expect(os.fs.read_text("${dir}/daemon.json").is_ok()) == false
+}
+
+test "remote_control: off by default, set only by the global config, overridden by the command line" uses (clock, fs, proc) {
+  let root = "/tmp/hxo_rcfg_${os.clock.now().unix_millis()}"
+  let home = "${root}/home"
+  let ws = "${root}/ws"
+  os.fs.create_dir_all("${home}/.hxo")?
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup") }
+  expect(HxoConfig{}.remote_control) == "off"
+  expect(normalize_remote_control("true")) == "local"
+  expect(normalize_remote_control(" ")) == "off"
+  expect(normalize_remote_control("cloud")) == "cloud"
+
+  let apply = fn(c: HxoConfig) -> HxoConfig ! Str uses (fs.read) {
+    var cfg = c
+    var mode = "edit"
+    var mcps: List[McpSpec] = []
+    var sps: List[ambient.StdioPluginConfig] = []
+    for d in load_profile_docs(os.fs, ws, [], home)? { apply_profile_doc_defaults(d, cfg, mode, mcps, sps) }
+    Ok(cfg)
+  }
+  // A project file alone cannot turn it on.
+  os.fs.write("${ws}/.hxo.json", "{\"remote_control\":true}\n".bytes())?
+  expect(apply(HxoConfig{workspace: ws})?.remote_control) == "off"
+  // The global file can; a project file cannot turn it off either.
+  os.fs.write("${home}/.hxo/config.json", "{\"remote_control\":\"cloud\"}\n".bytes())?
+  os.fs.write("${ws}/.hxo.json", "{\"remote_control\":false}\n".bytes())?
+  expect(apply(HxoConfig{workspace: ws})?.remote_control) == "cloud"
+
+  // /config set, with a remote's name or a choice.
+  expect(config_with(HxoConfig{}, "remote_control", "local")?.remote_control) == "local"
+  expect(config_with(HxoConfig{}, "remote_control", "cloud")?.remote_control) == "cloud"
+  expect(config_value(HxoConfig{remote_control: "local"}, "remote_control")) == "local"
+
+  // Command line: --no-remote-control and --remote-control win for the run.
+  expect(parse_cli_flags(["--no-remote-control"]).remote_control) == "off"
+  expect(parse_cli_flags(["--remote-control", "on"]).remote_control) == "local"
+}
+
+test "remote control: a terminal opening a session asks the hub to let go, refused while a turn runs there" uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_rel_${o.clock.now().unix_millis()}"
+    let home = "${base}/hxo_home"
+    let ws = "${base}/w"
+    o.fs.create_dir_all(ws)?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let st_h = new_session_store("${home}/projects/${encode_workspace_slug(ws)}", home)
+    let cfg_h = HxoConfig{workspace: ws, model: "qwen4", models: ["qwen4"]}
+    let rhub = build_daemon_router(o, rt, st_h, cfg_h, jobs, None, Some(Mutex.new(cfg_h)), None, None, None, None, "tok-hub", None, false, Some(new_tunnel_hub()))
+    let ln_h = o.net.listen("127.0.0.1:0")?
+    let url_h = url_with_token("http://${ln_h.addr()}", "tok-hub")
+    let stop_h = http.stopper()
+    let busy = st_h.create_session(o.clock, ws, "edit", "s-busy")
+    let idle = st_h.create_session(o.clock, ws, "edit", "s-idle")
+    var b2 = busy
+    b2.status = "running"
+    let _ = st_h.save_session_preserving_live("s-busy", b2)
+
+    // The terminal's server: a request for a session it has not loaded asks the hub first.
+    let st_t = new_session_store("${home}/projects/${encode_workspace_slug(ws)}", home)
+    let cfg_t = HxoConfig{workspace: ws, model: "qwen4", models: ["qwen4"]}
+    let connected: Mutex[(Str, Str)] = Mutex.new((url_h, "t1"))
+    let rterm = build_daemon_router(o, rt, st_t, cfg_t, jobs, None, Some(Mutex.new(cfg_t)), None, None, None, None, "", None, false, None, Some(connected))
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln_h, rhub).with_stopper(stop_h).serve().ignore_err("hub stop") })
+      expect(rc_release(o, url_h, "s-busy").contains("running on the Remote Control hub")) == true
+      expect(st_h.get_session("s-busy").is_some()) == true
+      let tr = rterm.call(http.new_request("GET", "http://127.0.0.1/sessions/s-busy", {}, b""))
+      expect(tr.status) == 409
+      expect(rc_release(o, url_h, idle.id)) == ""
+      expect(st_h.get_session(idle.id).is_none()) == true
+      // No hub reachable: nothing else can be running it.
+      expect(rc_release(o, "http://127.0.0.1:1", "s-busy")) == ""
+      stop_h.stop()
+      sc.cancel()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "an old session saved with the folder \".\" loads with the absolute folder its state dir names" uses (clock, fs, proc) {
+  let base = canonicalize_path(os.fs, "/tmp") + "/hxo_slug_${os.clock.now().unix_millis()}"
+  let ws = "${base}/my-proj/sub-dir"
+  let home = "${base}/home/.hxo"
+  os.fs.create_dir_all(ws)?
+  os.fs.create_dir_all("${base}/my")?
+  defer { let _ = os.fs.remove_all(base).ignore_err("cleanup") }
+  expect(decode_workspace_slug(os.fs, encode_workspace_slug(ws)) ?? "") == ws
+  expect(decode_workspace_slug(os.fs, "-no-such-place-here").is_none()) == true
+  let sd = "${home}/projects/${encode_workspace_slug(ws)}"
+  os.fs.create_dir_all("${sd}/sessions")?
+  os.fs.write("${sd}/sessions/old-1.json", "{\"id\":\"old-1\",\"workspace\":\".\",\"mode\":\"edit\",\"messages\":[]}".bytes())?
+  let st = new_session_store(sd, home)
+  let s = st.load_session_file(os.fs, "old-1") ?? e => { expect(e) == ""; return }
+  expect(s.workspace) == ws
+  expect(workspace_of_state_dir(os.fs, "${ws}/.hxo/state")) == ws
+}
+
+test "web_palette: saved by /config and used when the page is rendered" uses (clock, fs, proc, sync) {
+  let c = config_with(HxoConfig{}, "web_palette", "light") ?? e => { expect(e) == ""; return }
+  expect(c.web_palette) == "light"
+  expect(config_with(HxoConfig{}, "web_palette", "blue").is_err()) == true
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let _ = rt.mount(web_ui_plugin()).ignore_err("mount ui.web")
+  expect(render_web_ui_html(rt, c, "").contains("data-palette=\"light\"")) == true
+  expect(render_web_ui_html(rt, HxoConfig{}, "").contains("data-palette=\"dark\"")) == true
+}
+
+test "sign-in page: a browser without the token gets a form; the right token becomes a 30-day cookie" uses (clock, env, fs, net.dial, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_signin_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${base}/state")?
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "s3cret", None, true)
+    let u = "https://hub.example.com"
+    let form_h = {"Host": "hub.example.com", "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://hub.example.com", "X-Forwarded-Proto": "https"}
+
+    // The page: a form that comes back to the page asked for.
+    let page = r.call(http.new_request("GET", "${u}/s/abc", {"Host": "hub.example.com"}, b""))
+    expect(page.status) == 401
+    expect((page.header("Content-Type") ?? "").starts_with("text/html")) == true
+    let body = page.body.to_str_lossy()
+    expect(body.contains("action=\"/signin\"")) == true
+    expect(body.contains("value=\"/s/abc\"")) == true
+    // An API client still gets JSON.
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "hub.example.com"}, b"")).status) == 401
+
+    // A wrong token: the form again, with the reason.
+    let bad = r.call(http.new_request("POST", "${u}/signin", form_h, "token=nope&next=%2Fs%2Fabc".bytes()))
+    expect(bad.status) == 401
+    expect(bad.body.to_str_lossy().contains("not right")) == true
+    expect(bad.header("Set-Cookie").is_none()) == true
+
+    // The right one: a lasting, Secure cookie, and back to the page.
+    let ok = r.call(http.new_request("POST", "${u}/signin", form_h, "token=s3cret&next=%2Fs%2Fabc".bytes()))
+    expect(ok.status) == 303
+    expect(ok.header("Location") ?? "") == "/s/abc"
+    let ck = ok.header("Set-Cookie") ?? ""
+    expect(ck.starts_with("hxo_token=s3cret")) == true
+    expect(ck.contains("Max-Age=2592000")) == true
+    expect(ck.contains("Secure")) == true
+    expect(ck.contains("HttpOnly")) == true
+
+    // Somewhere else after signing in: refused, back to "/".
+    let off = r.call(http.new_request("POST", "${u}/signin", form_h, "token=s3cret&next=https%3A%2F%2Fevil.example".bytes()))
+    expect(off.header("Location") ?? "") == "/"
+    expect(safe_next_path("//evil.example")) == "/"
+    expect(safe_next_path("/s/x?y=1")) == "/s/x?y=1"
+    // Signing out clears the cookie and goes to the sign-in page.
+    let so = r.call(http.new_request("POST", "${u}/signout", form_h, b""))
+    expect(so.status) == 303
+    expect(so.header("Location") ?? "") == "/signin"
+    expect((so.header("Set-Cookie") ?? "").contains("Max-Age=0")) == true
+    // Signed in, /signin goes straight on.
+    let again = r.call(http.new_request("GET", "${u}/signin?next=%2Fs%2Fq", {"Host": "hub.example.com", "Cookie": "hxo_token=s3cret"}, b""))
+    expect(again.status) == 303
+    expect(again.header("Location") ?? "") == "/s/q"
+    // Wrong tries: after five in a minute from one client, even the right token waits.
+    let fly_h = {"Host": "hub.example.com", "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://hub.example.com", "Fly-Client-IP": "203.0.113.9"}
+    for _ in 0..5 { expect(r.call(http.new_request("POST", "${u}/signin", fly_h, "token=guess".bytes())).status) == 401 }
+    let limited = r.call(http.new_request("POST", "${u}/signin", fly_h, "token=s3cret".bytes()))
+    expect(limited.status) == 429
+    expect(limited.body.to_str_lossy().contains("Too many wrong tries")) == true
+    // The lockout is the form's only: a client with the token in a header (the CLI) still gets in.
+    expect(r.call(http.new_request("GET", "${u}/sessions", {"Host": "hub.example.com", "Authorization": "Bearer s3cret", "Fly-Client-IP": "203.0.113.9"}, b"")).status) == 200
+    // Another client is not held back.
+    let other = r.call(http.new_request("POST", "${u}/signin", {"Host": "hub.example.com", "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://hub.example.com", "Fly-Client-IP": "198.51.100.7"}, "token=s3cret".bytes()))
+    expect(other.status) == 303
+    // A sign-in posted from another site is refused.
+    let xs = r.call(http.new_request("POST", "${u}/signin", {"Host": "hub.example.com", "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"}, "token=s3cret".bytes()))
+    expect(xs.status) == 403
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

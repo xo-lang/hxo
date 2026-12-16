@@ -98,7 +98,37 @@ Client API routes (besides sessions, messages, events, approvals and commands):
 hxo daemon --addr 127.0.0.1:7781 --profile profiles/claude-subconscious.json
 ```
 
-Open `http://127.0.0.1:7781` for live SSE streaming, Markdown + Mermaid SVG rendering, drag-and-drop / clipboard image attachments, `/` slash commands, live token counter, theme switching, Ambient plugin toggles, live **Team** peer messaging sidebar, and Markdown export (`Export .md`).
+Every server has an access token. Open the link the daemon prints (`http://127.0.0.1:7781/?token=...`), or `/web` in the CLI: it signs the browser in with a cookie for that port. The token sits in `daemon.json` (mode 600); requests without it get 401, other host names and other sites' pages get 403.
+
+#### Remote Control and the daemon
+
+Each `hxo` terminal runs its own sessions, in its own process: it needs nothing else to work. By default it serves its own Web UI. With Remote Control on, it instead publishes its sessions to a hub over a connection it opens itself, so the hub's Web UI shows and drives every terminal's sessions.
+
+Remote Control is off by default. Turn it on in `~/.hxo/config.json` (a project's config cannot), with `/config` (Web UI tab), or for one run on the command line:
+
+```json
+{ "remote_control": "local" }
+```
+
+- `"off"` (default): the terminal serves its own Web UI.
+- `"local"`: the hub is the user daemon on this machine (`~/.hxo/daemon.json`, log in `~/.hxo/daemon.log`). `hxo` starts it when it is not running, and starts it again if it dies; the terminal keeps working meanwhile and reconnects.
+- A saved remote's name or URL (`hxo remote add`), such as a daemon in the cloud. The terminal only dials out, so it works behind NAT.
+- `--remote-control local|NAME|URL` or `--no-remote-control` (and `--standalone`) override the setting for one run.
+
+A terminal claims the session it has open and any running a turn; the daemon serves idle sessions itself, and the sessions its own Web UI starts (which outlive any terminal). Before a terminal opens a session it asks the hub to let go of it; while a turn of it runs on the hub, the terminal is refused until it ends. In the Web UI a terminal's sessions are marked with its name (▣).
+
+```sh
+hxo daemon status          # address, build, sessions, connected terminals, Web UI link
+hxo daemon stop [--force]  # --force cancels running turns first
+hxo daemon --tls --addr 0.0.0.0:7781   # a hub other machines reach (self-signed, pinned)
+hxo remote add cloud https://host:7781 --token T --pin P
+hxo --remote-control cloud             # this terminal, published there
+hxo --attach cloud                     # a terminal view of the hub itself
+```
+
+After an upgrade the next `hxo` restarts the daemon when no turn is running.
+
+Open the daemon's link for live SSE streaming, Markdown + Mermaid SVG rendering, drag-and-drop / clipboard image attachments, `/` slash commands, live token counter, theme switching, Ambient plugin toggles, live **Team** peer messaging sidebar, and Markdown export (`Export .md`).
 
 ### Markdown & Mermaid CLI Preview (`render`)
 
@@ -201,7 +231,7 @@ Every subsystem in `hxo` is mounted as a live, hot-reconfigurable Ambient plugin
 - **Prompt Sections (`prompt:section:*`)**: `prompt.agents_md` (`AGENTS.md`/`CLAUDE.md`), `prompt.git_context` (branch + dirty status), plus MCP server instruction sections.
 - **Slash Commands (`cmd:*` + `slash:*`)**: `commands.core` (`/ask`, `/edit`, `/plan`, `/clear`, `/compact`, `/context`, `/rename`, `/msg`, `/model`, `/rewind`, `/status`, `/plugins`, `/profile`, `/help`), `commands.git` (`/diff`), and `skills` (`.hxo/skills/*.md` & `~/.hxo/skills/*.md`) — unified across CLI TUI, plain REPL, and Web (`POST /sessions/{id}/command`).
 - **Observability & Storage**: `telemetry.jsonl` (event-driven JSONL trace recorder subscribing to `turn_llm`, `tool_call`, `peer_msg`, `turn_finished`) and `store.json` (`store:session:save|load|delete|list` — shadowable by SQLite or remote store plugins).
-- **Guardrails & UI**: `policy`, `hooks`, `loop_guard`, `compactor`, `auto_continue`, `verify_nudge`, `turn_meter`, `rewind`, `ui.web`, `ui.theme.claude`, `ui.sidebar.files`, `ui.sidebar.team`, `ui.cli.claude`, `ui.cli.tui`.
+- **Guardrails & UI**: `policy`, `hooks`, `loop_guard`, `compactor`, `auto_continue`, `verify_nudge`, `turn_meter`, `rewind`, `ui.web`, `ui.theme.desert`, `ui.sidebar.files`, `ui.sidebar.team`, `ui.cli.claude`, `ui.cli.tui`.
 - **Standalone TUI library (`github.com/xo-lang/hxo/tui`)**: `tui/` has zero dependency on `hxo` or `ambient` (depends only on `std/json`), so any Xo CLI can import `use github.com/xo-lang/hxo/tui` for full CommonMark/GFM + 12 Unicode Mermaid diagram renderers, animated spinners, and the pinned-bottom multiline composer.
 
 ## Testing

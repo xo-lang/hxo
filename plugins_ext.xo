@@ -650,13 +650,13 @@ pub fn text_page(txt: Str, offset: Int, max: Int) -> (Str, Int) {
   (txt[start..end], end)
 }
 
-fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)]) -> (Int, Str) uses (clock, fs.read, proc, sync) {
+/// Runs a hook command. With `base` (the session's client environment) it runs
+/// with exactly those variables plus `env_pairs`, as the Bash tool does.
+fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)], base: Map[Str, Str] = {}) -> (Int, Str) uses (clock, env, fs.read, proc, sync) {
   let t = if timeout_s < 1 { 1 } else if timeout_s > 60 { 60 } else { timeout_s }
   let run_dir = if workdir.trim() != "" { canonicalize_path(os.fs, workdir) } else { "." }
   var cmd = os.proc.cmd("sh", ["-c", cmd_s]).dir(run_dir).merge_stderr().new_group()
-  for (k, v) in env_pairs {
-    cmd = cmd.set_env(k, v)
-  }
+  cmd = with_session_env(os.env, cmd, base, env_pairs)
   let ch = match cmd.spawn() {
     Ok(c) => c
     Err(e) => return (1, "hook exec failed: ${e}")
@@ -975,7 +975,7 @@ fn between(s: Str, a: Str, b: Str) -> Str {
 }
 
 /// Actor loop owning proc + net.dial + env effects for declarative hooks, `WebFetch`, and `WebSearch`.
-pub fn run_ext_bridge(os: Os, eb: ExtBridge, cfg_env: Map[Str, Str] = {}) uses (clock, env, fs.read, net.dial, proc, sync) {
+pub fn run_ext_bridge(os: Os, eb: ExtBridge, cfg_env: Map[Str, Str] = {}, st: SessionStore? = None) uses (clock, env, fs.read, net.dial, proc, sync) {
   while true {
     match eb.ch.recv() {
       Some(ExtOp.RunHook(cmd: cmd, workdir: wd, timeout_s: ts, env_pairs: env_p, reply: rch)) => {
@@ -989,7 +989,11 @@ pub fn run_ext_bridge(os: Os, eb: ExtBridge, cfg_env: Map[Str, Str] = {}) uses (
         }
         var merged_env = build_session_env_pairs(os.env, cfg_env, h_sid, h_sname, h_ws)
         for kv in env_p { merged_env.push(kv) }
-        let res = exec_hook_now(os, cmd, wd, ts, merged_env)
+        let base = match st {
+          Some(s) => if h_sid != "" { s.session_env(h_sid) } else { {} }
+          None => {}
+        }
+        let res = exec_hook_now(os, cmd, wd, ts, merged_env, base)
         rch.send(res)
       }
       Some(ExtOp.WebFetch(args: args, reply: rch)) => {

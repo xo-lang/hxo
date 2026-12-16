@@ -24,6 +24,10 @@ pub struct HxoConfig {
   pub seed: Int = 42
   pub stream: Bool = true
   pub prompt_caching: Bool = true
+  /// Web UI: fold thinking and tool calls under one "Worked" group.
+  pub web_collapse: Bool = true
+  /// The Web UI's palette: "dark", "light", or "" for the theme's own.
+  pub web_palette: Str = ""
   pub repeat_breaker: Bool = false
   pub bash_timeout_s: Int = 120
   pub llm_timeout_s: Int = 180
@@ -52,6 +56,9 @@ pub struct HxoConfig {
   pub approval_mode: Str = "wait"
   pub web_enabled: Bool = true
   pub web_addr: Str = "127.0.0.1:7781"
+  /// Remote Control (global config only): "off", "local" (publish to the user
+  /// daemon on this machine) or a saved remote's name or URL.
+  pub remote_control: Str = "off"
   pub models: List[Str] = []
   pub fetched_models: List[Str] = []
   pub fetched_by_provider: Map[Str, List[Str]] = {}
@@ -105,6 +112,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     seed: c.seed,
     stream: c.stream,
     prompt_caching: c.prompt_caching,
+    web_collapse: c.web_collapse,
+    web_palette: c.web_palette,
     repeat_breaker: c.repeat_breaker,
     bash_timeout_s: c.bash_timeout_s,
     llm_timeout_s: c.llm_timeout_s,
@@ -125,6 +134,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     approval_mode: c.approval_mode,
     web_enabled: c.web_enabled,
     web_addr: c.web_addr,
+    remote_control: c.remote_control,
     models: models_copy,
     fetched_models: fetched_copy,
     fetched_by_provider: fetched_by_prov_copy,

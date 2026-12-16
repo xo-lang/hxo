@@ -1,0 +1,24 @@
+# Your app: set it here, in deploy/fly/.app (not committed), or with FLY_APP.
+app = "my-hxo-hub"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOME = "/data"
+
+[http_service]
+  internal_port = 7781
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[mounts]
+  source = "hxo_data"
+  destination = "/data"

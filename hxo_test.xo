@@ -5372,10 +5372,10 @@ test "/config settings cycle, validate and render by tab" {
   expect(next_choice(["tree", "flat"], "flat")) == "tree"
   let vals = config_vals_from_json(config_values_json(cfg).encode())
   expect(vals.get("stream")) == Some("true")
-  let pm = build_config_picker(vals, 1, 0)
+  let pm = build_config_picker(vals, 2, 0)
   expect(pm.subtitle.contains("[Tools]")) == true
   expect(pm.items[0].label) == "AskUserQuestion: block"
-  expect(config_index_in_tab(1, "bash_timeout_s")) == 2
+  expect(config_index_in_tab(2, "bash_timeout_s")) == 2
   expect(format_config_list(cfg).contains("ask_user_mode = block")) == true
 }
 

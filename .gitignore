@@ -2,3 +2,5 @@ bin/
 .hxo/config.local.json
 *.log
 .DS_Store
+deploy/fly/hxo
+deploy/fly/.app

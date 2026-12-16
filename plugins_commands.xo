@@ -122,6 +122,38 @@ pub fn dispatch_ambient_command(
   }
 }
 
+/// `/project`: this session's project (projects.xo); `/project rename <name>` renames it.
+fn project_command(fs: Fs, st: SessionStore, sid: Str, arg: Str) -> json.Value uses fs {
+  let reg = projects_registry_path(st.bus_dir)
+  if reg == "" { return cmd_err("[project] projects need a global hxo folder (~/.hxo)") }
+  let s0 = st.get_session(sid) ?? return cmd_err("[project] session not found")
+  let s = if s0.project_id == "" { st.assign_project(fs, sid) ?? s0 } else { s0 }
+  if s.project_id == "" { return cmd_err("[project] no project for ${s.workspace}") }
+  let a = arg.trim()
+  if a.starts_with("rename") {
+    let nm = a[6..a.len()].trim()
+    if nm == "" { return cmd_err("Usage: /project rename <name>") }
+    let res = update_project(fs, reg, s.project_id, fn(p: Project) -> Project {
+      var q = p
+      q.name = nm
+      q
+    }) ?? e => return cmd_err("[project] ${e}")
+    return match res {
+      Some(p) => cmd_ok("Renamed project ${p.id} -> ${p.name}")
+      None => cmd_err("[project] project not found: ${s.project_id}")
+    }
+  }
+  if a != "" { return cmd_err("Usage: /project [rename <name>]") }
+  let p = find_project(load_projects(fs, reg), s.project_id) ?? return cmd_err("[project] project not found: ${s.project_id}")
+  var lines: List[Str] = ["Project: ${p.name} (${p.id})", "Folder:  ${p.path}"]
+  let url = if p.repo_url != "" { p.repo_url } else { git_remote_url(fs, p.path) }
+  if url != "" { lines.push("Repo:    ${url}") }
+  let canon = canonicalize_path(fs, s.workspace)
+  if canon != p.path { lines.push("Worktree: ${canon}") }
+  if p.archived { lines.push("(archived)") }
+  cmd_ok(lines.join("\n"))
+}
+
 /// Actor loop executing built-in slash commands (`commands.core` and `commands.git`).
 pub fn run_cmd_bridge(
   os: Os,
@@ -167,6 +199,8 @@ pub fn run_cmd_bridge(
               None => cmd_err("[rename] session not found")
             }
           }
+        } else if name == "project" {
+          project_command(os.fs, st, sid, arg)
         } else if name == "msg" {
           match arg.find(" ") {
             Some(sp) => {
@@ -1119,6 +1153,7 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("plugin", "Manage shareable plugin bundles (/plugin [list|info|install|remove|enable|disable])", false),
         ("plugins", "List active Ambient plugins, tools, and coeffects", false),
         ("profile", "Inspect or toggle Ambient plugins (/profile enable|disable <name>)", false),
+        ("project", "Show this session's project, or rename it (/project [rename <name>])", false),
         ("rename", "Rename this session for /resume and peer agent messaging (/rename <name>)", true),
         ("rewind", "Restore conversation and files to an earlier turn (/rewind <turn>)", true),
         ("rules", "List or reload scoped rules and nested AGENTS.md files (/rules [list|reload])", false),

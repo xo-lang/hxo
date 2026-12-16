@@ -1741,6 +1741,19 @@ fn exec_apply_patch(
   summary.join("\n")
 }
 
+/// A command's environment for a session: exactly `base` (the environment of
+/// the terminal working in it, when one sent it) instead of this process's
+/// own, then `pairs` on top. An empty `base` keeps this process's own.
+pub fn with_session_env(env: Env, cmd: Cmd, base: Map[Str, Str], pairs: List[(Str, Str)]) -> Cmd uses env {
+  var c = cmd
+  if !base.is_empty() {
+    c = c.env(env.only([]))
+    for (k, v) in base { c = c.set_env(k, v) }
+  }
+  for (k, v) in pairs { c = c.set_env(k, v) }
+  c
+}
+
 /// Build per-session environment pairs forwarded to `Bash` subprocesses:
 /// - Always injects `HXO_SESSION_ID`, `HXO_SESSION_NAME` (when named), and `HXO_WORKSPACE`.
 /// - Forwards `cfg.env` entries, interpolating `${session_name}`, `${session_id}`,
@@ -2483,10 +2496,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   Ok(run_dir) => {
                     let t_req = ambient.get_int(args, "timeout", 0)
                     let timeout_s = if t_req <= 0 { 0 } else { t_req }
-                    var bg_cmd = os.proc.cmd("bash", ["-c", cmd_s]).dir(run_dir).merge_stderr().new_group()
-                    for (ek, ev) in bash_env {
-                      bg_cmd = bg_cmd.set_env(ek, ev)
-                    }
+                    let bg_cmd = with_session_env(os.env, os.proc.cmd("bash", ["-c", cmd_s]).dir(run_dir).merge_stderr().new_group(), st.session_env(sid), bash_env)
                     match bg_cmd.spawn() {
                       Err(e) => "error: bash failed: ${e}"
                       Ok(ch) => {
@@ -2603,10 +2613,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                       let fg_key = "fg-${fgn}"
                       let fg_cwd_p = "${tmp_root()}/hxo-fg-${run_nonce}-${fgn}.cwd"
                       let wrapped_fg = "trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s}"
-                      var fg_cmd = os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd).merge_stderr().new_group()
-                      for (ek, ev) in bash_env {
-                        fg_cmd = fg_cmd.set_env(ek, ev)
-                      }
+                      let fg_cmd = with_session_env(os.env, os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd).merge_stderr().new_group(), st.session_env(sid), bash_env)
                       match fg_cmd.spawn() {
                         Err(e) => "error: bash failed: ${e}"
                         Ok(ch) => {

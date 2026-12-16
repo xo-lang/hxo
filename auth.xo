@@ -1,0 +1,364 @@
+// Access to an hxo server: one random token per server.
+//
+// The server writes its token to `daemon.json` (mode 600, so only this user
+// reads it). A client that read it reaches the server at
+// `http://hxo:<token>@host:port` and sends the token as Basic auth; a
+// browser opens `/s/<sid>?token=<token>` once, which sets an HttpOnly
+// cookie for that port and drops the token from the address. Every request
+// needs the token, a `Host` of this machine (no DNS rebinding), and, when
+// it changes something, no other site's `Origin`.
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/http
+
+/// A new random server token (24 bytes, URL safe).
+pub fn new_server_token(os: Os) -> Str uses rand {
+  base64.encode(os.rand.bytes(24), base64.Base64.RawUrl)
+}
+
+/// `base` with the token as its userinfo (`http://hxo:<token>@host:port`).
+pub fn url_with_token(base: Str, token: Str) -> Str {
+  if token == "" { return base }
+  let plain = plain_url(base)
+  match plain.find("://") {
+    Some(i) => "${plain[0..i + 3]}hxo:${token}@${plain[i + 3..plain.len()]}"
+    None => plain
+  }
+}
+
+/// `u` without its userinfo, for showing.
+pub fn plain_url(u: Str) -> Str {
+  let i = match u.find("://") {
+    Some(x) => x + 3
+    None => return u
+  }
+  let rest = u[i..u.len()]
+  let host_end = match rest.find("/") {
+    Some(x) => x
+    None => rest.len()
+  }
+  match rest[0..host_end].find("@") {
+    Some(at) => "${u[0..i]}${rest[at + 1..rest.len()]}"
+    None => u
+  }
+}
+
+/// The token in `u`'s userinfo ("" when none).
+pub fn url_token(u: Str) -> Str {
+  let i = match u.find("://") {
+    Some(x) => x + 3
+    None => return ""
+  }
+  let rest = u[i..u.len()]
+  let host_end = match rest.find("/") {
+    Some(x) => x
+    None => rest.len()
+  }
+  let auth = rest[0..host_end]
+  match auth.find("@") {
+    Some(at) => match auth[0..at].find(":") {
+      Some(c) => auth[c + 1..at]
+      None => ""
+    }
+    None => ""
+  }
+}
+
+/// A link a browser can open: `base`'s address with `path`, and the token
+/// as `?token=` when `base` carries one (the server turns it into a cookie).
+pub fn web_link(base: Str, path: Str) -> Str {
+  let plain = plain_url(base)
+  let tok = url_token(base)
+  let b = if plain.ends_with("/") { plain[0..plain.len() - 1] } else { plain }
+  if tok == "" { "${b}${path}" } else { "${b}${path}?token=${tok}" }
+}
+
+/// `req` with the userinfo of its URL as Basic auth (the client sends it by
+/// itself only for `Client.get`).
+pub fn authed_request(req: http.Request) -> http.Request {
+  match req.url.password {
+    Some(p) => if req.url.user != "" && p != "" { req.with_basic_auth(req.url.user, p) } else { req }
+    None => req
+  }
+}
+
+fn same_token(a: Str, b: Str) -> Bool {
+  a.len() == b.len() && crypto.equal(a.bytes(), b.bytes())
+}
+
+fn host_port(host: Str) -> Str {
+  if host.starts_with("[") {
+    match host.find("]:") {
+      Some(i) => return host[i + 2..host.len()]
+      None => return ""
+    }
+  }
+  match host.find(":") {
+    Some(i) => host[i + 1..host.len()]
+    None => ""
+  }
+}
+
+fn host_name(host: Str) -> Str {
+  if host.starts_with("[") {
+    match host.find("]") {
+      Some(i) => return host[1..i]
+      None => return host
+    }
+  }
+  match host.find(":") {
+    Some(i) => host[0..i]
+    None => host
+  }
+}
+
+/// The cookie that holds the token for the server at `host`: one per port,
+/// since browsers share cookies across a host's ports.
+pub fn token_cookie_name(host: Str) -> Str {
+  let p = host_port(host)
+  if p == "" { "hxo_token" } else { "hxo_token_${p}" }
+}
+
+/// The Host the client sent, with its port (a server's request carries it in
+/// `host()`, not in the headers; a built request in its Host header).
+fn request_host(req: http.Request) -> Str {
+  let h = req.host()
+  if h != "" { return h }
+  req.header("Host") ?? req.url.host
+}
+
+/// Whether `host` names this machine: 127.0.0.1, localhost or ::1.
+pub fn is_local_host(host: Str) -> Bool {
+  let h = host_name(host).to_lower()
+  h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+/// Whether `req` carries `token`: Basic auth, a Bearer header, the cookie, or `?token=`.
+pub fn request_has_token(req: http.Request, token: Str) -> Bool {
+  match req.basic_auth() {
+    Some((_, p)) => if same_token(p, token) { return true }
+    None => {}
+  }
+  match req.header("Authorization") {
+    Some(h) => if h.starts_with("Bearer ") && same_token(h[7..h.len()].trim(), token) { return true }
+    None => {}
+  }
+  match req.cookie(token_cookie_name(request_host(req))) {
+    Some(c) => if same_token(c.value, token) { return true }
+    None => {}
+  }
+  match req.query("token") {
+    Some(q) => same_token(q, token)
+    None => false
+  }
+}
+
+fn query_without_token(req: http.Request) -> Str {
+  var parts: List[Str] = []
+  for (k, v) in req.url.query {
+    if k == "token" { continue }
+    parts.push("${k}=${v}")
+  }
+  if parts.is_empty() { "" } else { "?" + parts.join("&") }
+}
+
+/// The access check of a server with `token` ("" turns it off).
+/// `public`: the server listens beyond this machine, so any Host name is
+/// served (DNS rebinding finds no token there: the cookie is the real name's).
+pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None) -> fn(http.Request, http.Next) -> http.Response uses (clock, sync) {
+  let limiter = new_signin_limiter()
+  fn(req: http.Request, next: http.Next) -> http.Response {
+    if token == "" { return next(req) }
+    let host = request_host(req)
+    if !public && host != "" && !is_local_host(host) {
+      return http.text(403, "hxo: this server answers only on this machine (127.0.0.1 or localhost)")
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+      match req.header("Origin") {
+        Some(o) => {
+          let oh = plain_url(o)
+          let o_host = match oh.find("://") {
+            Some(i) => oh[i + 3..oh.len()]
+            None => oh
+          }
+          if o_host != host { return http.text(403, "hxo: cross-site request refused") }
+        }
+        None => {}
+      }
+    }
+    // The sign-in form posts the token here; a right one becomes the cookie.
+    // Signing out clears this browser's cookie (any browser may: it only forgets).
+    if req.method == "POST" && req.path == "/signout" {
+      return http.empty(303).with_header("Location", "/signin").with_cookie(token_cookie(req, host, "", -1))
+    }
+    if req.method == "POST" && req.path == "/signin" {
+      let form = req.form() ?? _ => return signin_page(401, "/", "The form could not be read. Try again.")
+      let next_path = safe_next_path(form.get("next") ?? "/")
+      let now = match os {
+        Some(o) => o.clock.now().unix_millis()
+        None => 0
+      }
+      let who = signin_client_key(req, public)
+      if now > 0 && limiter.blocked(who, now) {
+        return signin_page(429, next_path, "Too many wrong tries. Wait a minute, then try again. (Terminals that have the token, such as hxo --attach, still get in.)").with_header("Retry-After", "60")
+      }
+      let given = (form.get("token") ?? "").trim()
+      if !same_token(given, token) {
+        if now > 0 { limiter.failed(who, now) }
+        return signin_page(401, next_path, "That token is not right. Check it and try again.")
+      }
+      return http.empty(303).with_header("Location", next_path).with_cookie(token_cookie(req, host, token, SIGNIN_COOKIE_DAYS * 86400))
+    }
+    if !request_has_token(req, token) {
+      if req.method == "GET" && (req.path == "/" || req.path.starts_with("/s/") || req.path == "/signin") {
+        let next_path = if req.path == "/signin" { safe_next_path(req.query("next") ?? "/") } else { req.path }
+        return signin_page(401, next_path, "")
+      }
+      return http.text(401, ambient.jobj([("error", ambient.jstr("missing or wrong access token"))]).encode())
+        .with_header("Content-Type", "application/json")
+    }
+    // Already signed in: the sign-in page has nothing to ask.
+    if req.method == "GET" && req.path == "/signin" {
+      return http.empty(303).with_header("Location", safe_next_path(req.query("next") ?? "/"))
+    }
+    // A browser that came with ?token=: keep it as a cookie, and drop it from the address.
+    match req.query("token") {
+      Some(_) => if req.method == "GET" {
+        return http.empty(302).with_header("Location", "${req.path}${query_without_token(req)}").with_cookie(token_cookie(req, host, token))
+      }
+      None => {}
+    }
+    next(req)
+  }
+}
+
+/// How long a sign-in through the form lasts (a ?token= link: the browser session).
+pub const SIGNIN_COOKIE_DAYS: Int = 30
+
+/// The cookie that carries the access token: HttpOnly, SameSite=Strict, and
+/// Secure behind TLS (also TLS ended by a proxy in front, as on Fly.io).
+fn token_cookie(req: http.Request, host: Str, token: Str, max_age: Int = 0) -> http.Cookie {
+  http.Cookie{
+    name: token_cookie_name(host),
+    value: token,
+    path: "/",
+    max_age: max_age,
+    http_only: true,
+    secure: req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https",
+    same_site: http.SameSite.Strict,
+  }
+}
+
+/// A path on this server to go to after signing in; anything else is "/".
+pub fn safe_next_path(p: Str) -> Str {
+  let t = p.trim()
+  if !t.starts_with("/") || t.starts_with("//") || t.contains("\\") || t.contains("://") { return "/" }
+  t
+}
+
+fn html_esc(s: Str) -> Str {
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// The sign-in page: one field for the server's access token.
+pub fn signin_page(status: Int, next_path: Str, error: Str) -> http.Response {
+  let err_html = if error == "" { "" } else { "<p class=\"err\" role=\"alert\">${html_esc(error)}</p>" }
+  let page = SIGNIN_HTML.replace("{{next}}", html_esc(next_path)).replace("{{error}}", err_html)
+  http.text(status, page)
+    .with_header("Content-Type", "text/html; charset=utf-8")
+    .with_header("Cache-Control", "no-store")
+    .with_header("X-Frame-Options", "DENY")
+}
+
+const SIGNIN_HTML: Str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in to Hxo</title>
+<style>
+  :root { color-scheme: dark light; --bg:#191817; --card:#22201e; --border:#3a3633; --text:#ece8e1; --muted:#a39d94; --accent:#d97757; --err:#e5695a; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f7f4ee; --card:#fff; --border:#e3dacb; --text:#1f1c18; --muted:#756e63; --accent:#c15f3c; --err:#c0392b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--text);
+         font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; padding: 20px; }
+  .card { width:min(420px, 100%); background:var(--card); border:1px solid var(--border); border-radius:16px; padding:30px 30px 26px; }
+  h1 { margin:0 0 6px; font-size:22px; font-weight:600; }
+  p { margin:0 0 18px; color:var(--muted); font-size:14px; }
+  code { font-family: ui-monospace, Menlo, monospace; font-size:12.5px; color:var(--text); }
+  label { display:block; font-size:13px; font-weight:500; margin-bottom:6px; }
+  input { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:transparent; color:var(--text);
+          font: 14px ui-monospace, Menlo, monospace; outline:none; }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+  button { margin-top:16px; width:100%; padding:10px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  button:hover { opacity:.92; }
+  .err { color:var(--err); margin:0 0 14px; }
+  .hint { margin:18px 0 0; font-size:12.5px; }
+</style></head>
+<body><main class="card">
+  <h1>Sign in to Hxo</h1>
+  <p>This server needs its access token.</p>
+  {{error}}
+  <form method="post" action="/signin">
+    <input type="hidden" name="next" value="{{next}}">
+    <label for="token">Access token</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" autofocus required spellcheck="false">
+    <button type="submit">Sign in</button>
+  </form>
+  <p class="hint">Find it on the machine running the server with <code>hxo daemon token</code>. This browser stays signed in for 30 days.</p>
+</main></body></html>
+"#
+
+/// Wrong sign-in tries allowed per client in a minute, and for all clients together.
+pub const SIGNIN_TRIES_PER_CLIENT: Int = 5
+pub const SIGNIN_TRIES_TOTAL: Int = 30
+
+/// Counts wrong tokens posted to the sign-in form in the last minute: per
+/// client, and in all (a client's address can be made up behind a proxy;
+/// the total still bounds the guessing).
+pub struct SigninLimiter {
+  fails: Mutex[Map[Str, List[Int]]]
+}
+
+pub fn new_signin_limiter() -> SigninLimiter {
+  SigninLimiter{fails: Mutex.new({})}
+}
+
+const ALL_CLIENTS: Str = "*"
+
+pub fn (l: SigninLimiter) blocked(who: Str, now_ms: Int) -> Bool uses sync {
+  l.fails.with(fn(var m: Map[Str, List[Int]]) -> Bool {
+    prune_fails(m, now_ms)
+    (m.get(who) ?? []).len() >= SIGNIN_TRIES_PER_CLIENT || (m.get(ALL_CLIENTS) ?? []).len() >= SIGNIN_TRIES_TOTAL
+  })
+}
+
+pub fn (l: SigninLimiter) failed(who: Str, now_ms: Int) uses sync {
+  l.fails.with(fn(var m: Map[Str, List[Int]]) {
+    for k in [who, ALL_CLIENTS] {
+      var xs = m.get(k) ?? []
+      xs.push(now_ms)
+      m.put(k, xs)
+    }
+  })
+}
+
+fn prune_fails(var m: Map[Str, List[Int]], now_ms: Int) {
+  var keep: Map[Str, List[Int]] = {}
+  for (k, xs) in m {
+    var recent: List[Int] = []
+    for t in xs { if now_ms - t < 60000 { recent.push(t) } }
+    if !recent.is_empty() { keep.put(k, recent) }
+  }
+  m = keep
+}
+
+/// Who is signing in: the address the request came from, or behind Fly.io's
+/// proxy on a public server the address Fly reports.
+fn signin_client_key(req: http.Request, public: Bool) -> Str {
+  if public {
+    match req.header("Fly-Client-IP") {
+      Some(ip) => if ip.trim() != "" { return ip.trim() }
+      None => {}
+    }
+  }
+  req.remote_ip
+}

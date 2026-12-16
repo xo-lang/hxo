@@ -9,6 +9,7 @@
 // stdio reconnect on transient pipe crashes.
 use github.com/xo-lang/ambient
 use std/http
+use std/crypto
 use std/json
 use std/path
 
@@ -56,7 +57,9 @@ pub struct McpServerStatus {
 }
 
 pub enum McpReq {
-  CallTool(raw_name: Str, args: json.Value, reply: Chan[Result[Str, Str]])
+  /// `env`: the calling session's client environment ({} for the server's own):
+  /// a stdio server runs one process per distinct environment.
+  CallTool(raw_name: Str, args: json.Value, reply: Chan[Result[Str, Str]], env: Map[Str, Str])
   ListResources(reply: Chan[Result[json.Value, Str]])
   ReadResource(uri: Str, reply: Chan[Result[Str, Str]])
   ListPrompts(reply: Chan[Result[json.Value, Str]])
@@ -64,7 +67,8 @@ pub enum McpReq {
 }
 
 /// Expand `${VAR}` and `${VAR:-default}` references using process env + config env.
-pub fn expand_mcp_env_str(raw: Str, env: Env, cfg_env: Map[Str, Str]) -> Str uses env {
+/// With `over` (a session's whole environment) variables come from it instead of the process's.
+pub fn expand_mcp_env_str(raw: Str, env: Env, cfg_env: Map[Str, Str], over: Map[Str, Str] = {}) -> Str uses env {
   let open_tok = r#"${"#
   if !raw.contains(open_tok) {
     return raw
@@ -91,7 +95,7 @@ pub fn expand_mcp_env_str(raw: Str, env: Env, cfg_env: Map[Str, Str]) -> Str use
               Some(d_idx) => (expr[0..d_idx].trim(), expr[d_idx + 2..expr.len()])
               None => (expr.trim(), "")
             }
-            let from_proc = (env.get(var_name) ?? "").trim()
+            let from_proc = if over.is_empty() { (env.get(var_name) ?? "").trim() } else { (over.get(var_name) ?? "").trim() }
             let val = if from_proc != "" {
               from_proc
             } else {
@@ -109,18 +113,18 @@ pub fn expand_mcp_env_str(raw: Str, env: Env, cfg_env: Map[Str, Str]) -> Str use
 }
 
 /// Resolve `${VAR}` placeholders across an `McpSpec`.
-pub fn resolve_mcp_spec_env(spec: McpSpec, env: Env, cfg_env: Map[Str, Str]) -> McpSpec uses env {
+pub fn resolve_mcp_spec_env(spec: McpSpec, env: Env, cfg_env: Map[Str, Str], over: Map[Str, Str] = {}) -> McpSpec uses env {
   var r_args: List[Str] = []
-  for a in spec.args { r_args.push(expand_mcp_env_str(a, env, cfg_env)) }
+  for a in spec.args { r_args.push(expand_mcp_env_str(a, env, cfg_env, over)) }
   var r_env: List[(Str, Str)] = []
-  for (k, v) in spec.env { r_env.push((k, expand_mcp_env_str(v, env, cfg_env))) }
+  for (k, v) in spec.env { r_env.push((k, expand_mcp_env_str(v, env, cfg_env, over))) }
   var r_hdrs: List[(Str, Str)] = []
-  for (k, v) in spec.headers { r_hdrs.push((k, expand_mcp_env_str(v, env, cfg_env))) }
+  for (k, v) in spec.headers { r_hdrs.push((k, expand_mcp_env_str(v, env, cfg_env, over))) }
   McpSpec{
     name: spec.name,
-    command: expand_mcp_env_str(spec.command, env, cfg_env),
+    command: expand_mcp_env_str(spec.command, env, cfg_env, over),
     args: r_args,
-    url: expand_mcp_env_str(spec.url, env, cfg_env),
+    url: expand_mcp_env_str(spec.url, env, cfg_env, over),
     workdir: spec.workdir,
     env: r_env,
     headers: r_hdrs,
@@ -504,13 +508,20 @@ fn spawn_and_init_mcp_stdio(
   proc: Proc,
   clock: Clock,
   spec: McpSpec,
-) -> (Child, Str) ! Str uses (clock, proc) {
+  base: Map[Str, Str] = {},
+  envv: Env? = None,
+) -> (Child, Str) ! Str uses (clock, env, proc) {
   if spec.command.trim() == "" {
     return Err("mcp '${spec.name}' missing command")
   }
   var cmd = proc.cmd(spec.command, spec.args)
   if spec.workdir != "" {
     cmd = cmd.dir(spec.workdir)
+  }
+  // A session's environment: exactly its variables, then the server's own settings.
+  match envv {
+    Some(e) => if !base.is_empty() { cmd = with_session_env(e, cmd, base, []) }
+    None => {}
   }
   for (k, v) in spec.env {
     cmd = cmd.set_env(k, v)
@@ -540,7 +551,7 @@ pub fn start_mcp_stdio(
   proc: Proc,
   clock: Clock,
   spec: McpSpec,
-) -> (Child, List[McpDiscoveredTool], Chan[McpReq]) ! Str uses (clock, proc) {
+) -> (Child, List[McpDiscoveredTool], Chan[McpReq]) ! Str uses (clock, env, proc) {
   let (child, srv_instr) = spawn_and_init_mcp_stdio(proc, clock, spec)?
   let tlist = match mcp_stdio_exchange(child, clock, 2, "tools/list", ambient.jobj([])) {
     Ok(v) => v
@@ -563,18 +574,73 @@ pub fn run_mcp_stdio_actor(
   req_ch: Chan[McpReq],
   proc_opt: Proc? = None,
   restart_spec: McpSpec? = None,
-) uses (clock, proc) {
+  /// Starts the server in a session's environment; None runs every call in init_child.
+  spawn_for_env: (fn(Map[Str, Str]) -> (Child, Str) ! Str uses (clock, env, proc))? = None,
+) uses (clock, env, proc) {
   var child = init_child
   var rpc_id = 10
+  var variants: List[McpEnvChild] = []
+  var tick = 0
   defer {
     child.kill()
     let _ = child.wait().ignore_err("wait mcp child")
   }
   while true {
     match req_ch.recv() {
-      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch)) => {
+      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv)) => {
         rpc_id = rpc_id + 1
         let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
+        let key = mcp_env_key(cenv)
+        match spawn_for_env {
+          Some(spawn) => if key != "" {
+            tick = tick + 1
+            var idx = -1
+            for (i, v) in variants.indexed() { if v.key == key { idx = i } }
+            if idx < 0 {
+              match spawn(cenv) {
+                Ok((c, _)) => {
+                  if variants.len() >= MCP_MAX_ENV_CHILDREN {
+                    var lru = 0
+                    for (i, v) in variants.indexed() { if v.used < variants[lru].used { lru = i } }
+                    variants[lru].child.kill()
+                    let _ = variants[lru].child.wait().ignore_err("wait evicted mcp child")
+                    variants.remove_at(lru)
+                  }
+                  variants.push(McpEnvChild{key: key, child: c, used: tick})
+                  idx = variants.len() - 1
+                }
+                Err(e) => {
+                  let _ = rch.send(Err("start in this session's environment: ${e}"))
+                  continue
+                }
+              }
+            }
+            variants[idx].used = tick
+            var res = mcp_stdio_exchange(variants[idx].child, clock, rpc_id, "tools/call", params)
+            match res {
+              Err(e) => if e.contains("EOF") || e.contains("mcp write") || e.contains("mcp read") {
+                // Its process ended: start it again once.
+                variants[idx].child.kill()
+                let _ = variants[idx].child.wait().ignore_err("wait crashed mcp child")
+                match spawn(cenv) {
+                  Ok((c2, _)) => {
+                    variants[idx].child = c2
+                    rpc_id = rpc_id + 1
+                    res = mcp_stdio_exchange(c2, clock, rpc_id, "tools/call", params)
+                  }
+                  Err(re) => { res = Err("${e} (auto-restart failed: ${re})") }
+                }
+              }
+              Ok(_) => {}
+            }
+            let _ = rch.send(match res {
+              Ok(v) => Ok(format_mcp_result(v))
+              Err(e) => Err(e)
+            })
+            continue
+          }
+          None => {}
+        }
         let res = match mcp_stdio_exchange(child, clock, rpc_id, "tools/call", params) {
           Ok(v) => Ok(format_mcp_result(v))
           Err(e) => {
@@ -624,6 +690,35 @@ pub fn run_mcp_stdio_actor(
       Some(McpReq.Shutdown) | None => break
     }
   }
+  for v in variants {
+    v.child.kill()
+    let _ = v.child.wait().ignore_err("wait mcp child")
+  }
+}
+
+/// At most this many processes of one stdio MCP server run for session environments.
+const MCP_MAX_ENV_CHILDREN: Int = 4
+
+/// A stdio MCP server's process for one session environment.
+struct McpEnvChild {
+  key: Str
+  child: Child
+  used: Int
+}
+
+/// Variables that differ between terminals without changing what a tool sees.
+const VOLATILE_ENV: List[Str] = ["TERM_SESSION_ID", "ITERM_SESSION_ID", "WINDOWID", "SHLVL", "_", "OLDPWD", "PWD", "TMUX_PANE", "SSH_TTY", "SECURITYSESSIONID", "KITTY_WINDOW_ID", "WEZTERM_PANE", "GHOSTTY_RESOURCES_DIR"]
+
+/// Which process of a stdio MCP server an environment uses: "" for the
+/// server's own, else a digest of its variables (the volatile ones left out).
+pub fn mcp_env_key(env: Map[Str, Str]) -> Str {
+  if env.is_empty() { return "" }
+  var keys: List[Str] = []
+  for (k, _) in env { if !VOLATILE_ENV.contains(k) { keys.push(k) } }
+  keys = keys.sort()
+  var text = ""
+  for k in keys { text = text + k + "=" + (env.get(k) ?? "") + "\n" }
+  crypto.sha256(text.bytes()).to_hex()[0..16]
 }
 
 /// Connect an HTTP/Streamable-HTTP MCP server, run `initialize` + `tools/list`, and return
@@ -660,7 +755,7 @@ pub fn run_mcp_http_actor(
   var sess_id = init_session_id
   while true {
     match req_ch.recv() {
-      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch)) => {
+      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: _)) => {
         rpc_id = rpc_id + 1
         let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
         let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "tools/call", params) {
@@ -711,6 +806,8 @@ pub fn mount_mcp_bridge(
   tools: List[McpDiscoveredTool],
   req_ch: Chan[McpReq],
   deferred: Bool = false,
+  /// A session's client environment by its id (SessionStore.session_env).
+  env_of: (fn(Str) -> Map[Str, Str] uses sync)? = None,
 ) -> Int ! Str uses sync {
   let shut = Atomic.new(false)
   rt.mount(ambient.PluginSpec{
@@ -743,7 +840,11 @@ pub fn mount_mcp_bridge(
         let exec_fn = fn(payload: json.Value) -> json.Value ! Str uses sync {
           let rch: Chan[Result[Str, Str]] = Chan.new(1)
           let args = payload.get("args") ?? ambient.jobj([])
-          let _ = req_ch.send(McpReq.CallTool(raw_name: raw_name, args: args, reply: rch))
+          let cenv = match env_of {
+            Some(f) => f(ambient.get_str(payload, "session_id"))
+            None => {}
+          }
+          let _ = req_ch.send(McpReq.CallTool(raw_name: raw_name, args: args, reply: rch, env: cenv))
           match (rch.recv() ?? Err("mcp actor closed")) {
             Ok(txt) => Ok(ambient.jstr(txt))
             Err(e) => Err(e)
@@ -1054,6 +1155,8 @@ pub fn run_mcp_manager_actor(
   mgr: McpManager,
   ready_ch: Chan[Bool],
   log_stderr: Bool = true,
+  /// A session's client environment by id: stdio servers run per environment.
+  env_of: (fn(Str) -> Map[Str, Str] uses sync)? = None,
 ) uses (clock, env, net.dial, proc, stdio, sync) {
   var entries: List[McpLiveEntry] = []
   var tool_search_pid = 0
@@ -1114,9 +1217,12 @@ pub fn run_mcp_manager_actor(
         match start_mcp_stdio(os.proc, os.clock, spec) {
           Ok((child, tools, req_ch)) => {
             let sp_cap = spec
-            mcp_sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(sp_cap)) })
+            let spawn_env = fn(base: Map[Str, Str]) -> (Child, Str) ! Str uses (clock, env, proc) {
+              spawn_and_init_mcp_stdio(os.proc, os.clock, resolve_mcp_spec_env(spec0, os.env, cfg_env, base), base, Some(os.env))
+            }
+            mcp_sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(sp_cap), Some(spawn_env)) })
             let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
-            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer) {
+            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, env_of) {
               Ok(pid) => {
                 if log_stderr {
                   let dtag = if use_defer { ", deferred" } else { "" }

@@ -58,6 +58,22 @@ test "daemon router serves health, plugins, mode, sessions, messages, cancel, ap
     let c1 = r.call(http.new_request("POST", "http://x/sessions", {}, b""))
     expect(c1.status) == 201
     let sid = jget(c1.body.to_str_lossy(), "id")
+
+    // POST /model with session_id changes only that session, not the server default
+    let c_other = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"model\":\"qwen4\",\"effort\":\"high\"}".bytes()))
+    let other = jget(c_other.body.to_str_lossy(), "id")
+    expect(jget(c_other.body.to_str_lossy(), "model")) == "qwen4"
+    expect(jget(c_other.body.to_str_lossy(), "effort")) == "high"
+    let sm = r.call(http.new_request("POST", "http://x/model", {}, "{\"session_id\":\"${sid}\",\"model\":\"qwen4\",\"effort\":\"low\"}".bytes()))
+    expect(sm.status) == 200
+    expect(jget(sm.body.to_str_lossy(), "model")) == "qwen4"
+    expect(jget(sm.body.to_str_lossy(), "effort")) == "low"
+    expect(read_cfg_box(cfg_box).model) == "qwen4-mini"
+    expect(read_cfg_box(cfg_box).effort) == "medium"
+    expect(session_run_cfg(o.env, rt, st, sid, read_cfg_box(cfg_box)).effort) == "low"
+    expect(session_run_cfg(o.env, rt, st, other, read_cfg_box(cfg_box)).effort) == "high"
+    let sm_missing = r.call(http.new_request("POST", "http://x/model", {}, "{\"session_id\":\"nope\",\"model\":\"qwen4\"}".bytes()))
+    expect(sm_missing.status) == 404
     expect(sid != "") == true
     let c2 = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"mode\":\"plan\"}".bytes()))
     expect(c2.status) == 201

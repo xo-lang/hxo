@@ -58,11 +58,72 @@ struct LspInstance {
   caps: json.Value = json.Value.Null
   /// The server's name and version from `initialize` (serverInfo), when it sends them.
   server_info: Str = ""
+  /// The folder this server runs for ("" until a query claims it): one per
+  /// language, folder and environment, since one daemon serves every folder.
+  ws: Str = ""
+  /// mcp_env_key of the session environment it runs in ("" for the daemon's own).
+  env_key: Str = ""
+  /// That environment (memory only, as the session's).
+  base_env: Map[Str, Str] = {}
+  /// When a query last used it, for evicting the oldest.
+  used: Int = 0
+}
+
+/// At most this many servers of one language run at once (folders and environments).
+const LSP_MAX_PER_LANG: Int = 4
+
+/// The instance of `insts[tmpl]`'s language for folder `ws` and environment
+/// `env`: an existing one, the unclaimed template, or a new one (the oldest of
+/// that language stopped when there are LSP_MAX_PER_LANG).
+fn lsp_slot(var insts: List[LspInstance], tmpl: Int, ws: Str, env: Map[Str, Str], tick: Int) -> Int uses proc {
+  let lang = insts[tmpl].spec.lang
+  let key = mcp_env_key(env)
+  for (i, ins) in insts.indexed() {
+    if ins.spec.lang == lang && ins.ws == ws && ins.env_key == key {
+      insts[i].used = tick
+      return i
+    }
+  }
+  for (i, ins) in insts.indexed() {
+    if ins.spec.lang == lang && ins.ws == "" {
+      insts[i].ws = ws
+      insts[i].env_key = key
+      insts[i].base_env = env
+      insts[i].used = tick
+      return i
+    }
+  }
+  var same: List[Int] = []
+  for (i, ins) in insts.indexed() { if ins.spec.lang == lang { same.push(i) } }
+  if same.len() >= LSP_MAX_PER_LANG {
+    var old = same[0]
+    for i in same { if insts[i].used < insts[old].used { old = i } }
+    var gone = insts[old]
+    lsp_stop_instance(gone)
+    insts[old] = gone
+    let _ = insts.remove_at(old)
+  }
+  let base = insts[if tmpl < insts.len() && insts[tmpl].spec.lang == lang { tmpl } else { lsp_first_of(insts, lang) }]
+  insts.push(LspInstance{
+    spec: base.spec,
+    resolved_cmd: base.resolved_cmd,
+    status: if base.spec.disabled { "disabled" } else { "idle" },
+    ws: ws,
+    env_key: key,
+    base_env: env,
+    used: tick,
+  })
+  insts.len() - 1
+}
+
+fn lsp_first_of(insts: List[LspInstance], lang: Str) -> Int {
+  for (i, ins) in insts.indexed() { if ins.spec.lang == lang { return i } }
+  0
 }
 
 pub enum LspOp {
   Query(args: json.Value, workspace: Str, reply: Chan[Result[Str, Str]])
-  NotifyChanged(files: List[Str], workspace: Str, reply: Chan[Str])
+  NotifyChanged(files: List[Str], workspace: Str, reply: Chan[Str], sid: Str)
   Status(reply: Chan[List[LspStatusItem]])
   Restart(lang: Str, reply: Chan[Str])
   StopServer(lang: Str, reply: Chan[Str])
@@ -87,10 +148,10 @@ pub fn (lb: LspBridge) exec_query(args: json.Value, workspace: Str) -> Str ! Str
   rch.recv() ?? Err("lsp bridge closed")
 }
 
-pub fn (lb: LspBridge) notify_changed(files: List[Str], workspace: Str) -> Str uses sync {
+pub fn (lb: LspBridge) notify_changed(files: List[Str], workspace: Str, sid: Str = "") -> Str uses sync {
   if files.is_empty() { return "" }
   let rch: Chan[Str] = Chan.new(1)
-  lb.ch.send(LspOp.NotifyChanged(files: files, workspace: workspace, reply: rch))
+  lb.ch.send(LspOp.NotifyChanged(files: files, workspace: workspace, reply: rch, sid: sid))
   rch.recv() ?? ""
 }
 
@@ -817,7 +878,7 @@ fn resolve_lsp_binary(os: Os, spec: LspServerSpec) -> Str uses (fs.read, proc) {
   ""
 }
 
-fn ensure_lsp_started(os: Os, workspace: Str, var inst: LspInstance) -> Bool uses (clock, fs.read, proc) {
+fn ensure_lsp_started(os: Os, workspace: Str, var inst: LspInstance) -> Bool uses (clock, env, fs.read, proc) {
   if inst.spec.disabled {
     inst.status = "disabled"
     return false
@@ -835,11 +896,13 @@ fn ensure_lsp_started(os: Os, workspace: Str, var inst: LspInstance) -> Bool use
     return false
   }
   inst.resolved_cmd = bin
-  let ws_abs = canonicalize_path(os.fs, workspace)
+  let ws_abs = canonicalize_path(os.fs, if inst.ws != "" { inst.ws } else { workspace })
   var cmd = os.proc.cmd(bin, inst.spec.args)
   if ws_abs != "" {
     cmd = cmd.dir(ws_abs)
   }
+  // A session's environment: exactly its variables, as the Bash tool runs.
+  cmd = with_session_env(os.env, cmd, inst.base_env, [])
   let child = match cmd.spawn() {
     Ok(c) => c
     Err(e) => {
@@ -1267,7 +1330,7 @@ fn exec_lsp_query_on_inst(
   line_1: Int,
   col_1: Int,
   query_str: Str,
-) -> Str ! Str uses (clock, fs.read, proc) {
+) -> Str ! Str uses (clock, env, fs.read, proc) {
   if !ensure_lsp_started(os, workspace, inst) {
     return Err("LSP '${inst.spec.lang}' unavailable: ${inst.last_error}")
   }
@@ -1385,7 +1448,16 @@ pub fn run_lsp_bridge(
   specs: List[LspServerSpec],
   lb: LspBridge,
   scratch_dir: Str = "",
-) uses (clock, fs.read, proc, sync) {
+  /// A session's client environment by id (SessionStore.session_env).
+  env_of: (fn(Str) -> Map[Str, Str] uses sync)? = None,
+) uses (clock, env, fs.read, proc, sync) {
+  var tick = 0
+  let env_for = fn(sid: Str) -> Map[Str, Str] uses sync {
+    match env_of {
+      Some(f) => if sid != "" { f(sid) } else { {} }
+      None => {}
+    }
+  }
   var insts: List[LspInstance] = []
   for sp in specs {
     insts.push(LspInstance{
@@ -1570,7 +1642,9 @@ pub fn run_lsp_bridge(
             }
             Err("No language server for '${if fp != "" { fp } else { lang_arg }}'. Configured: ${if langs.is_empty() { "none" } else { langs.join(", ") }}.")
           }
-          Some(idx) => {
+          Some(tmpl_idx) => {
+            tick = tick + 1
+            let idx = lsp_slot(insts, tmpl_idx, eff_ws, env_for(q_sid), tick)
             var ins = insts[idx]
             let abs_p = if fp != "" { lsp_resolve_abs(os.fs, eff_ws, fp) } else { "" }
             let r = exec_lsp_query_on_inst(os, eff_ws, ins, op, abs_p, line_1, col_1, query_s)
@@ -1597,13 +1671,16 @@ pub fn run_lsp_bridge(
         }
         let _ = rch.send(res)
       }
-      Some(LspOp.NotifyChanged(files: files, workspace: ws_arg, reply: rch)) => {
+      Some(LspOp.NotifyChanged(files: files, workspace: ws_arg, reply: rch, sid: n_sid)) => {
         let eff_ws = canonicalize_path(os.fs, if ws_arg.trim() != "" { ws_arg.trim() } else { workspace })
+        let n_env = env_for(n_sid)
         var blocks: List[Str] = []
         for fp in files {
           match find_lsp_idx_for_file(insts, fp) {
             None => {}
-            Some(idx) => {
+            Some(tmpl_idx) => {
+              tick = tick + 1
+              let idx = lsp_slot(insts, tmpl_idx, eff_ws, n_env, tick)
               var ins = insts[idx]
               if ensure_lsp_started(os, eff_ws, ins) {
                 drain_pending_lsp_msgs(ins, os.clock, 20ms)
@@ -1757,7 +1834,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
         }
         let ws = ambient.get_str(v, "workspace").trim()
         let eff_ws = if ws != "" { ws } else { default_workspace }
-        let diag_block = lb.notify_changed(files, eff_ws).trim()
+        let diag_block = lb.notify_changed(files, eff_ws, ambient.get_str(v, "session_id")).trim()
         if diag_block == "" {
           return Ok(v)
         }

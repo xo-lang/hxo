@@ -15,3 +15,17 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius: 10px;
 }
+
+[data-palette='light'] {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef0f4;
+  --border: #d9dde4;
+  --text: #1b1e24;
+  --muted: #5f6672;
+  --accent: #2f6fe0;
+  --accent-soft: rgba(47, 111, 224, 0.12);
+  --ok: #1f8f55;
+  --warn: #b07a12;
+  --err: #c93a3a;
+}

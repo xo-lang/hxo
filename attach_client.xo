@@ -14,6 +14,16 @@ use std/path
 use std/time
 
 /// Handles shared between the attached client's threads.
+/// The options a terminal was started with that shape its sessions
+/// (`--model`, `--effort`, `--provider`, `--mode`): sent to the daemon for
+/// each session it opens. Empty fields leave the daemon's choice.
+struct LaunchOpts {
+  model: Str = ""
+  effort: Str = ""
+  provider: Str = ""
+  mode: Str = ""
+}
+
 struct AttShared {
   base_url: Str
   state_dir: Str
@@ -43,6 +53,34 @@ struct AttShared {
   // For redrawing the header on /new: api format, tool and plugin counts,
   // and the Web UI base ("" when off) and whether this client hosts it.
   banner_ctx: Mutex[(Str, Int, Int, Str, Bool, Str)]
+  /// This terminal's folder and environment, sent with every session it
+  /// creates or opens, so the server runs its tools as this terminal would.
+  workspace: Str = ""
+  client_env: json.Value = json.Value.Null
+  launch: LaunchOpts = LaunchOpts{}
+}
+
+/// This terminal's environment as a JSON object.
+pub fn client_env_json(env: Env) -> json.Value uses env {
+  var pairs: List[(Str, json.Value)] = []
+  for (k, v) in env.vars() { pairs.push((k, ambient.jstr(v))) }
+  ambient.jobj(pairs)
+}
+
+/// The body of a POST /sessions from this terminal: mode, folder, environment.
+fn att_new_session_body(sh: AttShared, mode: Str, from: Str) -> json.Value {
+  var fields: List[(Str, json.Value)] = [("mode", ambient.jstr(mode))]
+  if from != "" { fields.push(("from", ambient.jstr(from))) }
+  if sh.workspace != "" { fields.push(("workspace", ambient.jstr(sh.workspace))) }
+  if sh.client_env != json.Value.Null { fields.push(("env", sh.client_env)) }
+  launch_fields(sh.launch, fields)
+  ambient.jobj(fields)
+}
+
+fn launch_fields(lo: LaunchOpts, var fields: List[(Str, json.Value)]) {
+  if lo.model != "" { fields.push(("model", ambient.jstr(lo.model))) }
+  if lo.effort != "" { fields.push(("effort", ambient.jstr(lo.effort))) }
+  if lo.provider != "" { fields.push(("provider", ambient.jstr(lo.provider))) }
 }
 
 /// Spinner and turn-summary state, written by the event thread and read by the ticker.
@@ -134,6 +172,10 @@ fn att_switch_session(os: Os, sh: AttShared, sid: Str, cursor: Int) uses net.dia
   write_active_sid(sh.active_sid, sid)
   sh.ev_cursor.set(cursor)
   let _ = sh.sid_epoch.add(1)
+  // This terminal now works in `sid`: its tools run with this environment.
+  if sid != old && sh.client_env != json.Value.Null {
+    let _ = att_post(os, sh, "/sessions/${sid}/env", ambient.jobj([("env", sh.client_env)]))
+  }
 }
 
 /// Runs a slash command on the server: (ok, output, raw result).
@@ -647,9 +689,9 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
 /// Reads the SSE stream until it ends, fails, or the session switches.
 /// Returns 0 on a session switch or shutdown, 1 on a failure (retry later).
 fn att_stream_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, alive: Atomic[Bool], sid: Str, epoch: Int) -> Int uses (clock, env, net.dial, stdio, sync) {
-  let c = http.client(os.net, Duration.from_secs_int(3600))
+  let c = hxo_client(os.net, Duration.from_secs_int(3600), sh.base_url)
   let url = "${sh.base_url}/sessions/${sid}/stream?after=${sh.ev_cursor.get()}&ping_ms=1000"
-  let req = http.new_request("GET", url, {"Accept": "text/event-stream"}, b"")
+  let req = authed_request(http.new_request("GET", url, {"Accept": "text/event-stream"}, b""))
   var stream = c.open(req) ?? _ => return 1
   defer { stream.close() }
   if stream.head().status != 200 { return 1 }
@@ -953,14 +995,14 @@ fn att_start_new_session(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: At
   let io = os.stdio
   let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
   let prev_sid = att_sid(sh)
-  let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm)), ("from", ambient.jstr(prev_sid))]))
+  let (code, v) = att_post(os, sh, "/sessions", att_new_session_body(sh, cm, prev_sid))
   let new_id = ambient.get_str(v, "id").trim()
   if code >= 200 && code < 300 && new_id != "" {
     att_switch_session(os, sh, new_id, 0)
     scr.set_todos(io, pal, [])
     // The header again, at the top of a fresh view: version, model, folder.
     let (api_f, tools_n, plugins_n, web_b, hosted, ws_l) = sh.banner_ctx.with(fn(c: (Str, Int, Int, Str, Bool, Str)) -> (Str, Int, Int, Str, Bool, Str) { c })
-    let web_l = if web_b == "" { "" } else if hosted { "${web_b}/s/${new_id}" } else { "${web_b}/s/${new_id} (attached)" }
+    let web_l = if web_b == "" { "" } else if hosted { web_link(web_b, "/s/${new_id}") } else { "${web_link(web_b, "/s/${new_id}")} (attached)" }
     scr.fresh_view(io, pal, tui.render_tui_banner(pal, ambient.get_str(v, "model"), api_f, ws_l, new_id, tools_n, plugins_n, web_l, hxo_version()))
     emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session: /resume ${prev_sid})${note}${pal.reset}")
   } else {
@@ -1513,27 +1555,58 @@ fn run_attached_tui(
   session_name: Str,
   init_prompt: Str,
   self_hosted: Bool = false,
+  launch: LaunchOpts = LaunchOpts{},
+  /// The hub this terminal publishes to (Remote Control): its Web UI is the one to show.
+  web_hub: Str = "",
 ) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
   var base_url = base_url_raw.trim()
   while base_url.ends_with("/") { base_url = base_url[0..base_url.len() - 1] }
-  let init_mode = ambient.get_str(health, "mode")
+  let init_mode = if launch.mode != "" { launch.mode } else { ambient.get_str(health, "mode") }
   let eff_mode = if init_mode == "plan" || init_mode == "ask" { init_mode } else { "edit" }
-  let model = ambient.get_str(health, "model")
+  let model = if launch.model != "" { launch.model } else { ambient.get_str(health, "model") }
   let api_fmt = ambient.get_str(health, "api_format")
   let tools_n = ambient.get_int(health, "active_tools", 0)
   let plugins_n = ambient.get_int(health, "plugins", 0)
+  // This terminal's folder and environment: a session it opens runs its
+  // tools there, with exactly these variables.
+  // A daemon on another machine has its own folders and variables: it gets neither.
+  let remote = is_remote_url(base_url)
+  let my_ws = if remote { "" } else { canonicalize_path(os.fs, if cfg.workspace.trim() != "" { cfg.workspace } else { "." }) }
+  let my_env = if remote { json.Value.Null } else { client_env_json(os.env) }
   // Resolve the requested session, or create a fresh one on the server.
   let sid = if req_sid.trim() != "" {
     let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid.trim())
     match daemon_http_json(os.net, "GET", "${base_url}/sessions/${resolved}") {
-      Ok((st_code, _)) => if st_code == 200 { resolved } else {
-        os.stdio.eprintln("error: session '${req_sid}' not found on ${base_url}")
+      Ok((st_code, _)) => if st_code == 200 {
+        if !remote {
+          let eb = ambient.jobj([("env", my_env)]).encode()
+          let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${resolved}/env", eb).ignore_err("send env")
+        }
+        // Launch options apply to the resumed session too, and to it alone.
+        if launch.model != "" || launch.effort != "" {
+          var mf: List[(Str, json.Value)] = [("session_id", ambient.jstr(resolved))]
+          launch_fields(launch, mf)
+          let _ = daemon_http_json(os.net, "POST", "${base_url}/model", ambient.jobj(mf).encode()).ignore_err("launch model")
+        }
+        if launch.mode != "" {
+          let mb = ambient.jobj([("mode", ambient.jstr(launch.mode)), ("session_id", ambient.jstr(resolved))]).encode()
+          let _ = daemon_http_json(os.net, "POST", "${base_url}/mode", mb).ignore_err("launch mode")
+        }
+        resolved
+      } else {
+        os.stdio.eprintln("error: session '${req_sid}' not found on ${plain_url(base_url)}")
         return 1
       }
       Err(e) => { os.stdio.eprintln("error: ${e}"); return 1 }
     }
   } else {
-    let body = ambient.jobj([("mode", ambient.jstr(eff_mode))]).encode()
+    var bf: List[(Str, json.Value)] = [("mode", ambient.jstr(eff_mode))]
+    if !remote {
+      bf.push(("workspace", ambient.jstr(my_ws)))
+      bf.push(("env", my_env))
+    }
+    launch_fields(launch, bf)
+    let body = ambient.jobj(bf).encode()
     match daemon_http_json(os.net, "POST", "${base_url}/sessions", body) {
       Ok((st_code, v)) => {
         let new_id = ambient.get_str(v, "id").trim()
@@ -1544,7 +1617,7 @@ fn run_attached_tui(
           }
           new_id
         } else {
-          os.stdio.eprintln("error: failed to create session on ${base_url}")
+          os.stdio.eprintln("error: failed to create session on ${plain_url(base_url)}")
           return 1
         }
       }
@@ -1566,8 +1639,8 @@ fn run_attached_tui(
   }
   // With the Web UI off (`--no-web`), the own server listens on a private port:
   // no banner line and no `/web` URL for it.
-  let web_base = if self_hosted && !cfg.web_enabled { "" } else { base_url }
-  let web_label = if web_base == "" { "" } else if self_hosted { "${base_url}/s/${sid}" } else { "${base_url}/s/${sid} (attached)" }
+  let web_base = if web_hub != "" { web_hub } else if self_hosted && !cfg.web_enabled { "" } else { base_url }
+  let web_label = if web_base == "" { "" } else if self_hosted { web_link(web_base, "/s/${sid}") } else { "${web_link(base_url, "/s/${sid}")} (attached)" }
   // The workspace as a full path (`~/...`), never the "." it may be given as.
   let ws_label = home_short(os.env, canonicalize_path(os.fs, cfg.workspace))
   let banner = tui.render_tui_banner(
@@ -1592,6 +1665,9 @@ fn run_attached_tui(
   }
 
   let sh = AttShared{
+    workspace: my_ws,
+    client_env: my_env,
+    launch: launch,
     zone: time.local(os.env) ?? _ => time.utc(),
     base_url: base_url,
     state_dir: cfg.state_dir,
@@ -1627,7 +1703,7 @@ fn run_attached_tui(
         }
         sh.ev_cursor.set(mx)
         if !xs.is_empty() && !self_hosted {
-          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Attached to live session ${sid} (${xs.len()} prior events · ${base_url}/s/${sid})${pal.reset}")
+          scr.print_gutter(os.stdio, pal, "${pal.muted}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Attached to live session ${sid} (${xs.len()} prior events · ${web_link(base_url, "/s/${sid}")})${pal.reset}")
         }
       }
       _ => {}
@@ -1906,7 +1982,7 @@ fn run_attached_tui(
                       Ok((404, _)) => {
                         // The session was deleted from the Web UI: continue in a fresh one.
                         let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
-                        let nb = ambient.jobj([("mode", ambient.jstr(cm))]).encode()
+                        let nb = att_new_session_body(sh, cm, "").encode()
                         match daemon_http_json(os.net, "POST", "${base_url}/sessions", nb) {
                           Ok((sc_n, vn)) => {
                             let new_id = ambient.get_str(vn, "id").trim()

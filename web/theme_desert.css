@@ -12,8 +12,9 @@
   --ok: #6BBF8A;
   --warn: #E0A952;
   --err: #E06C65;
-  --font-body: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif;
-  --font-prose: Georgia, 'Iowan Old Style', 'Palatino Linotype', serif;
+  --font-sans: "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-body: var(--font-sans);
+  --font-prose: var(--font-sans);
   --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
   --radius: 14px;
 }

@@ -1,0 +1,301 @@
+// hxo on another machine: a daemon that listens beyond this one (TLS, a
+// lasting token) and the client side that reaches it (`hxo remote`,
+// `--attach NAME`).
+//
+// A URL carries everything a client needs: the token as the password of its
+// userinfo, and for a self-signed server the SHA-256 of its certificate as
+// the user (`https://sha256-<hex>:<token>@host:port`). hxo_client reads
+// that, so every call site keeps passing a plain URL around.
+use github.com/xo-lang/ambient
+use std/crypto
+use std/http
+use std/json
+use std/path
+use std/tls
+use std/x509
+
+const PIN_PREFIX: Str = "sha256-"
+
+/// The user of `u`'s userinfo ("" when none).
+pub fn url_user(u: Str) -> Str {
+  let i = match u.find("://") {
+    Some(x) => x + 3
+    None => return ""
+  }
+  let rest = u[i..u.len()]
+  let host_end = match rest.find("/") {
+    Some(x) => x
+    None => rest.len()
+  }
+  let auth = rest[0..host_end]
+  match auth.find("@") {
+    Some(at) => match auth[0..at].find(":") {
+      Some(c) => auth[0..c]
+      None => auth[0..at]
+    }
+    None => ""
+  }
+}
+
+/// The certificate pin `u` carries ("" when none).
+pub fn url_pin(u: Str) -> Str {
+  let usr = url_user(u)
+  if usr.starts_with(PIN_PREFIX) { usr[PIN_PREFIX.len()..usr.len()] } else { "" }
+}
+
+/// `base` with its token and, for a self-signed server, its certificate pin.
+pub fn url_with_access(base: Str, token: Str, pin: Str) -> Str {
+  if pin == "" { return url_with_token(base, token) }
+  let plain = plain_url(base)
+  match plain.find("://") {
+    Some(i) => "${plain[0..i + 3]}${PIN_PREFIX}${pin}:${token}@${plain[i + 3..plain.len()]}"
+    None => plain
+  }
+}
+
+/// An HTTP client for an hxo server at `u`: a pinned self-signed certificate
+/// is trusted by its pin alone.
+pub fn hxo_client(net: Net, timeout: Duration, u: Str) -> http.Client {
+  let c = http.client(net, timeout)
+  let pin = url_pin(u)
+  if pin == "" || !u.starts_with("https://") { return c }
+  match tls.pin_sha256(pin) {
+    Ok(check) => c.with_verify(tls.Verify.None).with_verify_conn(check)
+    Err(_) => c
+  }
+}
+
+/// The SHA-256 pin (hex) of the first certificate in `cert_pem`.
+pub fn cert_pin(cert_pem: Bytes) -> Str {
+  match x509.parse_pem(cert_pem) {
+    Ok(cs) => if cs.is_empty() { "" } else { crypto.sha256(cs[0].raw).to_hex() }
+    Err(_) => ""
+  }
+}
+
+/// Whether `u` names a server on another machine.
+pub fn is_remote_url(u: Str) -> Bool {
+  let plain = plain_url(u)
+  let i = match plain.find("://") {
+    Some(x) => x + 3
+    None => return false
+  }
+  let rest = plain[i..plain.len()]
+  let host_end = match rest.find("/") {
+    Some(x) => x
+    None => rest.len()
+  }
+  !is_local_host(rest[0..host_end])
+}
+
+/// Whether a listen address reaches beyond this machine.
+pub fn is_public_addr(addr: Str) -> Bool {
+  !is_local_host(addr)
+}
+
+/// The user daemon's lasting token (`<dir>/token`, mode 600), created once.
+/// It survives restarts, so a signed-in browser and a remote client keep
+/// working; `hxo daemon token --rotate` replaces it.
+pub fn load_or_create_token(os: Os, dir: Str, rotate: Bool = false) -> Str uses (fs, rand) {
+  let p = path.join(dir, "token")
+  if !rotate {
+    match os.fs.read_text(p) {
+      Ok(t) => if t.trim().len() >= 16 { return t.trim() }
+      Err(_) => {}
+    }
+  }
+  let t = new_server_token(os)
+  let _ = os.fs.create_dir_all(dir).ignore_err("mkdir hxo dir")
+  let _ = os.fs.write(p, "".bytes()).ignore_err("create token")
+  let _ = os.fs.set_mode(p, 384).ignore_err("chmod token")
+  let _ = os.fs.write(p, "${t}\n".bytes()).ignore_err("write token")
+  t
+}
+
+/// How a daemon serves TLS.
+pub struct DaemonTls {
+  cert: http.TlsCert? = None
+  /// The certificate's pin when it is the self-signed one ("" for a CA's).
+  pin: Str = ""
+  /// Where it came from, for the start line.
+  label: Str = ""
+}
+
+/// The daemon's certificate: the files given, else a self-signed one kept in
+/// `<dir>/tls` (made once, for a year, for `hosts` and this machine's names).
+pub fn daemon_tls(os: Os, dir: Str, cert_file: Str, key_file: Str, hosts: List[Str]) -> DaemonTls ! Str uses (clock, fs, rand) {
+  if cert_file != "" || key_file != "" {
+    let cp = os.fs.read(cert_file) ?? e => return Err("read ${cert_file}: ${e}")
+    let kp = os.fs.read(key_file) ?? e => return Err("read ${key_file}: ${e}")
+    let c = http.tls_cert(cp, kp) ?? e => return Err("TLS certificate: ${e}")
+    return Ok(DaemonTls{cert: Some(c), label: cert_file})
+  }
+  let tdir = path.join(dir, "tls")
+  let cpath = path.join(tdir, "cert.pem")
+  let kpath = path.join(tdir, "key.pem")
+  let have = match (os.fs.read(cpath), os.fs.read(kpath)) {
+    (Ok(c), Ok(k)) => Some((c, k))
+    _ => None
+  }
+  let (cp, kp) = match have {
+    Some(pair) => pair
+    None => {
+      var names: List[Str] = ["localhost", "127.0.0.1", "::1"]
+      for h in hosts { if h != "" && !names.contains(h) { names.push(h) } }
+      let pair = x509.self_signed(os.rand, names, os.clock.now(), 365) ?? e => return Err("self-signed certificate: ${e}")
+      os.fs.create_dir_all(tdir) ?? e => return Err("mkdir ${tdir}: ${e}")
+      let _ = os.fs.write(kpath, "".bytes()).ignore_err("create key")
+      let _ = os.fs.set_mode(kpath, 384).ignore_err("chmod key")
+      os.fs.write(kpath, pair.1) ?? e => return Err("write ${kpath}: ${e}")
+      os.fs.write(cpath, pair.0) ?? e => return Err("write ${cpath}: ${e}")
+      pair
+    }
+  }
+  let c = http.tls_cert(cp, kp) ?? e => return Err("TLS certificate: ${e}")
+  Ok(DaemonTls{cert: Some(c), pin: cert_pin(cp), label: "self-signed (${cpath})"})
+}
+
+// ---- The client's list of remote daemons: ~/.hxo/remote.json ----
+
+pub struct Remote {
+  name: Str
+  url: Str
+  token: Str = ""
+  pin: Str = ""
+}
+
+pub fn remotes_path(hxo_dir: Str) -> Str { path.join(hxo_dir, "remote.json") }
+
+pub fn load_remotes(fs: Fs, hxo_dir: Str) -> List[Remote] uses fs.read {
+  let raw = fs.read_text(remotes_path(hxo_dir)) ?? _ => return []
+  let v = json.parse_value(raw) ?? _ => return []
+  var out: List[Remote] = []
+  match v.get("remotes") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        let n = ambient.get_str(x, "name")
+        let u = ambient.get_str(x, "url")
+        if n != "" && u != "" {
+          out.push(Remote{name: n, url: u, token: ambient.get_str(x, "token"), pin: ambient.get_str(x, "pin")})
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+pub fn save_remotes(fs: Fs, hxo_dir: Str, rs: List[Remote]) -> () ! Str uses fs {
+  var vals: List[json.Value] = []
+  for r in rs {
+    vals.push(ambient.jobj([
+      ("name", ambient.jstr(r.name)),
+      ("url", ambient.jstr(r.url)),
+      ("token", ambient.jstr(r.token)),
+      ("pin", ambient.jstr(r.pin)),
+    ]))
+  }
+  let p = remotes_path(hxo_dir)
+  fs.create_dir_all(hxo_dir) ?? e => return Err("${e}")
+  let _ = fs.write(p, "".bytes()).ignore_err("create remote.json")
+  let _ = fs.set_mode(p, 384).ignore_err("chmod remote.json")
+  fs.write(p, "${ambient.jobj([("remotes", ambient.jlist(vals))]).encode()}\n".bytes()) ?? e => return Err("${e}")
+  Ok(())
+}
+
+/// What `--attach` names: a saved remote by name or URL (with its token and
+/// pin), else the URL as given, with `HXO_TOKEN` as its token when it has none.
+pub fn resolve_attach_target(fs: Fs, env: Env, hxo_dir: Str, arg: Str) -> Str uses (env, fs.read) {
+  let a = arg.trim()
+  for r in load_remotes(fs, hxo_dir) {
+    if r.name == a || plain_url(r.url) == plain_url(a) {
+      return url_with_access(r.url, r.token, r.pin)
+    }
+  }
+  if url_token(a) != "" { return a }
+  let t = env.get("HXO_TOKEN") ?? ""
+  if t != "" { url_with_token(a, t) } else { a }
+}
+
+/// `hxo remote add NAME URL --token T [--pin P]`, `hxo remote list`, `hxo remote rm NAME`.
+pub fn cmd_remote(os: Os, hxo_dir: Str, args: List[Str]) -> Int uses (clock, fs, net.dial, stdio, sync) {
+  let sub = if args.is_empty() { "list" } else { args[0] }
+  var rs = load_remotes(os.fs, hxo_dir)
+  if sub == "list" || sub == "ls" {
+    if rs.is_empty() { os.stdio.println("No remotes. Add one: hxo remote add NAME URL --token TOKEN [--pin SHA256]") }
+    for r in rs {
+      os.stdio.println("${r.name}\t${plain_url(r.url)}${if r.pin != "" { "  (pinned)" } else { "" }}")
+    }
+    return 0
+  }
+  if sub == "rm" || sub == "remove" {
+    if args.len() < 2 {
+      os.stdio.eprintln("usage: hxo remote rm NAME")
+      return 2
+    }
+    var kept: List[Remote] = []
+    for r in rs { if r.name != args[1] { kept.push(r) } }
+    if kept.len() == rs.len() {
+      os.stdio.eprintln("no remote named ${args[1]}")
+      return 1
+    }
+    save_remotes(os.fs, hxo_dir, kept) ?? e => {
+      os.stdio.eprintln("error: ${e}")
+      return 1
+    }
+    os.stdio.println("Removed ${args[1]}")
+    return 0
+  }
+  if sub == "add" {
+    if args.len() < 3 {
+      os.stdio.eprintln("usage: hxo remote add NAME URL --token TOKEN [--pin SHA256]")
+      return 2
+    }
+    let name = args[1]
+    let u0 = args[2]
+    var token = url_token(u0)
+    var pin = url_pin(u0)
+    var i = 3
+    while i < args.len() {
+      if args[i] == "--token" && i + 1 < args.len() {
+        token = args[i + 1]
+        i = i + 2
+      } else if args[i] == "--pin" && i + 1 < args.len() {
+        pin = args[i + 1].replace(":", "").to_lower()
+        i = i + 2
+      } else {
+        os.stdio.eprintln("unknown argument: ${args[i]}")
+        return 2
+      }
+    }
+    let r = Remote{name: name, url: plain_url(u0), token: token, pin: pin}
+    // Check it before saving: reachable, the certificate, the token.
+    let full = url_with_access(r.url, r.token, r.pin)
+    match daemon_http_json(os.net, "GET", "${full}/sessions", "", 8000) {
+      Ok((200, _)) => {}
+      Ok((401, _)) => {
+        os.stdio.eprintln("error: ${r.url} refused the token")
+        return 1
+      }
+      Ok((code, _)) => {
+        os.stdio.eprintln("error: ${r.url} answered HTTP ${code}")
+        return 1
+      }
+      Err(e) => {
+        os.stdio.eprintln("error: ${e}")
+        return 1
+      }
+    }
+    var next: List[Remote] = []
+    for x in rs { if x.name != name { next.push(x) } }
+    next.push(r)
+    save_remotes(os.fs, hxo_dir, next) ?? e => {
+      os.stdio.eprintln("error: ${e}")
+      return 1
+    }
+    os.stdio.println("Added ${name} (${r.url}). Use it: hxo --attach ${name}")
+    return 0
+  }
+  os.stdio.eprintln("usage: hxo remote [list | add NAME URL --token TOKEN [--pin SHA256] | rm NAME]")
+  2
+}

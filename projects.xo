@@ -1,0 +1,272 @@
+// Projects: one per folder, kept in one registry at `~/.hxo/projects.json`.
+//
+// A session belongs to the project of the folder it started in. A subfolder
+// is its own project. A git worktree is the exception: its root joins the
+// project of its main repository and is listed in that project's
+// `worktrees`, while the project's `path` stays the main folder.
+//
+// A project has a stable `id` (p-xxxxxx) so its `name` can change and two
+// folders with the same base name stay apart. Per-folder data (memory,
+// sessions) stays in `~/.hxo/projects/<encoded-path>/`; this file only maps
+// ids to folders.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub struct Project {
+  pub id: Str
+  pub name: Str
+  pub path: Str
+  pub worktrees: List[Str] = []
+  /// The git remote (origin, else the first remote) of `path`; "" when none.
+  pub repo_url: Str = ""
+  pub archived: Bool = false
+  pub created_ms: Int = 0
+}
+
+const PROJECT_ID_CHARS: Str = "abcdefghijkmnpqrstuvwxyz23456789"
+
+/// The registry file under the global hxo dir (`~/.hxo`), or "" when there is none.
+pub fn projects_registry_path(hxo_dir: Str) -> Str {
+  if hxo_dir == "" || hxo_dir == ":memory:" { return "" }
+  path.join(hxo_dir, "projects.json")
+}
+
+fn project_value(p: Project) -> json.Value {
+  var wts: List[json.Value] = []
+  for w in p.worktrees { wts.push(ambient.jstr(w)) }
+  ambient.jobj([
+    ("id", ambient.jstr(p.id)),
+    ("name", ambient.jstr(p.name)),
+    ("path", ambient.jstr(p.path)),
+    ("worktrees", ambient.jlist(wts)),
+    ("repo_url", ambient.jstr(p.repo_url)),
+    ("archived", ambient.jbool(p.archived)),
+    ("created_ms", ambient.jint(p.created_ms)),
+  ])
+}
+
+fn project_from_value(v: json.Value) -> Project {
+  var wts: List[Str] = []
+  match v.get("worktrees") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s != "" { wts.push(s) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  Project{
+    id: ambient.get_str(v, "id"),
+    name: ambient.get_str(v, "name"),
+    path: ambient.get_str(v, "path"),
+    worktrees: wts,
+    repo_url: ambient.get_str(v, "repo_url"),
+    archived: ambient.get_bool(v, "archived", false),
+    created_ms: ambient.get_int(v, "created_ms", 0),
+  }
+}
+
+/// The projects in the registry (empty when the file is missing or unreadable).
+pub fn load_projects(fs: Fs, reg: Str) -> List[Project] uses fs.read {
+  if reg == "" { return [] }
+  let raw = fs.read_text(reg) ?? _ => return []
+  let v = json.parse_value(raw) ?? _ => return []
+  var out: List[Project] = []
+  match v.get("projects") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        let p = project_from_value(x)
+        if p.id != "" && p.path != "" { out.push(p) }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Write the registry through a temp file and a rename, so a reader never sees half a file.
+pub fn save_projects(fs: Fs, reg: Str, ps: List[Project]) -> () ! Str uses fs {
+  if reg == "" { return Ok(()) }
+  var vals: List[json.Value] = []
+  for p in ps { vals.push(project_value(p)) }
+  let body = ambient.jobj([("projects", ambient.jlist(vals))]).encode()
+  fs.create_dir_all(path.dir(reg)) ?? e => return Err("mkdir: ${e}")
+  let tmp = "${reg}.tmp"
+  fs.write(tmp, body.bytes()) ?? e => return Err("write projects: ${e}")
+  fs.rename(tmp, reg) ?? e => return Err("rename projects: ${e}")
+  Ok(())
+}
+
+pub fn project_json(p: Project) -> json.Value {
+  project_value(p)
+}
+
+fn project_id_from(x: Int) -> Str {
+  var u = UInt64.from_bits(x)
+  let n = UInt64.from_bits(PROJECT_ID_CHARS.len())
+  var out = "p-"
+  var i = 0
+  while i < 6 {
+    let k = (u % n).to_bits()
+    out = out + PROJECT_ID_CHARS[k..k + 1]
+    u = u / n
+    i = i + 1
+  }
+  out
+}
+
+/// A new project id for `seed_text`, not used by any project in `ps`.
+pub fn new_project_id(ps: List[Project], seed_text: Str, salt: Int) -> Str {
+  var h = salt
+  for b in seed_text.bytes() {
+    h = mix64(h ^ Int(b))
+  }
+  var attempt = 0
+  while attempt < 256 {
+    let id = project_id_from(mix64(h + attempt))
+    var taken = false
+    for p in ps {
+      if p.id == id { taken = true }
+    }
+    if !taken { return id }
+    attempt = attempt + 1
+  }
+  project_id_from(mix64(h ^ salt ^ 977))
+}
+
+/// The main repository folder when `dir` is the root of a git worktree: its
+/// `.git` is a file reading `gitdir: <main>/.git/worktrees/<name>`.
+pub fn worktree_main_root(fs: Fs, dir: Str) -> Str uses fs.read {
+  let raw = fs.read_text(path.join(dir, ".git")) ?? _ => return ""
+  let line = raw.trim()
+  if !line.starts_with("gitdir:") { return "" }
+  let gd = line[7..line.len()].trim()
+  let marker = "/.git/worktrees/"
+  match gd.find(marker) {
+    Some(i) => gd[0..i]
+    None => ""
+  }
+}
+
+/// The URL of `dir`'s git remote: `origin` when it has one, else the first
+/// remote in `.git/config`; "" when `dir` is not a repository root.
+pub fn git_remote_url(fs: Fs, dir: Str) -> Str uses fs.read {
+  let raw = fs.read_text(path.join(path.join(dir, ".git"), "config")) ?? _ => return ""
+  var section = ""
+  var first = ""
+  for line0 in raw.split("\n") {
+    let line = line0.trim()
+    if line.starts_with("[") {
+      section = line
+      continue
+    }
+    if !section.starts_with("[remote ") { continue }
+    if !line.starts_with("url") { continue }
+    match line.find("=") {
+      Some(i) => {
+        let url = line[i + 1..line.len()].trim()
+        if section == "[remote \"origin\"]" { return url }
+        if first == "" { first = url }
+      }
+      None => {}
+    }
+  }
+  first
+}
+
+/// The folder a project is keyed on for workspace `canon` (already canonical):
+/// the main repository for a worktree root, else the folder itself.
+pub fn project_root_for(fs: Fs, canon: Str) -> (Str, Bool) uses fs.read {
+  let main = worktree_main_root(fs, canon)
+  if main != "" { return (main, true) }
+  (canon, false)
+}
+
+/// The project of `canon` in `ps`: by its path, or as one of its worktrees.
+pub fn find_project_for_path(ps: List[Project], canon: Str) -> Project? {
+  for p in ps {
+    if p.path == canon { return Some(p) }
+  }
+  for p in ps {
+    for w in p.worktrees {
+      if w == canon { return Some(p) }
+    }
+  }
+  None
+}
+
+pub fn find_project(ps: List[Project], id: Str) -> Project? {
+  for p in ps {
+    if p.id == id { return Some(p) }
+  }
+  None
+}
+
+/// The project for workspace `ws`, created (and saved) when the folder has
+/// none yet. A worktree root joins its main repository's project.
+pub fn ensure_project(fs: Fs, reg: Str, ws: Str, now_ms: Int) -> Project ! Str uses fs {
+  if reg == "" { return Err("no project registry") }
+  let canon = canonicalize_path(fs, if ws.trim() != "" { ws.trim() } else { "." })
+  var ps = load_projects(fs, reg)
+  match find_project_for_path(ps, canon) {
+    Some(p) => return Ok(p)
+    None => {}
+  }
+  let (root, is_wt) = project_root_for(fs, canon)
+  var i = 0
+  while i < ps.len() {
+    if ps[i].path == root {
+      var p = ps[i]
+      if is_wt && !str_list_contains(p.worktrees, canon) {
+        p.worktrees.push(canon)
+        ps[i] = p
+        save_projects(fs, reg, ps)?
+      }
+      return Ok(p)
+    }
+    i = i + 1
+  }
+  var p = Project{
+    id: new_project_id(ps, root, now_ms),
+    name: if path.base(root) != "" { path.base(root) } else { root },
+    path: root,
+    repo_url: git_remote_url(fs, root),
+    created_ms: now_ms,
+  }
+  if is_wt { p.worktrees.push(canon) }
+  ps.push(p)
+  save_projects(fs, reg, ps)?
+  Ok(p)
+}
+
+/// Apply `f` to the project `id` and save; None when there is no such project.
+pub fn update_project(fs: Fs, reg: Str, id: Str, f: fn(Project) -> Project) -> Project? ! Str uses fs {
+  var ps = load_projects(fs, reg)
+  var i = 0
+  while i < ps.len() {
+    if ps[i].id == id {
+      let np = f(ps[i])
+      ps[i] = np
+      save_projects(fs, reg, ps)?
+      return Ok(Some(np))
+    }
+    i = i + 1
+  }
+  Ok(None)
+}
+
+/// Remove project `id` from the registry. Its folder is never touched.
+pub fn remove_project(fs: Fs, reg: Str, id: Str) -> Bool ! Str uses fs {
+  let ps = load_projects(fs, reg)
+  var keep: List[Project] = []
+  var found = false
+  for p in ps {
+    if p.id == id { found = true } else { keep.push(p) }
+  }
+  if found { save_projects(fs, reg, keep)? }
+  Ok(found)
+}

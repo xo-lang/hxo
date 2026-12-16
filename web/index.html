@@ -4,81 +4,69 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
   <title>{{.brand_title}}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@100..1000&family=Google+Sans:wght@400..700&display=swap"/>
   <link rel="stylesheet" href="/assets/app.css"/>
   <style id="theme-style">{{.theme_css}}</style>
 </head>
-<body data-initial-sid="{{.initial_sid}}" data-palette="{{.palette}}">
+<body data-initial-sid="{{.initial_sid}}" data-palette="{{.palette}}" data-model="{{.model}}">
   <div id="app-root" class="app">
-    <aside class="left">
-      <div class="brand">
-        <span id="brand-title">{{.brand_title}}</span>
+    <header class="appbar">
+      <div class="appbar-left">
+        <span id="brand-title" class="brand">{{.brand_title}}</span>
+        <button class="icon-btn" onclick="toggleSidebar()" title="Toggle sidebar" aria-label="Toggle sidebar"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2.5"/><path d="M7.75 3.75v12.5"/></svg></button>
       </div>
+      <span id="sess-pill" class="sess-title"></span>
+    </header>
+    <div class="app-grid">
+    <aside class="left">
       <nav class="left-nav">
         <button id="new-chat-btn" class="nav-new-btn active" onclick="newSession()">
           <span class="nav-new-plus">+</span>
-          <span>New</span>
+          <span>New Conversation</span>
         </button>
       </nav>
-      <div class="sess-section-label">Recents</div>
+      <div id="project-picker" class="project-picker-host"></div>
+      <div class="sess-section-label">Sessions</div>
       <div id="sess-list" class="sess-list"></div>
       <div class="left-foot">
-        <div>Model: <strong id="left-model">{{.model}}</strong></div>
-        <div>API: <span id="left-api">{{.api_format}}</span></div>
+        <button class="nav-new-btn" onclick="openSettingsDrawer()">
+          <span class="nav-new-plus">⚙</span>
+          <span>Settings</span>
+        </button>
       </div>
     </aside>
 
     <main id="main-pane" class="main is-new-chat">
-      <header class="topbar">
-        <button class="btn btn-sm" onclick="el('app-root').classList.toggle('show-left')">☰</button>
-        <span id="sess-pill" class="pill active-only">new chat</span>
-        <button id="mode-btn" class="pill mode-edit active-only" onclick="toggleMode()">mode: {{.mode}}</button>
-        <span id="tok-pill" class="pill active-only">0 in · 0 out tok</span>
-        <span id="health-pill" class="pill">loading...</span>
-        <span class="spacer"></span>
-        <button id="export-btn" class="btn btn-sm active-only" onclick="exportSession()" title="Download conversation as Markdown">Export .md</button>
-        <button class="btn btn-sm" onclick="togglePalette()">◐ Theme</button>
-        <button class="btn btn-sm" onclick="openPluginsDrawer()">Plugins</button>
-      </header>
-
       <section id="chat" class="chat"></section>
 
       <footer class="composer-wrap">
         <div id="landing-hero" class="landing-hero">
           <h1 id="landing-greeting" class="landing-greeting">What would you like to work on?</h1>
         </div>
-        <div id="composer-box" class="composer-box">
-          <div id="slash-menu" class="slash-menu" hidden></div>
-          <div id="attach-bar" class="attach-bar" hidden></div>
-          <textarea id="prompt-input" placeholder="Type / for commands · paste or drop images · Enter to send"></textarea>
-          <input id="img-file-input" type="file" accept="image/*" multiple hidden/>
-          <div class="composer-foot">
-            <div class="composer-foot-left">
-              <button class="composer-icon-btn" onclick="el('img-file-input').click()" title="Attach image">+</button>
-              <span class="composer-meta">Ambient Framework · Live SSE</span>
-            </div>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <button id="stop-btn" class="btn btn-sm composer-stop-btn" onclick="cancelRun()">Stop</button>
-              <button class="btn btn-accent" onclick="sendPrompt()">Send ↑</button>
-            </div>
+        <div class="composer-shell">
+          <div id="new-session-opts" class="new-session-opts">
+            <span id="project-chip"></span>
           </div>
-        </div>
-        <div id="new-session-opts" class="new-session-opts">
-          <button type="button" id="opt-workspace-btn" class="opt-btn" onclick="editDraftWorkspace()" title="Click to change workspace path">
-            <span id="opt-workspace-label">Project</span>
-            <span class="opt-caret">▾</span>
-          </button>
-          <div class="opt-right">
-            <select id="opt-model" class="opt-select" title="Model" onchange="onDraftOptChange()"></select>
-            <select id="opt-effort" class="opt-select opt-select-muted" title="Reasoning effort" onchange="onDraftOptChange()">
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-            <select id="opt-mode" class="opt-select" title="Permission mode" onchange="onDraftOptChange()">
-              <option value="edit">Edit</option>
-              <option value="ask">Ask</option>
-              <option value="plan">Plan</option>
-            </select>
+          <div id="composer-box" class="composer-box">
+            <div id="slash-menu" class="slash-menu" hidden></div>
+            <div id="attach-bar" class="attach-bar" hidden></div>
+            <textarea id="prompt-input" rows="1" placeholder="Type / for commands · paste or drop images · Enter to send"></textarea>
+            <input id="img-file-input" type="file" accept="image/*" multiple hidden/>
+            <div class="composer-foot">
+              <div class="composer-foot-left">
+                <button class="composer-icon-btn" onclick="el('img-file-input').click()" title="Attach image">+</button>
+                <span class="composer-meta">
+                  <span id="model-picker"></span>
+                  <button id="mode-btn" class="composer-chip mode-edit" onclick="toggleMode()" title="Permission mode (click to change)">{{.mode}}</button>
+                </span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button id="stop-btn" class="btn btn-sm composer-stop-btn" onclick="cancelRun()">Stop</button>
+                <button class="send-btn" onclick="sendPrompt()" title="Send (Enter)" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+              </div>
+            </div>
           </div>
         </div>
       </footer>
@@ -88,18 +76,20 @@
       <div id="right-tabs" class="right-tabs"></div>
       <div id="right-body" class="right-body"></div>
     </aside>
+    </div>
   </div>
 
   <div id="drawer" class="drawer" onclick="if(event.target===this)closeDrawer()">
     <div class="drawer-card">
       <div class="drawer-head">
-        <span>Ambient Plugins &amp; Theme</span>
-        <button class="btn btn-sm" onclick="closeDrawer()">Close</button>
+        <span id="drawer-title">Ambient Plugins &amp; Theme</span>
+        <button class="icon-btn" onclick="closeDrawer()" title="Close (Esc)" aria-label="Close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button>
       </div>
       <div id="drawer-body" class="drawer-body"></div>
     </div>
   </div>
 
+  <script src="/assets/vendor.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

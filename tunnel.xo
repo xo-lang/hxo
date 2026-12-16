@@ -1,0 +1,503 @@
+// Remote Control: a CLI runs its sessions itself and publishes them to a hub
+// (the daemon, on this machine or in the cloud) over a connection it opens.
+//
+// The CLI holds `GET <hub>/tunnel/connect` open: an event stream on which the
+// hub sends the requests for the CLI's sessions. The CLI runs each against
+// its own private server and posts the answer to
+// `POST <hub>/tunnel/{tid}/reply/{rid}?kind=...`:
+//   full  the whole response: {status, headers, body (base64)}
+//   head  a streamed response begins: {status, headers}
+//   data  the next bytes of it (raw body)
+//   end   it is over
+// Nothing connects to the CLI, so it works behind NAT, and the hub going
+// away never stops a session: the CLI reconnects when it can.
+use github.com/xo-lang/ambient
+use std/base64
+use std/http
+use std/json
+use std/url
+
+/// One piece of an answer coming back through a tunnel.
+pub struct TunnelMsg {
+  kind: Str
+  status: Int = 0
+  headers: Map[Str, Str] = {}
+  body: Bytes = b""
+}
+
+/// A connected CLI.
+pub struct Tunnel {
+  id: Str
+  name: Str
+  /// Request events waiting to go down the connection.
+  outbox: Chan[Str]
+  pending: Mutex[Map[Str, Chan[TunnelMsg]]]
+  alive: Atomic[Bool]
+  /// The session ids it owns, as last asked.
+  owned: Mutex[List[Str]]
+}
+
+pub struct TunnelHub {
+  tunnels: Mutex[List[Tunnel]]
+  seq: Atomic[Int]
+  /// When the CLIs were last asked what they own (ms): at most every 2 s.
+  last_refresh: Atomic[Int]
+  /// Sessions no terminal owned when last asked, and when (ms): asked again after 2 s.
+  misses: Mutex[Map[Str, Int]]
+}
+
+pub fn new_tunnel_hub() -> TunnelHub {
+  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({})}
+}
+
+pub fn (h: TunnelHub) list() -> List[Tunnel] uses sync {
+  h.tunnels.with(fn(ts: List[Tunnel]) -> List[Tunnel] { ts })
+}
+
+fn (h: TunnelHub) add(name: Str) -> Tunnel uses sync {
+  let id = "t${h.seq.add(1)}"
+  let t = Tunnel{id: id, name: name, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([])}
+  h.tunnels.with(fn(var ts: List[Tunnel]) { ts.push(t) })
+  t
+}
+
+fn (h: TunnelHub) remove(id: Str) uses sync {
+  h.tunnels.with(fn(var ts: List[Tunnel]) {
+    var kept: List[Tunnel] = []
+    for t in ts { if t.id != id { kept.push(t) } }
+    ts = kept
+  })
+}
+
+pub fn (h: TunnelHub) find(id: Str) -> Tunnel? uses sync {
+  for t in h.list() { if t.id == id { return Some(t) } }
+  None
+}
+
+/// The tunnel whose CLI owns session `sid`, asking the CLIs when none is known to.
+pub fn (h: TunnelHub) owner_of(sid: Str, now_ms: Int, refresh: Bool = true) -> Tunnel? uses (clock, sync) {
+  for t in h.list() {
+    if t.alive.get() && t.owned.with(fn(xs: List[Str]) -> Bool { xs.contains(sid) }) { return Some(t) }
+  }
+  if !refresh || h.list().is_empty() { return None }
+  // Checked and claimed at once: concurrent requests for it ask the terminals once.
+  let asked_lately = h.misses.with(fn(var m: Map[Str, Int]) -> Bool {
+    if now_ms - (m.get(sid) ?? 0) < 2000 { return true }
+    m.put(sid, now_ms)
+    false
+  })
+  if asked_lately { return None }
+  let _ = h.refresh_owned()
+  h.owner_of(sid, now_ms, false)
+}
+
+/// Asks every CLI which sessions it owns; returns their summaries.
+pub fn (h: TunnelHub) refresh_owned() -> List[json.Value] uses (clock, sync) {
+  var all: List[json.Value] = []
+  for t in h.list() {
+    if !t.alive.get() { continue }
+    let resp = tunnel_call(h, t, "GET", "/sessions", "?live=1", {"Accept": "application/json"}, b"", 3s)
+    if resp.status != 200 { continue }
+    match json.parse_value(resp.body.to_str_lossy()) {
+      Ok(json.Value.List(xs)) => {
+        var ids: List[Str] = []
+        for x in xs {
+          let id = ambient.get_str(x, "id")
+          if id != "" {
+            ids.push(id)
+            all.push(json_obj_set(x, "remote_control", ambient.jstr(t.name)))
+          }
+        }
+        t.owned.with(fn(var o: List[Str]) { o = ids })
+      }
+      _ => {}
+    }
+  }
+  all
+}
+
+fn tunnel_req_event(rid: Str, method: Str, p: Str, query: Str, headers: Map[Str, Str], body: Bytes) -> Str {
+  var hs: List[(Str, json.Value)] = []
+  for (k, v) in headers { hs.push((k, ambient.jstr(v))) }
+  ambient.jobj([
+    ("t", ambient.jstr("req")),
+    ("rid", ambient.jstr(rid)),
+    ("method", ambient.jstr(method)),
+    ("path", ambient.jstr(p)),
+    ("query", ambient.jstr(query)),
+    ("headers", ambient.jobj(hs)),
+    ("body", ambient.jstr(base64.encode(body))),
+  ]).encode()
+}
+
+fn tunnel_open(h: TunnelHub, t: Tunnel, method: Str, p: Str, query: Str, headers: Map[Str, Str], body: Bytes) -> (Str, Chan[TunnelMsg]) uses sync {
+  let rid = "${h.seq.add(1)}"
+  let ch: Chan[TunnelMsg] = Chan.new(256)
+  t.pending.with(fn(var m: Map[Str, Chan[TunnelMsg]]) { m.put(rid, ch) })
+  t.outbox.send(tunnel_req_event(rid, method, p, query, headers, body))
+  (rid, ch)
+}
+
+fn tunnel_close(t: Tunnel, rid: Str) uses sync {
+  t.pending.with(fn(var m: Map[Str, Chan[TunnelMsg]]) { let _ = m.remove(rid) })
+}
+
+fn tunnel_next(t: Tunnel, ch: Chan[TunnelMsg], wait: Duration) -> TunnelMsg? uses (clock, sync) {
+  var left = wait
+  while true {
+    let step = if left > 1s { 1s } else { left }
+    select {
+      m = ch.recv() => return m
+      after step => {}
+    }
+    if !t.alive.get() { return None }
+    left = left - step
+    if left <= 0s { return None }
+  }
+  None
+}
+
+/// A whole response through the tunnel (or 504 when the CLI does not answer in `wait`).
+pub fn tunnel_call(h: TunnelHub, t: Tunnel, method: Str, p: Str, query: Str, headers: Map[Str, Str], body: Bytes, wait: Duration) -> http.Response uses (clock, sync) {
+  let (rid, ch) = tunnel_open(h, t, method, p, query, headers, body)
+  defer { tunnel_close(t, rid) }
+  match tunnel_next(t, ch, wait) {
+    Some(m) => if m.kind == "full" {
+      var r = http.Response{status: m.status, headers: {}, body: m.body}
+      for (k, v) in m.headers { r = r.with_header(k, v) }
+      r
+    } else {
+      // A stream where a whole answer was asked: read it to its end.
+      var acc = b""
+      while true {
+        match tunnel_next(t, ch, wait) {
+          Some(x) => if x.kind == "data" { acc = Bytes.join([acc, x.body], b"") } else { break }
+          None => break
+        }
+      }
+      http.Response{status: m.status, headers: m.headers, body: acc}
+    }
+    None => json_err(504, "the terminal that owns this session did not answer")
+  }
+}
+
+/// The headers a forwarded request keeps (the hub checked the rest).
+fn tunnel_headers(req: http.Request) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  for k in ["Content-Type", "Accept", "Last-Event-ID"] {
+    match req.header(k) {
+      Some(v) => out.put(k, v)
+      None => {}
+    }
+  }
+  out
+}
+
+/// Forward a browser's request to the CLI behind `t`: event streams as streams.
+pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Response uses (clock, sync) {
+  let (rid, ch) = tunnel_open(h, t, req.method, req.path, relay_query(req), tunnel_headers(req), req.body)
+  let first = match tunnel_next(t, ch, 30s) {
+    Some(m) => m
+    None => {
+      tunnel_close(t, rid)
+      return json_err(504, "the terminal that owns this session did not answer")
+    }
+  }
+  if first.kind == "full" {
+    tunnel_close(t, rid)
+    var r = http.Response{status: first.status, headers: {}, body: first.body}
+    for (k, v) in first.headers { r = r.with_header(k, v) }
+    return r
+  }
+  let head = first
+  http.stream(head.status, fn(w) -> () ! IoErr {
+    defer { tunnel_close(t, rid) }
+    for (k, v) in head.headers { w.set_header(k, v) }
+    w.flush()?
+    while t.alive.get() {
+      select {
+        m = ch.recv() => match m {
+          Some(x) => {
+            if x.kind == "data" {
+              w.write(x.body)?
+              w.flush()?
+            } else {
+              break
+            }
+          }
+          None => break
+        }
+        after 1s => {}
+      }
+    }
+    Ok(())
+  })
+}
+
+/// The hub's routes: `GET /tunnel/connect` (a CLI dials in) and `POST /tunnel/{tid}/reply/{rid}`.
+pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomic[Bool]?) uses (clock, sync) {
+  r.handle("GET /tunnel/connect", fn(req: http.Request) -> http.Response ! Str {
+    let name = req.query("name") ?? "terminal"
+    let t = h.add(name)
+    Ok(http.stream(200, fn(w) -> () ! IoErr {
+      defer {
+        t.alive.set(false)
+        h.remove(t.id)
+        // Requests still waiting get their end.
+        for (_, ch) in t.pending.with(fn(m: Map[Str, Chan[TunnelMsg]]) -> Map[Str, Chan[TunnelMsg]] { m }) {
+          let _ = ch.try_send(TunnelMsg{kind: "end"})
+        }
+      }
+      w.set_header("Content-Type", "text/event-stream")
+      w.set_header("Cache-Control", "no-cache")
+      w.write("data: ${ambient.jobj([("t", ambient.jstr("hello")), ("tid", ambient.jstr(t.id))]).encode()}\n\n".bytes())?
+      w.flush()?
+      var idle = 0
+      while true {
+        match server_alive {
+          Some(a) => if !a.get() { break }
+          None => {}
+        }
+        select {
+          ev = t.outbox.recv() => match ev {
+            Some(e) => {
+              idle = 0
+              w.write("data: ${e}\n\n".bytes())?
+              w.flush()?
+            }
+            None => break
+          }
+          after 1s => {
+            idle = idle + 1
+            // A ping every 2 s finds a CLI that went away, and lets one that is
+            // closing see that it should stop reading.
+            if idle >= 2 {
+              idle = 0
+              w.write(": ping\n\n".bytes())?
+              w.flush()?
+            }
+          }
+        }
+      }
+      Ok(())
+    }))
+  })
+
+  // A terminal that is closing says so: its connection ends now, not at the next ping.
+  r.handle("POST /tunnel/{tid}/close", fn(req: http.Request) -> http.Response ! Str {
+    match h.find(req.param("tid")) {
+      Some(t) => {
+        t.alive.set(false)
+        t.outbox.close()
+        h.remove(t.id)
+      }
+      None => {}
+    }
+    Ok(json_resp(200, "{\"ok\":true}"))
+  })
+
+  r.handle("POST /tunnel/{tid}/reply/{rid}", fn(req: http.Request) -> http.Response ! Str {
+    let t = match h.find(req.param("tid")) {
+      Some(x) => x
+      None => return Ok(json_err(410, "no such tunnel"))
+    }
+    let rid = req.param("rid")
+    let ch = match t.pending.with(fn(m: Map[Str, Chan[TunnelMsg]]) -> Chan[TunnelMsg]? { m.get(rid) }) {
+      Some(c) => c
+      None => return Ok(json_err(410, "no such request (the browser went away)"))
+    }
+    let kind = req.query("kind") ?? "full"
+    let msg = if kind == "data" {
+      TunnelMsg{kind: "data", body: req.body}
+    } else if kind == "end" {
+      TunnelMsg{kind: "end"}
+    } else {
+      let v = json.parse_value(req.body.to_str_lossy()) ?? _ => return Ok(json_err(400, "bad reply"))
+      var hs: Map[Str, Str] = {}
+      match v.get("headers") {
+        Some(hv) => match hv {
+          json.Value.Object(pairs) => {
+            for (k, x) in pairs { hs.put(k, ambient.get_str(ambient.jobj([("v", x)]), "v")) }
+          }
+          _ => {}
+        }
+        None => {}
+      }
+      let body = base64.decode(ambient.get_str(v, "body")) ?? _ => b""
+      TunnelMsg{kind: kind, status: ambient.get_int(v, "status", 502), headers: hs, body: body}
+    }
+    ch.send(msg)
+    Ok(json_resp(200, "{\"ok\":true}"))
+  })
+}
+
+// ---- The CLI's side ----
+
+/// The CLI's end: keeps a connection to the hub at `hub_url` (re-read from
+/// `hub_of()` before each attempt, so a restarted hub is found) and answers
+/// what comes down it from its own server at `local_url`. Returns when
+/// `alive` goes false. `connected` holds the hub's URL while connected.
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)]) uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  var backoff = 1000
+  while alive.get() {
+    let hub = hub_of()
+    if hub != "" {
+      let ok = tunnel_session(os, hub, local_url, name, alive, connected)
+      connected.with(fn(var s: (Str, Str)) { s = ("", "") })
+      if ok { backoff = 1000 }
+    }
+    // Wait before trying again, a little longer each time (to 15 s).
+    var waited = 0
+    while waited < backoff && alive.get() {
+      os.clock.sleep(200ms)
+      waited = waited + 200
+    }
+    backoff = if backoff * 2 > 15000 { 15000 } else { backoff * 2 }
+  }
+}
+
+/// One connection to the hub, until it drops; true when it was made.
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)]) -> Bool uses (clock, net.dial, sync) {
+  let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
+  // One client for every reply of this connection: its pool keeps the TLS
+  // connections to the hub open between replies (a new one per reply costs
+  // a TCP and a TLS handshake: about two round trips over the internet).
+  let reply_c = hxo_client(os.net, 30s, hub)
+  let req = authed_request(http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}", {"Accept": "text/event-stream"}, b""))
+  var stream = c.open(req) ?? _ => return false
+  var tid = ""
+  defer { stream.close() }
+  if stream.head().status != 200 { return false }
+  let nl = "\n".bytes()
+  var buf = b""
+  var data = ""
+  scope sc {
+    while alive.get() {
+      let chunk = match stream.read(16384) {
+        Ok(Some(b)) => b
+        _ => break
+      }
+      buf = Bytes.join([buf, chunk], b"")
+      while true {
+        match buf.cut(nl) {
+          Some((lb, rest)) => {
+            buf = rest
+            let raw = lb.to_str_lossy()
+            let ln = if raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+            if ln == "" {
+              if data != "" {
+                let v = json.parse_value(data) ?? _ => ambient.jobj([])
+                let kind = ambient.get_str(v, "t")
+                if kind == "hello" {
+                  tid = ambient.get_str(v, "tid")
+                  let my_tid = tid
+                  connected.with(fn(var s: (Str, Str)) { s = (hub, my_tid) })
+                } else if kind == "req" && tid != "" {
+                  let my_tid = tid
+                  sc.spawn(fn() { tunnel_answer(os, reply_c, hub, my_tid, local_url, v, alive) })
+                }
+              }
+              data = ""
+            } else if ln.starts_with("data:") {
+              data = data + ln["data:".len()..ln.len()].trim()
+            }
+          }
+          None => break
+        }
+      }
+    }
+    sc.cancel()
+  }
+  tid != ""
+}
+
+fn url_escape_q(s: Str) -> Str {
+  url.query_escape(s)
+}
+
+fn tunnel_post(c: http.Client, hub: Str, tid: Str, rid: Str, kind: Str, body: Bytes) -> Bool uses net.dial {
+  let req = authed_request(http.new_request("POST", "${hub}/tunnel/${tid}/reply/${rid}?kind=${kind}", {"Content-Type": "application/octet-stream"}, body))
+  match c.send(req) {
+    Ok(r) => r.status == 200
+    Err(_) => false
+  }
+}
+
+/// Runs one request from the hub against this CLI's own server and sends the answer back.
+fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: Str, v: json.Value, alive: Atomic[Bool]) uses (clock, net.dial, sync) {
+  let rid = ambient.get_str(v, "rid")
+  let method = ambient.get_str(v, "method")
+  let p = ambient.get_str(v, "path")
+  let q = ambient.get_str(v, "query")
+  var hs: Map[Str, Str] = {}
+  match v.get("headers") {
+    Some(json.Value.Object(pairs)) => {
+      for (k, x) in pairs { hs.put(k, ambient.get_str(ambient.jobj([("v", x)]), "v")) }
+    }
+    _ => {}
+  }
+  let body = base64.decode(ambient.get_str(v, "body")) ?? _ => b""
+  let c = hxo_client(os.net, Duration.from_secs_int(86400), local_url)
+  let req = authed_request(http.new_request(method, "${local_url}${p}${q}", hs, body))
+  var s = match c.open(req) {
+    Ok(x) => x
+    Err(e) => {
+      let full = ambient.jobj([("status", ambient.jint(502)), ("headers", ambient.jobj([("Content-Type", ambient.jstr("application/json"))])), ("body", ambient.jstr(base64.encode(ambient.jobj([("error", ambient.jstr("${e}"))]).encode().bytes())))])
+      let _ = tunnel_post(reply_c, hub, tid, rid, "full", full.encode().bytes())
+      return
+    }
+  }
+  defer { s.close() }
+  let head = s.head()
+  var head_hs: List[(Str, json.Value)] = []
+  for k in ["Content-Type", "Content-Disposition", "Cache-Control"] {
+    match head.headers.get(k) {
+      Some(x) => head_hs.push((k, ambient.jstr(x)))
+      None => {}
+    }
+  }
+  let ct = head.headers.get("Content-Type") ?? ""
+  if !ct.starts_with("text/event-stream") {
+    let all = s.read_all() ?? _ => b""
+    let full = ambient.jobj([("status", ambient.jint(head.status)), ("headers", ambient.jobj(head_hs)), ("body", ambient.jstr(base64.encode(all)))])
+    let _ = tunnel_post(reply_c, hub, tid, rid, "full", full.encode().bytes())
+    return
+  }
+  let hd = ambient.jobj([("status", ambient.jint(head.status)), ("headers", ambient.jobj(head_hs))])
+  if !tunnel_post(reply_c, hub, tid, rid, "head", hd.encode().bytes()) { return }
+  while alive.get() {
+    let chunk = match s.read(16384) {
+      Ok(Some(b)) => b
+      _ => break
+    }
+    // The browser went away (410): stop reading.
+    if !tunnel_post(reply_c, hub, tid, rid, "data", chunk) { return }
+  }
+  let _ = tunnel_post(reply_c, hub, tid, rid, "end", b"")
+}
+
+/// The hub this terminal is connected to ("" when none).
+pub fn tunnel_hub_url(connected: Mutex[(Str, Str)]) -> Str uses sync {
+  connected.with(fn(s: (Str, Str)) -> Str { s.0 })
+}
+
+/// Tells the hub this terminal is leaving, so its sessions go at once.
+/// Call before cancelling the tunnel's task (a cancelled task's request fails).
+pub fn tunnel_goodbye(os: Os, connected: Mutex[(Str, Str)]) uses (net.dial, sync) {
+  let (hub, tid) = connected.with(fn(s: (Str, Str)) -> (Str, Str) { s })
+  if hub == "" || tid == "" { return }
+  let bye = authed_request(http.new_request("POST", "${hub}/tunnel/${tid}/close", {}, b""))
+  let _ = hxo_client(os.net, 3s, hub).send(bye).ignore_err("tunnel close")
+}
+
+/// Asks the hub to let go of a session this terminal is about to open: ""
+/// when it may (or no hub answers: then nothing else can be running it), else
+/// why not.
+pub fn rc_release(os: Os, hub: Str, sid: Str) -> Str uses (net.dial) {
+  if hub == "" || sid == "" { return "" }
+  let req = authed_request(http.new_request("POST", "${hub}/sessions/${sid}/release", {"Content-Type": "application/json"}, b"{}"))
+  match hxo_client(os.net, 5s, hub).send(req) {
+    Ok(resp) => if resp.status == 409 { "a turn of it is running on the Remote Control hub (${plain_url(hub)}); open it when that turn ends" } else { "" }
+    Err(_) => ""
+  }
+}

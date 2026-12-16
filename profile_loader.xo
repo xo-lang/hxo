@@ -52,6 +52,9 @@ pub struct HxoProfileDoc {
   pub bash_cwd: Str = ""
   pub warn_limit_tokens: Int = 0
   pub has_stream: Bool = false
+  pub web_palette: Str = ""
+  pub has_web_collapse: Bool = false
+  pub web_collapse: Bool = true
   pub stream: Bool = true
   pub has_responses_stateful: Bool = false
   pub responses_stateful: Bool = false
@@ -63,6 +66,7 @@ pub struct HxoProfileDoc {
   pub web_enabled: Bool = true
   pub has_web_addr: Bool = false
   pub web_addr: Str = ""
+  pub remote_control: Str = ""
   pub allowed_dirs: List[Str] = []
   pub disallowed_dirs: List[Str] = []
   pub mcps: List[McpSpec] = []
@@ -218,6 +222,12 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
     Some(_) => { doc.has_warn_limit_tokens = true; doc.warn_limit_tokens = 0 }
     None => {}
   }
+  let wp = ambient.get_str(v, "web_palette").trim().to_lower()
+  if wp == "dark" || wp == "light" { doc.web_palette = wp }
+  match v.get("web_collapse") {
+    Some(json.Value.Bool(b)) => { doc.has_web_collapse = true; doc.web_collapse = b }
+    _ => {}
+  }
   match v.get("stream") {
     Some(json.Value.Bool(b)) => { doc.has_stream = true; doc.stream = b }
     _ => {}
@@ -237,6 +247,11 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("web") {
     Some(json.Value.Bool(b)) => { doc.has_web = true; doc.web_enabled = b }
+    _ => {}
+  }
+  match v.get("remote_control") {
+    Some(json.Value.Bool(b)) => { doc.remote_control = if b { "local" } else { "off" } }
+    Some(json.Value.Str(s)) => { doc.remote_control = normalize_remote_control(s) }
     _ => {}
   }
   if ambient.get_str(v, "web_addr").trim() != "" {
@@ -478,9 +493,13 @@ pub fn apply_profile_doc_defaults(
   for (tk, tv) in doc.tool_permissions {
     if proj_doc { cfg.tool_perms_project.put(tk, tv) } else { cfg.tool_perms_global.put(tk, tv) }
   }
+  // Remote Control is the user's choice for every terminal: a project file cannot turn it on.
+  if doc.remote_control != "" && !proj_doc { cfg.remote_control = doc.remote_control }
   if doc.ask_user_mode != "" { cfg.ask_user_mode = doc.ask_user_mode }
   if doc.bash_cwd != "" { cfg.bash_cwd = doc.bash_cwd }
   if doc.has_stream { cfg.stream = doc.stream }
+  if doc.has_web_collapse { cfg.web_collapse = doc.web_collapse }
+  if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_request_compression { cfg.request_compression = doc.request_compression }
   if doc.has_repeat_breaker { cfg.repeat_breaker = doc.repeat_breaker }
@@ -644,7 +663,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     ambient.PluginRow{name: "fs_guard", enabled: false},
     ambient.PluginRow{name: "rewind", enabled: true},
     ambient.PluginRow{name: "ui.web", enabled: true},
-    ambient.PluginRow{name: "ui.theme.claude", enabled: true},
+    ambient.PluginRow{name: "ui.theme.desert", enabled: true},
     ambient.PluginRow{name: "ui.sidebar.files", enabled: true},
     ambient.PluginRow{name: "ui.sidebar.team", enabled: true},
     ambient.PluginRow{name: "ui.cli.claude", enabled: true},
@@ -920,9 +939,9 @@ pub fn builtin_plugin_factories(
     name: "ui.web",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { web_ui_plugin() },
   })
-  facs.put("ui.theme.claude", ambient.PluginFactory{
-    name: "ui.theme.claude",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { claude_theme_plugin(cfg) },
+  facs.put("ui.theme.desert", ambient.PluginFactory{
+    name: "ui.theme.desert",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { desert_theme_plugin(cfg) },
   })
   facs.put("ui.sidebar.files", ambient.PluginFactory{
     name: "ui.sidebar.files",
@@ -934,7 +953,7 @@ pub fn builtin_plugin_factories(
   })
   facs.put("ui.cli.claude", ambient.PluginFactory{
     name: "ui.cli.claude",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_claude_theme_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_desert_theme_plugin() },
   })
   facs.put("ui.cli.tui", ambient.PluginFactory{
     name: "ui.cli.tui",
@@ -1646,4 +1665,13 @@ pub fn remove_mcp_config(
     }
   }
   Ok(("", false))
+}
+
+/// A `remote_control` value as stored: "off", "local", or a remote's name or URL.
+pub fn normalize_remote_control(s: Str) -> Str {
+  let t = s.trim()
+  let l = t.to_lower()
+  if l == "" || l == "off" || l == "false" || l == "no" || l == "none" { return "off" }
+  if l == "on" || l == "true" || l == "yes" || l == "local" || l == "daemon" { return "local" }
+  t
 }

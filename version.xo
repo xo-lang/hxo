@@ -8,6 +8,13 @@ const VERSION: Str = "dev"
 /// The xo toolchain that built this binary.
 const XO_VERSION: Str = ""
 
+/// When scripts/install.sh built it (UTC, yyyymmddHHMMSS): two builds of one
+/// dirty tree share VERSION but not this.
+const BUILD_ID: Str = ""
+
+/// The identity a running daemon is compared by: version and build time.
+pub fn hxo_build_id() -> Str { if BUILD_ID == "" { VERSION } else { "${VERSION}+${BUILD_ID}" } }
+
 /// This binary's version alone ("v0.2.0-117-g7f49fc1", or "dev").
 pub fn hxo_version() -> Str { VERSION }
 

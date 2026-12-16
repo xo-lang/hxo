@@ -1,4 +1,4 @@
-// Plugin-driven Web UI + Claude-style theme (`ui.theme.claude`), Workspace
+// Plugin-driven Web UI + Desert theme (`ui.theme.desert`), Workspace
 // File Sidebar (`ui.sidebar.files`), and Claude-style CLI ANSI theme
 // (`ui.cli.claude`) composed via Ambient priority-shadowed service slots.
 //
@@ -12,14 +12,15 @@ use std/template
 pub const WEB_INDEX_HTML: Str = embed("web/index.html")
 pub const WEB_APP_CSS: Str = embed("web/app.css")
 pub const WEB_APP_JS: Str = embed("web/app.js")
+pub const WEB_VENDOR_JS: Str = embed("web/vendor.js")
 const DEFAULT_THEME_CSS: Str = embed("web/theme_default.css")
-const CLAUDE_THEME_CSS: Str = embed("web/theme_claude.css")
+const DESERT_THEME_CSS: Str = embed("web/theme_desert.css")
 
-fn claude_theme_css(palette: Str) -> Str {
+fn desert_theme_css(palette: Str) -> Str {
   if palette == "light" {
-    CLAUDE_THEME_CSS + "\n:root{--bg:#F7F4EE;--surface:#FFFFFF;--surface-2:#F0EBE1;--border:#E3DACB;--text:#1F1C18;--muted:#756E63;--accent:#C15F3C;--accent-hover:#AD5130;--accent-soft:rgba(193,95,60,0.12);--ok:#2E7D52;--warn:#B87A14;--err:#C0392B;}\n"
+    DESERT_THEME_CSS + "\n:root{--bg:#F7F4EE;--surface:#FFFFFF;--surface-2:#F0EBE1;--border:#E3DACB;--text:#1F1C18;--muted:#756E63;--accent:#C15F3C;--accent-hover:#AD5130;--accent-soft:rgba(193,95,60,0.12);--ok:#2E7D52;--warn:#B87A14;--err:#C0392B;}\n"
   } else {
-    CLAUDE_THEME_CSS
+    DESERT_THEME_CSS
   }
 }
 
@@ -40,11 +41,11 @@ pub fn web_ui_plugin() -> ambient.PluginSpec {
   }
 }
 
-/// `ui.theme.claude` Ambient plugin: shadows `ui:theme` at priority 50 with
+/// `ui.theme.desert` Ambient plugin: shadows `ui:theme` at priority 50 with
 /// warm obsidian/ivory palette, terra-cotta accent `#D97757`, and serif reading prose.
-pub fn claude_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
+pub fn desert_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
   ambient.PluginSpec{
-    name: "ui.theme.claude",
+    name: "ui.theme.desert",
     config: config,
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       let palette = ambient.get_str(ctx.config, "palette")
@@ -52,11 +53,11 @@ pub fn claude_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.Plu
       let title0 = ambient.get_str(ctx.config, "brand_title")
       let title = if title0 != "" { title0 } else { "Hxo" }
       let _ = ctx.provide("ui:theme", ambient.jobj([
-        ("name", ambient.jstr("claude")),
+        ("name", ambient.jstr("desert")),
         ("palette", ambient.jstr(pal)),
         ("brand_title", ambient.jstr(title)),
         ("brand_icon", ambient.jstr("")),
-        ("css", ambient.jstr(claude_theme_css(pal))),
+        ("css", ambient.jstr(desert_theme_css(pal))),
       ]), 50)
       Ok(())
     },
@@ -111,7 +112,7 @@ pub fn cli_tui_plugin() -> ambient.PluginSpec {
 
 /// `ui.cli.claude` Ambient plugin: provides ANSI truecolor palette tokens for
 /// `hxo chat` (`ui:cli_theme`, priority 50). Disable to revert to plain text.
-pub fn cli_claude_theme_plugin() -> ambient.PluginSpec {
+pub fn cli_desert_theme_plugin() -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "ui.cli.claude",
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
@@ -180,7 +181,7 @@ pub fn render_web_ui_html(rt: ambient.Ambient, cfg: HxoConfig, initial_sid: Str 
     _ => {}
   }
   let data = ambient.jobj([
-    ("palette", ambient.jstr(ambient.get_str(theme, "palette"))),
+    ("palette", ambient.jstr(if cfg.web_palette != "" { cfg.web_palette } else { ambient.get_str(theme, "palette") })),
     ("brand_title", ambient.jstr(ambient.get_str(theme, "brand_title"))),
     ("brand_icon", ambient.jstr(ambient.get_str(theme, "brand_icon"))),
     ("theme_css", template.css(full_css)),
