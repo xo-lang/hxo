@@ -1235,3 +1235,40 @@ test "only the hxo process hosting a session wakes it for mail" uses (clock, env
   }, os)
   expect(rc) == 0
 }
+
+test "a turn starts from the session file when another hxo saved it since" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_reload_${o.clock.now().unix_millis()}"
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    o.fs.create_dir_all(base)?
+    // Terminal a made the session and saved it; terminal b opened it.
+    let a = new_session_store(base)
+    let b = new_session_store(base)
+    let s = a.create_session(o.clock, base, "edit")
+    a.append_received_messages(s.id, "first")
+    a.persist_session_file(o.fs, s.id)?
+    let _ = b.load_session_file(o.fs, s.id)?
+    expect((b.get_session(s.id) ?? fault("b")).messages.len()) == 1
+    b.push_event(o.clock, s.id, "text", 1, "shown in b's terminal")
+    let ev_before = (b.get_session(s.id) ?? fault("b")).events.len()
+    // Nothing changed on disk: no reload.
+    expect(b.reload_if_changed_on_disk(o.fs, o.clock, s.id)) == false
+    // a works on and saves again (a later modified time).
+    o.clock.sleep(20ms)
+    a.append_received_messages(s.id, "second")
+    a.persist_session_file(o.fs, s.id)?
+    expect(b.reload_if_changed_on_disk(o.fs, o.clock, s.id)) == true
+    let sb = b.get_session(s.id) ?? fault("b")
+    expect(sb.messages.len()) == 2
+    // b's event list is kept (its clients follow it) with a note added.
+    expect(sb.events.len()) == ev_before + 1
+    expect(sb.events[sb.events.len() - 1].kind) == "session_reloaded"
+    // Once taken, the same save is not taken again; b's own save is not a change.
+    expect(b.reload_if_changed_on_disk(o.fs, o.clock, s.id)) == false
+    o.clock.sleep(20ms)
+    b.persist_session_file(o.fs, s.id)?
+    expect(b.reload_if_changed_on_disk(o.fs, o.clock, s.id)) == false
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

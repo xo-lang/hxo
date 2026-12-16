@@ -153,6 +153,8 @@ pub fn persist_session_via_ambient(
       ("id", ambient.jstr(sid)),
       ("payload", payload),
     ]))?
+    // This process's own save: not a sign that another hxo changed it.
+    st.note_disk_seen(fs, sid, st.session_file_path(sid))
     return Ok(())
   }
   st.persist_session_file(fs, sid)

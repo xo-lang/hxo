@@ -633,6 +633,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     if !steps.is_empty() {
       scr.set_todos_idle(io, pal, false)
     }
+  } else if kind == "session_reloaded" {
+    att_note(io, scr, pal, r, "${pal.muted}↻${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
   } else if kind == "compacted" || kind == "auto_continue" || kind == "verify_nudge" {
     att_note(io, scr, pal, r, "${pal.muted}✳${pal.reset} ", "${pal.muted}[t${turn} ${kind}] ${msg}${pal.reset}")
   } else if (kind == "done" || kind == "canceled") && r.summary_shown {

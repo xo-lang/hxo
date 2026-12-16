@@ -944,6 +944,8 @@ pub fn run_hxo_turn(
       None => {}
     }
   }
+  // Used in another hxo since this one last saved it: start from that copy.
+  let _ = st.reload_if_changed_on_disk(os.fs, os.clock, sid)
   // The process running a turn hosts the session: its mailbox wakes it here.
   claim_session_host(os.fs, os.clock, st, sid)
   run_hxo_turn_held(os, rt, st, sid, user_prompt, cfg, image_paths)

@@ -168,6 +168,9 @@ pub struct SessionStore {
   pub live_persist: Bool = false
   /// This process in `active/<sid>.host` files ("" = no hosting checks).
   host_tag: Mutex[Str]
+  /// sid -> the session file's modified time (unix ms) when this process
+  /// last wrote or read it: a later time means another hxo saved it since.
+  disk_seen: Mutex[Map[Str, Int]]
 }
 
 pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore {
@@ -186,6 +189,7 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
     session_dirs: Mutex.new({}),
     session_envs: Mutex.new({}),
     host_tag: Mutex.new(""),
+    disk_seen: Mutex.new({}),
   }
 }
 
@@ -1840,7 +1844,74 @@ pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str use
   fs.create_dir_all(dir) ?? e => return Err("mkdir sessions: ${e}")
   let payload = encode_session_value(s).encode()
   fs.write(fp, payload.bytes()) ?? e => return Err("write session: ${e}")
+  st.note_disk_seen(fs, sid, fp)
   Ok(())
+}
+
+/// The session file's path in its folder's state dir ("" with no files).
+pub fn (st: SessionStore) session_file_path(sid: Str) -> Str {
+  if st.state_dir == "" || st.state_dir == ":memory:" { return "" }
+  path.join(path.join(st.session_state_dir(sid), "sessions"), "${sid}.json")
+}
+
+fn file_mtime_ms(fs: Fs, fp: Str) -> Int uses fs.read {
+  match fs.stat(fp) {
+    Ok(Some(info)) => info.modified.unix_millis()
+    _ => 0
+  }
+}
+
+/// Records the file's modified time as this process's view of the session.
+pub fn (st: SessionStore) note_disk_seen(fs: Fs, sid: Str, fp: Str) uses fs.read {
+  let mt = file_mtime_ms(fs, fp)
+  if mt <= 0 { return }
+  let _ = st.disk_seen.with(fn(var m: Map[Str, Int]) -> Int {
+    m.put(sid, mt)
+    0
+  })
+}
+
+/// Before a turn: when another hxo saved the session since this process
+/// last wrote or read it (a session used in two terminals in turn), take
+/// its messages and settings from the file, so the turn neither works from
+/// an old copy nor saves over the other's work. The in-memory event list is
+/// kept (terminals and the Web UI follow it by sequence number) and a
+/// `session_reloaded` event says what happened. True when it reloaded.
+pub fn (st: SessionStore) reload_if_changed_on_disk(fs: Fs, clock: Clock, sid: Str) -> Bool uses (clock, fs.read, sync) {
+  let fp = st.session_file_path(sid)
+  if fp == "" { return false }
+  let mt = file_mtime_ms(fs, fp)
+  // Check and record in one step: only one caller reloads a given save.
+  let newer = st.disk_seen.with(fn(var m: Map[Str, Int]) -> Bool {
+    let seen = m.get(sid) ?? 0
+    if seen <= 0 || mt <= seen { return false }
+    m.put(sid, mt)
+    true
+  })
+  if !newer { return false }
+  let raw = fs.read_text(fp) ?? _ => return false
+  let v = json.parse_value(raw) ?? _ => return false
+  let fresh = decode_session_value(v)
+  if fresh.id != sid { return false }
+  let before = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(cur) => {
+        var f = fresh
+        f.events = cur.events
+        f.cancel_flag = cur.cancel_flag
+        f.live_stream_chars = cur.live_stream_chars
+        f.status = cur.status
+        if !path.is_abs(f.workspace) { f.workspace = cur.workspace }
+        m.put(sid, f)
+        cur.messages.len()
+      }
+      None => -1
+    }
+  })
+  if before < 0 { return false }
+  let n1 = fresh.messages.len()
+  st.push_event(clock, sid, "session_reloaded", fresh.turns, "Another hxo saved this session since this terminal last did; picked up its latest copy (${before} -> ${n1} messages).")
+  true
 }
 
 /// Tie session `sid` to the project of its workspace (creating the project
@@ -1905,6 +1976,7 @@ pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str u
     if fixed != "" { sess.workspace = fixed }
   }
   st.put_loaded_session(sess)
+  st.note_disk_seen(fs, sid, fp)
   Ok(sess)
 }
 
