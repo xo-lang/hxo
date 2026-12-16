@@ -46,12 +46,17 @@ pub fn tool_level_label(level: Str) -> Str {
 pub fn tool_perm_rows_json(tools: List[ToolDef], cfg: HxoConfig) -> json.Value {
   var out: List[json.Value] = []
   var names: List[Str] = []
-  for td in tools { names.push(td.name) }
+  var has_agent = false
+  for td in tools {
+    names.push(td.name)
+    if td.name == "Agent" || td.name == "SubagentFork" { has_agent = true }
+  }
+  if has_agent { names.push(PARALLEL_AGENTS) }
   names = names.sort()
   for n in names {
     var td_o: ToolDef? = None
     for td in tools { if td.name == n { td_o = Some(td) } }
-    let cls = tool_call_class(td_o, n, ambient.jobj([]))
+    let cls = if n == PARALLEL_AGENTS { "write" } else { tool_call_class(td_o, n, ambient.jobj([])) }
     let (lvl, src) = effective_tool_permission(cfg, n, cls)
     out.push(ambient.jobj([
       ("name", ambient.jstr(n)),
@@ -108,7 +113,7 @@ pub fn build_perm_picker(rows: List[ToolPermRow], selected: Int) -> tui.PickerMe
   var items: List[tui.PickerItem] = []
   for r in rows {
     let where = if r.source == "project" { " (project)" } else if r.source == "global" { "" } else { " (default)" }
-    items.push(tui.PickerItem{value: r.name, label: "${r.name}: ${tool_level_label(r.level)}${where}", description: if r.name == "Agent" || r.name == "SubagentFork" { "read (a worker: destructive)" } else { r.class }, active: false})
+    items.push(tui.PickerItem{value: r.name, label: "${r.name}: ${tool_level_label(r.level)}${where}", description: if r.name == "Agent" || r.name == "SubagentFork" { "read (a worker: destructive; never in ask mode)" } else if r.name == PARALLEL_AGENTS { "two or more agents in one reply: one ask" } else { r.class }, active: false})
   }
   let sel = if selected < 0 { 0 } else if selected >= items.len() { if items.is_empty() { 0 } else { items.len() - 1 } } else { selected }
   tui.PickerMenu{

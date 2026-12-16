@@ -777,3 +777,23 @@ test "a long list keeps the cursor in the middle row while it scrolls" {
   expect(list_more_line(8, 18, 26)) == "↑ 8 more  ↓ 8 more"
   expect(list_more_line(16, 26, 26)) == "↑ 16 more"
 }
+
+test "a wrapped picker's frame height counts every row it draws (no stray lines on redraw)" {
+  let long = "word word word word word word word word word word word word word word word word word word"
+  let pm = PickerMenu{
+    title: "Allow ParallelAgents?",
+    subtitle: "2 agents at once:\n1) ${long} 2) ${long}",
+    items: [
+      PickerItem{value: "a", label: "Yes", description: "", active: false},
+      PickerItem{value: "b", label: "No, and tell the agent", description: "${long} ${long}", active: false},
+    ],
+    wrap: true,
+  }
+  let st = TuiState{rows: 30, cols: 60, mode: "ask", status_hint: "", status_line2: "", activity_line: "working", tip_line: "", approval_prompt: "", picker: Some(pm), editor: LineEditor{}, slash_cmds: [], slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 0, last_was_blank: false}
+  let frame = build_picker_ansi(st, pm, CliPalette{})
+  // Every row break is a counted \r\n; the subtitle's own line break is gone.
+  expect(frame.split("\n").len()) == frame.split("\r\n").len()
+  expect(footer_visual_rows(st)) == frame.split("\n").len()
+  // Wrapped: more rows than the unwrapped 1 + title + subtitle + blank + 2 items + blank + hint.
+  expect(footer_visual_rows(st) > 9) == true
+}

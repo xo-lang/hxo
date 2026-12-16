@@ -707,7 +707,7 @@ fn repeat_str(s: Str, n: Int) -> Str {
   sb.freeze()
 }
 
-fn utf8_clip_cols(s: Str, max_cols: Int) -> Str {
+pub fn utf8_clip_cols(s: Str, max_cols: Int) -> Str {
   if max_cols <= 0 { return "" }
   let bs = s.bytes()
   var i = 0
@@ -1769,7 +1769,22 @@ pub fn footer_cursor_offset(st: TuiState) -> Int {
   ws.len()
 }
 
-fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
+/// Picker text on one line: a line break would move the cursor without the
+/// frame counting the row.
+fn picker_one_line(s: Str) -> Str { s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+
+fn build_picker_ansi(st: TuiState, pm0: PickerMenu, pal: CliPalette) -> Str {
+  var pm = pm0
+  pm.title = picker_one_line(pm0.title)
+  pm.subtitle = picker_one_line(pm0.subtitle)
+  var its: List[PickerItem] = []
+  for it0 in pm0.items {
+    var it = it0
+    it.label = picker_one_line(it0.label)
+    it.description = picker_one_line(it0.description)
+    its.push(it)
+  }
+  pm.items = its
   let rule = repeat_str("─", st.cols)
   let hi = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
   var sb = StrBuilder.new()
@@ -2225,23 +2240,9 @@ fn footer_visual_rows(st: TuiState) -> Int {
   }
   match st.picker {
     Some(pm) => {
-      total = total + 1 + 1 // rule + title
-      if pm.subtitle.trim() != "" { total = total + 1 }
-      total = total + 1 // blank
-      let n = pm.items.len()
-      if n == 0 {
-        total = total + 1
-      } else {
-        let max_rows = list_rows(if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 })
-        var sel = pm.selected
-        if sel < 0 { sel = 0 }
-        if sel >= n { sel = n - 1 }
-        let (win_start, win_end) = list_window(sel, n, max_rows)
-        total = total + (win_end - win_start)
-        if n > win_end - win_start { total = total + 1 }
-      }
-      total = total + 2 // blank + hint
-      return total
+      // Exactly the rows the picker frame draws (wrapped titles, subtitles
+      // and descriptions included), activity lines above it too.
+      return build_picker_ansi(st, pm, CliPalette{}).split("\n").len()
     }
     None => {}
   }

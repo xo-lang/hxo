@@ -647,6 +647,23 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
           ]))
         }
 
+        // Ask mode: a subagent only researches (read-only); a worker or a new
+        // git worktree would change files without asking.
+        if mode == "ask" && (tool == "Agent" || tool == "SubagentFork") {
+          let role_a = ambient.get_str(inp, "role").trim().to_lower()
+          let iso_a = ambient.get_str(inp, "isolation").trim().to_lower()
+          if role_a == "worker" || iso_a == "worktree" {
+            return Ok(ambient.jobj([
+              ("session_id", ambient.jstr(sid)),
+              ("tool", ambient.jstr(tool)),
+              ("input", inp),
+              ("decision", ambient.jstr("deny")),
+              ("policy_class", ambient.jstr("ask_mode_agent")),
+              ("reason", ambient.jstr(if role_a == "worker" { "ask mode: subagents only research (read-only); use role researcher, or the user switches to edit mode for a worker" } else { "ask mode: a subagent cannot create a git worktree; leave isolation unset" })),
+            ]))
+          }
+        }
+
         // 0.5. Plan mode: keep tool schemas stable for KV cache, deny any call that is not read-only.
         if mode == "plan" && cls != "read" {
           return Ok(ambient.jobj([

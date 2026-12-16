@@ -196,6 +196,10 @@ pub fn tool_call_class(td: ToolDef?, name: Str, input: json.Value) -> Str {
   }
 }
 
+/// The permission entry for two or more subagents started in one reply
+/// (not a tool: one approval covers the group).
+pub const PARALLEL_AGENTS: Str = "ParallelAgents"
+
 /// The permission levels a tool can have.
 pub fn tool_permission_levels() -> List[Str] { ["allow", "approval", "ask", "block"] }
 

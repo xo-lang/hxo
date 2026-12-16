@@ -6,6 +6,7 @@
 use github.com/xo-lang/ambient
 use std/base64
 use std/json
+use github.com/xo-lang/hxo/tui
 
 pub const TOOL_SCHEMA_PREFIX: Str = "tool_schema:"
 pub const TOOL_EXEC_PREFIX: Str = "tool:"
@@ -1361,8 +1362,38 @@ pub fn run_hxo_turn(
       calls.push(c1)
     }
 
+    // 5.9. Two or more subagents in one reply: one approval for the group
+    // (the ParallelAgents level; by default it asks in ask mode).
+    var agents_denied: Map[Str, Str] = {}
+    var agent_ids: List[Str] = []
+    var agent_tasks: List[Str] = []
+    for c in calls {
+      if c.name == "Agent" || c.name == "SubagentFork" {
+        agent_ids.push(c.id)
+        let t1 = ambient.get_str(c.input, "task").trim().replace("\n", " ")
+        let t2 = tui.utf8_clip_cols(t1, 90)
+        agent_tasks.push("${agent_tasks.len() + 1}) ${if t2.len() < t1.len() { "${t2}…" } else { t2 }}")
+      }
+    }
+    if agent_ids.len() > 1 && cfg.approval_mode != "pause" && !s.cancel_flag.get() {
+      let (pa_perm, _) = effective_tool_permission(cfg, PARALLEL_AGENTS, "write")
+      let pa_ask = pa_perm == "ask" || (pa_perm == "approval" && s.mode == "ask")
+      if pa_perm == "block" {
+        for aid0 in agent_ids { agents_denied.put(aid0, "Policy denied: ParallelAgents is blocked by your tool permissions; start one agent at a time.") }
+      } else if pa_ask && !st.is_tool_approved_for_session(sid, PARALLEL_AGENTS) {
+        let pa_apr = st.request_approval(sid, PARALLEL_AGENTS, "${agent_ids.len()} agents at once: ${agent_tasks.join(" · ")}")
+        st.push_event(os.clock, sid, "approval_required", s.turns, json.encode_str(pa_apr))
+        let (pa_ok, pa_note) = st.wait_approval_note(os.clock, pa_apr.id, s.cancel_flag)
+        if !pa_ok {
+          let msg = if pa_note != "" { "The user denied starting ${agent_ids.len()} agents at once and said: ${pa_note}" } else { "The user denied starting ${agent_ids.len()} agents at once (${pa_apr.id})." }
+          for aid1 in agent_ids { agents_denied.put(aid1, msg) }
+          st.push_event(os.clock, sid, "approval_denied", s.turns, "${PARALLEL_AGENTS} (${pa_apr.id})")
+        }
+      }
+    }
+
     // 6. Execute tool batch (parallel read-only + researcher Agent fast path when all allowed).
-    var all_ro = calls.len() >= 2
+    var all_ro = calls.len() >= 2 && agents_denied.is_empty()
     if all_ro {
       for c in calls {
         match tool_map.get(c.name) {
@@ -1511,9 +1542,16 @@ pub fn run_hxo_turn(
 
       var permitted = true
       var out_txt = ""
-      if dec == "deny" {
+      let group_denied = agents_denied.get(c.id) ?? ""
+      if group_denied != "" {
         permitted = false
-        out_txt = "Policy denied: ${reason}. A permission rule in your hxo config blocks this call; uses of ${c.name} the rule does not match still work."
+        out_txt = group_denied
+      } else if dec == "deny" {
+        permitted = false
+        let pcls = ambient.get_str(bt_tool_out, "policy_class")
+        // Only a config rule gets the rule note; a mode or a tool's level says why on its own.
+        let rule_note = if pcls == "ask_mode_agent" || pcls == "plan_mode" || pcls == "tool_permission" { "" } else { " A permission rule in your hxo config blocks this call; uses of ${c.name} the rule does not match still work." }
+        out_txt = "Policy denied: ${reason}.${rule_note}"
         st.push_event(os.clock, sid, "policy_denied", s.turns, "${c.name}: ${reason}")
       } else if dec == "redirect" {
         permitted = false

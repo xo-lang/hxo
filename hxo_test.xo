@@ -5838,3 +5838,34 @@ test "tool permissions load per file: the project's win over the global ones, an
   let g = os.fs.read_text("${home}/.hxo/config.json")?
   expect(g.contains("\"model\"")) == true
 }
+
+test "ask mode: subagents only research; ParallelAgents is listed with the tools" uses sync {
+  let rt = ambient.new_ambient({})
+  let _ = rt.mount(policy_plugin()).ignore_err("mount policy")
+  let decide = fn(mode: Str, inp: json.Value) -> json.Value uses sync {
+    rt.run_pipeline("before_tool", ambient.jobj([
+      ("session_id", ambient.jstr("s1")),
+      ("mode", ambient.jstr(mode)),
+      ("tool", ambient.jstr("Agent")),
+      ("tool_class", ambient.jstr(tool_call_class(None, "Agent", inp))),
+      ("permission", ambient.jstr("allow")),
+      ("input", inp),
+      ("decision", ambient.jstr("allow")),
+    ])) ?? _ => ambient.jobj([])
+  }
+  let worker = ambient.jobj([("task", ambient.jstr("fix it")), ("role", ambient.jstr("worker"))])
+  let wt = ambient.jobj([("task", ambient.jstr("look")), ("isolation", ambient.jstr("worktree"))])
+  let research = ambient.jobj([("task", ambient.jstr("look"))])
+  // Even with Agent set to Always allow, ask mode refuses a worker or a new worktree.
+  expect(ambient.get_str(decide("ask", worker), "decision")) == "deny"
+  expect(ambient.get_str(decide("ask", worker), "reason").contains("only research")) == true
+  expect(ambient.get_str(decide("ask", wt), "decision")) == "deny"
+  expect(ambient.get_str(decide("ask", research), "decision")) == "allow"
+  expect(ambient.get_str(decide("edit", worker), "decision")) == "allow"
+
+  let tools = [ToolDef{name: "Agent", description: "", input_schema: ambient.jobj([])}]
+  let rows = tool_perm_rows_from_json(tool_perm_rows_json(tools, HxoConfig{}).encode())
+  expect(rows.len()) == 2
+  expect(rows[1].name) == PARALLEL_AGENTS
+  expect(rows[1].level) == "approval"
+}
