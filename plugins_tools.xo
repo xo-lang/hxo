@@ -1888,6 +1888,21 @@ pub fn rebase_tool_args(kind: Str, args: json.Value, base: Str) -> json.Value {
     if fp.trim() == "" { return args }
     return json_obj_set(args, "file_path", ambient.jstr(rebase_rel_path(base, fp)))
   }
+  // Lsp follows the shell too: its file, and the folder its xo lookups
+  // search (the shell's folder when no path is given), as Glob and Grep do.
+  if kind == "Lsp" {
+    var out = args
+    let lfp = ambient.get_str(args, "file_path")
+    if lfp.trim() != "" { out = json_obj_set(out, "file_path", ambient.jstr(rebase_rel_path(base, lfp))) }
+    let lop = ambient.get_str(args, "op").trim().to_lower()
+    let lp = ambient.get_str(args, "path")
+    if lp.trim() != "" {
+      out = json_obj_set(out, "path", ambient.jstr(rebase_rel_path(base, lp)))
+    } else if lop == "xo_def" || lop == "xo_refs" || lop == "xo_doc" || lop == "workspace_symbols" {
+      out = json_obj_set(out, "path", ambient.jstr(base))
+    }
+    return out
+  }
   if kind == "Glob" || kind == "Grep" {
     let sp = ambient.get_str(args, "path")
     let np = if sp.trim() == "" { base } else { rebase_rel_path(base, sp) }

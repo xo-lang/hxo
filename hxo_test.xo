@@ -5586,3 +5586,15 @@ test "a diff of two edits apart keeps the unchanged lines between them" {
   let near = format_unified_diff("/w/a.xo", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n", "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nK\nl\n")
   expect(near.split("\n").filter(fn(l: Str) -> Bool { l.starts_with("@@") }).len()) == 2
 }
+
+test "Lsp follows the shell's folder, as the file tools do" {
+  let b = "/w/xo-wt/fix-1"
+  let a = rebase_tool_args("Lsp", ambient.jobj([("op", ambient.jstr("hover")), ("file_path", ambient.jstr("compiler/lexer/lexer.xo")), ("line", ambient.jint(52))]), b)
+  expect(ambient.get_str(a, "file_path")) == "/w/xo-wt/fix-1/compiler/lexer/lexer.xo"
+  let r = rebase_tool_args("Lsp", ambient.jobj([("op", ambient.jstr("xo_refs")), ("query", ambient.jstr("lex"))]), b)
+  expect(ambient.get_str(r, "path")) == "/w/xo-wt/fix-1"
+  let r2 = rebase_tool_args("Lsp", ambient.jobj([("op", ambient.jstr("xo_refs")), ("query", ambient.jstr("lex")), ("path", ambient.jstr("compiler"))]), b)
+  expect(ambient.get_str(r2, "path")) == "/w/xo-wt/fix-1/compiler"
+  let abs = rebase_tool_args("Lsp", ambient.jobj([("op", ambient.jstr("hover")), ("file_path", ambient.jstr("/x/a.xo"))]), b)
+  expect(ambient.get_str(abs, "file_path")) == "/x/a.xo"
+}
