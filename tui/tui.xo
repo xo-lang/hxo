@@ -1123,6 +1123,92 @@ pub fn tree_branch_block(block: Str, first_pfx: Str, rest_pfx: Str, drop_gutter:
 }
 
 /// The line that opens a parallel batch in the tree display.
+/// A running (or just finished) tool call, for the live area above the spinner.
+pub struct LiveCall {
+  pub msg: Str
+  pub start_ms: Int
+  pub end_ms: Int = 0
+  /// A Bash call's timeout in seconds; 0 shows none.
+  pub timeout_s: Int = 0
+  /// "" while it runs; then tool_done_status's "ok", "error" or "hint".
+  pub status: Str = ""
+}
+
+/// The most calls the live area lists before "+N more".
+pub const LIVE_CALLS_MAX: Int = 5
+
+/// A timeout as it was set: `10m`, `90s`, `2m 30s`.
+pub fn format_timeout_secs(s: Int) -> Str {
+  if s >= 60 && s % 60 == 0 { "${s / 60}m" } else { format_elapsed_secs(s) }
+}
+
+fn live_call_time(c: LiveCall, now: Int) -> Str {
+  let end = if c.status != "" && c.end_ms > 0 { c.end_ms } else { now }
+  let secs = if end > c.start_ms { (end - c.start_ms) / 1000 } else { 0 }
+  let t = format_elapsed_secs(secs)
+  if c.status != "" { t } else if c.timeout_s > 0 { "${t} / ${format_timeout_secs(c.timeout_s)} timeout" } else { t }
+}
+
+/// A call's dot: pulsing white and grey while it runs, then its result's color.
+fn live_dot(status: Str, pulse_on: Bool, pal: CliPalette) -> Str {
+  if !pal.ansi { return "⏺" }
+  let col = if status == "" { if pulse_on { "\x1b[97m" } else { pal.muted } } else if status == "error" { pal.err } else if status == "hint" { "\x1b[38;2;242;204;96m" } else { pal.ok }
+  "${col}⏺${pal.reset}"
+}
+
+/// `Name(args)` on one line within `budget` columns.
+fn live_call_label(msg: Str, budget: Int, pal: CliPalette) -> Str {
+  let (tname, arg0) = tool_call_summary(msg)
+  let arg = arg0.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+  let room = budget - utf8_col_len(tname) - 2
+  if arg == "" || room < 4 { return "${pal.bold}${utf8_clip_cols(tname, if budget > 1 { budget } else { 1 })}${pal.reset}" }
+  "${pal.bold}${tname}${pal.reset}${pal.muted}(${utf8_clip_cols(arg, room)})${pal.reset}"
+}
+
+/// The live area's lines for the running calls, each one terminal row:
+///   one call:     `⏺ Bash(make test)` / `  ⎿ Running… 59s / 10m timeout`
+///   a batch tree: `⏺ 2 tools in parallel · 1m 8s` / `  ├ ⏺ Bash(…)  1m 8s / 10m timeout` / `  └ …`
+///   flat, many:   `⏺ Bash(…)  1m 8s / 10m timeout`, one per call
+/// `batch_ms` > 0 marks a batch (tree layout when `tree`). Running dots pulse
+/// with the clock; finished ones keep their result's color until the batch ends.
+pub fn render_live_calls(calls: List[LiveCall], batch_ms: Int, tree: Bool, now: Int, pal: CliPalette, cols: Int) -> List[Str] {
+  var out: List[Str] = []
+  if calls.is_empty() && batch_ms <= 0 { return out }
+  let w = if cols > 20 { cols - 1 } else { 19 }
+  let pulse_on = (now / 500) % 2 == 0
+  if calls.len() == 1 && batch_ms <= 0 {
+    let c = calls[0]
+    out.push("${live_dot(c.status, pulse_on, pal)} ${live_call_label(c.msg, w - 2, pal)}")
+    let state = if c.status == "" { "Running…" } else if c.status == "error" { "Failed" } else { "Done" }
+    out.push("  ${pal.muted}⎿ ${utf8_clip_cols("${state} ${live_call_time(c, now)}", w - 4)}${pal.reset}")
+    return out
+  }
+  let as_tree = tree && batch_ms > 0
+  if as_tree {
+    var any_running = calls.is_empty()
+    for c in calls { if c.status == "" { any_running = true } }
+    let secs = if now > batch_ms { (now - batch_ms) / 1000 } else { 0 }
+    let n = calls.len()
+    out.push("${live_dot(if any_running { "" } else { "ok" }, pulse_on, pal)} ${pal.bold}${n} tools in parallel${pal.reset} ${pal.muted}· ${format_elapsed_secs(secs)}${pal.reset}")
+  }
+  let shown = if calls.len() > LIVE_CALLS_MAX { LIVE_CALLS_MAX } else { calls.len() }
+  var i = 0
+  while i < shown {
+    let c = calls[i]
+    let last = i == calls.len() - 1 || (i == shown - 1 && calls.len() > shown)
+    let lead = if as_tree { if last && calls.len() <= shown { "  └ " } else { "  ├ " } } else { "" }
+    let t = live_call_time(c, now)
+    let budget = w - utf8_col_len(lead) - 2 - utf8_col_len(t) - 2
+    out.push("${pal.muted}${lead}${pal.reset}${live_dot(c.status, pulse_on, pal)} ${live_call_label(c.msg, if budget > 8 { budget } else { 8 }, pal)}  ${pal.muted}${t}${pal.reset}")
+    i = i + 1
+  }
+  if calls.len() > shown {
+    let lead = if as_tree { "  └ " } else { "  " }
+    out.push("${pal.muted}${lead}… +${calls.len() - shown} more${pal.reset}")
+  }
+  out
+}
+
 pub fn format_batch_header(n: Int, ms: Int, pal: CliPalette) -> Str {
   let dur = if ms >= 1000 { "${ms / 1000}.${(ms % 1000) / 100}s" } else { "${ms}ms" }
   let dot = if pal.ansi { "${pal.ok}⏺${pal.reset} " } else { "⏺ " }
@@ -1610,6 +1696,8 @@ struct TuiState {
   todos_collapsed: Bool = false
   todos_paused: Bool = false
   queued: List[Str] = []
+  /// The running tool calls, drawn above the spinner (render_live_calls).
+  running: List[Str] = []
   inbox: List[Str] = []
   todo_anim_frame: Int = 0
   editor: LineEditor
@@ -1849,9 +1937,14 @@ fn push_activity_and_todos_widths(var widths: List[Int], st: TuiState) {
   let has_act = st.activity_line != ""
   let has_todos = !st.todos.is_empty()
   let has_queued = !st.queued.is_empty() || !st.inbox.is_empty()
-  if !has_act && !has_todos && !has_queued { return }
+  let has_running = !st.running.is_empty()
+  if !has_act && !has_todos && !has_queued && !has_running { return }
   if !st.last_was_blank {
     widths.push(0)
+  }
+  if has_running {
+    for ln in st.running { widths.push(ansi_vis_cols(ln)) }
+    if has_act || has_todos || has_queued { widths.push(0) }
   }
   if has_act {
     widths.push(ansi_vis_cols(st.activity_line))
@@ -1884,9 +1977,14 @@ fn write_activity_and_todos_ansi(var sb: StrBuilder, st: TuiState, pal: CliPalet
   let has_act = st.activity_line != ""
   let has_todos = !st.todos.is_empty()
   let has_queued = !st.queued.is_empty() || !st.inbox.is_empty()
-  if !has_act && !has_todos && !has_queued { return }
+  let has_running = !st.running.is_empty()
+  if !has_act && !has_todos && !has_queued && !has_running { return }
   if !st.last_was_blank {
     sb.write("\r\x1b[2K\r\n")
+  }
+  if has_running {
+    for ln in st.running { sb.write("\r\x1b[2K${ln}\r\n") }
+    if has_act || has_todos || has_queued { sb.write("\r\x1b[2K\r\n") }
   }
   if has_act {
     sb.write("\r\x1b[2K${st.activity_line}\r\n")
@@ -2675,6 +2773,22 @@ pub fn (tui: TuiScreen) set_status_hint(io: Stdio, pal: CliPalette, hint: Str) u
 
 /// Update the live animated spinner & tip rows directly above the composer.
 /// Pass empty strings to hide the activity block cleanly when idle.
+/// The live area's running-call lines (render_live_calls); [] clears it.
+pub fn (tui: TuiScreen) set_running(io: Stdio, pal: CliPalette, lines: List[Str]) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.running == lines { return 0 }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.running = lines
+    if !st.active { return 0 }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui running")
+    0
+  })
+}
+
 pub fn (tui: TuiScreen) set_activity(io: Stdio, pal: CliPalette, activity: Str, tip: Str) uses (stdio, sync) {
   let w_now = io.width()
   let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {

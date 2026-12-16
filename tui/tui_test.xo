@@ -910,3 +910,34 @@ test "a file named in a code span links to the file, and the link survives wrapp
   expect(rows[0].ends_with("\x1b]8;;\x1b\\")) == true
   expect(rows[1].starts_with("\x1b]8;;file:///a.md\x1b\\")) == true
 }
+
+test "running calls draw live: one call, a batch tree, flat, and +N more" {
+  let pal = CliPalette{ansi: false}
+  let bash = "Bash {\"command\":\"make test\"}"
+  let one = render_live_calls([LiveCall{msg: bash, start_ms: 0, timeout_s: 600}], 0, true, 68000, pal, 80)
+  expect(one) == ["⏺ Bash(make test)", "  ⎿ Running… 1m 8s / 10m timeout"]
+  let two = [LiveCall{msg: bash, start_ms: 0, timeout_s: 600}, LiveCall{msg: "Glob {\"pattern\":\"**/*.md\"}", start_ms: 1000, end_ms: 3000, status: "ok"}]
+  expect(render_live_calls(two, 1, true, 68000, pal, 80)) == [
+    "⏺ 2 tools in parallel · 1m 7s",
+    "  ├ ⏺ Bash(make test)  1m 8s / 10m timeout",
+    "  └ ⏺ Glob(**/*.md)  2s",
+  ]
+  expect(render_live_calls(two, 0, true, 68000, pal, 80)) == [
+    "⏺ Bash(make test)  1m 8s / 10m timeout",
+    "⏺ Glob(**/*.md)  2s",
+  ]
+  var many: List[LiveCall] = []
+  var i = 0
+  while i < 7 {
+    many.push(LiveCall{msg: "Read {\"file_path\":\"f${i}.md\"}", start_ms: 0})
+    i = i + 1
+  }
+  let lines = render_live_calls(many, 1, true, 5000, pal, 80)
+  expect(lines.len()) == 7
+  expect(lines[5]) == "  ├ ⏺ Read(f4.md)  5s"
+  expect(lines[6]) == "  └ … +2 more"
+  // Every line fits one terminal row.
+  for ln in render_live_calls([LiveCall{msg: "Bash {\"command\":\"${repeat_str("x", 300)}\"}", start_ms: 0, timeout_s: 600}], 0, true, 1000, pal, 40) {
+    expect(utf8_col_len(ln) < 40) == true
+  }
+}

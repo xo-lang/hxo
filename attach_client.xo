@@ -24,8 +24,16 @@ struct LaunchOpts {
   mode: Str = ""
 }
 
+/// The running tool calls the live area shows (tui.render_live_calls).
+struct AttLive {
+  calls: List[tui.LiveCall] = []
+  /// When a parallel batch started (0: no batch).
+  batch_ms: Int = 0
+}
+
 struct AttShared {
   base_url: Str
+  live: Mutex[AttLive] = Mutex.new(AttLive{})
   /// The server's bash_timeout_s (a Bash call's timeout when it sets none), from its telemetry.
   bash_timeout_s: Atomic[Int]
   /// File names the agent wrote in code spans, resolved by the server to absolute
@@ -478,6 +486,51 @@ fn att_expand_thinking(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, sh: A
   scr.println(io, pal, "")
 }
 
+/// Draws the live area's running calls now (the ticker keeps them ticking).
+fn att_live_redraw(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared) uses (clock, stdio, sync) {
+  let lv = sh.live.with(fn(l: AttLive) -> AttLive { l })
+  let tree = sh.parallel_display.with(fn(v: Str) -> Str { v }) == "tree"
+  scr.set_running(os.stdio, pal, tui.render_live_calls(lv.calls, lv.batch_ms, tree, os.clock.now().unix_millis(), pal, scr.cols()))
+}
+
+/// A call starts: it joins the live area.
+fn att_live_start(os: Os, sh: AttShared, msg: Str) uses (clock, sync) {
+  let now = os.clock.now().unix_millis()
+  let t_out = att_call_timeout_s(msg, sh.bash_timeout_s.get())
+  let _ = sh.live.with(fn(var l: AttLive) -> Int {
+    l.calls.push(tui.LiveCall{msg: msg, start_ms: now, timeout_s: t_out})
+    0
+  })
+}
+
+/// A call ends (calls end in the order they started): in a batch it keeps its
+/// line, colored by its result, until the batch ends; else it leaves.
+fn att_live_done(os: Os, sh: AttShared, status: Str) uses (clock, sync) {
+  let now = os.clock.now().unix_millis()
+  let _ = sh.live.with(fn(var l: AttLive) -> Int {
+    var i = 0
+    while i < l.calls.len() {
+      if l.calls[i].status == "" {
+        if l.batch_ms > 0 {
+          var c = l.calls[i]
+          c.status = status
+          c.end_ms = now
+          l.calls[i] = c
+        } else {
+          let _ = l.calls.remove_at(i)
+        }
+        return 0
+      }
+      i = i + 1
+    }
+    0
+  })
+}
+
+fn att_live_clear(sh: AttShared) uses sync {
+  let _ = sh.live.with(fn(var l: AttLive) -> Int { l = AttLive{}; 0 })
+}
+
 fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
   let io = os.stdio
   let kind = ambient.get_str(ev, "kind")
@@ -620,19 +673,25 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
     r.batch_left = n
     r.in_tool = true
     let bt_ms = os.clock.now().unix_millis()
-    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n} tools in parallel"; sp.tool_ms = bt_ms; sp.tool_timeout_s = 0; 0 })
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; sp.tool_ms = 0; sp.tool_timeout_s = 0; 0 })
+    let _ = sh.live.with(fn(var l: AttLive) -> Int { l = AttLive{batch_ms: bt_ms}; 0 })
+    att_live_redraw(os, scr, pal, sh)
   } else if kind == "tool_batch_done" && r.batch_total > 0 {
     let parts = msg.trim().split(" ")
     let ms = if parts.len() > 1 { Int.parse(parts[1]) ?? 0 } else { 0 }
     scr.println(io, pal, tui.format_batch_header(r.batch_total, ms, pal))
   } else if kind == "tool_start" && r.batch_left > 0 {
     r.queued_starts.push(msg)
+    att_live_start(os, sh, msg)
+    att_live_redraw(os, scr, pal, sh)
   } else if kind == "tool_done" && r.batch_left > 0 {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; sp.tool_ms = 0; 0 })
     let start = if r.queued_starts.is_empty() { "" } else { r.queued_starts[0] }
     if !r.queued_starts.is_empty() { r.queued_starts = r.queued_starts[1..r.queued_starts.len()] }
     r.batch_left = r.batch_left - 1
     let last = r.batch_left == 0
+    if last { att_live_clear(sh) } else { att_live_done(os, sh, tui.tool_done_status(msg)) }
+    att_live_redraw(os, scr, pal, sh)
     let cols = scr.cols() - 4
     if start != "" {
       scr.println(io, pal, tui.tree_branch_block(tui.format_tool_start_block(start, pal, cols, tui.tool_done_status(msg)), if last { "  └ " } else { "  ├ " }, if last { "    " } else { "  │ " }, true, pal))
@@ -666,16 +725,12 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
       r.assistant_open = false
       r.after_tool = false
       sh.tool_interrupted.set(false)
-      let det = att_running_detail(msg)
-      let t_ms = os.clock.now().unix_millis()
-      let t_out = att_call_timeout_s(msg, sh.bash_timeout_s.get())
-      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = det; sp.tool_ms = t_ms; sp.tool_timeout_s = t_out; 0 })
-      // Its line waits for the result, which colors its dot.
+      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; sp.tool_ms = 0; sp.tool_timeout_s = 0; 0 })
+      // Its line waits for the result, which colors its dot; meanwhile it runs in the live area.
       r.start_held = true
-    } else {
-      let n_par = r.queued_starts.len() + 1
-      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n_par} tools in parallel"; 0 })
     }
+    att_live_start(os, sh, msg)
+    att_live_redraw(os, scr, pal, sh)
   } else if kind == "file_changes" {
     scr.println(io, pal, tui.format_file_changes_block(msg, pal, scr.cols()))
   } else if kind == "tool_progress" {
@@ -683,6 +738,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
   } else if kind == "tool_done" {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; sp.tool_ms = 0; 0 })
     let interrupted = sh.tool_interrupted.swap(false)
+    att_live_done(os, sh, tui.tool_done_status(msg))
+    att_live_redraw(os, scr, pal, sh)
     if (r.start_held || interrupted) && r.last_tool_start != "" {
       scr.println(io, pal, tui.format_tool_start_block(r.last_tool_start, pal, scr.cols(), tui.tool_done_status(msg)))
     }
@@ -695,10 +752,6 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
     if nxt != "" {
       scr.println(io, pal, "")
       r.start_held = true
-      let det = att_running_detail(nxt)
-      let n_ms = os.clock.now().unix_millis()
-      let n_out = att_call_timeout_s(nxt, sh.bash_timeout_s.get())
-      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = det; sp.tool_ms = n_ms; sp.tool_timeout_s = n_out; 0 })
       r.after_tool = false
     }
     if !r.deferred_bg.is_empty() {
@@ -716,6 +769,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
     r.batch_total = 0
     r.batch_left = 0
     r.in_tool = false
+    att_live_clear(sh)
+    att_live_redraw(os, scr, pal, sh)
     att_note(io, scr, pal, r, "${pal.err}✕${pal.reset} ", "${pal.err}[t${turn} ${kind}]${pal.reset} ${msg}")
   } else if kind == "policy_hint" && !r.in_tool {
     let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
@@ -758,6 +813,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
   } else if (kind == "done" || kind == "canceled") && r.summary_shown {
     // The kernel sends `done` after `canceled`: one summary line per run.
   } else if kind == "done" || kind == "canceled" {
+    att_live_clear(sh)
+    att_live_redraw(os, scr, pal, sh)
     r.summary_shown = kind == "canceled"
     if r.md_buf != "" {
       for ln in r.md_buf.split("\n") {
@@ -999,6 +1056,8 @@ fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, al
         }
         scr.set_activity(os.stdio, pal, line, cur_tip)
       }
+      // Running calls: times tick, dots pulse.
+      att_live_redraw(os, scr, pal, sh)
     }
   }
 }
