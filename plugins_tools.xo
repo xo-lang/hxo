@@ -1714,8 +1714,17 @@ fn exec_apply_patch(
       if item.move_abs != "" && item.move_abs != item.abs_path {
         snapshot_before_write(fs, st, sid, turn, item.move_rel, item.move_abs)
         let _ = fs.create_dir_all(path.dir(item.move_abs)).ignore_err("mkdir patch move parent")
-        fs.write(item.move_abs, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.move_rel}: ${e}"
-        fs.remove(item.abs_path) ?? e => return "error: ApplyPatch remove moved ${item.rel_path}: ${e}"
+        // Rename, then write: on a case-insensitive disk (APFS by default) a
+        // case-only move names the same file, and write-then-remove deleted it.
+        if fs.rename(item.abs_path, item.move_abs).is_ok() {
+          fs.write(item.move_abs, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.move_rel}: ${e}"
+        } else {
+          // Another device: copy, then remove (never the same file there).
+          fs.write(item.move_abs, item.new_text.bytes()) ?? e => return "error: ApplyPatch write ${item.move_rel}: ${e}"
+          if item.move_abs.to_lower() != item.abs_path.to_lower() {
+            fs.remove(item.abs_path) ?? e => return "error: ApplyPatch remove moved ${item.rel_path}: ${e}"
+          }
+        }
         summary.push("R ${item.rel_path} -> ${item.move_rel}")
         if plan.len() <= 5 && item.old_text != item.new_text {
           summary.push(format_unified_diff(item.move_rel, item.old_text, item.new_text, 24))

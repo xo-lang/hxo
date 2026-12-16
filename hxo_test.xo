@@ -4008,6 +4008,22 @@ test "spill-to-disk, Edit.replace_all, ApplyPatch preflight/commit, and opt-in f
       expect(o.fs.read_text("${ws}/created.txt") ?? _ => "") == "hi\nthere\n"
       expect(o.fs.exists("${ws}/a.txt") ?? _ => true) == false
       expect(o.fs.read_text("${ws}/a_moved.txt") ?? _ => "") == "alpha\nBETA\ngamma\n"
+
+      // A case-only Move to keeps the file on a case-insensitive disk (APFS):
+      // write-then-remove deleted the file it had just written.
+      o.fs.create_dir_all("${ws}/notes")?
+      o.fs.write("${ws}/notes/readme.md", "keep me\n".bytes())?
+      let case_res = rt.call_service("tool:ApplyPatch", ambient.jobj([
+        ("session_id", ambient.jstr(sid)),
+        ("turn", ambient.jint(1)),
+        ("workspace", ambient.jstr(ws)),
+        ("args", ambient.jobj([("input", ambient.jstr("*** Begin Patch\n*** Update File: notes/readme.md\n*** Move to: notes/README.md\n*** End Patch\n"))])),
+      ]))?
+      expect(case_res.encode().contains("R notes/readme.md -> notes/README.md")) == true
+      expect(o.fs.read_text("${ws}/notes/README.md") ?? _ => "(gone)") == "keep me\n"
+      var case_names: List[Str] = []
+      for e in o.fs.read_dir("${ws}/notes") ?? _ => [] { case_names.push(e.name) }
+      expect(case_names) == ["README.md"]
       expect(o.fs.exists("${ws}/drop.txt") ?? _ => true) == false
 
       // 4. Opt-in fs_guard: denies Edit before Read, allows after Read, denies after external edit.
