@@ -26,6 +26,8 @@ struct LaunchOpts {
 
 struct AttShared {
   base_url: Str
+  /// The server's bash_timeout_s (a Bash call's timeout when it sets none), from its telemetry.
+  bash_timeout_s: Atomic[Int]
   state_dir: Str
   /// The local zone, read once at startup, for times /resume prints.
   zone: time.Zone
@@ -102,13 +104,13 @@ struct AttSpin {
 
 /// A Bash call's timeout as hxo applies it (its `timeout`, else the default);
 /// 0 for any other call, or a background one.
-pub fn att_call_timeout_s(msg: Str) -> Int {
+pub fn att_call_timeout_s(msg: Str, default_s: Int = 120) -> Int {
   let sp = msg.find(" ") ?? msg.len()
   if msg[0..sp] != "Bash" { return 0 }
   let raw = if sp + 1 < msg.len() { msg[sp + 1..msg.len()] } else { "{}" }
-  let v = json.parse_value(raw) ?? _ => return HxoConfig{}.bash_timeout_s
+  let v = json.parse_value(raw) ?? _ => return default_s
   if ambient.get_bool(v, "background", false) { return 0 }
-  let t = ambient.get_int(v, "timeout", HxoConfig{}.bash_timeout_s)
+  let t = ambient.get_int(v, "timeout", default_s)
   if t < 1 { 1 } else if t > 600 { 600 } else { t }
 }
 
@@ -257,6 +259,8 @@ fn att_sync_telemetry(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSh
   match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
     Some(v) => {
       scr.set_status_hint(os.stdio, pal, ambient.get_str(v, "hint"))
+      let bt = ambient.get_int(v, "bash_timeout_s", 0)
+      if bt > 0 { sh.bash_timeout_s.set(bt) }
       scr.set_session_name(os.stdio, pal, ambient.get_str(v, "name"))
       var items: List[Str] = []
       match v.get("steer") {
@@ -607,7 +611,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       sh.tool_interrupted.set(false)
       let det = att_running_detail(msg)
       let t_ms = os.clock.now().unix_millis()
-      let t_out = att_call_timeout_s(msg)
+      let t_out = att_call_timeout_s(msg, sh.bash_timeout_s.get())
       let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = det; sp.tool_ms = t_ms; sp.tool_timeout_s = t_out; 0 })
       // Its line waits for the result, which colors its dot.
       r.start_held = true
@@ -636,7 +640,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       r.start_held = true
       let det = att_running_detail(nxt)
       let n_ms = os.clock.now().unix_millis()
-      let n_out = att_call_timeout_s(nxt)
+      let n_out = att_call_timeout_s(nxt, sh.bash_timeout_s.get())
       let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = det; sp.tool_ms = n_ms; sp.tool_timeout_s = n_out; 0 })
       r.after_tool = false
     }
@@ -1746,6 +1750,7 @@ fn run_attached_tui(
     busy: Atomic.new(false),
     canceling: Atomic.new(false),
     tool_interrupted: Atomic.new(false),
+    bash_timeout_s: Atomic.new(HxoConfig{}.bash_timeout_s),
     pending_ap: Mutex.new(None),
     perm_rows: Mutex.new([]),
     pending_ask: Mutex.new(None),
@@ -2043,7 +2048,7 @@ fn run_attached_tui(
                     match daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb) {
                       Ok((202, v)) => {
                         if ambient.get_bool(v, "steered", false) {
-                          scr.set_status_line2(os.stdio, pal, tui.QUEUED_NOTE)
+                          // The Queued heading above the input shows it.
                           att_sync_telemetry(os, scr, pal, sh)
                         }
                       }
