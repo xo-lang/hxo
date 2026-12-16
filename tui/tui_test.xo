@@ -753,3 +753,10 @@ test "every row of a multi-line prompt is indented and highlighted to the edge" 
   let plain = format_user_prompt_block(CliPalette{ansi: false}, "a\nb", 80)
   expect(plain) == "❯ a\n  b"
 }
+
+test "wrap_cols breaks at spaces and caps lines" {
+  expect(wrap_cols("aa bb cc", 5)) == ["aa bb", "cc"]
+  expect(wrap_cols("abcdefgh", 3)) == ["abc", "def", "gh"]
+  expect(wrap_cols("aa bb cc dd ee", 5, 2)) == ["aa bb", "cc d…"]
+  expect(wrap_cols("", 5)) == [""]
+}

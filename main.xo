@@ -2144,6 +2144,59 @@ pub struct AskQuestionState {
   pub answers: Map[Str, Str] = {}
   pub typing_other: Bool = false
   pub other_buf: Str = ""
+  /// The review step after the last of several questions: answers, Submit, Cancel.
+  pub reviewing: Bool = false
+}
+
+/// The question tabs line: each header, ✓ when answered, ▸ on the open one,
+/// and a Submit tab when there are several questions.
+fn ask_tabs_line(qs: AskQuestionState) -> Str {
+  var tabs: List[Str] = []
+  for (ti, tq) in qs.questions.indexed() {
+    let tlbl = if tq.header != "" { tq.header } else { "Q${ti + 1}" }
+    let mark = if (qs.answers.get("${ti}") ?? "") != "" { " ✓" } else { "" }
+    tabs.push(if !qs.reviewing && ti == qs.q_idx { "▸ ${tlbl}${mark}" } else { "${tlbl}${mark}" })
+  }
+  tabs.push(if qs.reviewing { "▸ Submit" } else { "Submit" })
+  tabs.join("  ·  ")
+}
+
+/// Open question `idx`: its checked options and, for an earlier custom
+/// answer, the Other text.
+fn ask_open_question(qs0: AskQuestionState, idx: Int) -> AskQuestionState {
+  var qs = qs0
+  qs.q_idx = idx
+  qs.reviewing = false
+  let prev = qs.answers.get("${idx}") ?? ""
+  let q = qs.questions[idx]
+  qs.multi_sel = init_ask_multi_sel(q, prev)
+  var is_label = prev == ""
+  for opt in q.options { if opt.label == prev { is_label = true } }
+  qs.other_buf = if q.multi_select || is_label { "" } else { prev }
+  qs
+}
+
+/// The review step: each answer (Enter changes it), then Submit and Cancel.
+pub fn build_ask_review_picker(qs: AskQuestionState) -> tui.PickerMenu {
+  var items: List[tui.PickerItem] = []
+  for (ti, tq) in qs.questions.indexed() {
+    let tlbl = if tq.header != "" { tq.header } else { "Q${ti + 1}" }
+    let ans = qs.answers.get("${ti}") ?? ""
+    items.push(tui.PickerItem{value: "q${ti}", label: tlbl, description: if ans != "" { ans } else { "(no answer)" }, active: false})
+  }
+  items.push(tui.PickerItem{value: "__submit__", label: "Submit answers", description: "", active: false})
+  items.push(tui.PickerItem{value: "__cancel__", label: "Cancel", description: "Decline all the questions", active: false})
+  var missing = 0
+  for (ti, _) in qs.questions.indexed() { if (qs.answers.get("${ti}") ?? "") == "" { missing = missing + 1 } }
+  let title = if missing > 0 { "Review your answers (${missing} not answered)" } else { "Review your answers" }
+  tui.PickerMenu{
+    title: title,
+    subtitle: ask_tabs_line(qs),
+    items: items,
+    selected: qs.questions.len(),
+    footer_hint: "↑/↓ navigate · Enter on an answer to change it · Enter on Submit to send · ← back · Esc decline",
+    wrap: true,
+  }
 }
 
 enum TuiOverlay {
@@ -2206,18 +2259,7 @@ pub fn build_ask_question_picker(qs: AskQuestionState, selected: Int = 0) -> tui
   }
   var sub_parts: List[Str] = []
   if nq > 1 {
-    var tabs: List[Str] = []
-    for (ti, tq) in qs.questions.indexed() {
-      let tlbl = if tq.header != "" { tq.header } else { "Q${ti + 1}" }
-      let answered = (qs.answers.get("${ti}") ?? "") != ""
-      let mark = if answered { " ✓" } else { "" }
-      if ti == idx {
-        tabs.push("▸ ${tlbl}${mark}")
-      } else {
-        tabs.push("${tlbl}${mark}")
-      }
-    }
-    sub_parts.push(tabs.join("  ·  "))
+    sub_parts.push(ask_tabs_line(qs))
   }
   let prev = qs.answers.get("${idx}") ?? ""
   if prev != "" && !q.multi_select {
@@ -2244,20 +2286,30 @@ pub fn build_ask_question_picker(qs: AskQuestionState, selected: Int = 0) -> tui
       active: checked,
     })
   }
+  var eff_sel = selected
+  if eff_sel < 0 { eff_sel = 0 }
+  if eff_sel > items.len() { eff_sel = items.len() }
+  // Other is typed into in place: its text, with a cursor while it is selected.
+  let on_other = eff_sel == items.len()
+  let other_desc = if qs.other_buf != "" {
+    if on_other { "${qs.other_buf}▌" } else { qs.other_buf }
+  } else if on_other {
+    "▌ type your answer"
+  } else {
+    "Type a custom answer"
+  }
   items.push(tui.PickerItem{
     value: "__other__",
     label: "Other",
-    description: "Type a custom answer",
-    active: false,
+    description: other_desc,
+    active: qs.other_buf != "" && !q.multi_select && prev == qs.other_buf,
   })
-  var eff_sel = selected
-  if eff_sel < 0 { eff_sel = 0 }
-  if eff_sel >= items.len() { eff_sel = items.len() - 1 }
   let nav_q = if nq > 1 { " · ←/→ switch Q" } else { "" }
+  let other_hint = " · on Other, type"
   let hint = if q.multi_select {
-    "↑/↓ navigate · Space toggle · Enter confirm${nav_q} · Esc decline"
+    "↑/↓ navigate · Space toggle · Enter confirm${other_hint}${nav_q} · Esc decline"
   } else {
-    "↑/↓ navigate · 1-9 jump · Enter select${nav_q} · Esc decline"
+    "↑/↓ navigate · 1-9 jump · Enter select${other_hint}${nav_q} · Esc decline"
   }
   tui.PickerMenu{
     title: title,
@@ -2265,6 +2317,7 @@ pub fn build_ask_question_picker(qs: AskQuestionState, selected: Int = 0) -> tui
     items: items,
     selected: eff_sel,
     footer_hint: hint,
+    wrap: true,
   }
 }
 
@@ -2285,6 +2338,21 @@ fn read_pending_ask(m: Mutex[AskQuestionState?]) -> AskQuestionState? {
 
 fn write_pending_ask(m: Mutex[AskQuestionState?], v: AskQuestionState?) {
   let _ = m.with(fn(var aq: AskQuestionState?) -> Int { aq = v; 0 })
+}
+
+/// (question, answer) lines for the chat once questions are answered:
+/// "[Header] question" and the answer, "(declined)" or "(no answer)".
+pub fn question_answer_lines(questions: List[AskQuestion], ans: QuestionAnswer) -> List[(Str, Str)] {
+  var out: List[(Str, Str)] = []
+  for (i, q) in questions.indexed() {
+    let tag = if q.header != "" { "[${q.header}] " } else { "" }
+    let a = if ans.declined { "(declined)" } else {
+      let v = ans.answers.get("${i}") ?? ""
+      if v != "" { v } else { "(no answer)" }
+    }
+    out.push(("${tag}${q.question}", a))
+  }
+  out
 }
 
 pub fn encode_question_answer_body(qid: Str, ans: QuestionAnswer) -> Str {
@@ -2315,15 +2383,23 @@ fn record_ask_answer_and_advance(
   qs.answers.put("${qs.q_idx}", chosen_text)
   qs.typing_other = false
   qs.other_buf = ""
-  if qs.q_idx + 1 < qs.questions.len() {
-    qs.q_idx = qs.q_idx + 1
-    let prev = qs.answers.get("${qs.q_idx}") ?? ""
-    qs.multi_sel = init_ask_multi_sel(qs.questions[qs.q_idx], prev)
-    scr.set_approval_prompt(os.stdio, pal, "")
+  scr.set_approval_prompt(os.stdio, pal, "")
+  // The next unanswered question, else (several questions) the review step.
+  var next = -1
+  for (ti, _) in qs.questions.indexed() {
+    if next < 0 && ti > qs.q_idx && (qs.answers.get("${ti}") ?? "") == "" { next = ti }
+  }
+  if next < 0 && qs.q_idx + 1 < qs.questions.len() && qs.answers.len() < qs.questions.len() { next = qs.q_idx + 1 }
+  if next >= 0 {
+    qs = ask_open_question(qs, next)
     scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, 0)))
     return (Some(qs), None)
   }
-  scr.set_approval_prompt(os.stdio, pal, "")
+  if qs.questions.len() > 1 {
+    qs.reviewing = true
+    scr.set_picker(os.stdio, pal, Some(build_ask_review_picker(qs)))
+    return (Some(qs), None)
+  }
   scr.set_picker(os.stdio, pal, None)
   (None, Some(QuestionAnswer{declined: false, answers: qs.answers}))
 }
@@ -2337,6 +2413,77 @@ fn step_ask_question_key(
 ) -> (AskQuestionState?, QuestionAnswer?) uses (stdio, sync) {
   var qs = qs0
   let cur_q = qs.questions[qs.q_idx]
+  if qs.reviewing {
+    match k {
+      tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => { let _ = scr.move_picker(os.stdio, pal, -1) }
+      tui.KeyEvent.Down | tui.KeyEvent.Tab => { let _ = scr.move_picker(os.stdio, pal, 1) }
+      tui.KeyEvent.Left => {
+        qs = ask_open_question(qs, qs.questions.len() - 1)
+        scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, 0)))
+      }
+      tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+        scr.set_picker(os.stdio, pal, None)
+        return (None, Some(QuestionAnswer{declined: true, answers: {}}))
+      }
+      tui.KeyEvent.Enter => {
+        let v = scr.picker_selected_value() ?? ""
+        if v == "__submit__" {
+          scr.set_picker(os.stdio, pal, None)
+          return (None, Some(QuestionAnswer{declined: false, answers: qs.answers}))
+        }
+        if v == "__cancel__" {
+          scr.set_picker(os.stdio, pal, None)
+          return (None, Some(QuestionAnswer{declined: true, answers: {}}))
+        }
+        if v.starts_with("q") {
+          match Int.parse(v[1..v.len()]) {
+            Some(ti) => if ti >= 0 && ti < qs.questions.len() {
+              qs = ask_open_question(qs, ti)
+              scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, 0)))
+            }
+            None => {}
+          }
+        }
+      }
+      tui.KeyEvent.Char(s: ch) => {
+        match Int.parse(ch) {
+          Some(d) => if d >= 1 && d <= 9 { let _ = scr.set_picker_index(os.stdio, pal, d - 1) }
+          None => {}
+        }
+      }
+      _ => {}
+    }
+    return (Some(qs), None)
+  }
+  // On the Other row, typing goes into it.
+  let other_i = cur_q.options.len()
+  if (scr.picker_selected_value() ?? "") == "__other__" {
+    var edited = true
+    match k {
+      tui.KeyEvent.Char(s: ch) => qs.other_buf = qs.other_buf + strip_newlines_single(ch)
+      tui.KeyEvent.Paste(text: ptxt) => qs.other_buf = qs.other_buf + strip_newlines_single(ptxt)
+      tui.KeyEvent.Backspace => qs.other_buf = pop_last_ascii_or_utf8(qs.other_buf)
+      tui.KeyEvent.CtrlU => qs.other_buf = ""
+      tui.KeyEvent.Enter => {
+        let txt = qs.other_buf.trim()
+        if txt == "" { return (Some(qs), None) }
+        if cur_q.multi_select {
+          var picked: List[Str] = []
+          for (oi, opt) in cur_q.options.indexed() {
+            if oi < qs.multi_sel.len() && qs.multi_sel[oi] { picked.push(opt.label) }
+          }
+          picked.push(txt)
+          return record_ask_answer_and_advance(os, scr, pal, qs, picked.join(", "))
+        }
+        return record_ask_answer_and_advance(os, scr, pal, qs, txt)
+      }
+      _ => edited = false
+    }
+    if edited {
+      scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, other_i)))
+      return (Some(qs), None)
+    }
+  }
   if qs.typing_other {
     match k {
       tui.KeyEvent.Esc => {
@@ -2383,26 +2530,30 @@ fn step_ask_question_key(
   }
 
   match k {
-    tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => {
-      let _ = scr.move_picker(os.stdio, pal, -1)
-    }
-    tui.KeyEvent.Down | tui.KeyEvent.Tab => {
-      let _ = scr.move_picker(os.stdio, pal, 1)
+    tui.KeyEvent.Up | tui.KeyEvent.ShiftTab | tui.KeyEvent.Down | tui.KeyEvent.Tab => {
+      let delta = match k {
+        tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => -1
+        _ => 1
+      }
+      let _ = scr.move_picker(os.stdio, pal, delta)
+      // Redraw so the Other row shows (or drops) its cursor.
+      let now = scr.picker_selected_value() ?? ""
+      let ni = if now == "__other__" { other_i } else { Int.parse(now) ?? 0 }
+      scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, ni)))
     }
     tui.KeyEvent.Left => {
       if qs.questions.len() > 1 && qs.q_idx > 0 {
-        qs.q_idx = qs.q_idx - 1
-        let prev = qs.answers.get("${qs.q_idx}") ?? ""
-        qs.multi_sel = init_ask_multi_sel(qs.questions[qs.q_idx], prev)
+        qs = ask_open_question(qs, qs.q_idx - 1)
         scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, 0)))
       }
     }
     tui.KeyEvent.Right => {
       if qs.questions.len() > 1 && qs.q_idx + 1 < qs.questions.len() {
-        qs.q_idx = qs.q_idx + 1
-        let prev = qs.answers.get("${qs.q_idx}") ?? ""
-        qs.multi_sel = init_ask_multi_sel(qs.questions[qs.q_idx], prev)
+        qs = ask_open_question(qs, qs.q_idx + 1)
         scr.set_picker(os.stdio, pal, Some(build_ask_question_picker(qs, 0)))
+      } else if qs.questions.len() > 1 {
+        qs.reviewing = true
+        scr.set_picker(os.stdio, pal, Some(build_ask_review_picker(qs)))
       }
     }
     tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
@@ -2412,10 +2563,6 @@ fn step_ask_question_key(
     tui.KeyEvent.Enter => {
       let chosen_val = scr.picker_selected_value() ?? ""
       if chosen_val == "__other__" {
-        qs.typing_other = true
-        qs.other_buf = ""
-        scr.set_picker(os.stdio, pal, None)
-        scr.set_approval_prompt(os.stdio, pal, format_other_answer_prompt(cur_q, ""))
         return (Some(qs), None)
       }
       if cur_q.multi_select {

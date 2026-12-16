@@ -1322,6 +1322,43 @@ pub struct PickerMenu {
   pub items: List[PickerItem]
   pub selected: Int = 0
   pub footer_hint: Str = "↑/↓ to navigate · Enter to select · Esc to cancel"
+  /// Wrap a long title and descriptions over several lines (questions)
+  /// instead of cutting them at the screen's edge (model lists).
+  pub wrap: Bool = false
+}
+
+/// `s` broken at spaces into lines of at most `w` columns (a word longer
+/// than `w` is split); at most `max_lines`, the last ending in "…" when cut.
+pub fn wrap_cols(s: Str, w: Int, max_lines: Int = 0) -> List[Str] {
+  if w <= 0 { return [s] }
+  var out: List[Str] = []
+  var cur = ""
+  for word0 in s.split(" ") {
+    var word = word0
+    while utf8_col_len(word) > w {
+      if cur != "" { out.push(cur); cur = "" }
+      let head = utf8_clip_cols(word, w)
+      out.push(head)
+      word = word[head.len()..word.len()]
+    }
+    if cur == "" {
+      cur = word
+    } else if utf8_col_len(cur) + 1 + utf8_col_len(word) <= w {
+      cur = "${cur} ${word}"
+    } else {
+      out.push(cur)
+      cur = word
+    }
+  }
+  if cur != "" || out.is_empty() { out.push(cur) }
+  if max_lines > 0 && out.len() > max_lines {
+    var kept: List[Str] = []
+    for (i, l) in out.indexed() { if i < max_lines { kept.push(l) } }
+    let last = kept[max_lines - 1]
+    kept[max_lines - 1] = if utf8_col_len(last) < w { "${last}…" } else { "${utf8_clip_cols(last, w - 1)}…" }
+    return kept
+  }
+  out
 }
 
 /// Key-value field rendered inside a Claude-style `DetailPanel` overlay.
@@ -1718,14 +1755,19 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
   // Top divider (cursor returns to this row so `cursor_from_top` stays exact).
   sb.write("\r\x1b[2K${pal.muted}${rule}${pal.reset}")
   // Title
-  let title_vis = utf8_clip_cols(pm.title, if st.cols > 4 { st.cols - 4 } else { 16 })
-  sb.write("\r\n\r\x1b[2K  ${pal.bold}${title_vis}${pal.reset}")
-  lines_after_rule = lines_after_rule + 1
+  let text_w = if st.cols > 4 { st.cols - 4 } else { 16 }
+  let title_lines = if pm.wrap { wrap_cols(pm.title, text_w, 4) } else { [utf8_clip_cols(pm.title, text_w)] }
+  for tl in title_lines {
+    sb.write("\r\n\r\x1b[2K  ${pal.bold}${tl}${pal.reset}")
+    lines_after_rule = lines_after_rule + 1
+  }
   // Optional subtitle
   if pm.subtitle.trim() != "" {
-    let sub_vis = utf8_clip_cols(pm.subtitle, if st.cols > 4 { st.cols - 4 } else { 16 })
-    sb.write("\r\n\r\x1b[2K  ${pal.muted}${sub_vis}${pal.reset}")
-    lines_after_rule = lines_after_rule + 1
+    let sub_lines = if pm.wrap { wrap_cols(pm.subtitle, text_w, 3) } else { [utf8_clip_cols(pm.subtitle, text_w)] }
+    for sl in sub_lines {
+      sb.write("\r\n\r\x1b[2K  ${pal.muted}${sl}${pal.reset}")
+      lines_after_rule = lines_after_rule + 1
+    }
   }
   // Blank spacer
   sb.write("\r\n\r\x1b[2K")
@@ -1794,11 +1836,12 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
         utf8_clip_cols(lbl_raw, lbl_col)
       }
       let lbl_pad = pad_right_cols(lbl_clip, lbl_col)
-      let desc_vis = if desc_budget > 0 && it.description != "" {
-        "  ${pal.muted}${utf8_clip_cols(it.description, desc_budget)}${pal.reset}"
+      let desc_lines = if desc_budget > 0 && it.description != "" {
+        if pm.wrap { wrap_cols(it.description, desc_budget, 6) } else { [utf8_clip_cols(it.description, desc_budget)] }
       } else {
-        ""
+        []
       }
+      let desc_vis = if desc_lines.is_empty() { "" } else { "  ${pal.muted}${desc_lines[0]}${pal.reset}" }
       if idx == sel {
         let lbl_col_s = if it.active { "${pal.ok}${lbl_pad}${pal.reset}" } else { "${hi}${lbl_pad}${pal.reset}" }
         sb.write("\r\n\r\x1b[2K  ${hi}❯${pal.reset} ${hi}${num_pad}${pal.reset}${lbl_col_s}${desc_vis}")
@@ -1807,6 +1850,13 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
         sb.write("\r\n\r\x1b[2K    ${pal.muted}${num_pad}${pal.reset}${lbl_col_s}${desc_vis}")
       }
       lines_after_rule = lines_after_rule + 1
+      // A wrapped description goes on under its first line.
+      let cont_pad = pad_right_cols("", 4 + num_w + lbl_col + 2)
+      for (dli, dl) in desc_lines.indexed() {
+        if dli == 0 { continue }
+        sb.write("\r\n\r\x1b[2K${cont_pad}${pal.muted}${dl}${pal.reset}")
+        lines_after_rule = lines_after_rule + 1
+      }
       idx = idx + 1
     }
     let rem = n - win_end

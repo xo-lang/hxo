@@ -5662,3 +5662,35 @@ test "temp paths use /private/tmp on macOS, the folder /tmp links to" {
   expect(r == "/private/tmp" || r == "/tmp") == true
   expect(project_scratch_dir("/Users/jo/.hxo/projects/-a").starts_with("${r}/hxo-jo/")) == true
 }
+
+test "question screen: Other typed in place, review step, answers kept in the chat" {
+  let qa = AskQuestion{question: "Which?", header: "Pick", options: [AskOption{label: "A", description: "first"}], multi_select: false}
+  let qb = AskQuestion{question: "Size?", header: "Size", options: [AskOption{label: "S", description: ""}], multi_select: false}
+  var qs = new_ask_question_state(QuestionRequest{id: "q1", session_id: "s", questions: [qa, qb]})
+  // Other shows its text, with a cursor while selected.
+  qs.other_buf = "my own"
+  let pm = build_ask_question_picker(qs, 1)
+  expect(pm.items[1].value) == "__other__"
+  expect(pm.items[1].description) == "my own▌"
+  expect(pm.wrap) == true
+  expect(pm.subtitle.contains("Submit")) == true
+  // Reopening a question with a custom answer puts it back in Other.
+  qs.answers.put("0", "my own")
+  let re = ask_open_question(qs, 0)
+  expect(re.other_buf) == "my own"
+  // The review step lists each answer, then Submit and Cancel.
+  qs.reviewing = true
+  let rv = build_ask_review_picker(qs)
+  expect(rv.items.len()) == 4
+  expect(rv.items[0].description) == "my own"
+  expect(rv.items[1].description) == "(no answer)"
+  expect(rv.items[2].value) == "__submit__"
+  expect(rv.title) == "Review your answers (1 not answered)"
+  expect(ask_tabs_line(qs).contains("▸ Submit")) == true
+  // The chat keeps each question with its answer.
+  let lines = question_answer_lines([qa, qb], QuestionAnswer{declined: false, answers: qs.answers})
+  expect(lines[0]) == ("[Pick] Which?", "my own")
+  expect(lines[1]) == ("[Size] Size?", "(no answer)")
+  let dl = question_answer_lines([qa], QuestionAnswer{declined: true, answers: {}})
+  expect(dl[0].1) == "(declined)"
+}
