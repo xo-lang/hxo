@@ -1898,7 +1898,7 @@ pub fn rebase_tool_args(kind: Str, args: json.Value, base: Str) -> json.Value {
     let lp = ambient.get_str(args, "path")
     if lp.trim() != "" {
       out = json_obj_set(out, "path", ambient.jstr(rebase_rel_path(base, lp)))
-    } else if lop == "xo_def" || lop == "xo_refs" || lop == "xo_doc" || lop == "workspace_symbols" {
+    } else if lop == "xo_def" || lop == "xo_refs" || lop == "xo_doc" || lop == "workspace_symbols" || (lop == "incoming_calls" && lfp.trim() == "") {
       out = json_obj_set(out, "path", ambient.jstr(base))
     }
     return out

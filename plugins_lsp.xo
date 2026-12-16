@@ -1286,6 +1286,12 @@ fn exec_lsp_query_on_inst(
   if is_diag {
     drain_pending_lsp_msgs(inst, os.clock, 20ms)
   }
+  // Files edited since the server opened them are sent again first, so an
+  // answer about this file never uses another file's old text.
+  for (ouri, _) in inst.open_docs {
+    let op_path = lsp_uri_to_path(ouri)
+    if op_path != abs_path { let _ = sync_lsp_document(os.fs, inst, op_path, false).ignore_err("resync open doc") }
+  }
   let (uri, did_change) = sync_lsp_document(os.fs, inst, abs_path, is_diag)?
   let rel = lsp_rel_path(abs_path, workspace)
 
@@ -1421,10 +1427,11 @@ pub fn run_lsp_bridge(
           continue
         }
         let lang_arg = ambient.get_str(args, "language").trim()
-        let line_1 = ambient.get_int(args, "line", 1)
         let sym_arg = ambient.get_str(args, "symbol").trim()
         // The position's line, read once: `symbol` finds its column, and a miss says what is there.
         let file_lines = if fp != "" { (os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, fp)) ?? _ => "").split("\n") } else { [] }
+        // symbol= with no line: the line that declares it, else its first use.
+        let line_1 = if ambient.get_int(args, "line", 0) <= 0 && sym_arg != "" && !file_lines.is_empty() { symbol_line(file_lines, sym_arg) } else { ambient.get_int(args, "line", 1) }
         let pos_line = if line_1 >= 1 && line_1 <= file_lines.len() { file_lines[line_1 - 1] } else { "" }
         let pos_op = op == "hover" || op == "definition" || op == "type_definition" || op == "references" || op == "incoming_calls" || op == "implementation"
         if pos_op && fp != "" && !file_lines.is_empty() && (line_1 < 1 || line_1 > file_lines.len()) {
@@ -1501,7 +1508,7 @@ pub fn run_lsp_bridge(
               let _ = rch.send(Err("incoming_calls: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
             } else {
               let at_pos = xo_position_arg(os.fs, eff_ws, fp, line_1, col_1, pos_line, nm)
-              let _ = rch.send(match xo_incoming_calls(os, insts, eff_ws, nm, at_pos) {
+              let _ = rch.send(match xo_incoming_calls(os, insts, eff_ws, nm, at_pos, ambient.get_str(args, "path").trim()) {
                 Ok(t) => {
                   let (t2, s2) = drop_seen_notes(t, seen_notes)
                   seen_notes = s2
@@ -1519,7 +1526,9 @@ pub fn run_lsp_bridge(
         if op == "workspace_symbols" && (xo_ws || (lang_arg == "" && fp == "")) {
           let found = xo_workspace_symbols(os, eff_ws, query_s, ambient.get_str(args, "path").trim(), ambient.get_bool(args, "testdata", false))
           // Without a language, fall through to another server when no xo declaration matches.
-          if xo_ws || !found.starts_with("(no xo declarations") {
+          var other_ws_server = false
+          for ins in insts { if ins.spec.lang != "xo" && ins.status == "running" { other_ws_server = true } }
+          if xo_ws || !other_ws_server || !found.starts_with("(no xo declarations") {
             let _ = rch.send(Ok(found))
             continue
           }
@@ -1901,6 +1910,21 @@ fn next_fn_hint(lines: List[Str], line_1: Int) -> Str {
 }
 
 /// `incoming_calls` for xo: each `xo refs` location with the function it sits in.
+/// The 1-based line declaring `name` (fn, struct, enum, type, const, let),
+/// else the first line using it, else 1.
+fn symbol_line(lines: List[Str], name: Str) -> Int {
+  let short = name[(name.rfind(".") ?? -1) + 1..name.len()]
+  var first_use = 0
+  for (i, ln) in lines.indexed() {
+    match xo_decl_of_line(ln) {
+      Some((_, nm)) => if nm == short { return i + 1 }
+      None => {}
+    }
+    if first_use == 0 && ln.contains(short) && symbol_column(ln, short).is_some() { first_use = i + 1 }
+  }
+  if first_use > 0 { first_use } else { 1 }
+}
+
 /// Whether the call names its symbol (symbol= or query=).
 fn sym_given(args: json.Value) -> Bool {
   ambient.get_str(args, "symbol").trim() != "" || ambient.get_str(args, "query").trim() != ""
@@ -1917,9 +1941,11 @@ pub fn xo_position_arg(fs: Fs, ws: Str, fp: Str, line_1: Int, col_1: Int, pos_li
   "${lsp_resolve_abs(fs, ws, fp)}:${line_1}:${c}"
 }
 
-pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str, at_pos: Str = "") -> Str ! Str uses (fs.read, proc) {
-  let refs = run_xo_name_lookup(os, insts, ws, "refs", if at_pos != "" { at_pos } else { name }, "")?
+pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str, at_pos: Str = "", dir: Str = "") -> Str ! Str uses (fs.read, proc) {
+  let refs = run_xo_name_lookup(os, insts, ws, "refs", if at_pos != "" { at_pos } else { name }, if at_pos != "" { "" } else { dir })?
   if refs.starts_with("(no match") { return Ok(refs) }
+  // A name declared more than once: say so, as xo_refs does, not "no callers".
+  if refs.contains(" declarations: give ") || refs.contains("declarations; give ") { return Ok(refs) }
   var out: List[Str] = []
   var cache: Map[Str, List[Str]] = {}
   for ln in refs.split("\n") {

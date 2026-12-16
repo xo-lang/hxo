@@ -5632,3 +5632,11 @@ test "incoming_calls by position answers from the file's own tree, for the right
   }, os)
   expect(rc) == 0
 }
+
+test "symbol= with no line finds the declaring line" {
+  let ls = ["// is_hex is used below", "fn helper() {}", "", "fn is_hex(c: Int) -> Bool { true }", "fn other() -> Bool { is_hex(1) }"]
+  expect(symbol_line(ls, "is_hex")) == 4
+  expect(symbol_line(ls, "lexer.is_hex")) == 4
+  expect(symbol_line(["fn a() { b() }"], "b")) == 1
+  expect(symbol_line(["x", "fn a() { zz() }"], "zz")) == 2
+}
