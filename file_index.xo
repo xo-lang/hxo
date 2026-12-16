@@ -1,0 +1,396 @@
+// Each folder's file list, made once and kept a short while, for everything
+// that needs a folder's files: file names in replies (terminal and Web UI),
+// the Web UI's Open File search, and the Glob, Grep and Lsp tools.
+//
+// Listing: git's index for each repo (fast, and no ignored build output),
+// files git does not track next, and a walk only for files outside any repo.
+// The list is saved under ~/.hxo/cache/files for the next start, and the
+// tools' own changes (Write, Edit, ApplyPatch, Bash) update it at once.
+
+use github.com/xo-lang/ambient
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+/// A folder's files (relative paths), as listed at `at_ms`. `complete` is false
+/// while only part is in: git's tracked files before the untracked ones, or the
+/// list saved last time before the new one.
+pub struct FileIndex {
+  at_ms: Int = 0
+  files: List[Str] = []
+  complete: Bool = true
+}
+
+/// The lists, by folder, and the folders being listed now.
+pub struct FileIndexCache {
+  lists: Mutex[Map[Str, FileIndex]]
+  busy: Mutex[Map[Str, Bool]]
+}
+
+pub fn new_file_index_cache() -> FileIndexCache {
+  FileIndexCache{lists: Mutex.new({}), busy: Mutex.new({})}
+}
+
+/// How long a listed folder serves before it is listed again.
+pub const FILE_INDEX_TTL_MS: Int = 60000
+/// The most files the walk outside repos takes: the shallowest come first.
+pub const FILE_INDEX_MAX: Int = 300000
+/// How often a folder's list is written again while it is in use.
+pub const FILE_INDEX_SAVE_MS: Int = 300000
+
+/// `workspace`'s files, and whether the list is complete and current. The
+/// request that lists a folder publishes what it has as it goes (the saved
+/// list, then git's tracked files, then all), so other requests are answered
+/// meanwhile with a partial list (complete: false). None while another request
+/// is listing it and nothing is published yet.
+pub fn workspace_file_index(os: Os, fic: FileIndexCache, workspace: Str) -> (List[Str], Bool)? uses (clock, env, fs, proc, sync) {
+  let root = canonicalize_path(os.fs, workspace)
+  let now = os.clock.now().unix_millis()
+  let hit = fic.lists.with_read(fn(m: Map[Str, FileIndex]) -> FileIndex? { m.get(root) })
+  let fresh = match hit {
+    Some(ix) => now - ix.at_ms < FILE_INDEX_TTL_MS
+    None => false
+  }
+  // xo:allow XO0804 a stale or missing list is claimed once; the claim itself is checked inside
+  let mine = !fresh && fic.busy.with(fn(var m: Map[Str, Bool]) -> Bool {
+    if m.contains(root) { return false }
+    m.put(root, true)
+    true
+  })
+  if !mine {
+    return match hit {
+      // A stale list (past its time, or marked so by a change) is not complete.
+      Some(ix) => Some((ix.files, ix.complete && fresh))
+      None => None
+    }
+  }
+  // The list saved last time (a daemon restart, a folder used before) serves
+  // at once; a name found in it is checked on disk until the new list is in.
+  var from_disk = false
+  if hit.is_none() {
+    match load_file_index(os, root) {
+      Some(saved) => {
+        publish_file_index(fic, root, now, FileIndex{at_ms: now, files: saved, complete: false})
+        from_disk = true
+      }
+      None => {}
+    }
+  }
+  let (tracked, repos) = list_tracked_files(os, root, FILE_INDEX_MAX)
+  // A saved or earlier list already holds last time's untracked files: it stays until the full one is in.
+  if (!from_disk && hit.is_none()) || repos.is_empty() {
+    publish_file_index(fic, root, now, FileIndex{at_ms: now, files: tracked, complete: repos.is_empty()})
+  }
+  var files = tracked
+  if !repos.is_empty() {
+    files = List.concat([files, list_untracked_files(os, repos)])
+    publish_file_index(fic, root, now, FileIndex{at_ms: now, files: files, complete: true})
+  }
+  save_file_index(os, root, files)
+  // xo:allow XO0804 only the request that claimed the folder above releases it here
+  let _ = fic.busy.with(fn(var m: Map[Str, Bool]) -> Int {
+    var rest: Map[Str, Bool] = {}
+    for (k, v) in m { if k != root { rest.put(k, v) } }
+    m = rest
+    0
+  })
+  Some((files, true))
+}
+
+fn publish_file_index(fic: FileIndexCache, root: Str, now: Int, ix: FileIndex) uses sync {
+  let _ = fic.lists.with(fn(var m: Map[Str, FileIndex]) -> Int {
+    // Old folders go, so the cache holds only what is in use.
+    var keep: Map[Str, FileIndex] = {}
+    for (k, v) in m { if now - v.at_ms < FILE_INDEX_TTL_MS * 5 { keep.put(k, v) } }
+    keep.put(root, ix)
+    m = keep
+    0
+  })
+}
+
+/// Whatever list `workspace` has (complete or not), for the Open File search;
+/// None when nothing is listed yet and another request is listing it.
+pub fn index_files_any(os: Os, fic: FileIndexCache, workspace: Str) -> List[Str]? uses (clock, env, fs, proc, sync) {
+  match workspace_file_index(os, fic, workspace) {
+    Some((files, _)) => Some(files)
+    None => None
+  }
+}
+
+/// The files under `base` (relative to it) for Glob, Grep and Lsp: from the
+/// list of `workspace` when `base` is inside it, else of `base` itself. None
+/// unless that list is complete and current: the caller lists the files itself.
+pub fn index_file_list(os: Os, fic: FileIndexCache, workspace: Str, base: Str) -> FileList? uses (clock, env, fs, proc, sync) {
+  if base == "" { return None }
+  let b = canonicalize_path(os.fs, base)
+  let w = if workspace == "" { "" } else { canonicalize_path(os.fs, workspace) }
+  let key = if w != "" && under_dir(b, w) { w } else { b }
+  let (files, complete) = workspace_file_index(os, fic, key) ?? return None
+  if !complete { return None }
+  if key == b { return Some(FileList{root: b, files: files}) }
+  let pre = "${b[w.len() + 1..b.len()]}/"
+  var out: List[Str] = []
+  for f in files {
+    if f.starts_with(pre) { out.push(f[pre.len()..f.len()]) }
+  }
+  Some(FileList{root: b, files: out})
+}
+
+/// A file a tool wrote, created or removed: every list that covers it gains
+/// or loses it now, so the next Glob or Grep sees it.
+pub fn file_index_touch(fs: Fs, fic: FileIndexCache, abs0: Str) uses (fs.read, sync) {
+  file_index_touch_many(fs, fic, [abs0])
+}
+
+/// `file_index_touch` for many files, in one pass over each list.
+pub fn file_index_touch_many(fs: Fs, fic: FileIndexCache, paths: List[Str]) uses (fs.read, sync) {
+  // Each path, made canonical by its folder (it may be gone), and whether it is a file now.
+  var states: List[(Str, Bool)] = []
+  for abs0 in paths {
+    if abs0 == "" || !path.is_abs(abs0) { continue }
+    let abs_p = path.join(canonicalize_path(fs, path.dir(abs0)), path.base(abs0))
+    let there = match fs.stat(abs_p) {
+      Ok(Some(info)) => !info.is_dir
+      _ => false
+    }
+    states.push((abs_p, there))
+  }
+  if states.is_empty() { return }
+  let _ = fic.lists.with(fn(var m: Map[Str, FileIndex]) -> Int {
+    var next: Map[Str, FileIndex] = {}
+    for (root, ix0) in m {
+      let root_s = if root.ends_with("/") { root } else { "${root}/" }
+      var want: Map[Str, Bool] = {}
+      for (abs_p, there) in states {
+        if abs_p.starts_with(root_s) { want.put(abs_p[root_s.len()..abs_p.len()], there) }
+      }
+      if want.is_empty() {
+        next.put(root, ix0)
+        continue
+      }
+      // Kept: every file but the removed ones; then the new ones not already in.
+      var seen: Map[Str, Bool] = {}
+      var kept: List[Str] = []
+      for f in ix0.files {
+        match want.get(f) {
+          Some(there) => if there { kept.push(f); seen.put(f, true) }
+          None => kept.push(f)
+        }
+      }
+      for (rel, there) in want {
+        if there && !(seen.get(rel) ?? false) { kept.push(rel) }
+      }
+      var ix = ix0
+      ix.files = kept
+      next.put(root, ix)
+    }
+    m = next
+    0
+  })
+}
+
+/// A command changed files hxo cannot name (no git to compare): each list that
+/// covers `dir`, or lies inside it, is listed again before the tools use it.
+pub fn file_index_invalidate(fs: Fs, fic: FileIndexCache, dir0: Str) uses (fs.read, sync) {
+  if dir0 == "" { return }
+  let dir = canonicalize_path(fs, dir0)
+  let _ = fic.lists.with(fn(var m: Map[Str, FileIndex]) -> Int {
+    var next: Map[Str, FileIndex] = {}
+    for (root, ix0) in m {
+      var ix = ix0
+      if under_dir(dir, root) || under_dir(root, dir) { ix.at_ms = 0 }
+      next.put(root, ix)
+    }
+    m = next
+    0
+  })
+}
+
+/// Where saved file lists (and git's listings, on their way in) are kept.
+fn file_index_dir(os: Os) -> Str uses env {
+  "${os.env.get("HOME") ?? "/tmp"}/.hxo/cache/files"
+}
+
+pub fn file_index_path(os: Os, root: Str) -> Str uses env {
+  "${file_index_dir(os)}/index-${crypto.sha256(root.bytes()).to_hex()[0..16]}.txt"
+}
+
+/// The list saved for `root` (its first line names the folder).
+pub fn load_file_index(os: Os, root: Str) -> List[Str]? uses (env, fs.read) {
+  let bs = os.fs.read(file_index_path(os, root)) ?? _ => return None
+  let lines = bs.to_str_lossy().split("\n")
+  if lines.is_empty() || lines[0] != root { return None }
+  var out: List[Str] = []
+  var i = 1
+  while i < lines.len() {
+    if lines[i] != "" { out.push(lines[i]) }
+    i = i + 1
+  }
+  Some(out)
+}
+
+/// Saves `root`'s list for the next start, unless it was saved in the last few minutes.
+pub fn save_file_index(os: Os, root: Str, files: List[Str]) uses (clock, env, fs) {
+  // A temp folder (a test's, a scratch one) is not worth keeping.
+  if in_temp_dir(root) { return }
+  let p = file_index_path(os, root)
+  let now = os.clock.now().unix_millis()
+  match os.fs.stat(p) {
+    Ok(Some(info)) => if now - info.modified.unix_millis() < FILE_INDEX_SAVE_MS { return }
+    _ => {}
+  }
+  let _ = os.fs.create_dir_all(file_index_dir(os)).ignore_err("file index dir")
+  let tmp = "${p}.${now}.tmp"
+  let body = root + "\n" + files.join("\n") + "\n"
+  match os.fs.write(tmp, body.bytes()) {
+    Ok(_) => { let _ = os.fs.rename(tmp, p).ignore_err("save file index") }
+    Err(_) => { let _ = os.fs.remove(tmp).ignore_err("drop file index tmp") }
+  }
+}
+
+/// `git ls-files -z` in `dir`, as one string. git writes to a file, read in
+/// one go: far quicker than reading a large listing from its pipe (xw #2378).
+fn git_ls_files_raw(os: Os, dir: Str, args: List[Str]) -> Str uses (clock, env, fs, proc) {
+  let cdir = file_index_dir(os)
+  let _ = os.fs.create_dir_all(cdir).ignore_err("file index dir")
+  let tag = crypto.sha256("${dir}\n${args.join(" ")}".bytes()).to_hex()[0..12]
+  let tmp = "${cdir}/ls-${os.clock.now().unix_millis()}-${tag}.tmp"
+  let script = "d=\"$1\"; o=\"$2\"; shift 2; exec git -C \"$d\" -c core.quotePath=off ls-files -z \"$@\" > \"$o\""
+  let r = os.proc.cmd("sh", List.concat([["-c", script, "sh", dir, tmp], args])).output()
+  let ok = match r {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+  let bs = if ok { os.fs.read(tmp) ?? _ => Bytes.zeroed(0) } else { Bytes.zeroed(0) }
+  let _ = os.fs.remove(tmp).ignore_err("drop git listing")
+  bs.to_str_lossy()
+}
+
+/// The files git tracks in `dir` (with `prefix` in front), less the ones
+/// deleted from the working tree.
+fn git_tracked(os: Os, dir: Str, prefix: Str) -> List[Str] uses (clock, env, fs, proc) {
+  // -t tags each: H for tracked, R for deleted (a deleted file shows as both).
+  let raw = git_ls_files_raw(os, dir, ["-t", "--cached", "--deleted"])
+  var gone: Map[Str, Bool] = {}
+  let toks = raw.split("\x00")
+  for t in toks {
+    if t.starts_with("R ") { gone.put(t[2..t.len()], true) }
+  }
+  var out: List[Str] = []
+  for t in toks {
+    if t.len() > 2 && !t.starts_with("R ") {
+      let f = t[2..t.len()]
+      if !(gone.get(f) ?? false) { out.push(prefix + f) }
+    }
+  }
+  out
+}
+
+/// The files git neither tracks nor ignores in `dir` (with `prefix` in front).
+fn git_untracked(os: Os, dir: Str, prefix: Str) -> List[Str] uses (clock, env, fs, proc) {
+  var out: List[Str] = []
+  for f in git_ls_files_raw(os, dir, ["--others", "--exclude-standard"]).split("\x00") {
+    if f != "" { out.push(prefix + f) }
+  }
+  out
+}
+
+/// `root`'s files, with git's help: in a repo, its index; outside one, a walk,
+/// level by level, that hands each repo it meets to git. Also the repos, as
+/// (folder, prefix), whose untracked files are not in yet.
+pub fn list_tracked_files(os: Os, root: Str, max_files: Int) -> (List[Str], List[(Str, Str)]) uses (clock, env, fs, proc, sync) {
+  let in_repo = match os.proc.cmd("git", ["-C", root, "rev-parse", "--is-inside-work-tree"]).output() {
+    Ok(o) => o.code == 0 && o.stdout.to_str_lossy().trim() == "true"
+    Err(_) => false
+  }
+  if in_repo { return (git_tracked(os, root, ""), [(root, "")]) }
+  var out: List[Str] = []
+  var repos: List[(Str, Str)] = []
+  var level: List[Str] = [root]
+  let root_s = if root.ends_with("/") { root } else { "${root}/" }
+  while !level.is_empty() && out.len() < max_files {
+    var next: List[Str] = []
+    for dir in level {
+      let entries = os.fs.read_dir(dir) ?? _ => continue
+      if dir != root {
+        var is_repo = false
+        for ent in entries { if ent.name == ".git" { is_repo = true } }
+        if is_repo {
+          repos.push((dir, "${dir[root_s.len()..dir.len()]}/"))
+          continue
+        }
+      }
+      for ent in entries {
+        let full = path.join(dir, ent.name)
+        let rel = if full.starts_with(root_s) { full[root_s.len()..full.len()] } else { full }
+        if ent.is_dir {
+          if !is_skipped_dir_name(ent.name, rel) { next.push(full) }
+        } else {
+          out.push(rel)
+        }
+      }
+      if out.len() >= max_files { break }
+    }
+    level = next
+  }
+  // Each repo's index, read side by side.
+  (List.concat([out, git_each(os, repos, true)]), repos)
+}
+
+/// The files git neither tracks nor ignores, each repo listed side by side.
+pub fn list_untracked_files(os: Os, repos: List[(Str, Str)]) -> List[Str] uses (clock, env, fs, proc, sync) {
+  git_each(os, repos, false)
+}
+
+/// Each repo's tracked (or untracked) files, side by side, in the repos' order.
+fn git_each(os: Os, repos: List[(Str, Str)], tracked: Bool) -> List[Str] uses (clock, env, fs, proc, sync) {
+  if repos.is_empty() { return [] }
+  let found: Mutex[Map[Int, List[Str]]] = Mutex.new({})
+  scope sc {
+    var i = 0
+    for (dir, prefix) in repos {
+      let k = i
+      sc.spawn(fn() {
+        let got = if tracked { git_tracked(os, dir, prefix) } else { git_untracked(os, dir, prefix) }
+        let _ = found.with(fn(var m: Map[Int, List[Str]]) -> Int { m.put(k, got); 0 })
+      })
+      i = i + 1
+    }
+  }
+  let by = found.with(fn(var m: Map[Int, List[Str]]) -> Map[Int, List[Str]] { m })
+  var parts: List[List[Str]] = []
+  var j = 0
+  while j < repos.len() {
+    parts.push(by.get(j) ?? [])
+    j = j + 1
+  }
+  List.concat(parts)
+}
+
+/// A name looked up in `workspace` with its file list; 503 while the list is
+/// being made and the name is not a path that exists as written.
+pub fn resolve_with_index(os: Os, fic: FileIndexCache, workspace: Str, p: Str) -> http.Response uses (clock, env, fs, proc, sync) {
+  match workspace_file_index(os, fic, workspace) {
+    Some((files, complete)) => {
+      let resp = workspace_resolve_resp(os.fs, workspace, p, Some(files))
+      if complete { return resp }
+      // Not in the list yet: it may be a file git does not track, still being listed.
+      if resp.status == 404 { return json_err(503, "listing this folder's files; try again") }
+      // From a list saved earlier, or one past its time: the file must still be there.
+      let abs_p = match json.parse_value(resp.body.to_str_lossy()) {
+        Ok(v) => ambient.get_str(v, "abs")
+        Err(_) => ""
+      }
+      let there = match os.fs.stat(abs_p) {
+        Ok(Some(_)) => true
+        _ => false
+      }
+      if there { resp } else { json_err(503, "listing this folder's files; try again") }
+    }
+    None => {
+      let direct = workspace_resolve_resp(os.fs, workspace, p, Some([]))
+      if direct.status == 200 { direct } else { json_err(503, "listing this folder's files; try again") }
+    }
+  }
+}

@@ -75,10 +75,13 @@ pub struct OsBridge {
   ch: Chan[OsToolOp]
   bg_tasks: Mutex[Map[Str, BgTask]]
   fg_refs: Mutex[Map[Str, FgBashRef]]
+  /// Each folder's file list, shared by the tools (Glob, Grep, Lsp) and the
+  /// Web UI's file lookups (daemon.xo).
+  files: FileIndexCache
 }
 
 pub fn new_os_bridge() -> OsBridge {
-  OsBridge{ch: Chan.new(64), bg_tasks: Mutex.new({}), fg_refs: Mutex.new({})}
+  OsBridge{ch: Chan.new(64), bg_tasks: Mutex.new({}), fg_refs: Mutex.new({}), files: new_file_index_cache()}
 }
 
 /// Signal any active foreground Bash command(s) for `sid` (or all sessions if `sid == ""`)
@@ -652,6 +655,15 @@ pub struct FileList {
 }
 
 /// `git ls-files` under `dir`; None outside a git work tree or when git fails.
+/// The files Glob and Grep search under `base`: the shared list when it is
+/// complete and current, else git's listing as before.
+pub fn tool_file_list(os: Os, fic: FileIndexCache, ws: Str, base: Str) -> FileList? uses (clock, env, fs, proc, sync) {
+  match index_file_list(os, fic, ws, base) {
+    Some(fl) => Some(fl)
+    None => git_file_list(os, base)
+  }
+}
+
 pub fn git_file_list(os: Os, dir: Str) -> FileList? uses proc {
   if dir == "" { return None }
   let o = os.proc.cmd("git", ["-C", dir, "-c", "core.quotePath=off", "ls-files", "--cached", "--others", "--exclude-standard"]).output() ?? _ => return None
@@ -2557,11 +2569,11 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
-            let fl = if ambient.get_bool(args, "include_ignored", false) { None } else { git_file_list(os, search_base_dir(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)) }
+            let fl = if ambient.get_bool(args, "include_ignored", false) { None } else { tool_file_list(os, b.files, ws, search_base_dir(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)) }
             let raw_grep = exec_grep_files(os.fs, ws, args, cfg.grep_max_bytes, Some(os.env), eff_allowed, cfg.disallowed_dirs, fl)
             spill_or_truncate(os.fs, cfg.state_dir, sid, "grep", spill_seq.add(1), raw_grep, cfg.grep_max_bytes)
           } else if kind == "Glob" {
-            let fl = if ambient.get_bool(args, "include_ignored", false) { None } else { git_file_list(os, search_base_dir(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)) }
+            let fl = if ambient.get_bool(args, "include_ignored", false) { None } else { tool_file_list(os, b.files, ws, search_base_dir(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs)) }
             exec_glob_files(os.fs, os.env, ws, args, eff_allowed, cfg.disallowed_dirs, fl)
           } else if kind == "Write" {
             exec_write_file(os.fs, os.env, st, sid, turn, ws, args, eff_allowed, cfg.disallowed_dirs)
@@ -2936,7 +2948,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               } else {
                                 body
                               }
-                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before)}"
+                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before, Some(b.files))}"
                               break
                             }
                             if cflag.get() {
@@ -3012,7 +3024,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                 } else {
                                   body2
                                 }
-                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before)}"
+                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before, Some(b.files))}"
                                 break
                               }
                               let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
@@ -3053,6 +3065,22 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           } else {
             "error: unknown tool '${kind}'"
           }
+          // A file a tool wrote, created or removed joins (or leaves) the shared file lists now.
+          if !out_txt.starts_with("error") {
+            if kind == "Write" || kind == "Edit" {
+              match resolve_tool_path(os.fs, os.env, ws, ambient.get_str(args, "file_path"), eff_allowed, cfg.disallowed_dirs) {
+                Ok(abs_p) => file_index_touch(os.fs, b.files, abs_p)
+                Err(_) => {}
+              }
+            } else if kind == "ApplyPatch" {
+              for rp in apply_patch_touched_paths(out_txt) {
+                match resolve_tool_path(os.fs, os.env, ws, rebase_rel_path(rel_base, rp), eff_allowed, cfg.disallowed_dirs) {
+                  Ok(abs_p) => file_index_touch(os.fs, b.files, abs_p)
+                  Err(_) => {}
+                }
+              }
+            }
+          }
           // Keep what the session read or wrote, so a later Bash command's change to it shows as a diff.
           if sid != "" && !out_txt.starts_with("error") {
             if kind == "Read" || kind == "Write" || kind == "Edit" {
@@ -3088,6 +3116,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   let _ = os.fs.remove(abs_p).ignore_err("rewind remove created file")
                 }
                 fwatch.forget_path(abs_p)
+                file_index_touch(os.fs, b.files, abs_p)
                 restored = restored + 1
               }
               Err(_) => {}

@@ -4,7 +4,6 @@
 use github.com/xo-lang/ambient
 use github.com/xo-lang/hxo/tui
 use std/base64
-use std/crypto
 use std/http
 use std/json
 use std/path
@@ -363,9 +362,11 @@ pub fn build_daemon_router(
   // Sessions someone is watching here (an open event stream): with the ones
   // running a turn, what this process claims when a hub asks (?live=1).
   let watched: Mutex[Map[Str, Int]] = Mutex.new({})
-  // Each folder's file list for looking up a name a reply mentions, kept a short while.
-  let file_index: Mutex[Map[Str, FileIndex]] = Mutex.new({})
-  let file_index_busy: Mutex[Map[Str, Bool]] = Mutex.new({})
+  // Each folder's file list, kept a short while: shared with the tools when they run here.
+  let fic = match os_bridge {
+    Some(b) => b.files
+    None => new_file_index_cache()
+  }
 
   // relay.xo: a session whose folder has its own live server is that
   // server's; forward its requests there (unless a turn of it is running
@@ -737,16 +738,16 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /workspace/find", fn(req: http.Request) -> http.Response ! Str {
-    Ok(workspace_find_resp(os.fs, cfg.workspace, req.query("q") ?? ""))
+    Ok(workspace_find_resp(os.fs, cfg.workspace, req.query("q") ?? "", index_files_any(os, fic, cfg.workspace)))
   })
 
   r.handle("GET /workspace/resolve", fn(req: http.Request) -> http.Response ! Str {
-    Ok(resolve_with_index(os, file_index, file_index_busy, cfg.workspace, req.query("path") ?? ""))
+    Ok(resolve_with_index(os, fic, cfg.workspace, req.query("path") ?? ""))
   })
 
   r.handle("GET /sessions/{id}/find", fn(req: http.Request) -> http.Response ! Str {
     let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
-    Ok(workspace_find_resp(os.fs, s.workspace, req.query("q") ?? ""))
+    Ok(workspace_find_resp(os.fs, s.workspace, req.query("q") ?? "", index_files_any(os, fic, s.workspace)))
   })
 
   r.handle("GET /sessions/{id}/resolve", fn(req: http.Request) -> http.Response ! Str {
@@ -763,11 +764,12 @@ pub fn build_daemon_router(
       }
       return Ok(json_err(404, "no such file: ${q}"))
     }
-    let resp = resolve_with_index(os, file_index, file_index_busy, s.workspace, p)
+    let resp = resolve_with_index(os, fic, s.workspace, p)
     if resp.status != 404 { return Ok(resp) }
     // Not in the workspace: a relative path the agent wrote from another
     // worktree (its Bash folder first) or an allowed dir.
-    match resolve_elsewhere(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, st.get_bash_cwd(s.id), p) {
+    let lister = fn(root: Str) -> List[Str]? uses (clock, env, fs, proc, sync) { index_files_any(os, fic, root) }
+    match resolve_elsewhere(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, st.get_bash_cwd(s.id), p, Some(lister)) {
       Some(abs_p) => Ok(json_resp(200, ambient.jobj([("path", ambient.jstr(abs_p)), ("abs", ambient.jstr(abs_p))]).encode()))
       None => Ok(resp)
     }
@@ -1933,12 +1935,18 @@ fn bg_task_json(tk: BgTask, with_output: Bool) -> json.Value {
 /// Files of `workspace` whose name or path matches `q` (case ignored), best first:
 /// the name equal, then starting with it, then containing it, then the path
 /// containing it, then the letters in order. At most 50.
-pub fn workspace_find_resp(fs: Fs, workspace: Str, q0: Str) -> http.Response uses fs.read {
+pub fn workspace_find_resp(fs: Fs, workspace: Str, q0: Str, listed: List[Str]? = None) -> http.Response uses fs.read {
   let q = q0.trim().to_lower()
   if q == "" { return json_resp(200, ambient.jobj([("files", ambient.jlist([]))]).encode()) }
   let root = canonicalize_path(fs, workspace)
-  var all: List[Str] = []
-  walk_files(fs, root, root, all, 30000)
+  let all = match listed {
+    Some(xs) => xs
+    None => {
+      var walked: List[Str] = []
+      walk_files(fs, root, root, walked, 30000)
+      walked
+    }
+  }
   var scored: List[(Int, Str)] = []
   for rel in all {
     let lo = rel.to_lower()
@@ -1972,254 +1980,6 @@ fn subseq_match(s: Str, q: Str) -> Bool {
 /// the ones it shares with the terminal.
 pub fn is_web_setting(s: ConfigSetting) -> Bool {
   s.tab == "Web UI" || s.key == "file_links"
-}
-
-/// A folder's files (relative paths), as listed at `at_ms`. `complete` is false
-/// while only git's tracked files are in (files git does not track come next).
-pub struct FileIndex {
-  at_ms: Int = 0
-  files: List[Str] = []
-  complete: Bool = true
-}
-
-/// How long a listed folder serves lookups before it is listed again.
-pub const FILE_INDEX_TTL_MS: Int = 60000
-/// The most files a lookup lists: the shallowest come first.
-pub const FILE_INDEX_MAX: Int = 300000
-
-/// `workspace`'s files for name lookups, and whether the list is complete.
-/// Listed once, then reused for FILE_INDEX_TTL_MS. The request that lists it
-/// publishes git's tracked files first (a fraction of a second even for
-/// hundreds of thousands of files), so other lookups are answered while the
-/// untracked ones are found. None while another request is listing it and
-/// nothing is published yet.
-pub fn workspace_file_index(os: Os, cache: Mutex[Map[Str, FileIndex]], busy: Mutex[Map[Str, Bool]], workspace: Str) -> (List[Str], Bool)? uses (clock, env, fs, proc, sync) {
-  let root = canonicalize_path(os.fs, workspace)
-  let now = os.clock.now().unix_millis()
-  let hit = cache.with_read(fn(m: Map[Str, FileIndex]) -> FileIndex? { m.get(root) })
-  let fresh = match hit {
-    Some(ix) => now - ix.at_ms < FILE_INDEX_TTL_MS
-    None => false
-  }
-  // xo:allow XO0804 a stale or missing list is claimed once; the claim itself is checked inside
-  let mine = !fresh && busy.with(fn(var m: Map[Str, Bool]) -> Bool {
-    if m.contains(root) { return false }
-    m.put(root, true)
-    true
-  })
-  if !mine {
-    return match hit {
-      Some(ix) => Some((ix.files, ix.complete))
-      None => None
-    }
-  }
-  // The list saved last time (a daemon restart, a folder used before) serves
-  // at once; a name found in it is checked on disk until the new list is in.
-  var from_disk = false
-  if hit.is_none() {
-    match load_file_index(os, root) {
-      Some(saved) => {
-        publish_file_index(cache, root, now, FileIndex{at_ms: now, files: saved, complete: false})
-        from_disk = true
-      }
-      None => {}
-    }
-  }
-  let (tracked, repos) = list_tracked_files(os, root, FILE_INDEX_MAX)
-  // The saved list already holds last time's untracked files: it stays until the full one is in.
-  if !from_disk || repos.is_empty() {
-    publish_file_index(cache, root, now, FileIndex{at_ms: now, files: tracked, complete: repos.is_empty()})
-  }
-  var files = tracked
-  if !repos.is_empty() {
-    files = List.concat([files, list_untracked_files(os, repos)])
-    publish_file_index(cache, root, now, FileIndex{at_ms: now, files: files, complete: true})
-  }
-  save_file_index(os, root, files)
-  // xo:allow XO0804 only the request that claimed the folder above releases it here
-  let _ = busy.with(fn(var m: Map[Str, Bool]) -> Int {
-    var rest: Map[Str, Bool] = {}
-    for (k, v) in m { if k != root { rest.put(k, v) } }
-    m = rest
-    0
-  })
-  Some((files, true))
-}
-
-fn publish_file_index(cache: Mutex[Map[Str, FileIndex]], root: Str, now: Int, ix: FileIndex) uses sync {
-  let _ = cache.with(fn(var m: Map[Str, FileIndex]) -> Int {
-    // Old folders go, so the cache holds only what is in use.
-    var keep: Map[Str, FileIndex] = {}
-    for (k, v) in m { if now - v.at_ms < FILE_INDEX_TTL_MS { keep.put(k, v) } }
-    keep.put(root, ix)
-    m = keep
-    0
-  })
-}
-
-/// Where saved file lists (and git's listings, on their way in) are kept.
-fn file_index_dir(os: Os) -> Str uses env {
-  "${os.env.get("HOME") ?? "/tmp"}/.hxo/cache/files"
-}
-
-fn file_index_path(os: Os, root: Str) -> Str uses env {
-  "${file_index_dir(os)}/index-${crypto.sha256(root.bytes()).to_hex()[0..16]}.txt"
-}
-
-/// The list saved for `root` (its first line names the folder).
-pub fn load_file_index(os: Os, root: Str) -> List[Str]? uses (env, fs.read) {
-  let bs = os.fs.read(file_index_path(os, root)) ?? _ => return None
-  let lines = bs.to_str_lossy().split("\n")
-  if lines.is_empty() || lines[0] != root { return None }
-  var out: List[Str] = []
-  var i = 1
-  while i < lines.len() {
-    if lines[i] != "" { out.push(lines[i]) }
-    i = i + 1
-  }
-  Some(out)
-}
-
-/// How often a folder's list is written again while it is in use.
-pub const FILE_INDEX_SAVE_MS: Int = 300000
-
-/// Saves `root`'s list for the next start, unless it was saved in the last few minutes.
-pub fn save_file_index(os: Os, root: Str, files: List[Str]) uses (clock, env, fs) {
-  let p = file_index_path(os, root)
-  let now = os.clock.now().unix_millis()
-  match os.fs.stat(p) {
-    Ok(Some(info)) => if now - info.modified.unix_millis() < FILE_INDEX_SAVE_MS { return }
-    _ => {}
-  }
-  let _ = os.fs.create_dir_all(file_index_dir(os)).ignore_err("file index dir")
-  let tmp = "${p}.${now}.tmp"
-  let body = root + "\n" + files.join("\n") + "\n"
-  match os.fs.write(tmp, body.bytes()) {
-    Ok(_) => { let _ = os.fs.rename(tmp, p).ignore_err("save file index") }
-    Err(_) => { let _ = os.fs.remove(tmp).ignore_err("drop file index tmp") }
-  }
-}
-
-/// The files git lists in `dir` (relative to it, with `prefix` in front).
-/// git writes them to a file, which is read in one go: far quicker than
-/// reading a large listing from its pipe.
-fn git_ls_files(os: Os, dir: Str, prefix: Str, args: List[Str]) -> List[Str] uses (clock, env, fs, proc) {
-  let cdir = file_index_dir(os)
-  let _ = os.fs.create_dir_all(cdir).ignore_err("file index dir")
-  let tag = crypto.sha256("${dir}\n${args.join(" ")}".bytes()).to_hex()[0..12]
-  let tmp = "${cdir}/ls-${os.clock.now().unix_millis()}-${tag}.tmp"
-  let script = "d=\"$1\"; o=\"$2\"; shift 2; exec git -C \"$d\" -c core.quotePath=off ls-files -z \"$@\" > \"$o\""
-  let r = os.proc.cmd("sh", List.concat([["-c", script, "sh", dir, tmp], args])).output()
-  let ok = match r {
-    Ok(o) => o.code == 0
-    Err(_) => false
-  }
-  let bs = if ok { os.fs.read(tmp) ?? _ => Bytes.zeroed(0) } else { Bytes.zeroed(0) }
-  let _ = os.fs.remove(tmp).ignore_err("drop git listing")
-  var out: List[Str] = []
-  for f in bs.to_str_lossy().split("\x00") {
-    if f != "" { out.push(prefix + f) }
-  }
-  out
-}
-
-/// `root`'s files, with git's help: in a repo, its index (fast, and no build
-/// output); outside one, a walk, level by level, that hands each repo it meets
-/// to git. Also the repos, as (folder, prefix), whose untracked files are not in yet.
-pub fn list_tracked_files(os: Os, root: Str, max_files: Int) -> (List[Str], List[(Str, Str)]) uses (clock, env, fs, proc, sync) {
-  let in_repo = match os.proc.cmd("git", ["-C", root, "rev-parse", "--is-inside-work-tree"]).output() {
-    Ok(o) => o.code == 0 && o.stdout.to_str_lossy().trim() == "true"
-    Err(_) => false
-  }
-  if in_repo { return (git_ls_files(os, root, "", ["--cached"]), [(root, "")]) }
-  var out: List[Str] = []
-  var repos: List[(Str, Str)] = []
-  var level: List[Str] = [root]
-  let root_s = if root.ends_with("/") { root } else { "${root}/" }
-  while !level.is_empty() && out.len() < max_files {
-    var next: List[Str] = []
-    for dir in level {
-      let entries = os.fs.read_dir(dir) ?? _ => continue
-      if dir != root {
-        var is_repo = false
-        for ent in entries { if ent.name == ".git" { is_repo = true } }
-        if is_repo {
-          repos.push((dir, "${dir[root_s.len()..dir.len()]}/"))
-          continue
-        }
-      }
-      for ent in entries {
-        let full = path.join(dir, ent.name)
-        let rel = if full.starts_with(root_s) { full[root_s.len()..full.len()] } else { full }
-        if ent.is_dir {
-          if !is_skipped_dir_name(ent.name, rel) { next.push(full) }
-        } else {
-          out.push(rel)
-        }
-      }
-      if out.len() >= max_files { break }
-    }
-    level = next
-  }
-  // Each repo's index, read side by side.
-  (List.concat([out, git_ls_files_each(os, repos, ["--cached"])]), repos)
-}
-
-/// The files git neither tracks nor ignores, each repo listed side by side.
-pub fn list_untracked_files(os: Os, repos: List[(Str, Str)]) -> List[Str] uses (clock, env, fs, proc, sync) {
-  git_ls_files_each(os, repos, ["--others", "--exclude-standard"])
-}
-
-/// `git ls-files` in each repo, side by side, joined in the repos' order.
-fn git_ls_files_each(os: Os, repos: List[(Str, Str)], args: List[Str]) -> List[Str] uses (clock, env, fs, proc, sync) {
-  if repos.is_empty() { return [] }
-  let found: Mutex[Map[Int, List[Str]]] = Mutex.new({})
-  scope sc {
-    var i = 0
-    for (dir, prefix) in repos {
-      let k = i
-      sc.spawn(fn() {
-        let got = git_ls_files(os, dir, prefix, args)
-        let _ = found.with(fn(var m: Map[Int, List[Str]]) -> Int { m.put(k, got); 0 })
-      })
-      i = i + 1
-    }
-  }
-  let by = found.with(fn(var m: Map[Int, List[Str]]) -> Map[Int, List[Str]] { m })
-  var parts: List[List[Str]] = []
-  var j = 0
-  while j < repos.len() {
-    parts.push(by.get(j) ?? [])
-    j = j + 1
-  }
-  List.concat(parts)
-}
-
-/// A name looked up in `workspace` with its cached file list; 503 while the
-/// list is being made and the name is not a path that exists as written.
-pub fn resolve_with_index(os: Os, cache: Mutex[Map[Str, FileIndex]], busy: Mutex[Map[Str, Bool]], workspace: Str, p: Str) -> http.Response uses (clock, env, fs, proc, sync) {
-  match workspace_file_index(os, cache, busy, workspace) {
-    Some((files, complete)) => {
-      let resp = workspace_resolve_resp(os.fs, workspace, p, Some(files))
-      if complete { return resp }
-      // Not in the list yet: it may be a file git does not track, still being listed.
-      if resp.status == 404 { return json_err(503, "listing this folder's files; try again") }
-      // From a list saved earlier: the file must still be there.
-      let abs_p = match json.parse_value(resp.body.to_str_lossy()) {
-        Ok(v) => ambient.get_str(v, "abs")
-        Err(_) => ""
-      }
-      let there = match os.fs.stat(abs_p) {
-        Ok(Some(_)) => true
-        _ => false
-      }
-      if there { resp } else { json_err(503, "listing this folder's files; try again") }
-    }
-    None => {
-      let direct = workspace_resolve_resp(os.fs, workspace, p, Some([]))
-      if direct.status == 200 { direct } else { json_err(503, "listing this folder's files; try again") }
-    }
-  }
 }
 
 pub fn workspace_resolve_resp(fs: Fs, workspace: Str, p0: Str, listed: List[Str]? = None) -> http.Response uses fs.read {
@@ -2536,7 +2296,7 @@ pub fn git_worktree_roots(fs: Fs, ws: Str) -> List[Str] uses fs.read {
 /// A relative path that is not in the workspace, looked up in the session's
 /// Bash folder (and the worktree holding it), then in the repo's other
 /// worktrees and the allowed dirs; of those, the most recently changed file.
-pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], cwd: Str, p0: Str) -> Str? uses fs.read {
+pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], cwd: Str, p0: Str, listed: (fn(Str) -> List[Str]? uses (clock, env, fs, proc, sync))? = None) -> Str? uses (clock, env, fs, proc, sync) {
   var p = p0.trim()
   if p.starts_with("./") { p = p[2..p.len()] }
   if p == "" || path.is_abs(p) || p.starts_with("~") || p.contains("..") { return None }
@@ -2590,8 +2350,19 @@ pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], 
     if under_dir(cw, r) && r.len() > root.len() { root = r }
   }
   if root == "" || root == ws_c { return None }
-  var all: List[Str] = []
-  walk_files(fs, root, root, all, 30000)
+  // The folder's shared list when there is one, else a walk.
+  let from_index = match listed {
+    Some(f) => f(root)
+    None => None
+  }
+  let all = match from_index {
+    Some(xs) => xs
+    None => {
+      var walked: List[Str] = []
+      walk_files(fs, root, root, walked, 30000)
+      walked
+    }
+  }
   let tail = "/" + p
   for rel in all {
     if rel == p || rel.ends_with(tail) {
@@ -2599,5 +2370,8 @@ pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], 
     }
   }
   if best == "" { return None }
-  Some(path.join(root, best))
+  let found = path.join(root, best)
+  // A list saved earlier may name a file since removed.
+  if !(fs.exists(found) ?? _ => false) { return None }
+  Some(found)
 }

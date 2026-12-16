@@ -236,7 +236,37 @@ pub fn file_change_block(c: FileChange, max_body: Int = 30) -> (Str, Str) {
 /// What a finished Bash command changed, to append to its result: a one-line
 /// list for the model, then FILE_CHANGES_MARK and the diff blocks for the
 /// screen. Empty when it changed nothing hxo can see.
-pub fn bash_file_changes(os: Os, w: FileWatch, sid: Str, ws: Str, run_dir: Str, before: GitDirty?) -> Str uses (env, fs.read, proc) {
+/// Brings the shared file lists up to date with a command's work, from git's
+/// status before and after it: each path whose status changed is looked at
+/// again (created, removed, either way). Too many, or no status to compare:
+/// the lists around the folder are listed again.
+pub fn sync_file_index_from_git(fs: Fs, fic: FileIndexCache, before: GitDirty, after: GitDirty?, run_dir: Str) uses (fs.read, sync) {
+  let a = match after {
+    Some(x) => x
+    None => { file_index_invalidate(fs, fic, run_dir); return }
+  }
+  if a.root != before.root { file_index_invalidate(fs, fic, run_dir); return }
+  var changed: List[Str] = []
+  for (rel, code) in a.entries {
+    if (before.entries.get(rel) ?? "") != code { changed.push(rel) }
+  }
+  for (rel, _) in before.entries {
+    if a.entries.get(rel).is_none() { changed.push(rel) }
+  }
+  if changed.len() > 2000 { file_index_invalidate(fs, fic, a.root); return }
+  var abs_list: List[Str] = []
+  for rel in changed { abs_list.push(path.join(a.root, rel)) }
+  file_index_touch_many(fs, fic, abs_list)
+}
+
+pub fn bash_file_changes(os: Os, w: FileWatch, sid: Str, ws: Str, run_dir: Str, before: GitDirty?, fic: FileIndexCache? = None) -> Str uses (env, fs.read, proc, sync) {
+  // With no git to compare, the shared file lists around the command's folder are listed again.
+  if before.is_none() {
+    match fic {
+      Some(c) => file_index_invalidate(os.fs, c, run_dir)
+      None => {}
+    }
+  }
   if sid == "" { return "" }
   let ws_s = if ws.ends_with("/") { ws } else { "${ws}/" }
   let home = (os.env.get("HOME") ?? "").trim()
@@ -246,7 +276,12 @@ pub fn bash_file_changes(os: Os, w: FileWatch, sid: Str, ws: Str, run_dir: Str, 
   var all = w.changed(os.fs, sid, shown)
   match before {
     Some(b) => {
-      match git_dirty(os, run_dir) {
+      let after = git_dirty(os, run_dir)
+      match fic {
+        Some(cc) => sync_file_index_from_git(os.fs, cc, b, after, run_dir)
+        None => {}
+      }
+      match after {
         Some(a) => {
           var skip: Map[Str, Bool] = {}
           for (p, _) in all { skip.put(p, true) }
@@ -258,6 +293,15 @@ pub fn bash_file_changes(os: Os, w: FileWatch, sid: Str, ws: Str, run_dir: Str, 
         }
         None => {}
       }
+    }
+    None => {}
+  }
+  match fic {
+    // Each changed file joins (or, removed, leaves) the shared file lists.
+    Some(cc) => {
+      var ps: List[Str] = []
+      for (p, _) in all { ps.push(p) }
+      file_index_touch_many(os.fs, cc, ps)
     }
     None => {}
   }
@@ -283,6 +327,28 @@ pub fn split_file_changes(out: Str) -> (Str, Str) {
 }
 
 /// The absolute paths an ApplyPatch result names (`M p`, `A p (N bytes)`, `R a -> b`).
+/// Every path an ApplyPatch result names: changed, added, deleted, and both
+/// ends of a move.
+pub fn apply_patch_touched_paths(out: Str) -> List[Str] {
+  var ps: List[Str] = []
+  for ln in out.split("\n") {
+    if ln.starts_with("M ") || ln.starts_with("D ") {
+      ps.push(ln[2..ln.len()])
+    } else if ln.starts_with("A ") && ln.ends_with(" bytes)") {
+      let body = ln[2..ln.len()]
+      let cut = body.rfind(" (") ?? body.len()
+      ps.push(body[0..cut])
+    } else if ln.starts_with("R ") {
+      let body = ln[2..ln.len()]
+      match body.find(" -> ") {
+        Some(i) => { ps.push(body[0..i]); ps.push(body[i + 4..body.len()]) }
+        None => {}
+      }
+    }
+  }
+  ps
+}
+
 pub fn apply_patch_result_paths(out: Str) -> List[Str] {
   var ps: List[Str] = []
   for ln in out.split("\n") {

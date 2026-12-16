@@ -6047,11 +6047,60 @@ test "file lookups list a folder with git: repos it holds by their index, untrac
     let (inner, _) = list_tracked_files(o, "${ws}/repo", 1000)
     expect(inner) == [".gitignore", "kb/test-policy.md"]
     // A saved list comes back for its own folder only.
-    save_file_index(o, ws, ["a.md", "kb/b.md"])
-    expect(load_file_index(o, ws)) == Some(["a.md", "kb/b.md"])
-    expect(load_file_index(o, "${ws}/repo")) == None
-    let _ = o.fs.remove(file_index_path(o, ws)).ignore_err("cleanup saved index")
+    // (Lists of temp folders are not saved, so the saved one is keyed by another path.)
+    save_file_index(o, ws, ["temp.md"])
+    expect(load_file_index(o, ws)) == None
+    let kept = "/hxo-test-saved-index/${o.clock.now().unix_millis()}"
+    save_file_index(o, kept, ["a.md", "kb/b.md"])
+    expect(load_file_index(o, kept)) == Some(["a.md", "kb/b.md"])
+    expect(load_file_index(o, "${kept}/repo")) == None
+    let _ = o.fs.remove(file_index_path(o, kept)).ignore_err("cleanup saved index")
     let _ = o.fs.remove_all(ws).ignore_err("cleanup file index ws")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "the shared file list: subfolders, deleted files, and tool changes kept current" uses (clock, env, fs, proc, sync) {
+  expect(apply_patch_touched_paths("Applied patch (3 files):\nM a.xo\nD old.md\nR x.md -> docs/x.md\nA n.md (12 bytes)")) == ["a.xo", "old.md", "x.md", "docs/x.md", "n.md"]
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws0 = "/tmp/hxo_fileidx2_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${ws0}/kb")?
+    let ws = canonicalize_path(o.fs, ws0)
+    o.fs.write("${ws}/kb/a.md", "x".bytes())?
+    o.fs.write("${ws}/kb/gone.md", "x".bytes())?
+    o.fs.write("${ws}/top.md", "x".bytes())?
+    let _ = o.proc.cmd("git", ["init", "-q"]).dir(ws).output().ignore_err("git init")
+    let _ = o.proc.cmd("git", ["add", "."]).dir(ws).output().ignore_err("git add")
+    // A tracked file deleted from the working tree is not listed.
+    o.fs.remove("${ws}/kb/gone.md")?
+    let fic = new_file_index_cache()
+    match index_file_list(o, fic, ws, ws) {
+      Some(fl) => expect(fl.files) == ["kb/a.md", "top.md"]
+      None => expect("a list") == "none"
+    }
+    // A subfolder's files, relative to it, from the same list.
+    match index_file_list(o, fic, ws, "${ws}/kb") {
+      Some(fl) => expect(fl.files) == ["a.md"]
+      None => expect("a list") == "none"
+    }
+    // A tool writes one file and removes another: the list follows at once.
+    o.fs.write("${ws}/kb/new.md", "x".bytes())?
+    o.fs.remove("${ws}/top.md")?
+    file_index_touch_many(o.fs, fic, ["${ws}/kb/new.md", "${ws}/top.md"])
+    match index_file_list(o, fic, ws, ws) {
+      Some(fl) => expect(fl.files) == ["kb/a.md", "kb/new.md"]
+      None => expect("a list") == "none"
+    }
+    // A command hxo cannot follow marks the list stale: the next use lists again.
+    o.fs.write("${ws}/kb/made-by-bash.md", "x".bytes())?
+    file_index_invalidate(o.fs, fic, "${ws}/kb")
+    match index_file_list(o, fic, ws, ws) {
+      Some(fl) => expect(fl.files.join(",").contains("kb/made-by-bash.md")) == true
+      None => expect("a list") == "none"
+    }
+    let _ = o.fs.remove(file_index_path(o, ws)).ignore_err("cleanup saved index")
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup ws")
     Ok(())
   }, os)
   expect(rc) == 0

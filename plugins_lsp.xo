@@ -682,11 +682,15 @@ pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
 /// Xo declarations across the workspace whose name contains `query` (case
 /// ignored) or matches it with `*` (`lex*`), as `kind name path:line  line`.
 /// Reads the .xo files git lists (or every .xo file outside a repository).
-pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str, testdata: Bool = false) -> Str uses (fs.read, proc) {
+pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str, testdata: Bool = false, fic: FileIndexCache? = None) -> Str uses (clock, env, fs, proc, sync) {
   if query == "" { return "workspace_symbols needs `query`: part of a name, or a pattern like lex*" }
   let root = if sub != "" { if path.is_abs(sub) { sub } else { path.join(ws, sub) } } else { ws }
   var files: List[Str] = []
-  match git_file_list(os, root) {
+  let listed = match fic {
+    Some(c) => tool_file_list(os, c, ws, root)
+    None => git_file_list(os, root)
+  }
+  match listed {
     Some(fl) => { for f in fl.files { if f.ends_with(".xo") { files.push(f) } } }
     None => {
       var all: List[Str] = []
@@ -1450,7 +1454,9 @@ pub fn run_lsp_bridge(
   scratch_dir: Str = "",
   /// A session's client environment by id (SessionStore.session_env).
   env_of: (fn(Str) -> Map[Str, Str] uses sync)? = None,
-) uses (clock, env, fs.read, proc, sync) {
+  /// The shared file lists (file_index.xo): workspace_symbols reads its files from them.
+  files: FileIndexCache? = None,
+) uses (clock, env, fs, proc, sync) {
   var tick = 0
   let env_for = fn(sid: Str) -> Map[Str, Str] uses sync {
     match env_of {
@@ -1596,7 +1602,7 @@ pub fn run_lsp_bridge(
         // xo lsp has no workspace/symbol: scan the workspace's declarations instead.
         let xo_ws = lang_arg == "xo" || fp.ends_with(".xo")
         if op == "workspace_symbols" && (xo_ws || (lang_arg == "" && fp == "")) {
-          let found = xo_workspace_symbols(os, eff_ws, query_s, ambient.get_str(args, "path").trim(), ambient.get_bool(args, "testdata", false))
+          let found = xo_workspace_symbols(os, eff_ws, query_s, ambient.get_str(args, "path").trim(), ambient.get_bool(args, "testdata", false), files)
           // Without a language, fall through to another server when no xo declaration matches.
           var other_ws_server = false
           for ins in insts { if ins.spec.lang != "xo" && ins.status == "running" { other_ws_server = true } }
