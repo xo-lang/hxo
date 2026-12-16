@@ -422,6 +422,7 @@ fn exec_read_file(
     Ok(t) => t
     Err(e) => {
       if !fs_exists(fs, abs_p) { return "error: file not found: ${fp}${if abs_p != fp { " (resolved to ${abs_p})" } else { "" }}" }
+      if fs_is_dir(fs, abs_p) { return "error: ${fp} is a directory; list it with Glob (path=${fp}, pattern=*)" }
       return "error: read ${fp}: ${e}"
     }
   }
@@ -879,7 +880,12 @@ fn exec_grep_files(
   if page.is_empty() {
     return "(no results past offset ${offset})"
   }
-  let body = if walk_cut { "${page.join("\n")}\n${cut_note}" } else { page.join("\n") }
+  var body = if walk_cut { "${page.join("\n")}\n${cut_note}" } else { page.join("\n") }
+  if mode == "count" {
+    var n_all = 0
+    for h in hits { n_all = n_all + (Int.parse(h[(h.rfind(":") ?? 0) + 1..h.len()]) ?? 0) }
+    body = "${body}\n(total: ${n_all} matches in ${hits.len()} files)"
+  }
   let unit = if mode == "content" { "matching lines" } else { "files" }
   if more {
     "${body}\n(showing ${offset + 1}-${offset + page.len()} of ${total} ${unit}; pass offset=${offset + page.len()} for the next page, or narrow path/glob)"
@@ -1050,6 +1056,31 @@ pub fn text_lines(txt: Str) -> List[Str] {
 /// A path as a diff header shows it after `a/` or `b/` (no doubled slash).
 /// `p` with the home directory written as ~ (tools accept ~/ paths), so
 /// long scratch paths take less room in results.
+/// File tool arguments may name the project scratch dir as `scratch:NAME`.
+pub fn expand_scratch_args(args: json.Value, scratch_dir: Str) -> json.Value {
+  if scratch_dir == "" { return args }
+  var out = args
+  for key in ["file_path", "path"] {
+    let v = ambient.get_str(args, key)
+    if v.starts_with("scratch:") { out = json_obj_set(out, key, ambient.jstr(path.join(scratch_dir, v["scratch:".len()..v.len()]))) }
+  }
+  let inp = ambient.get_str(args, "input")
+  if inp.contains(": scratch:") {
+    out = json_obj_set(out, "input", ambient.jstr(inp.replace("File: scratch:", "File: ${scratch_dir}/").replace("Move to: scratch:", "Move to: ${scratch_dir}/")))
+  }
+  out
+}
+
+/// Results write scratch paths back as `scratch:NAME`.
+pub fn shorten_scratch_paths(out: Str, scratch_dir: Str, home: Str) -> Str {
+  if scratch_dir == "" { return out }
+  var t = out.replace("${scratch_dir}/", "scratch:")
+  if home != "" && scratch_dir.starts_with("${home}/") {
+    t = t.replace("~${scratch_dir[home.len()..scratch_dir.len()]}/", "scratch:")
+  }
+  t
+}
+
 pub fn home_short(env: Env, p: Str) -> Str uses env {
   let home = (env.get("HOME") ?? "").trim()
   if home != "" && (p == home || p.starts_with("${home}/")) { "~${p[home.len()..p.len()]}" } else { p }
@@ -1057,7 +1088,7 @@ pub fn home_short(env: Env, p: Str) -> Str uses env {
 
 pub fn diff_header_path(fp: Str, side: Str) -> Str {
   // An absolute path reads as itself; a relative one gets git's a/ or b/.
-  if fp.starts_with("/") { fp } else { "${side}/${fp}" }
+  if fp.starts_with("/") || fp.starts_with("~") || fp.starts_with("scratch:") { fp } else { "${side}/${fp}" }
 }
 
 pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36) -> Str {
@@ -2148,7 +2179,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           } else {
             ""
           }
-          let args = rebase_tool_args(kind, args, rel_base)
+          let args = expand_scratch_args(rebase_tool_args(kind, args, rel_base), scratch_dir)
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
           } else if kind == "Grep" {
@@ -2277,7 +2308,8 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
               Some(s) => s.name
               None => ""
             }
-            let bash_env = build_session_env_pairs(os.env, cfg.env, sid, sname, ws)
+            var bash_env = build_session_env_pairs(os.env, cfg.env, sid, sname, ws)
+            if scratch_dir != "" { bash_env.push(("HXO_SCRATCH", scratch_dir)) }
             let is_bg = ambient.get_bool(args, "background", false)
             if is_bg {
               let cmd_s = ambient.get_str(args, "command").trim()
@@ -2384,7 +2416,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                           }
                         })
                         let to_note = if timeout_s > 0 { ", timeout=${timeout_s}s" } else { ", no timeout" }
-                        "Started background task ${tid} (${single_line_cmd_preview(cmd_s, 64)}${to_note}). You will be automatically notified when it finishes; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
+                        "Started background task ${tid} (${single_line_cmd_preview(cmd_s, 64)}${to_note}). ${if ambient.get_bool(args, "notify", true) { "You will be automatically notified when it finishes" } else { "No notice will come when it finishes (notify=false)" }}; call TaskOutput(task_id='${tid}') for live logs or TaskStop(task_id='${tid}') to stop it."
                       }
                     }
                   }
@@ -2643,7 +2675,8 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           } else {
             "error: unknown tool '${kind}'"
           }
-          let _ = rch.send(Ok(ambient.jstr(out_txt)))
+          let out_short = if is_file_tool_kind(kind) { shorten_scratch_paths(out_txt, scratch_dir, (os.env.get("HOME") ?? "").trim()) } else { out_txt }
+          let _ = rch.send(Ok(ambient.jstr(out_short)))
           })
         }
         Some(OsToolOp.RewindFiles(workspace: ws, snaps: snaps, reply: rch)) => {

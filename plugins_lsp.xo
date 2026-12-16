@@ -727,19 +727,23 @@ pub fn xo_name_op_subcommand(op: Str) -> Str? {
 }
 
 /// Runs `xo def|refs|doc NAME` in `dir` (default the workspace) and returns its output.
-fn run_xo_name_lookup(os: Os, insts: List[LspInstance], ws: Str, subc: Str, name: Str, dir: Str) -> Str ! Str uses (fs.read, proc) {
+fn run_xo_name_lookup(os: Os, insts: List[LspInstance], ws: Str, subc: Str, name: Str, dir: Str, testdata: Bool = false) -> Str ! Str uses (fs.read, proc) {
   if name == "" { return Err("xo_${subc} needs `query`: the symbol name (e.g. `Lexer.next`)") }
   var spec = LspServerSpec{lang: "xo", command: "xo", args: [], extensions: [], language_id: "xo"}
   for ins in insts { if ins.spec.lang == "xo" { spec = ins.spec } }
   let bin = resolve_lsp_binary(os, spec)
   // Run from the workspace with --dir, so answer paths read from the
   // workspace root (compiler/lexer/lexer.xo), as the shell and other tools show them.
-  let cmd_args = if dir == "" { [subc, name] } else { [subc, "--dir=${dir}", name] }
+  var cmd_args: List[Str] = [subc]
+  if dir != "" { cmd_args.push("--dir=${dir}") }
+  if testdata { cmd_args.push("--testdata") }
+  cmd_args.push(name)
   let o = os.proc.cmd(bin, cmd_args).dir(ws).merge_stderr().output() ?? e => return Err("xo ${subc}: ${e}")
   let txt = o.stdout.to_str_lossy().trim()
   if o.code == 1 && txt == "" { return Ok("(no match for ${name})") }
   if o.code != 0 && o.code != 1 { return Err("xo ${subc} ${name} exited ${o.code}: ${truncate_head_tail(txt, 2000)}") }
-  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(short_xo_notes(dedupe_xo_refs(txt)), 20000) })
+  // The note's flag is the tool's testdata=true here.
+  Ok(if txt == "" { "(no match for ${name})" } else { truncate_head_tail(short_xo_notes(dedupe_xo_refs(txt)).replace("--testdata checks them too", "testdata=true checks them too"), 20000) })
 }
 
 /// Older xo lists every module left out at the root on one note line (20 KB
@@ -1173,7 +1177,7 @@ fn symbol_kind_name(k: Int) -> Str {
     9 => "constructor"
     10 => "enum"
     11 => "interface"
-    12 => "fn"
+    12 => "function"
     13 => "var"
     14 => "const"
     22 => "enum_member"
@@ -1412,7 +1416,7 @@ pub fn run_lsp_bridge(
           if nm == "" {
             let _ = rch.send(Err("references: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
           } else {
-            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, "refs", nm, "") {
+            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, "refs", nm, "", ambient.get_bool(args, "testdata", false)) {
               Ok(t) => {
                 let (t2, s2) = drop_seen_notes(t, seen_notes)
                 seen_notes = s2
@@ -1459,7 +1463,7 @@ pub fn run_lsp_bridge(
         // Name lookups through the xo CLI (decision 0261): no file position needed.
         match xo_name_op_subcommand(op) {
           Some(subc) => {
-            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, subc, query_s, ambient.get_str(args, "path").trim()) {
+            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, subc, query_s, ambient.get_str(args, "path").trim(), ambient.get_bool(args, "testdata", false)) {
               Ok(t) => {
                 let (t2, s2) = drop_seen_notes(t, seen_notes)
                 seen_notes = s2
@@ -1640,6 +1644,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
             ("file_path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Workspace-relative or absolute file path."))])),
             ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number, as Read shows it (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
             ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column of a character inside the symbol (default 1); the first character of a line is column 1. Or give `symbol` instead."))])),
+            ("testdata", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("xo_refs, xo_def and references on .xo files: also search testdata directories."))])),
             ("symbol", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("The name on `line` to look up; its column is found for you (use instead of `character`)."))])),
             ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols, or the symbol name for xo_def, xo_refs and xo_doc."))])),
             ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("For xo_def, xo_refs and xo_doc: only answer from this package or directory (e.g. compiler/lexer), so a common name like main is not answered from every package. Default the workspace."))])),
@@ -1735,6 +1740,10 @@ pub fn ident_at_column(ln: Str, col: Int) -> Str {
 /// Says what is at a position that found nothing, with the names on the line.
 pub fn column_hint(ln: Str, col: Int) -> Str {
   let bs = ln.bytes()
+  let id0 = ident_at_column(ln, col)
+  if ["Int", "Float", "Bool", "Str", "Bytes", "Byte", "Rune", "List", "Map", "Set", "Chan", "Mutex", "Atomic", "Result", "Option", "Duration", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"].contains(id0) {
+    return "[column ${col} is in \"${id0}\", a builtin type: it has no source to jump to (xo_doc query=${id0} describes it)]"
+  }
   let here = if col < 1 || col > ln.len() {
     "column ${col} is past the end of the line (${ln.len()} columns)"
   } else {
