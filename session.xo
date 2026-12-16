@@ -90,6 +90,8 @@ pub struct SessionSummary {
   pub output_tokens: Int
   pub created_ms: Int
   pub updated_ms: Int
+  pub provider: Str = ""
+  pub model: Str = ""
 } derive Json
 
 struct PendingQuestion {
@@ -246,6 +248,8 @@ pub fn (s: Session) summary() -> SessionSummary {
     output_tokens: s.output_tokens,
     created_ms: s.created_ms,
     updated_ms: s.updated_ms,
+    provider: s.provider,
+    model: s.model,
   }
 }
 

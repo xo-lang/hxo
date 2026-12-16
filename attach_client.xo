@@ -35,6 +35,9 @@ struct AttShared {
   parallel_display: Mutex[Str]
   // The server's /config values while the /config screen is open.
   config_vals: Mutex[Map[Str, Str]]
+  // For redrawing the header on /new: api format, tool and plugin counts,
+  // and the Web UI base ("" when off) and whether this client hosts it.
+  banner_ctx: Mutex[(Str, Int, Int, Str, Bool)]
 }
 
 /// Spinner and turn-summary state, written by the event thread and read by the ticker.
@@ -920,6 +923,10 @@ fn att_start_new_session(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: At
   if code >= 200 && code < 300 && new_id != "" {
     att_switch_session(os, sh, new_id, 0)
     scr.set_todos(io, pal, [])
+    // The header again, at the top of a fresh view: version, model, folder.
+    let (api_f, tools_n, plugins_n, web_b, hosted) = sh.banner_ctx.with(fn(c: (Str, Int, Int, Str, Bool)) -> (Str, Int, Int, Str, Bool) { c })
+    let web_l = if web_b == "" { "" } else if hosted { "${web_b}/s/${new_id}" } else { "${web_b}/s/${new_id} (attached)" }
+    scr.fresh_view(io, pal, tui.render_tui_banner(pal, ambient.get_str(v, "model"), api_f, ambient.get_str(v, "workspace"), new_id, tools_n, plugins_n, web_l, hxo_version()))
     emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${note}${pal.reset}")
   } else {
     emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
@@ -1465,6 +1472,7 @@ fn run_attached_tui(
     tools_n,
     plugins_n,
     web_label,
+    hxo_version(),
   )
   scr.start(os.stdio, pal, banner)
   match resumed_sess_opt {
@@ -1494,6 +1502,7 @@ fn run_attached_tui(
     last_thinking: Mutex.new((0, "")),
     parallel_display: Mutex.new(cfg.parallel_display),
     config_vals: Mutex.new({}),
+    banner_ctx: Mutex.new((if api_fmt != "" { api_fmt } else { cfg.api_format }, tools_n, plugins_n, web_base, self_hosted)),
   }
   att_refresh_slash(os, scr, sh)
   att_sync_telemetry(os, scr, pal, sh)

@@ -1296,8 +1296,10 @@ pub fn render_tui_banner(
   tools_count: Int,
   plugins_count: Int,
   web_url: Str = "",
+  version: Str = "",
 ) -> Str {
-  let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset} ${pal.muted}Ambient Framework${pal.reset}"
+  let ver = if version.trim() != "" { " ${pal.muted}${version.trim()}${pal.reset}" } else { "" }
+  let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset}${ver} ${pal.muted}· Ambient Framework${pal.reset}"
   let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${model} · ${api_format}${pal.reset}"
   let logo3 = "               ${pal.muted}${workspace} · ${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
   let web_ln = if web_url.trim() != "" { "\n               ${pal.muted}Web UI: ${pal.reset}${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
@@ -2270,6 +2272,34 @@ pub fn (tui: TuiScreen) start(io: Stdio, pal: CliPalette, banner: Str = "") uses
     sb.write("\x1b[?25h")
     record_drawn_locked(st)
     write_tui_frame_locked(io, sb.freeze(), true, "tui start")
+    0
+  })
+}
+
+/// A fresh view, as Claude Code's /clear: what is on screen scrolls up into
+/// the terminal's scrollback, and `banner` is drawn at the top above the footer.
+pub fn (tui: TuiScreen) fresh_view(io: Stdio, pal: CliPalette, banner: Str) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if !st.active { return 0 }
+    var sb = StrBuilder.new()
+    sb.write(sync_and_erase_locked(st, w_now))
+    // Move to the last row and print a screenful of newlines: the terminal
+    // scrolls every visible line into its scrollback; then home the cursor.
+    sb.write("\x1b[${st.rows};1H")
+    var i = 0
+    while i < st.rows { sb.write("\r\n"); i = i + 1 }
+    sb.write("\x1b[H")
+    for ln in banner.split("\n") {
+      push_transcript_line(st, ln)
+      st.last_was_blank = ln.trim() == ""
+      sb.write("\r\x1b[K")
+      sb.write(ln)
+      sb.write("\r\n")
+    }
+    sb.write(build_footer_ansi(st, pal))
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, sb.freeze(), true, "tui fresh view")
     0
   })
 }
