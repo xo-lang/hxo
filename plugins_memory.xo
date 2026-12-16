@@ -21,10 +21,19 @@ pub fn session_scratch_dir(state_dir: Str, sid: Str) -> Str {
   path.join(root, sid.trim())
 }
 
+/// The project's scratch root, under /tmp so a reboot clears it:
+/// /tmp/hxo-USER/PROJECT/scratch, from a state dir ~USER/.hxo/projects/PROJECT.
 pub fn project_scratch_dir(state_dir: Str) -> Str {
-  let sd = state_dir.trim()
+  let sd = state_dir.trim().trim_suffix("/")
   if sd == "" || sd == ":memory:" { return "" }
-  path.join(sd, "scratch")
+  let project = path.base(sd)
+  // The user owning the state dir keeps users' scratch apart on a shared /tmp.
+  let user = match sd.find("/.hxo/") {
+    Some(i) => path.base(sd[0..i])
+    None => "user"
+  }
+  let owner = if user == "" || user == "/" { "user" } else { user }
+  path.join(path.join(path.join("/tmp", "hxo-${owner}"), project), "scratch")
 }
 
 pub fn project_memory_dir(state_dir: Str) -> Str {

@@ -726,3 +726,18 @@ test "a parallel batch renders as a tree under a header" {
   let done = format_tool_done_block("Glob -> a.xo\nb.xo", pal, 80)
   expect(tree_branch_block(done, "    ", "    ", false, pal)) == "      ⎿  a.xo\n         b.xo"
 }
+
+test "a long prompt keeps its first and last lines in the transcript" {
+  expect(cap_prompt_lines("a\nb")) == "a\nb"
+  var ls: List[Str] = []
+  var i = 1
+  while i <= 20 { ls.push("l${i}"); i = i + 1 }
+  let c = cap_prompt_lines(ls.join("\n"))
+  expect(c) == "l1\nl2\nl3\nl4\nl5\nl6\n… 11 more lines …\nl18\nl19\nl20"
+}
+
+test "image chips are found in order and linked to their files" {
+  expect(image_chips("see [Image #2] and [Image #3]")) == ["[Image #2]", "[Image #3]"]
+  expect(image_chips("none")) == []
+  expect(file_link("/tmp/a b.png", "[Image #1]")) == "\x1b]8;;file:///tmp/a%20b.png\x1b\\[Image #1]\x1b]8;;\x1b\\"
+}

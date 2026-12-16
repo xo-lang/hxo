@@ -1727,7 +1727,9 @@ fn run_attached_tui(
                   break
                 }
                 if tr_exp != "" || !sp.image_paths.is_empty() {
-                  let safe_disp = sanitize_login_echo(if tr_disp != "" { tr_disp } else if tr_exp != "" { tr_exp } else { "[Image]" })
+                  // Pasted text is shown, not its [Pasted text #N] chip (the block caps long ones).
+                  let shown = if tr_disp.contains("[Pasted text #") && tr_exp != "" { tr_exp } else { tr_disp }
+                  let safe_disp = sanitize_login_echo(if shown != "" { shown } else if tr_exp != "" { tr_exp } else { "[Image]" })
                   // Mid-run, a message waits in the queued list above the input and
                   // reaches the transcript only when the agent reads it (`user_steer`),
                   // or when it starts a turn of its own (`user`), as in Claude Code.
@@ -1735,6 +1737,13 @@ fn run_attached_tui(
                   if !queue_only {
                     scr.println(os.stdio, pal, "")
                     scr.println(os.stdio, pal, tui.format_user_prompt_block(pal, safe_disp, scr.cols()))
+                    // Each attached image, as a link that opens the file.
+                    let chips = tui.image_chips(tr_disp)
+                    for (ii, ip) in sp.image_paths.indexed() {
+                      let label = if ii < chips.len() { chips[ii] } else { "[Image #${ii + 1}]" }
+                      let shown_l = if pal.ansi { "${pal.muted}\x1b[4m${tui.file_link(ip, label)}\x1b[24m${pal.reset}" } else { "${label} ${ip}" }
+                      scr.println(os.stdio, pal, "  ⎿ ${shown_l}")
+                    }
                     if !tr_exp.starts_with("/") {
                       scr.println(os.stdio, pal, "")
                     }

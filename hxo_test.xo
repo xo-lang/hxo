@@ -5552,8 +5552,9 @@ test "TodoWrite's schema lists updates, so it is not called unknown" uses (clock
 }
 
 test "each session has its own scratch dir; an active one is not pruned" uses (clock, fs) {
-  expect(session_scratch_dir("/s", "brave-owl-1")) == "/s/scratch/brave-owl-1"
-  expect(session_scratch_dir("/s", "")) == "/s/scratch"
+  expect(session_scratch_dir("/Users/jo/.hxo/projects/-src-app", "brave-owl-1")) == "/tmp/hxo-jo/-src-app/scratch/brave-owl-1"
+  expect(session_scratch_dir("/Users/jo/.hxo/projects/-src-app", "")) == "/tmp/hxo-jo/-src-app/scratch"
+  expect(session_scratch_dir("/s", "x")) == "/tmp/hxo-user/s/scratch/x"
   expect(session_scratch_dir("", "x")) == ""
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let d = "${canonicalize_path(o.fs, "/tmp")}/hxo_prune_${o.clock.now().unix_millis()}"

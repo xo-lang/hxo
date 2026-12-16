@@ -892,8 +892,39 @@ pub fn wrap_gutter_line(
   out
 }
 
+/// `text` as a terminal hyperlink (OSC 8) to the local file `path`; a click
+/// opens it in terminals that support links, plain text elsewhere.
+pub fn file_link(path: Str, text: Str) -> Str {
+  "\x1b]8;;file://${path.replace(" ", "%20")}\x1b\\${text}\x1b]8;;\x1b\\"
+}
+
+/// The `[Image #N]` chips of `display`, in order.
+pub fn image_chips(display: Str) -> List[Str] {
+  var out: List[Str] = []
+  var rest = display
+  while true {
+    let i = rest.find("[Image #") ?? break
+    let tail = rest[i..rest.len()]
+    let j = tail.find("]") ?? break
+    out.push(tail[0..j + 1])
+    rest = tail[j + 1..tail.len()]
+  }
+  out
+}
+
+/// A prompt for the transcript: up to 12 lines whole; a longer one keeps its
+/// first 6 and last 3 lines around "… N more lines …".
+pub fn cap_prompt_lines(text: Str) -> Str {
+  let ls = text.split("\n")
+  if ls.len() <= 12 { return text }
+  let head = ls[0..6].join("\n")
+  let tail = ls[ls.len() - 3..ls.len()].join("\n")
+  "${head}\n… ${ls.len() - 9} more lines …\n${tail}"
+}
+
 /// Format a highlighted user prompt block wrapped to `cols` with the 2-col `❯ ` gutter.
-pub fn format_user_prompt_block(pal: CliPalette, text: Str, cols: Int) -> Str {
+pub fn format_user_prompt_block(pal: CliPalette, text0: Str, cols: Int) -> Str {
+  let text = cap_prompt_lines(text0)
   if !pal.ansi {
     return wrap_gutter_line("❯ ", "  ", 2, 2, text, cols).join("\n")
   }
