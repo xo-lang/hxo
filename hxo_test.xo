@@ -5027,7 +5027,7 @@ test "an oversized result is saved with a 2 KB preview" uses (fs) {
   expect(out.contains("Full output stored at:")) == true
   expect(out.starts_with("head-marker")) == true
   expect(out.contains("tail-marker")) == false
-  expect(out.contains("this is the first 2048")) == true
+  expect(out.contains("above are the first 2048 bytes")) == true
   expect(out.len() < 2600) == true
 }
 
@@ -5484,4 +5484,21 @@ test "ds round 3: unknown arguments named, regex-looking literal hinted" {
   expect(unknown_args_note(td, ambient.jobj([("_hxo_batch", ambient.jint(2))]))) == ""
   expect(looks_like_regex("^# ")) == true
   expect(looks_like_regex("fn main")) == false
+}
+
+test "ds round 4: workspace_symbols leaves testdata out unless asked" uses (clock, env, fs, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let d = "${canonicalize_path(o.fs, "/tmp")}/hxo_wsym_td_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${d}/pkg/testdata")?
+    o.fs.write("${d}/pkg/a.xo", "fn tok_a() {}\n".bytes())?
+    o.fs.write("${d}/pkg/testdata/g.xo", "fn tok_golden() {}\n".bytes())?
+    let out = xo_workspace_symbols(o, d, "tok*", "")
+    expect(out.contains("tok_a")) == true
+    expect(out.contains("tok_golden")) == false
+    expect(out.contains("testdata=true searches them too")) == true
+    expect(xo_workspace_symbols(o, d, "tok*", "", true).contains("tok_golden")) == true
+    let _ = o.fs.remove_all(d).ignore_err("cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }

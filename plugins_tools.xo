@@ -979,8 +979,8 @@ pub fn spill_or_truncate(
   let bs = text.bytes()
   var cut = preview_cap
   while cut > 0 && cut < bs.len() && (Int(bs[cut]) & 0xC0) == 0x80 { cut = cut - 1 }
-  let preview = text[0..cut]
-  "${preview}\n\n(Output too large: ${text.len()} bytes; this is the first ${cut}. Full output stored at: ${spill_path}. Use Read with start_line/end_line or Grep on that path to inspect the rest.)"
+  let preview = text[0..cut].trim_end()
+  "${preview}\n\n(Output too large: ${text.len()} bytes; above are the first ${cut} bytes. Full output stored at: ${spill_path}. Use Read with start_line/end_line or Grep on that path to inspect the rest.)"
 }
 
 fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str, abs_p: Str) uses fs.read {

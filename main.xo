@@ -673,7 +673,7 @@ fn run_with_runtime(
       run_llm_bridge(os, st, llm_bridge)
     })
     sc.spawn(fn() {
-      run_lsp_bridge(os, cfg.workspace, eff_lsps, lsp_bridge)
+      run_lsp_bridge(os, cfg.workspace, eff_lsps, lsp_bridge, project_scratch_dir(cfg.state_dir))
     })
     sc.spawn(fn() {
       run_schedule_bridge(os, rt, st, wake_jobs, cfg.state_dir, sched_bridge)

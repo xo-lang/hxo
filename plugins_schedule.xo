@@ -610,7 +610,7 @@ pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
           let lim = if it.max_runs > 0 { "${it.runs}/${it.max_runs}" } else { "${it.runs}/∞" }
           let lbl_s = if it.label != "" { " \"${it.label}\"" } else { "" }
           let pers_s = if it.persistent { " persistent" } else { " session-only" }
-          lns.push("- ${it.id}${lbl_s} [${it.kind}: ${it.spec}] runs=${lim}${pers_s} prompt=${truncate_head_tail(it.prompt, 80)}")
+          lns.push("- ${it.id}${lbl_s} [${it.kind}: ${it.spec}] runs=${lim}${pers_s} prompt=${truncate_head_tail(it.prompt, 200)}")
         }
         Ok(ambient.jstr(lns.join("\n")))
       }, 10)

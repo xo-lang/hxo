@@ -90,7 +90,7 @@ pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
           ("properties", ambient.jobj([
             ("action", ambient.jobj([
               ("type", ambient.jstr("string")),
-              ("enum", ambient.jlist([ambient.jstr("read"), ambient.jstr("set"), ambient.jstr("complete"), ambient.jstr("block")])),
+              ("enum", ambient.jlist([ambient.jstr("read"), ambient.jstr("set"), ambient.jstr("complete"), ambient.jstr("block"), ambient.jstr("clear")])),
             ])),
             ("objective", ambient.jobj([("type", ambient.jstr("string"))])),
             ("evidence", ambient.jobj([("type", ambient.jstr("string"))])),
@@ -124,12 +124,17 @@ pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
           let _ = goals.with(fn(var m: Map[Str, GoalRecord]) -> Int { m.put(sid, rec); 0 })
           return Ok(ambient.jstr("Goal set (max_rounds=${eff_max}): ${obj}"))
         }
+        if action == "clear" {
+          let had = goals.with(fn(var m: Map[Str, GoalRecord]) -> Bool { m.remove(sid).is_some() })
+          return Ok(ambient.jstr(if had { "Goal cleared." } else { "No goal to clear." }))
+        }
         if action == "complete" || action == "block" {
           let ev = ambient.get_str(args, "evidence").trim()
           if ev == "" {
             return Ok(ambient.jstr("error: GoalUpdate(action='${action}') requires non-empty evidence"))
           }
           let new_st = if action == "complete" { "completed" } else { "blocked" }
+          // xo:allow XO0804 the clear branch returns before this; had is not used here
           let updated_msg = goals.with(fn(var m: Map[Str, GoalRecord]) -> Str {
             match m.get(sid) {
               Some(cur) => {
@@ -141,14 +146,14 @@ pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
                   evidence: ev,
                 }
                 m.put(sid, next_g)
-                "Goal marked ${new_st} after ${next_g.round} of ${next_g.max_rounds} continuation rounds (a round is a turn the goal started on its own): ${next_g.objective}"
+                "Goal marked ${new_st}: ${next_g.objective}"
               }
               None => "No active goal to mark ${new_st}."
             }
           })
           return Ok(ambient.jstr(updated_msg))
         }
-        Ok(ambient.jstr("error: GoalUpdate unknown action '${action}' (expected read|set|complete|block)"))
+        Ok(ambient.jstr("error: GoalUpdate unknown action '${action}' (expected read|set|complete|block|clear)"))
       })
 
       // Drive additional rounds in the same session while an active goal remains open.
@@ -162,6 +167,7 @@ pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
         }
         let sid = ambient.get_str(v, "session_id").trim()
         if sid == "" { return Ok(v) }
+        // xo:allow XO0804 the clear branch returns before this; had is not used here
         let next_round_opt = goals.with(fn(var m: Map[Str, GoalRecord]) -> GoalRecord? {
           match m.get(sid) {
             Some(cur) => {

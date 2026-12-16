@@ -621,7 +621,7 @@ pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
 /// Xo declarations across the workspace whose name contains `query` (case
 /// ignored) or matches it with `*` (`lex*`), as `kind name path:line  line`.
 /// Reads the .xo files git lists (or every .xo file outside a repository).
-pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str) -> Str uses (fs.read, proc) {
+pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str, testdata: Bool = false) -> Str uses (fs.read, proc) {
   if query == "" { return "workspace_symbols needs `query`: part of a name, or a pattern like lex*" }
   let root = if sub != "" { if path.is_abs(sub) { sub } else { path.join(ws, sub) } } else { ws }
   var files: List[Str] = []
@@ -632,6 +632,15 @@ pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str) -> Str uses (
       walk_files(os.fs, root, root, all, WALK_MAX_FILES)
       for f in all { if f.ends_with(".xo") { files.push(f) } }
     }
+  }
+  // Test fixtures are left out unless asked for, as xo refs does.
+  var n_testdata = 0
+  if !testdata {
+    var kept: List[Str] = []
+    for f in files {
+      if f.starts_with("testdata/") || f.contains("/testdata/") { n_testdata = n_testdata + 1 } else { kept.push(f) }
+    }
+    files = kept
   }
   let q_lo = query.to_lower()
   let pat = q_lo.bytes()
@@ -654,7 +663,8 @@ pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str) -> Str uses (
   }
   if out.is_empty() { return "(no xo declarations match ${query})" }
   let how = if query.contains("*") { "" } else { " (substring; lex* for names that start with lex)" }
-  "${out.len()} declarations match ${query}${how}:\n${out.join("\n")}"
+  let td_note = if n_testdata > 0 { "\nnote: ${n_testdata} files under testdata/ not searched; testdata=true searches them too" } else { "" }
+  "${out.len()} declarations match ${query}${how}:\n${out.join("\n")}${td_note}"
 }
 
 /// Declarations in the .xo files of `dir` (one package), name -> rel:line.
@@ -1367,6 +1377,7 @@ pub fn run_lsp_bridge(
   workspace: Str,
   specs: List[LspServerSpec],
   lb: LspBridge,
+  scratch_dir: Str = "",
 ) uses (clock, fs.read, proc, sync) {
   var insts: List[LspInstance] = []
   for sp in specs {
@@ -1386,12 +1397,15 @@ pub fn run_lsp_bridge(
   }
   // A note an earlier answer showed (testdata left out, nested modules) is not repeated.
   var seen_notes: List[Str] = []
+  var auto_explained = false
   while true {
     match lb.ch.recv() {
       Some(LspOp.Query(args: args, workspace: ws_arg, reply: rch)) => {
         let eff_ws = canonicalize_path(os.fs, if ws_arg.trim() != "" { ws_arg.trim() } else { workspace })
         let op = ambient.get_str(args, "op").trim().to_lower()
-        let fp0 = ambient.get_str(args, "file_path").trim()
+        let fp_arg = ambient.get_str(args, "file_path").trim()
+        // scratch:NAME names the project scratch dir, as in the file tools.
+        let fp0 = if fp_arg.starts_with("scratch:") && scratch_dir != "" { path.join(scratch_dir, fp_arg["scratch:".len()..fp_arg.len()]) } else { fp_arg }
         let path_arg = ambient.get_str(args, "path").trim()
         // A file given as path (the scope argument of the xo_* ops) is the file.
         let fp = if fp0 == "" && path_arg != "" && (path_arg.ends_with(".xo") || path_arg.contains(".")) && os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, path_arg)).is_ok() { path_arg } else { fp0 }
@@ -1403,10 +1417,17 @@ pub fn run_lsp_bridge(
         let line_1 = ambient.get_int(args, "line", 1)
         let sym_arg = ambient.get_str(args, "symbol").trim()
         // The position's line, read once: `symbol` finds its column, and a miss says what is there.
-        let pos_line = if fp != "" && line_1 >= 1 {
-          let fl = (os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, fp)) ?? _ => "").split("\n")
-          if line_1 <= fl.len() { fl[line_1 - 1] } else { "" }
-        } else { "" }
+        let file_lines = if fp != "" { (os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, fp)) ?? _ => "").split("\n") } else { [] }
+        let pos_line = if line_1 >= 1 && line_1 <= file_lines.len() { file_lines[line_1 - 1] } else { "" }
+        let pos_op = op == "hover" || op == "definition" || op == "type_definition" || op == "references" || op == "incoming_calls" || op == "implementation"
+        if pos_op && fp != "" && !file_lines.is_empty() && (line_1 < 1 || line_1 > file_lines.len()) {
+          let _ = rch.send(Err("line ${line_1} is outside ${fp}, which has ${file_lines.len()} lines"))
+          continue
+        }
+        if pos_op && fp != "" && pos_line.trim() == "" && !file_lines.is_empty() {
+          let _ = rch.send(Err("line ${line_1} of ${fp} is blank"))
+          continue
+        }
         var col_1 = ambient.get_int(args, "character", 1)
         // No column and no symbol: take the line's first name, not column 1.
         var auto_note = ""
@@ -1414,7 +1435,9 @@ pub fn run_lsp_bridge(
           match first_name_column(pos_line) {
             Some((c, nm)) => {
               col_1 = c
-              auto_note = "(no character given: looked up \"${nm}\" at column ${c}; pass symbol=NAME for another name)\n"
+              // Explained once; later answers only name the symbol.
+              auto_note = if auto_explained { "(looked up \"${nm}\")\n" } else { "(no character given: looked up \"${nm}\" at column ${c}; pass symbol=NAME for another name)\n" }
+              auto_explained = true
             }
             None => {}
           }
@@ -1472,7 +1495,7 @@ pub fn run_lsp_bridge(
         // xo lsp has no workspace/symbol: scan the workspace's declarations instead.
         let xo_ws = lang_arg == "xo" || fp.ends_with(".xo")
         if op == "workspace_symbols" && (xo_ws || (lang_arg == "" && fp == "")) {
-          let found = xo_workspace_symbols(os, eff_ws, query_s, ambient.get_str(args, "path").trim())
+          let found = xo_workspace_symbols(os, eff_ws, query_s, ambient.get_str(args, "path").trim(), ambient.get_bool(args, "testdata", false))
           // Without a language, fall through to another server when no xo declaration matches.
           if xo_ws || !found.starts_with("(no xo declarations") {
             let _ = rch.send(Ok(found))
@@ -1669,7 +1692,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
             ("file_path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Workspace-relative or absolute file path."))])),
             ("line", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based line number, as Read shows it (for definition, type_definition, references, hover, incoming_calls, outgoing_calls)."))])),
             ("character", ambient.jobj([("type", ambient.jstr("integer")), ("description", ambient.jstr("1-based column of a character inside the symbol (default 1); the first character of a line is column 1. Or give `symbol` instead."))])),
-            ("testdata", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("xo_refs, xo_def and references on .xo files: also search testdata directories."))])),
+            ("testdata", ambient.jobj([("type", ambient.jstr("boolean")), ("description", ambient.jstr("xo_refs, xo_def, references and workspace_symbols on .xo files: also search testdata directories."))])),
             ("symbol", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("The name on `line` to look up; its column is found for you (use instead of `character`)."))])),
             ("query", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("Search string for workspace_symbols, or the symbol name for xo_def, xo_refs and xo_doc."))])),
             ("path", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("For xo_def, xo_refs and xo_doc: only answer from this package or directory (e.g. compiler/lexer), so a common name like main is not answered from every package. Default the workspace."))])),
