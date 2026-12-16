@@ -2624,7 +2624,7 @@ fn open_url_in_browser(proc: Proc, url: Str) -> Bool uses proc {
 fn format_web_command_output(proc: Proc, web_url: Str, sid: Str, arg: Str, pal: tui.CliPalette) -> (Bool, Str) uses proc {
   let eff_url = resolve_session_web_url(web_url, sid)
   if eff_url == "" {
-    return (false, "Web UI is disabled for this session (started with --no-web or \"web\": false)")
+    return (false, "Web is disabled for this session (started with --no-web or \"web\": false)")
   }
   let sub = arg.trim().to_lower()
   if sub == "open" {
@@ -2632,9 +2632,9 @@ fn format_web_command_output(proc: Proc, web_url: Str, sid: Str, arg: Str, pal: 
     if opened {
       return (true, "Opened ${pal.accent}${eff_url}${pal.reset}")
     }
-    return (true, "Web UI: ${pal.accent}${eff_url}${pal.reset} ${pal.muted}(could not auto-open browser)${pal.reset}")
+    return (true, "Web: ${pal.accent}${eff_url}${pal.reset} ${pal.muted}(could not auto-open browser)${pal.reset}")
   }
-  (true, "Web UI: ${pal.accent}${eff_url}${pal.reset} ${pal.muted}(run /web open to launch in browser)${pal.reset}")
+  (true, "Web: ${pal.accent}${eff_url}${pal.reset} ${pal.muted}(run /web open to launch in browser)${pal.reset}")
 }
 
 fn build_bg_tasks_picker(os: Os, bridge: OsBridge, sid: Str, prev_val: Str = "") -> tui.PickerMenu uses clock {
@@ -3143,7 +3143,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         }
         defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url) }
         if !will_tui {
-          os.stdio.eprintln("[hxo] Web UI: ${web_url}")
+          os.stdio.eprintln("[hxo] Web: ${web_url}")
         }
         let waker_alive = Atomic.new(true)
         let watch_flag = Atomic.new(cli.watch_inbox)

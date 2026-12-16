@@ -1206,7 +1206,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/status", description: "Show session ID, name, mode, turns, snapshots, and tool calls"},
     SlashCommand{name: "/tasks", description: "Inspect or stop running background shells (or press ↓ on an empty prompt)"},
     SlashCommand{name: "/watch", description: "Toggle autonomous responses to incoming peer messages (/watch [on|off])"},
-    SlashCommand{name: "/web", description: "Show the live Web UI URL for this session (/web open to launch in browser)"},
+    SlashCommand{name: "/web", description: "Show the live Web URL for this session (/web open to launch in browser)"},
   ]
 }
 
@@ -1299,12 +1299,13 @@ pub fn render_tui_banner(
   version: Str = "",
 ) -> Str {
   let ver = if version.trim() != "" { " ${pal.muted}${version.trim()}${pal.reset}" } else { "" }
-  let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset}${ver} ${pal.muted}· Ambient Framework${pal.reset}"
-  let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${model} · ${api_format}${pal.reset}"
-  let logo3 = "               ${pal.muted}${workspace} · ${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
-  let web_ln = if web_url.trim() != "" { "\n               ${pal.muted}Web UI: ${pal.reset}${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
+  // Line 1: name, version and model; line 2: folder, session, tools, plugins.
+  let _ = api_format
+  let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset}${ver} ${pal.muted}· ${model}${pal.reset}"
+  let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${workspace} · ${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
+  let web_ln = if web_url.trim() != "" { "\n               ${pal.muted}Web: ${pal.reset}${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
   let cmds = "  ${pal.muted}Type / for commands · Shift+Tab to cycle ask/edit/plan${pal.reset}"
-  "${logo1}\n${logo2}\n${logo3}${web_ln}\n\n${cmds}\n"
+  "${logo1}\n${logo2}${web_ln}\n\n${cmds}\n"
 }
 
 pub struct PickerItem {
