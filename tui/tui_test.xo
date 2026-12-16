@@ -741,3 +741,15 @@ test "image chips are found in order and linked to their files" {
   expect(image_chips("none")) == []
   expect(file_link("/tmp/a b.png", "[Image #1]")) == "\x1b]8;;file:///tmp/a%20b.png\x1b\\[Image #1]\x1b]8;;\x1b\\"
 }
+
+test "every row of a multi-line prompt is indented and highlighted to the edge" {
+  let pal = CliPalette{ansi: true}
+  let b = format_user_prompt_block(pal, "Test these:\nApplyPatch\nBash", 80)
+  let rows = b.split("\n")
+  expect(rows.len()) == 3
+  for r in rows { expect(r.contains("\x1b[K")) == true }
+  expect(rows[1].contains("  ")) == true
+  expect(rows[1].contains("ApplyPatch")) == true
+  let plain = format_user_prompt_block(CliPalette{ansi: false}, "a\nb", 80)
+  expect(plain) == "❯ a\n  b"
+}
