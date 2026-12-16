@@ -374,7 +374,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     if msg.trim() != "" {
       scr.println(io, pal, tui.format_user_prompt_block(pal, msg, scr.cols()))
     }
-    scr.print_gutter(io, pal, "${pal.accent}↳${pal.reset} ", "  ", 2, 2, "${pal.muted}[steering delivered]${pal.reset}")
+    scr.print_gutter(io, pal, "${pal.accent}↳${pal.reset} ", "  ", 2, 2, "${pal.muted}[read from queue]${pal.reset}")
     scr.println(io, pal, "")
     if r.in_tool { sh.tool_interrupted.set(true) }
     att_sync_telemetry(os, scr, pal, sh)
