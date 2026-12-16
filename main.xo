@@ -2993,7 +2993,7 @@ pub fn format_display_event(e: DisplayEvent, pal: tui.CliPalette, zone: time.Zon
     }
     let c = time.civil(Time.from_unix_millis(e.ts_ms), zone)
     let at = if e.ts_ms > 0 { tui.format_clock_12h(c.time.hour, c.time.minute) } else { "" }
-    return format_turn_done("Worked", ambient.get_int(v, "elapsed_ms", 0) / 1000, out, pal, 0, at)
+    return format_turn_done("Work", ambient.get_int(v, "elapsed_ms", 0) / 1000, out, pal, 0, at)
   }
   ""
 }

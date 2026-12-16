@@ -5709,6 +5709,7 @@ test "saved screen lines replay on /resume: thinking time, error, turn summary" 
   expect(format_display_event(DisplayEvent{at: 2, kind: "error", message: "LLM HTTP 400: bad"}, pal, z).contains("[error] LLM HTTP 400: bad")) == true
   let td = format_display_event(DisplayEvent{at: 3, kind: "turn_done", message: "{\"elapsed_ms\":134000,\"turns\":2,\"tool_calls\":1,\"input_tokens\":23200,\"output_tokens\":1800,\"stopped_by\":\"model\"}", ts_ms: 1765856880000}, pal, z)
   expect(td.contains("2 turns")) == true
+  expect(td.contains("Worked for 2m")) == true
   expect(td.contains("1 tool")) == true
   // Saved in the session file and read back.
   var s = Session{id: "a", workspace: "/w", mode: "edit", status: "idle", cancel_flag: Atomic.new(false), live_stream_chars: Atomic.new(0)}
