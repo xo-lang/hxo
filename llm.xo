@@ -1287,16 +1287,19 @@ pub fn call_llm[fx: Effects](
   } else {
     "${base}/messages"
   }
+  // `auto` effort becomes the model's own starting level before any wire format sees it.
+  var ecfg = cfg.clone_config()
+  ecfg.effort = effective_effort(cfg.model, cfg.effort)
   let body = if fmt == "gpt" {
-    build_gpt_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
+    build_gpt_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
   } else if is_resp {
-    build_responses_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
+    build_responses_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
   } else if is_oa {
-    build_openai_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
+    build_openai_payload(ecfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
   } else if fmt == "claude" {
-    build_claude_payload(cfg, system_prompt, turn_reminder, msgs, tools, cfg.stream)
+    build_claude_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream)
   } else {
-    build_anthropic_payload(cfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
+    build_anthropic_payload(ecfg, system_prompt, turn_reminder, msgs, tools, seed, cfg.stream)
   }
   var headers: Map[Str, Str] = {
     "Content-Type": "application/json",

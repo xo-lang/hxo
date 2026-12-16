@@ -156,7 +156,7 @@ pub fn config_value(cfg: HxoConfig, key: Str) -> Str {
   if key == "remote_control" { return cfg.remote_control }
   if key == "web_palette" { return if cfg.web_palette == "" { "dark" } else { cfg.web_palette } }
 
-  if key == "effort" { return if cfg.effort == "" { "off" } else { cfg.effort } }
+  if key == "effort" { return effort_label(cfg.model, cfg.effort) }
   if key == "stream" { return if cfg.stream { "true" } else { "false" } }
   if key == "web_collapse" { return if cfg.web_collapse { "true" } else { "false" } }
   if key == "prompt_caching" { return if cfg.prompt_caching { "true" } else { "false" } }

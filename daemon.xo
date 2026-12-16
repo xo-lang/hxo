@@ -883,7 +883,7 @@ pub fn build_daemon_router(
       ("models", ambient.jlist(model_vals)),
       ("model_choices", ambient.jlist(choice_vals)),
       ("api_format", ambient.jstr(cur_cfg.api_format)),
-      ("effort", ambient.jstr(cur_cfg.effort)),
+      ("effort", ambient.jstr(effective_effort(cur_cfg.model, cur_cfg.effort))),
       ("mode", ambient.jstr(rt.get_label("mode") ?? "edit")),
       ("active_sid", ambient.jstr(asid)),
       ("workspace", ambient.jstr(cur_cfg.workspace)),
@@ -1226,7 +1226,7 @@ pub fn build_daemon_router(
       let rc = session_run_cfg(os.env, rt, st, only, base2)
       return Ok(json_resp(200, ambient.jobj([
         ("model", ambient.jstr(rc.model)),
-        ("effort", ambient.jstr(rc.effort)),
+        ("effort", ambient.jstr(effective_effort(rc.model, rc.effort))),
         ("api_format", ambient.jstr(rc.api_format)),
         ("provider", ambient.jstr(rc.provider)),
         ("session_id", ambient.jstr(only)),
@@ -1240,7 +1240,7 @@ pub fn build_daemon_router(
         write_cfg_box(cb, c)
         Ok(json_resp(200, ambient.jobj([
           ("model", ambient.jstr(c.model)),
-          ("effort", ambient.jstr(c.effort)),
+          ("effort", ambient.jstr(effective_effort(c.model, c.effort))),
           ("api_format", ambient.jstr(c.api_format)),
         ]).encode()))
       }

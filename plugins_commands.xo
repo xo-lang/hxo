@@ -871,14 +871,14 @@ pub fn run_cmd_bridge(
           let sub = arg.trim()
           let home_d = os.env.get("HOME") ?? ""
           if sub == "" {
-            let eff_lbl = if cur_cfg.effort != "" { cur_cfg.effort } else { "off" }
-            cmd_ok("${pal.bold}Reasoning effort:${pal.reset} ${pal.accent}${eff_lbl}${pal.reset}\n  ${pal.muted}Wire mapping:${pal.reset} ${effort_wire_summary(cur_cfg)}\n  ${pal.muted}Usage: /effort <off|minimal|low|medium|high|xhigh|max> [save]${pal.reset}")
+            let eff_lbl = effort_label(cur_cfg.model, cur_cfg.effort)
+            cmd_ok("${pal.bold}Reasoning effort:${pal.reset} ${pal.accent}${eff_lbl}${pal.reset}\n  ${pal.muted}Wire mapping:${pal.reset} ${effort_wire_summary(cur_cfg)}\n  ${pal.muted}Usage: /effort <auto|off|minimal|low|medium|high|xhigh|max> [save]${pal.reset}")
           } else {
             let toks = split_cmd_tokens(sub)
             let lvl_raw = if !toks.is_empty() { toks[0] } else { "" }
             let want_save = toks.len() > 1 && (toks[1].to_lower() == "save" || toks[1].to_lower() == "--save")
             match normalize_effort_level(lvl_raw) {
-              None => cmd_err("[effort] invalid level '${lvl_raw}' (use: off, minimal, low, medium, high, xhigh, max)")
+              None => cmd_err("[effort] invalid level '${lvl_raw}' (use: auto, off, minimal, low, medium, high, xhigh, max)")
               Some(norm) => {
                 var next_cfg = read_cfg_box(cfg_box)
                 next_cfg.effort = norm
@@ -892,7 +892,7 @@ pub fn run_cmd_bridge(
                     Err(e) => { save_note = " · save warning: ${e}" }
                   }
                 }
-                cmd_ok("Reasoning effort set to ${pal.accent}${norm}${pal.reset} ${pal.muted}(${effort_wire_summary(next_cfg)})${pal.reset}${save_note}")
+                cmd_ok("Reasoning effort set to ${pal.accent}${effort_label(next_cfg.model, norm)}${pal.reset} ${pal.muted}(${effort_wire_summary(next_cfg)})${pal.reset}${save_note}")
               }
             }
           }
@@ -1048,7 +1048,7 @@ pub fn run_cmd_bridge(
             Some(s) => {
               let nm = if s.name != "" { " title=\"${s.name}\"" } else { "" }
               let pfx = if s.freeze_prefix { " prefix=cached" } else { "" }
-              let eff = if cur_cfg.effort != "" { cur_cfg.effort } else { "off" }
+              let eff = effort_label(cur_cfg.model, cur_cfg.effort)
               let cpct = cache_hit_percent(s.input_tokens, s.cached_input_tokens)
               let cache_s = if s.input_tokens > 0 { " cache=${cpct}%" } else { "" }
               let cost_s = if s.cost_usd > 0.0 { " cost=${format_usd(s.cost_usd)}" } else { "" }

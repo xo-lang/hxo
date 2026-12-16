@@ -715,3 +715,38 @@ test "the plugin reply codec keeps the raw content blocks" {
   let back = decode_llm_reply_json(encode_llm_reply_json(r))
   expect(reply_to_content_blocks(back).encode()) == "[{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":\"sg\"}]"
 }
+
+test "effort defaults per model (auto), and off is what each model allows" {
+  expect(HxoConfig{}.effort) == "auto"
+  expect(effective_effort("claude-opus-5-5", "auto")) == "medium"
+  expect(effective_effort("claude-sonnet-5-5", "auto")) == "medium"
+  expect(effective_effort("claude-haiku-5-5", "auto")) == "medium"
+  expect(effective_effort("claude-fable-5-2", "auto")) == "high"
+  expect(effective_effort("claude-opus-5", "auto")) == "high"
+  expect(effective_effort("gpt-5", "auto")) == "high"
+  expect(effective_effort("claude-opus-5-5", "xhigh")) == "xhigh"
+  expect(effort_label("claude-opus-5-5", "auto")) == "medium (model default)"
+  expect(effort_label("claude-opus-5-5", "")) == "off"
+  expect(normalize_effort_level("auto")) == Some("auto")
+  expect(normalize_effort_level("medium")) == Some("medium")
+
+  // The wire: auto sends the model's level; an explicit level is kept.
+  let auto55 = build_claude_payload(HxoConfig{model: "claude-opus-5-5"}, "sys", "", [], [], false)
+  expect(auto55.contains("\"effort\":\"medium\"")) == true
+  let fable = build_claude_payload(HxoConfig{model: "claude-fable-5-2"}, "sys", "", [], [], false)
+  expect(fable.contains("\"effort\":\"high\"")) == true
+
+  // Off: Opus 5.5 / Fable cannot stop thinking, so the least effort; Sonnet 5.5
+  // uses between_tools; Opus 5 and Haiku 5.5 take "disabled"; 4.7 sends nothing.
+  let off55 = build_claude_payload(HxoConfig{model: "claude-opus-5-5", effort: "off"}, "sys", "", [], [], false)
+  expect(off55.contains("\"effort\":\"low\"")) == true
+  expect(off55.contains("\"disabled\"")) == false
+  expect(build_claude_payload(HxoConfig{model: "claude-fable-5-2", effort: "off"}, "sys", "", [], [], false).contains("\"effort\":\"low\"")) == true
+  let offs55 = build_claude_payload(HxoConfig{model: "claude-sonnet-5-5", effort: "off"}, "sys", "", [], [], false)
+  expect(offs55.contains("\"type\":\"between_tools\"")) == true
+  expect(offs55.contains("output_config")) == false
+  expect(build_claude_payload(HxoConfig{model: "claude-opus-5", effort: "off"}, "sys", "", [], [], false).contains("\"type\":\"disabled\"")) == true
+  expect(build_claude_payload(HxoConfig{model: "claude-haiku-5-5", effort: "off"}, "sys", "", [], [], false).contains("\"type\":\"disabled\"")) == true
+  let off47 = build_claude_payload(HxoConfig{model: "claude-opus-4-7", effort: "off"}, "sys", "", [], [], false)
+  expect(off47.contains("thinking")) == false
+}

@@ -22,7 +22,10 @@ pub fn normalize_effort_level(raw: Str) -> Str? {
   if lo == "low" || lo == "l" {
     return Some("low")
   }
-  if lo == "medium" || lo == "med" || lo == "m" || lo == "default" || lo == "auto" {
+  if lo == "auto" || lo == "default" {
+    return Some("auto")
+  }
+  if lo == "medium" || lo == "med" || lo == "m" {
     return Some("medium")
   }
   if lo == "high" || lo == "h" {
@@ -38,14 +41,28 @@ pub fn normalize_effort_level(raw: Str) -> Str? {
 }
 
 /// True when `effort` requests active reasoning effort (not empty / `"off"` / `"none"`).
+/// True when `effort` asks for no reasoning (empty, `off`, `none`).
+pub fn is_effort_off(effort: Str) -> Bool { !is_effort_enabled(effort) }
+
 pub fn is_effort_enabled(effort: Str) -> Bool {
   let lo = effort.trim().to_lower()
   lo != "" && lo != "off" && lo != "none"
 }
 
 /// Human-readable description of what reasoning parameter is sent on the wire for `cfg`.
-pub fn effort_wire_summary(cfg: HxoConfig) -> Str {
+pub fn effort_wire_summary(cfg0: HxoConfig) -> Str {
+  var cfg = cfg0.clone_config()
+  cfg.effort = effective_effort(cfg0.model, cfg0.effort)
   let fmt = wire_format(cfg)
+  if wire_format(cfg) == "claude" && is_effort_off(cfg.effort) {
+    let th = claude_thinking_for(cfg.model, cfg.effort)
+    let eff = claude_effort_for(cfg.model, cfg.effort)
+    if eff != "" { return "thinking cannot be turned off on '${cfg.model}': output_config.effort=\"${eff}\"" }
+    return match th {
+      Some(v) => "thinking=${v.encode()}"
+      None => "disabled (no reasoning parameter sent)"
+    }
+  }
   if !is_effort_enabled(cfg.effort) {
     return "disabled (no reasoning parameter sent)"
   }
@@ -215,7 +232,7 @@ pub fn format_cost_report(s: Session, cfg: HxoConfig, pal: tui.CliPalette) -> St
   var lns: List[Str] = [
     "${pal.bold}Session Telemetry & Cost${pal.reset}",
     "  ${pal.muted}Model:${pal.reset}        ${cfg.model} ${pal.muted}(${pr.label})${pal.reset}",
-    "  ${pal.muted}Effort:${pal.reset}       ${if cfg.effort != "" { cfg.effort } else { "off" }} ${pal.muted}(${effort_wire_summary(cfg)})${pal.reset}",
+    "  ${pal.muted}Effort:${pal.reset}       ${effort_label(cfg.model, cfg.effort)} ${pal.muted}(${effort_wire_summary(cfg)})${pal.reset}",
     "  ${pal.muted}Turns / Tools:${pal.reset} ${s.turns} turns · ${s.tool_calls} tool calls",
     "  ${pal.muted}Input tokens:${pal.reset} ${s.input_tokens} total (${uncached} uncached · ${s.cached_input_tokens} cached · ${pal.ok}${pct}% cache hit${pal.reset})",
     "  ${pal.muted}Output tokens:${pal.reset} ${s.output_tokens}",

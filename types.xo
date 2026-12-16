@@ -12,7 +12,8 @@ pub struct HxoConfig {
   pub responses_stateful: Bool = false
   pub request_compression: Str = ""
   pub model: Str = "qwen4"
-  pub effort: Str = "high"
+  // "auto": the model's recommended starting level (default_effort_for).
+  pub effort: Str = "auto"
   pub workspace: Str = "."
   pub state_dir: Str = ""
   // ~/.hxo/prompts: per-format system prompt overrides (claude.md), set at startup
