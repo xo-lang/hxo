@@ -1391,7 +1391,14 @@ pub fn run_lsp_bridge(
       Some(LspOp.Query(args: args, workspace: ws_arg, reply: rch)) => {
         let eff_ws = canonicalize_path(os.fs, if ws_arg.trim() != "" { ws_arg.trim() } else { workspace })
         let op = ambient.get_str(args, "op").trim().to_lower()
-        let fp = ambient.get_str(args, "file_path").trim()
+        let fp0 = ambient.get_str(args, "file_path").trim()
+        let path_arg = ambient.get_str(args, "path").trim()
+        // A file given as path (the scope argument of the xo_* ops) is the file.
+        let fp = if fp0 == "" && path_arg != "" && (path_arg.ends_with(".xo") || path_arg.contains(".")) && os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, path_arg)).is_ok() { path_arg } else { fp0 }
+        if fp == "" && (op == "symbols" || op == "diagnostics" || op == "hover" || op == "definition" || op == "type_definition" || op == "references" || op == "incoming_calls" || op == "outgoing_calls") {
+          let _ = rch.send(Err("${op} needs file_path (the file to look in)${if path_arg != "" { "; path is the directory scope of xo_def, xo_refs and xo_doc" } else { "" }}"))
+          continue
+        }
         let lang_arg = ambient.get_str(args, "language").trim()
         let line_1 = ambient.get_int(args, "line", 1)
         let sym_arg = ambient.get_str(args, "symbol").trim()
@@ -1833,6 +1840,19 @@ pub fn enclosing_xo_fn(lines: List[Str], line_1: Int) -> (Str, Int)? {
   None
 }
 
+/// "; the next function starts at line N (name)" after `line_1`, or "".
+fn next_fn_hint(lines: List[Str], line_1: Int) -> Str {
+  var i = if line_1 < 1 { 0 } else { line_1 }
+  while i < lines.len() {
+    match xo_decl_of_line(lines[i]) {
+      Some((kind, name)) => if kind == "func" && !lines[i].starts_with(" ") { return "; the next function, ${name}, starts at line ${i + 1}" }
+      None => {}
+    }
+    i = i + 1
+  }
+  ""
+}
+
 /// `incoming_calls` for xo: each `xo refs` location with the function it sits in.
 pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str) -> Str ! Str uses (fs.read, proc) {
   let refs = run_xo_name_lookup(os, insts, ws, "refs", name, "")?
@@ -1865,7 +1885,7 @@ pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str) -
 /// `outgoing_calls` for xo: the calls in the body of the function declared at
 /// or above `line_1`, each name once with its first line.
 pub fn xo_outgoing_calls(lines: List[Str], line_1: Int, decls: Map[Str, Str] = {}) -> Str {
-  let (fname, start) = enclosing_xo_fn(lines, line_1) ?? return "(line ${line_1} is not inside a function)"
+  let (fname, start) = enclosing_xo_fn(lines, line_1) ?? return "(line ${line_1} is not inside a function${next_fn_hint(lines, line_1)})"
   var seen: Map[Str, Bool] = {}
   var out: List[Str] = []
   var i = start

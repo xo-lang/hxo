@@ -5476,3 +5476,12 @@ test "config secrets are redacted from tool results" {
   expect(out.contains("[redacted SUBCONSCIOUS_API_KEY]")) == true
   expect(out.contains("not-a-secret-value-here")) == true
 }
+
+test "ds round 3: unknown arguments named, regex-looking literal hinted" {
+  let td = ToolDef{name: "Lsp", description: "", input_schema: ambient.jobj([("type", ambient.jstr("object")), ("properties", ambient.jobj([("head_limit", ambient.jobj([])), ("op", ambient.jobj([]))]))]), read_only: true}
+  expect(unknown_args_note(td, ambient.jobj([("op", ambient.jstr("symbols")), ("limit", ambient.jint(5))]))) == "\n[unknown argument 'limit' ignored; did you mean head_limit?]"
+  expect(unknown_args_note(td, ambient.jobj([("op", ambient.jstr("symbols"))]))) == ""
+  expect(unknown_args_note(td, ambient.jobj([("_hxo_batch", ambient.jint(2))]))) == ""
+  expect(looks_like_regex("^# ")) == true
+  expect(looks_like_regex("fn main")) == false
+}

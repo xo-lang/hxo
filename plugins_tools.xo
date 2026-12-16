@@ -838,6 +838,7 @@ fn exec_grep_files(
   }
   var hits: List[Str] = []
   var more = false
+  var count_all = 0
   var total = 0
   for rel in files.sort() {
     if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
@@ -872,6 +873,7 @@ fn exec_grep_files(
         }
       }
     }
+    count_all = count_all + n_in_file
     if n_in_file > 0 && mode != "content" {
       total = total + 1
       if hits.len() >= want { more = true } else {
@@ -881,7 +883,8 @@ fn exec_grep_files(
   }
   let cut_note = if walk_cut { "(stopped after scanning ${WALK_MAX_FILES} files, so results may be incomplete; narrow path or glob)" } else { "" }
   if hits.is_empty() {
-    return if walk_cut { "(no matches for '${pat}') ${cut_note}" } else { "(no matches for '${pat}')" }
+    let re_hint = if compiled_re.is_none() && looks_like_regex(pat) { "; it looks like a regex, and the search was for the literal text: pass regex=true" } else { "" }
+    return if walk_cut { "(no matches for '${pat}'${re_hint}) ${cut_note}" } else { "(no matches for '${pat}'${re_hint})" }
   }
   let page = if offset >= hits.len() { [] } else { hits[offset..hits.len()] }
   if page.is_empty() {
@@ -889,9 +892,8 @@ fn exec_grep_files(
   }
   var body = if walk_cut { "${page.join("\n")}\n${cut_note}" } else { page.join("\n") }
   if mode == "count" {
-    var n_all = 0
-    for h in hits { n_all = n_all + (Int.parse(h[(h.rfind(":") ?? 0) + 1..h.len()]) ?? 0) }
-    body = "${body}\n(total: ${n_all} matches in ${hits.len()} files)"
+    // Every file counts, not only the ones on this page.
+    body = "(total: ${count_all} matches in ${total} files)\n${body}"
   }
   let unit = if mode == "content" { "matching lines" } else { "files" }
   if more {
@@ -1063,6 +1065,11 @@ pub fn text_lines(txt: Str) -> List[Str] {
 /// A path as a diff header shows it after `a/` or `b/` (no doubled slash).
 /// `p` with the home directory written as ~ (tools accept ~/ paths), so
 /// long scratch paths take less room in results.
+/// Whether a pattern reads as a regular expression (anchors, classes, escapes).
+pub fn looks_like_regex(pat: Str) -> Bool {
+  pat.starts_with("^") || pat.ends_with("$") || pat.contains("\\s") || pat.contains("\\d") || pat.contains("\\w") || pat.contains(".*") || pat.contains(".+") || pat.contains("\\b") || pat.contains("[^")
+}
+
 /// Why a glob pattern cannot match as meant ("" when it is well formed).
 pub fn glob_pattern_error(pat: Str) -> Str {
   var depth = 0

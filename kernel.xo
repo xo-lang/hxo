@@ -91,6 +91,33 @@ pub fn redact_secrets(txt: Str, secrets: List[(Str, Str)]) -> Str {
   t
 }
 
+/// "\n[unknown argument 'limit' ignored; did you mean head_limit?]" for each
+/// argument the tool's schema does not name, so a wrong name does not pass
+/// for a call that worked; "" when all are known (or the schema lists none).
+pub fn unknown_args_note(td: ToolDef, input: json.Value) -> Str {
+  let props = match td.input_schema.get("properties") {
+    Some(json.Value.Object(m)) => m
+    _ => return ""
+  }
+  if props.is_empty() { return "" }
+  var known: List[Str] = []
+  for (pk0, _) in props { known.push(pk0) }
+  let given = match input {
+    json.Value.Object(m) => m
+    _ => return ""
+  }
+  var notes: List[Str] = []
+  for (k, _) in given {
+    if known.contains(k) || k.starts_with("_hxo") { continue }
+    var guess = ""
+    for pk in known {
+      if guess == "" && (pk.contains(k) || k.contains(pk)) { guess = pk }
+    }
+    notes.push(if guess != "" { "unknown argument '${k}' ignored; did you mean ${guess}?" } else { "unknown argument '${k}' ignored" })
+  }
+  if notes.is_empty() { "" } else { "\n[${notes.join("; ")}]" }
+}
+
 fn is_tool_error_text(tool_name: Str, out_txt: Str) -> Bool {
   if out_txt.starts_with("error:") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Tool hint:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") {
     return true
@@ -1390,6 +1417,10 @@ pub fn run_hxo_turn(
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
           if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
           out_txt = redact_secrets(out_txt, secret_vals)
+          match tool_map.get(c.name) {
+            Some(tdu) => { out_txt = "${out_txt}${unknown_args_note(tdu, c.input)}" }
+            None => {}
+          }
           let at_in = ambient.jobj([
             ("session_id", ambient.jstr(sid)),
             ("workspace", ambient.jstr(s.workspace)),
@@ -1502,6 +1533,10 @@ pub fn run_hxo_turn(
 
       if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
       out_txt = redact_secrets(out_txt, secret_vals)
+      match tool_map.get(c.name) {
+        Some(tdu) => { out_txt = "${out_txt}${unknown_args_note(tdu, c.input)}" }
+        None => {}
+      }
       let at_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
         ("workspace", ambient.jstr(s.workspace)),
