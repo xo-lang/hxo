@@ -1572,6 +1572,12 @@ fn run_hxo_turn_held(
       }
     }
 
+    // Terminals show a message's calls as one batch, run one after another.
+    if calls.len() > 1 {
+      var queue: List[json.Value] = []
+      for c in calls { queue.push(ambient.jstr(tool_start_text(st, sid, s.workspace, c.name, c.input))) }
+      st.push_event(os.clock, sid, "tool_queue", s.turns, ambient.jlist(queue).encode())
+    }
     for c in calls {
       if s.cancel_flag.get() {
         stopped_by = "canceled"

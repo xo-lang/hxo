@@ -941,3 +941,18 @@ test "running calls draw live: one call, a batch tree, flat, and +N more" {
     expect(utf8_col_len(ln) < 40) == true
   }
 }
+
+test "a batch run one after another lists every call: done, running, waiting" {
+  let pal = CliPalette{ansi: false}
+  let calls = [
+    LiveCall{msg: "Bash {\"command\":\"sleep 6\"}", start_ms: 0, end_ms: 6000, status: "error"},
+    LiveCall{msg: "Bash {\"command\":\"sleep 12\"}", start_ms: 6000, timeout_s: 120},
+    LiveCall{msg: "Bash {\"command\":\"sleep 20\"}", start_ms: 0, status: "wait"},
+  ]
+  expect(render_live_calls(calls, 1, true, 10000, pal, 80, true)) == [
+    "⏺ Batch of 3 · 9s",
+    "  ├ ⏺ Bash(sleep 6)  6s",
+    "  ├ ⏺ Bash(sleep 12)  4s / 2m timeout",
+    "  └ ○ Bash(sleep 20)  waiting",
+  ]
+}

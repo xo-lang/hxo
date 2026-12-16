@@ -1130,7 +1130,8 @@ pub struct LiveCall {
   pub end_ms: Int = 0
   /// A Bash call's timeout in seconds; 0 shows none.
   pub timeout_s: Int = 0
-  /// "" while it runs; then tool_done_status's "ok", "error" or "hint".
+  /// "" while it runs; "wait" before its turn in a batch run one after another;
+  /// then tool_done_status's "ok", "error" or "hint".
   pub status: Str = ""
 }
 
@@ -1143,6 +1144,7 @@ pub fn format_timeout_secs(s: Int) -> Str {
 }
 
 fn live_call_time(c: LiveCall, now: Int) -> Str {
+  if c.status == "wait" { return "waiting" }
   let end = if c.status != "" && c.end_ms > 0 { c.end_ms } else { now }
   let secs = if end > c.start_ms { (end - c.start_ms) / 1000 } else { 0 }
   let t = format_elapsed_secs(secs)
@@ -1151,6 +1153,7 @@ fn live_call_time(c: LiveCall, now: Int) -> Str {
 
 /// A call's dot: pulsing white and grey while it runs, then its result's color.
 fn live_dot(status: Str, pulse_on: Bool, pal: CliPalette) -> Str {
+  if status == "wait" { return "${pal.muted}○${pal.reset}" }
   if !pal.ansi { return "⏺" }
   let col = if status == "" { if pulse_on { "\x1b[97m" } else { pal.muted } } else if status == "error" { pal.err } else if status == "hint" { "\x1b[38;2;242;204;96m" } else { pal.ok }
   "${col}⏺${pal.reset}"
@@ -1171,7 +1174,8 @@ fn live_call_label(msg: Str, budget: Int, pal: CliPalette) -> Str {
 ///   flat, many:   `⏺ Bash(…)  1m 8s / 10m timeout`, one per call
 /// `batch_ms` > 0 marks a batch (tree layout when `tree`). Running dots pulse
 /// with the clock; finished ones keep their result's color until the batch ends.
-pub fn render_live_calls(calls: List[LiveCall], batch_ms: Int, tree: Bool, now: Int, pal: CliPalette, cols: Int) -> List[Str] {
+/// `sequential`: the batch's calls run one after another ("Batch of N").
+pub fn render_live_calls(calls: List[LiveCall], batch_ms: Int, tree: Bool, now: Int, pal: CliPalette, cols: Int, sequential: Bool = false) -> List[Str] {
   var out: List[Str] = []
   if calls.is_empty() && batch_ms <= 0 { return out }
   let w = if cols > 20 { cols - 1 } else { 19 }
@@ -1186,10 +1190,11 @@ pub fn render_live_calls(calls: List[LiveCall], batch_ms: Int, tree: Bool, now: 
   let as_tree = tree && batch_ms > 0
   if as_tree {
     var any_running = calls.is_empty()
-    for c in calls { if c.status == "" { any_running = true } }
+    for c in calls { if c.status == "" || c.status == "wait" { any_running = true } }
     let secs = if now > batch_ms { (now - batch_ms) / 1000 } else { 0 }
     let n = calls.len()
-    out.push("${live_dot(if any_running { "" } else { "ok" }, pulse_on, pal)} ${pal.bold}${n} tools in parallel${pal.reset} ${pal.muted}· ${format_elapsed_secs(secs)}${pal.reset}")
+    let title = if sequential { "Batch of ${n}" } else { "${n} tools in parallel" }
+    out.push("${live_dot(if any_running { "" } else { "ok" }, pulse_on, pal)} ${pal.bold}${title}${pal.reset} ${pal.muted}· ${format_elapsed_secs(secs)}${pal.reset}")
   }
   let shown = if calls.len() > LIVE_CALLS_MAX { LIVE_CALLS_MAX } else { calls.len() }
   var i = 0

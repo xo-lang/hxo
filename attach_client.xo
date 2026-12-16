@@ -27,8 +27,10 @@ struct LaunchOpts {
 /// The running tool calls the live area shows (tui.render_live_calls).
 struct AttLive {
   calls: List[tui.LiveCall] = []
-  /// When a parallel batch started (0: no batch).
+  /// When a batch started (0: no batch).
   batch_ms: Int = 0
+  /// The batch runs one call after another (a message's calls that are not all read-only).
+  sequential: Bool = false
 }
 
 struct AttShared {
@@ -490,7 +492,7 @@ fn att_expand_thinking(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, sh: A
 fn att_live_redraw(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared) uses (clock, stdio, sync) {
   let lv = sh.live.with(fn(l: AttLive) -> AttLive { l })
   let tree = sh.parallel_display.with(fn(v: Str) -> Str { v }) == "tree"
-  scr.set_running(os.stdio, pal, tui.render_live_calls(lv.calls, lv.batch_ms, tree, os.clock.now().unix_millis(), pal, scr.cols()))
+  scr.set_running(os.stdio, pal, tui.render_live_calls(lv.calls, lv.batch_ms, tree, os.clock.now().unix_millis(), pal, scr.cols(), lv.sequential))
 }
 
 /// A call starts: it joins the live area.
@@ -498,6 +500,20 @@ fn att_live_start(os: Os, sh: AttShared, msg: Str) uses (clock, sync) {
   let now = os.clock.now().unix_millis()
   let t_out = att_call_timeout_s(msg, sh.bash_timeout_s.get())
   let _ = sh.live.with(fn(var l: AttLive) -> Int {
+    // A batch run one after another: its next waiting call starts.
+    var i = 0
+    while i < l.calls.len() {
+      if l.calls[i].status == "wait" {
+        var c = l.calls[i]
+        c.msg = msg
+        c.status = ""
+        c.start_ms = now
+        c.timeout_s = t_out
+        l.calls[i] = c
+        return 0
+      }
+      i = i + 1
+    }
     l.calls.push(tui.LiveCall{msg: msg, start_ms: now, timeout_s: t_out})
     0
   })
@@ -516,6 +532,8 @@ fn att_live_done(os: Os, sh: AttShared, status: Str) uses (clock, sync) {
           c.status = status
           c.end_ms = now
           l.calls[i] = c
+          // The last call of a batch run one after another: the batch is over.
+          if l.sequential && i == l.calls.len() - 1 { l = AttLive{} }
         } else {
           let _ = l.calls.remove_at(i)
         }
@@ -657,6 +675,25 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
         scr.set_picker(io, pal, Some(build_ask_question_picker(qs, 0)))
       }
       None => {}
+    }
+  } else if kind == "tool_queue" {
+    // A message's calls, run one after another: the live area lists them all.
+    let q_ms = os.clock.now().unix_millis()
+    var waiting: List[tui.LiveCall] = []
+    match json.parse_value(msg) {
+      Ok(json.Value.List(items)) => {
+        for it in items {
+          match it {
+            json.Value.Str(t) => waiting.push(tui.LiveCall{msg: t, start_ms: q_ms, status: "wait"})
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    if waiting.len() > 1 {
+      let _ = sh.live.with(fn(var l: AttLive) -> Int { l = AttLive{calls: waiting, batch_ms: q_ms, sequential: true}; 0 })
+      att_live_redraw(os, scr, pal, sh)
     }
   } else if kind == "tool_batch" && sh.parallel_display.with(fn(v: Str) -> Str { v }) == "tree" {
     // Hold the batch's call lines; the tree prints when its results arrive.
