@@ -256,6 +256,7 @@ pub fn build_daemon_router(
     match os_bridge {
       Some(br) => Ok(json_resp(200, ambient.jobj([
         ("running", ambient.jint(br.running_bg_count(sid))),
+        ("running_ids", ambient.jlist(br.running_bg_ids(sid).map(fn(x: Str) -> json.Value { ambient.jstr(x) }))),
         ("picker", picker_menu_to_json(build_bg_tasks_picker(os, br, sid, req.query("selected") ?? ""))),
       ]).encode()))
       None => Ok(json_resp(200, ambient.jobj([("running", ambient.jint(0)), ("picker", picker_menu_to_json(tui.PickerMenu{title: "Background tasks", items: []}))]).encode()))

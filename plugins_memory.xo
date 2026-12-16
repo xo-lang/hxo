@@ -13,6 +13,14 @@ pub const MEMORY_DIR_SERVICE: Str = "memory:dir"
 /// Return `<state_dir>/memory` when disk persistence is enabled, else `""`.
 /// The project's scratch directory (`<state_dir>/scratch`): always writable
 /// by the file tools, for files that belong outside the repository.
+/// The session's own scratch dir, under the project's scratch root, so
+/// sessions never collide; "" (or the root) when either is unknown.
+pub fn session_scratch_dir(state_dir: Str, sid: Str) -> Str {
+  let root = project_scratch_dir(state_dir)
+  if root == "" || sid.trim() == "" { return root }
+  path.join(root, sid.trim())
+}
+
 pub fn project_scratch_dir(state_dir: Str) -> Str {
   let sd = state_dir.trim()
   if sd == "" || sd == ":memory:" { return "" }

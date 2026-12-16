@@ -2157,6 +2157,8 @@ enum TuiOverlay {
   AskQuestion(st: AskQuestionState)
   /// `/config`: the open tab and the changes made so far.
   Config(tab: Int, changed: List[Str])
+  /// `/new` with background tasks running: stop them, keep them, or cancel.
+  ConfirmNew(task_ids: List[Str])
 }
 
 fn init_ask_multi_sel(q: AskQuestion, prev_ans: Str = "") -> List[Bool] {

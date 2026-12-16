@@ -1409,7 +1409,8 @@ pub fn run_lsp_bridge(
         let auto_explained = explained_sids.contains(q_sid)
         let fp_arg = ambient.get_str(args, "file_path").trim()
         // scratch:NAME names the project scratch dir, as in the file tools.
-        let fp0 = if fp_arg.starts_with("scratch:") && scratch_dir != "" { path.join(scratch_dir, fp_arg["scratch:".len()..fp_arg.len()]) } else { fp_arg }
+        let s_dir = if scratch_dir != "" && q_sid != "" { path.join(scratch_dir, q_sid) } else { scratch_dir }
+        let fp0 = if fp_arg.starts_with("scratch:") && s_dir != "" { path.join(s_dir, fp_arg["scratch:".len()..fp_arg.len()]) } else { fp_arg }
         let path_arg = ambient.get_str(args, "path").trim()
         // A file given as path (the scope argument of the xo_* ops) is the file.
         let fp = if fp0 == "" && path_arg != "" && (path_arg.ends_with(".xo") || path_arg.contains(".")) && os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, path_arg)).is_ok() { path_arg } else { fp0 }

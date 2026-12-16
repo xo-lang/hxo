@@ -911,6 +911,21 @@ fn att_open_task_detail(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: Att
   }
 }
 
+/// Starts a new session with this one's mode and model; `note` follows the line.
+fn att_start_new_session(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, note: Str) uses (net.dial, stdio, sync) {
+  let io = os.stdio
+  let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
+  let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm)), ("from", ambient.jstr(att_sid(sh)))]))
+  let new_id = ambient.get_str(v, "id").trim()
+  if code >= 200 && code < 300 && new_id != "" {
+    att_switch_session(os, sh, new_id, 0)
+    scr.set_todos(io, pal, [])
+    emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${note}${pal.reset}")
+  } else {
+    emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
+  }
+}
+
 fn att_stop_task(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, tid: Str) uses (net.dial, stdio, sync) {
   let sid = att_sid(sh)
   let (_, v) = att_post(os, sh, "/sessions/${sid}/tasks/${tid}/stop", ambient.jobj([]))
@@ -1141,6 +1156,26 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
         _ => { let _ = att_picker_nav(io, scr, pal, k, 2) }
       }
     }
+    TuiOverlay.ConfirmNew(task_ids: ids) => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? "cancel"
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          if chosen == "stop" {
+            for tid in ids { att_stop_task(os, scr, pal, sh, tid) }
+            att_start_new_session(os, scr, pal, sh, "; stopped ${ids.join(", ")}")
+          } else if chosen == "keep" {
+            att_start_new_session(os, scr, pal, sh, "; ${ids.join(", ")} still running there")
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 3) }
+      }
+    }
     TuiOverlay.BgTaskList => {
       match k {
         tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
@@ -1256,15 +1291,33 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     let (ok, msg) = format_web_command_output(os.proc, web_base, sid, arg, pal)
     emit_tui_cmd_output(io, scr, pal, msg, ok)
   } else if (cmd == "/clear" || cmd == "/new") && arg == "" {
-    let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
-    let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm)), ("from", ambient.jstr(att_sid(sh)))]))
-    let new_id = ambient.get_str(v, "id").trim()
-    if code >= 200 && code < 300 && new_id != "" {
-      att_switch_session(os, sh, new_id, 0)
-      scr.set_todos(io, pal, [])
-      emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${pal.reset}")
+    // Background tasks of this session: ask whether to stop them first.
+    var running: List[Str] = []
+    match att_get(os, sh, "/sessions/${att_sid(sh)}/tasks", 3000) {
+      Some(tv) => match tv.get("running_ids") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            match x {
+              json.Value.Str(s) => running.push(s)
+              _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+      None => {}
+    }
+    if running.is_empty() {
+      att_start_new_session(os, scr, pal, sh, "")
     } else {
-      emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
+      let n = running.len()
+      let what = if n == 1 { "1 background task is" } else { "${n} background tasks are" }
+      att_set_overlay(sh, Some(TuiOverlay.ConfirmNew(task_ids: running)))
+      scr.set_picker(io, pal, Some(tui.PickerMenu{title: "${what} still running (${running.join(", ")})", items: [
+        tui.PickerItem{value: "stop", label: "Stop and start a new session", description: "", active: false},
+        tui.PickerItem{value: "keep", label: "Keep running and start a new session", description: "they stay with the previous session, in /resume", active: false},
+        tui.PickerItem{value: "cancel", label: "Cancel", description: "stay in this session", active: false},
+      ]}))
     }
   } else if cmd == "/config" && arg == "" {
     let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/config get")

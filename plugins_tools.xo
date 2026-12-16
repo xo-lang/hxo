@@ -147,6 +147,15 @@ pub fn (b: OsBridge) running_bg_count(sid: Str = "") -> Int {
   })
 }
 
+/// The ids of the session's own running background tasks, oldest first.
+pub fn (b: OsBridge) running_bg_ids(sid: Str) -> List[Str] {
+  var out: List[Str] = []
+  for tk in bg_task_list_ids(b.bg_tasks) {
+    if tk.status == "running" && tk.owner_sid == sid { out.push(tk.id) }
+  }
+  out
+}
+
 pub fn (b: OsBridge) stop() uses sync {
   let _ = b.ch.send(OsToolOp.Shutdown)
 }
@@ -995,13 +1004,29 @@ fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str
 
 /// Format a compact unified diff block between `old_s` and `new_s` for inline TUI/Web preview.
 /// Removes the entries of `dir` last modified before `cutoff_ms`.
+/// The newest modification time under `p`, `depth` levels down.
+fn newest_mtime_ms(fs: Fs, p: Str, depth: Int) -> Int uses fs {
+  var newest = match fs.stat(p) {
+    Ok(Some(info)) => info.modified.unix_millis()
+    _ => 0
+  }
+  if depth <= 0 { return newest }
+  let entries = fs.read_dir(p) ?? _ => return newest
+  for ent in entries {
+    let m = newest_mtime_ms(fs, path.join(p, ent.name), depth - 1)
+    if m > newest { newest = m }
+  }
+  newest
+}
+
 pub fn prune_old_entries(fs: Fs, dir: Str, cutoff_ms: Int) uses fs {
   let entries = fs.read_dir(dir) ?? _ => return
   for ent in entries {
     let full = path.join(dir, ent.name)
     match fs.stat(full) {
       Ok(Some(info)) => {
-        if info.modified.unix_millis() < cutoff_ms {
+        // A session dir counts as used when anything inside it changed.
+        if info.modified.unix_millis() < cutoff_ms && newest_mtime_ms(fs, full, 3) < cutoff_ms {
           let _ = fs.remove_all(full).ignore_err("prune scratch")
         }
       }
@@ -2211,11 +2236,13 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
   let mem_dir = project_memory_dir(cfg.state_dir)
   if mem_dir != "" { eff_allowed_mut.push(mem_dir) }
   if cfg.state_dir.trim() != "" { eff_allowed_mut.push(path.join(cfg.state_dir.trim(), "spills")) }
-  let scratch_dir = project_scratch_dir(cfg.state_dir)
-  if scratch_dir != "" {
-    let _ = os.fs.create_dir_all(scratch_dir).ignore_err("scratch dir")
-    prune_old_entries(os.fs, scratch_dir, os.clock.now().unix_millis() - 7 * 86400000)
-    eff_allowed_mut.push(scratch_dir)
+  // Each session writes under its own scratch:/HXO_SCRATCH dir; the whole
+  // root stays readable and writable, so a path another session sends works.
+  let scratch_root = project_scratch_dir(cfg.state_dir)
+  if scratch_root != "" {
+    let _ = os.fs.create_dir_all(scratch_root).ignore_err("scratch dir")
+    prune_old_entries(os.fs, scratch_root, os.clock.now().unix_millis() - 7 * 86400000)
+    eff_allowed_mut.push(scratch_root)
   }
   let eff_allowed = eff_allowed_mut
   scope bg_sc {
@@ -2230,6 +2257,8 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           } else {
             ""
           }
+          let scratch_dir = session_scratch_dir(cfg.state_dir, sid)
+          if scratch_dir != "" && scratch_dir != scratch_root { let _ = os.fs.create_dir_all(scratch_dir).ignore_err("session scratch dir") }
           let args = expand_scratch_args(rebase_tool_args(kind, args, rel_base), scratch_dir)
           let out_txt = if kind == "Read" {
             exec_read_file(os.fs, os.env, ws, args, cfg.read_max_lines, cfg.read_max_bytes, eff_allowed, cfg.disallowed_dirs)
