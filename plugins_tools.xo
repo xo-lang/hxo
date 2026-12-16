@@ -672,6 +672,9 @@ fn exec_glob_files(
   } else {
     ws_root
   }
+  if sub != "" && !fs_is_dir(fs, base_root) {
+    return if fs_exists(fs, base_root) { "error: Glob path ${sub} is a file, not a directory" } else { "error: path not found: ${sub}" }
+  }
   let (_, deny_dirs) = read_live_dir_rules(fs, env, ws_root, allowed_dirs, disallowed_dirs)
   // Start at the pattern's literal directory, so a narrow pattern in a large
   // tree looks only there.
@@ -2039,6 +2042,19 @@ fn bg_task_bump_waiter(m: Mutex[Map[Str, BgTask]], id: Str, delta: Int) {
   })
 }
 
+/// "\n[still running in the background: bg-2 (sleep 60, 45s)]" for the
+/// session's live background tasks, so none is forgotten; "" when none.
+fn running_bg_note(m: Mutex[Map[Str, BgTask]], sid: Str, now_ms: Int) -> Str uses sync {
+  if sid == "" { return "" }
+  var parts: List[Str] = []
+  for tk in bg_task_list_ids(m) {
+    if tk.owner_sid == sid && tk.status == "running" {
+      parts.push("${tk.id} (${single_line_cmd_preview(tk.command, 40)}, ${bg_task_elapsed_s(tk, now_ms)}s)")
+    }
+  }
+  if parts.is_empty() { "" } else { "\n[still running in the background: ${parts.join(", ")}; TaskStop one you no longer need]" }
+}
+
 fn bg_task_list_ids(m: Mutex[Map[Str, BgTask]]) -> List[BgTask] {
   m.with(fn(tbl: Map[Str, BgTask]) -> List[BgTask] {
     var out: List[BgTask] = []
@@ -2586,7 +2602,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               } else {
                                 body
                               }
-                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}"
+                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}"
                               break
                             }
                             if cflag.get() {

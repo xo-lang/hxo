@@ -65,6 +65,32 @@ pub fn batch_tool_args(name: Str, input: json.Value, n_calls: Int) -> json.Value
   json_obj_set(input, "_hxo_batch", ambient.jint(n_calls))
 }
 
+/// The config's secret values: its API key and `env` entries whose name says
+/// key, token, secret or password (12 characters or longer).
+pub fn config_secret_values(cfg: HxoConfig) -> List[(Str, Str)] {
+  var out: List[(Str, Str)] = []
+  if cfg.api_key.trim().len() >= 12 { out.push(("api_key", cfg.api_key.trim())) }
+  for (k, v) in cfg.env {
+    let ku = k.to_upper()
+    let secretish = ku.contains("KEY") || ku.contains("TOKEN") || ku.contains("SECRET") || ku.contains("PASSWORD") || ku.contains("PASSWD")
+    if secretish && v.trim().len() >= 12 {
+      var dup = false
+      for (_, ov) in out { if ov == v.trim() { dup = true } }
+      if !dup { out.push((k, v.trim())) }
+    }
+  }
+  out
+}
+
+/// `txt` with each secret value replaced by `[redacted NAME]`.
+pub fn redact_secrets(txt: Str, secrets: List[(Str, Str)]) -> Str {
+  var t = txt
+  for (name, v) in secrets {
+    if t.contains(v) { t = t.replace(v, "[redacted ${name}]") }
+  }
+  t
+}
+
 fn is_tool_error_text(tool_name: Str, out_txt: Str) -> Bool {
   if out_txt.starts_with("error:") || out_txt.starts_with("Policy denied:") || out_txt.starts_with("Tool hint:") || out_txt.starts_with("Approval denied") || out_txt.starts_with("mcp error") {
     return true
@@ -868,6 +894,9 @@ pub fn run_hxo_turn(
   var s = s0
   s.status = "running"
   s.cancel_flag.set(false)
+  // Keys from the config never reach the model through a tool result
+  // (a `cat ~/.hxo/config.json` sent them to the provider on 2026-12-15).
+  let secret_vals = config_secret_values(cfg)
   let turn_start_offset = s.messages.len()
   let next_user_turn = s.turns + 1
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
@@ -1360,6 +1389,7 @@ pub fn run_hxo_turn(
         for (idx, c) in calls.indexed() {
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
           if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
+          out_txt = redact_secrets(out_txt, secret_vals)
           let at_in = ambient.jobj([
             ("session_id", ambient.jstr(sid)),
             ("workspace", ambient.jstr(s.workspace)),
@@ -1471,6 +1501,7 @@ pub fn run_hxo_turn(
       let tool_dur_ms = os.clock.now().unix_millis() - tool_t0
 
       if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
+      out_txt = redact_secrets(out_txt, secret_vals)
       let at_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
         ("workspace", ambient.jstr(s.workspace)),

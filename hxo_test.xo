@@ -5455,3 +5455,24 @@ test "ds round 1: glob pattern errors, scratch slip hint, first name on a line" 
   expect(first_name_column("  let res = LexResult{tokens: l}")) == Some((7, "res"))
   expect(first_name_column("  }")) == None
 }
+
+test "ds round 2: Glob on a missing path is an error" uses (env, fs) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = canonicalize_path(o.fs, "/tmp")
+    let out = exec_glob_files(o.fs, o.env, ws, ambient.jobj([("pattern", ambient.jstr("**/*.xo")), ("path", ambient.jstr("no/such/dir_hxo"))]), [])
+    expect(out) == "error: path not found: no/such/dir_hxo"
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "config secrets are redacted from tool results" {
+  let cfg = HxoConfig{api_key: "sk-test-aaaaaaaaaaaaaaaa", env: {"SUBCONSCIOUS_API_KEY": "sub-bbbbbbbbbbbbbbbb", "HXO_NAME": "not-a-secret-value-here", "TOKEN_SHORT": "abc"}}
+  let sv = config_secret_values(cfg)
+  expect(sv.len()) == 2
+  let out = redact_secrets("{\"api\": \"sk-test-aaaaaaaaaaaaaaaa\", \"k\": \"sub-bbbbbbbbbbbbbbbb\", \"n\": \"not-a-secret-value-here\"}", sv)
+  expect(out.contains("sk-test")) == false
+  expect(out.contains("[redacted api_key]")) == true
+  expect(out.contains("[redacted SUBCONSCIOUS_API_KEY]")) == true
+  expect(out.contains("not-a-secret-value-here")) == true
+}

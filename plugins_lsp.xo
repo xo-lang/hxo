@@ -653,7 +653,8 @@ pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str) -> Str uses (
     }
   }
   if out.is_empty() { return "(no xo declarations match ${query})" }
-  out.join("\n")
+  let how = if query.contains("*") { "" } else { " (substring; lex* for names that start with lex)" }
+  "${out.len()} declarations match ${query}${how}:\n${out.join("\n")}"
 }
 
 /// Declarations in the .xo files of `dir` (one package), name -> rel:line.
@@ -1402,7 +1403,7 @@ pub fn run_lsp_bridge(
         var col_1 = ambient.get_int(args, "character", 1)
         // No column and no symbol: take the line's first name, not column 1.
         var auto_note = ""
-        if sym_arg == "" && ambient.get_int(args, "character", 0) <= 0 && pos_line != "" && ident_at_column(pos_line, 1) == "" {
+        if sym_arg == "" && ambient.get_int(args, "character", 0) <= 0 && pos_line != "" && (ident_at_column(pos_line, 1) == "" || xo_keyword(ident_at_column(pos_line, 1))) {
           match first_name_column(pos_line) {
             Some((c, nm)) => {
               col_1 = c
@@ -1519,7 +1520,9 @@ pub fn run_lsp_bridge(
               Err(e) => Err(e)
             }
             match r_noted {
-              Ok(txt) => if op == "diagnostics" && ins.server_info != "" {
+              Ok(txt) => if op == "symbols" && txt.trim() != "" && !txt.starts_with("No ") {
+                Ok("${txt.trim().split("\n").len()} symbols in ${fp}:\n${txt}")
+              } else if op == "diagnostics" && ins.server_info != "" {
                 Ok("(checked by ${ins.server_info})\n${txt}")
               } else if positional && (txt.trim() == "" || txt.starts_with("No locations found") || txt.starts_with("No hover")) && pos_line != "" {
                 Ok("${txt}\n${column_hint(pos_line, col_1)}")
