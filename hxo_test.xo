@@ -4475,6 +4475,19 @@ test "lsp plugin real xo lsp: symbols, hover, and post-edit auto-diagnostics" us
       ]))?
       expect(hov_res.encode().contains("Int")) == true
 
+      // 2b. The column note is explained once per session, again in a new one (/new).
+      let hov_at = fn(sid: Str) -> Str {
+        let r = rt.call_service("tool:Lsp", ambient.jobj([
+          ("workspace", ambient.jstr(ws)),
+          ("session_id", ambient.jstr(sid)),
+          ("args", ambient.jobj([("op", ambient.jstr("hover")), ("file_path", ambient.jstr("main.xo")), ("line", ambient.jint(1))])),
+        ])) ?? _ => ambient.jstr("")
+        r.encode()
+      }
+      expect(hov_at("sa").contains("no character given")) == true
+      expect(hov_at("sa").contains("no character given")) == false
+      expect(hov_at("sb").contains("no character given")) == true
+
       // 3. Introduce a type error in `main.xo` and run `after_tool` for `Edit` -> auto-diagnostics appended!
       let bad_src = "pub fn add_nums(a: Int, b: Int) -> Int {\n  \"wrong_type\"\n}\n"
       o.fs.write("${ws}/main.xo", bad_src.bytes())?

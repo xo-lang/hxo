@@ -1396,13 +1396,17 @@ pub fn run_lsp_bridge(
     }
   }
   // A note an earlier answer showed (testdata left out, nested modules) is not repeated.
-  var seen_notes: List[Str] = []
-  var auto_explained = false
+  // Kept per session, so a new session (/new) sees each note again.
+  var seen_by_sid: Map[Str, List[Str]] = {}
+  var explained_sids: List[Str] = []
   while true {
     match lb.ch.recv() {
       Some(LspOp.Query(args: args, workspace: ws_arg, reply: rch)) => {
         let eff_ws = canonicalize_path(os.fs, if ws_arg.trim() != "" { ws_arg.trim() } else { workspace })
         let op = ambient.get_str(args, "op").trim().to_lower()
+        let q_sid = ambient.get_str(args, "_hxo_sid")
+        var seen_notes = seen_by_sid.get(q_sid) ?? []
+        let auto_explained = explained_sids.contains(q_sid)
         let fp_arg = ambient.get_str(args, "file_path").trim()
         // scratch:NAME names the project scratch dir, as in the file tools.
         let fp0 = if fp_arg.starts_with("scratch:") && scratch_dir != "" { path.join(scratch_dir, fp_arg["scratch:".len()..fp_arg.len()]) } else { fp_arg }
@@ -1446,7 +1450,7 @@ pub fn run_lsp_bridge(
               col_1 = c
               // Explained once; later answers only name the symbol.
               auto_note = if auto_explained { "(looked up \"${nm}\")\n" } else { "(no character given: looked up \"${nm}\" at column ${c}; pass symbol=NAME for another name)\n" }
-              auto_explained = true
+              if !auto_explained { explained_sids.push(q_sid) }
             }
             None => {}
           }
@@ -1471,6 +1475,7 @@ pub fn run_lsp_bridge(
               Ok(t) => {
                 let (t2, s2) = drop_seen_notes(t, seen_notes)
                 seen_notes = s2
+                seen_by_sid.put(q_sid, s2)
                 Ok("(xo refs ${nm}: every package of the module)\n${t2}")
               }
               Err(e) => Err(e)
@@ -1493,6 +1498,7 @@ pub fn run_lsp_bridge(
                 Ok(t) => {
                   let (t2, s2) = drop_seen_notes(t, seen_notes)
                   seen_notes = s2
+                seen_by_sid.put(q_sid, s2)
                   Ok(t2)
                 }
                 Err(e) => Err(e)
@@ -1518,6 +1524,7 @@ pub fn run_lsp_bridge(
               Ok(t) => {
                 let (t2, s2) = drop_seen_notes(t, seen_notes)
                 seen_notes = s2
+                seen_by_sid.put(q_sid, s2)
                 Ok(t2)
               }
               Err(e) => Err(e)
@@ -1715,7 +1722,8 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
         let args = payload.get("args") ?? ambient.jobj([])
         let ws = ambient.get_str(payload, "workspace").trim()
         let eff_ws = if ws != "" { ws } else { default_workspace }
-        let out = lb.exec_query(args, eff_ws)?
+        // The session id keys the notes the actor shows only once.
+        let out = lb.exec_query(json_obj_set(args, "_hxo_sid", ambient.jstr(ambient.get_str(payload, "session_id"))), eff_ws)?
         Ok(ambient.jstr(cap_lsp_output(out, ambient.get_int(args, "head_limit", LSP_DEFAULT_HEAD_LIMIT), ambient.get_str(args, "op").trim().to_lower())))
       }, 10)
 
