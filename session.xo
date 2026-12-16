@@ -58,6 +58,8 @@ pub struct Session {
   pub turn_msg_offsets: Map[Int, Int] = {}
   pub snapshots: List[FileSnapshot] = []
   pub todos: List[TodoStep] = []
+  /// Screen-only lines replayed by /resume (DisplayEvent).
+  pub display_events: List[DisplayEvent] = []
   pub events: List[TurnEvent] = []
   pub session_approved_tools: Map[Str, Bool] = {}
   pub pending_steers: List[SteerMsg] = []
@@ -310,6 +312,7 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
           saved.auto_named = prev.auto_named
         }
         saved.events = prev.events
+        saved.display_events = prev.display_events
         saved.snapshots = prev.snapshots
         saved.todos = prev.todos
         saved.pending_steers = prev.pending_steers
@@ -398,7 +401,27 @@ pub fn (st: SessionStore) push_event(clock: Clock, sid: Str, kind: Str, turn: In
         var s = s0
         let seq = s.events.len() + 1
         s.events.push(TurnEvent{seq: seq, kind: kind, turn: turn, message: message, ts_ms: now})
+        if kind == "thinking" || kind == "error" {
+          s.display_events.push(DisplayEvent{at: s.messages.len(), kind: kind, message: message, ts_ms: now})
+        }
         s.updated_ms = now
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+/// Keep a screen-only line (a turn summary) for /resume, before message
+/// `at` (the next message, when -1).
+pub fn (st: SessionStore) add_display_event(clock: Clock, sid: Str, kind: Str, message: Str, at: Int = -1) uses clock {
+  let now = clock.now().unix_millis()
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.display_events.push(DisplayEvent{at: if at >= 0 { at } else { s.messages.len() }, kind: kind, message: message, ts_ms: now})
         m.put(sid, s)
       }
       None => {}
@@ -1053,6 +1076,14 @@ pub fn (st: SessionStore) wait_question(qid: Str, ch: Chan[QuestionAnswer]) -> Q
 }
 
 /// Encode a `Session` into its canonical JSON representation (shared by `store.json` and custom store plugins).
+fn display_event_values(evs: List[DisplayEvent]) -> List[json.Value] {
+  var out: List[json.Value] = []
+  for e in evs {
+    out.push(ambient.jobj([("at", ambient.jint(e.at)), ("kind", ambient.jstr(e.kind)), ("message", ambient.jstr(e.message)), ("ts_ms", ambient.jint(e.ts_ms))]))
+  }
+  out
+}
+
 pub fn encode_session_value(s: Session) -> json.Value {
   var msg_vals: List[json.Value] = []
   for m in s.messages {
@@ -1096,6 +1127,7 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("turn_msg_offsets", ambient.jobj(off_fields)),
     ("snapshots", ambient.jlist(snap_vals)),
     ("todos", ambient.jlist(todo_vals)),
+    ("display_events", ambient.jlist(display_event_values(s.display_events))),
     ("last_response_id", ambient.jstr(s.last_response_id)),
     ("synced_msg_count", ambient.jint(s.synced_msg_count)),
     ("last_llm_ms", ambient.jint(s.last_llm_ms)),
@@ -1389,6 +1421,15 @@ pub fn decode_session_value(v: json.Value) -> Session {
     }
     _ => {}
   }
+  var display_events: List[DisplayEvent] = []
+  match v.get("display_events") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        display_events.push(DisplayEvent{at: ambient.get_int(it, "at", 0), kind: ambient.get_str(it, "kind"), message: ambient.get_str(it, "message"), ts_ms: ambient.get_int(it, "ts_ms", 0)})
+      }
+    }
+    _ => {}
+  }
   var todos: List[TodoStep] = []
   match v.get("todos") {
     Some(json.Value.List(items)) => {
@@ -1436,6 +1477,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     turn_msg_offsets: offs,
     snapshots: snaps,
     todos: todos,
+    display_events: display_events,
     events: replay_evs,
     last_response_id: ambient.get_str(v, "last_response_id"),
     synced_msg_count: ambient.get_int(v, "synced_msg_count", 0),

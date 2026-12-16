@@ -11,11 +11,14 @@ use github.com/xo-lang/hxo/tui
 use std/http
 use std/json
 use std/path
+use std/time
 
 /// Handles shared between the attached client's threads.
 struct AttShared {
   base_url: Str
   state_dir: Str
+  /// The local zone, read once at startup, for times /resume prints.
+  zone: time.Zone
   active_sid: Mutex[Str]
   // Bumped on every session switch so the event stream reconnects.
   sid_epoch: Atomic[Int]
@@ -56,6 +59,8 @@ struct AttSpin {
 
 /// Markdown and block-layout state of the event renderer.
 struct EvRender {
+  /// The turn's summary line is printed: a `done` after `canceled` adds none.
+  summary_shown: Bool = false
   md_buf: Str = ""
   md_st: tui.CliMdStreamState = tui.CliMdStreamState{}
   assistant_open: Bool = false
@@ -321,6 +326,11 @@ fn att_expand_thinking(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, sh: A
 fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
   let io = os.stdio
   let kind = ambient.get_str(ev, "kind")
+  // New work (a turn that starts without a `user` event: a wake-up, a
+  // continue) clears the mark, so its own summary still prints.
+  if kind == "thinking" || kind == "text_delta" || kind == "tool_start" || kind == "tool_batch" || kind == "text" {
+    r.summary_shown = false
+  }
   let turn = ambient.get_int(ev, "turn", 0)
   let msg = ambient.get_str(ev, "message")
   if kind == "mode_changed" {
@@ -565,7 +575,10 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     }
   } else if kind == "compacted" || kind == "auto_continue" || kind == "verify_nudge" {
     att_note(io, scr, pal, r, "${pal.muted}✳${pal.reset} ", "${pal.muted}[t${turn} ${kind}] ${msg}${pal.reset}")
+  } else if (kind == "done" || kind == "canceled") && r.summary_shown {
+    // The kernel sends `done` after `canceled`: one summary line per run.
   } else if kind == "done" || kind == "canceled" {
+    r.summary_shown = kind == "canceled"
     if r.md_buf != "" {
       for ln in r.md_buf.split("\n") {
         emit_assistant_md_line(io, scr, ln, pal, r.md_st, r.assistant_open)
@@ -1006,7 +1019,7 @@ fn att_resume(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, ar
         scr.set_todos(os.stdio, pal, [])
       }
       if !loaded.messages.is_empty() {
-        replay_session_history_tui(os.stdio, scr, pal, loaded)
+        replay_session_history_tui(os.stdio, scr, pal, loaded, sh.zone)
         if restored != "" {
           scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Restored session model: ${restored}${pal.reset}")
           scr.println(os.stdio, pal, "")
@@ -1481,13 +1494,14 @@ fn run_attached_tui(
   match resumed_sess_opt {
     Some(rs) => {
       if !rs.messages.is_empty() {
-        replay_session_history_tui(os.stdio, scr, pal, rs)
+        replay_session_history_tui(os.stdio, scr, pal, rs, time.local(os.env) ?? _ => time.utc())
       }
     }
     None => {}
   }
 
   let sh = AttShared{
+    zone: time.local(os.env) ?? _ => time.utc(),
     base_url: base_url,
     state_dir: cfg.state_dir,
     active_sid: Mutex.new(sid),

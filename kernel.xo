@@ -927,6 +927,12 @@ pub fn run_hxo_turn(
   // The "relative paths resolved from" note is given once per folder in a turn.
   var noted_rebase = ""
   let turn_start_offset = s.messages.len()
+  // For the turn summary /resume prints: this run's share of the totals.
+  let base_turns = s.turns
+  let base_tools = s.tool_calls
+  let base_in = s.input_tokens
+  let base_out = s.output_tokens
+  let base_cached = s.cached_input_tokens
   let next_user_turn = s.turns + 1
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
   let ucontent = build_user_content(os.fs, user_prompt, image_paths)
@@ -1622,6 +1628,15 @@ pub fn run_hxo_turn(
   s.updated_ms = os.clock.now().unix_millis()
   st.push_event(os.clock, sid, "done", s.turns, if run_err != "" { run_err } else if pending_apr.is_some() { "waiting_approval" } else { "ok" })
   let final_s = st.save_session_preserving_live(sid, s)
+  st.add_display_event(os.clock, sid, "turn_done", ambient.jobj([
+    ("elapsed_ms", ambient.jint(s.updated_ms - run_t0_ms)),
+    ("turns", ambient.jint(final_s.turns - base_turns)),
+    ("tool_calls", ambient.jint(final_s.tool_calls - base_tools)),
+    ("input_tokens", ambient.jint(final_s.input_tokens - base_in)),
+    ("cached_input_tokens", ambient.jint(final_s.cached_input_tokens - base_cached)),
+    ("output_tokens", ambient.jint(final_s.output_tokens - base_out)),
+    ("stopped_by", ambient.jstr(if run_err != "" { "error" } else { stopped_by })),
+  ]).encode(), final_s.messages.len())
   let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist hxo session")
   rt.emit("turn_finished", ambient.jobj([
     ("ts_ms", ambient.jint(s.updated_ms)),

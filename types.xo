@@ -172,6 +172,16 @@ pub struct FileSnapshot {
   pub content: Str
 }
 
+/// A line shown on screen but not part of the conversation (a thinking
+/// time, an error, a turn summary), kept so /resume prints it again before
+/// message `at`.
+pub struct DisplayEvent {
+  pub at: Int
+  pub kind: Str
+  pub message: Str
+  pub ts_ms: Int = 0
+}
+
 pub struct TurnEvent {
   pub seq: Int
   pub kind: Str

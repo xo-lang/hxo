@@ -2968,11 +2968,54 @@ fn emit_replayed_user_text(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, r
 
 /// Replay a resumed session's recent conversation history into the CLI TUI scrollback
 /// using the exact same Markdown, user prompt, and tool renderers as live turns.
+/// A saved screen-only line (DisplayEvent) as /resume prints it; "" for none.
+pub fn format_display_event(e: DisplayEvent, pal: tui.CliPalette, zone: time.Zone) -> Str {
+  if e.kind == "thinking" {
+    let tv = json.parse_value(e.message) ?? _ => ambient.jobj([])
+    let ms = ambient.get_int(tv, "ms", 0)
+    let secs = if ms <= 0 { 0 } else if ms < 1500 { 1 } else { (ms + 500) / 1000 }
+    let tl = format_thought_line(secs, false)
+    return if tl == "" { "" } else { "  ${pal.muted}✻ ${tl}${pal.reset}" }
+  }
+  if e.kind == "error" {
+    return "  ${pal.err}✕ [error]${pal.reset} ${truncate_head_tail(e.message, 600)}"
+  }
+  if e.kind == "turn_done" {
+    let v = json.parse_value(e.message) ?? _ => return ""
+    let out = RunOutcome{
+      final_text: "",
+      turns: ambient.get_int(v, "turns", 0),
+      tool_calls: ambient.get_int(v, "tool_calls", 0),
+      input_tokens: ambient.get_int(v, "input_tokens", 0),
+      output_tokens: ambient.get_int(v, "output_tokens", 0),
+      cached_input_tokens: ambient.get_int(v, "cached_input_tokens", 0),
+      stopped_by: ambient.get_str(v, "stopped_by"),
+    }
+    let c = time.civil(Time.from_unix_millis(e.ts_ms), zone)
+    let at = if e.ts_ms > 0 { tui.format_clock_12h(c.time.hour, c.time.minute) } else { "" }
+    return format_turn_done("Worked", ambient.get_int(v, "elapsed_ms", 0) / 1000, out, pal, 0, at)
+  }
+  ""
+}
+
+fn replay_display_events(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, evs: List[DisplayEvent], zone: time.Zone, lo: Int, hi: Int) uses (stdio, sync) {
+  for e in evs {
+    if e.at >= lo && e.at < hi {
+      let ln = format_display_event(e, pal, zone)
+      if ln != "" {
+        scr.println(io, pal, ln)
+        scr.println(io, pal, "")
+      }
+    }
+  }
+}
+
 fn replay_session_history_tui(
   io: Stdio,
   scr: tui.TuiScreen,
   pal: tui.CliPalette,
   s: Session,
+  zone: time.Zone,
   max_msgs: Int = 30,
 ) uses (stdio, sync) {
   if s.messages.is_empty() { return }
@@ -3011,6 +3054,7 @@ fn replay_session_history_tui(
   var i = start
   while i < total {
     let m = s.messages[i]
+    replay_display_events(io, scr, pal, s.display_events, zone, i, i + 1)
     if m.role == "user" {
       match m.content {
         json.Value.Str(txt) => {
@@ -3135,6 +3179,8 @@ fn replay_session_history_tui(
   if after_tool {
     scr.println(io, pal, "")
   }
+  // Lines after the last message: the last turn's summary or error.
+  replay_display_events(io, scr, pal, s.display_events, zone, total, 1 << 40)
 }
 
 fn daemon_http_json(

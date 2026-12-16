@@ -4,6 +4,7 @@ use github.com/xo-lang/hxo/tui
 use std/http
 use std/json
 use std/testing
+use std/time
 
 fn mk_tool_use(id: Str, name: Str, input: json.Value) -> json.Value {
   ambient.jobj([
@@ -5698,4 +5699,22 @@ test "question screen: Other typed in place, review step, answers kept in the ch
 test "stored reminders and hook context are left out of replayed user text" {
   expect(strip_hook_context_blocks("<system-reminder>\n[TODO: 0/3 done]\n</system-reminder>")) == ""
   expect(strip_hook_context_blocks("hello\n\n<system-reminder>\nx\n</system-reminder>\n\n<hook-context>\ny\n</hook-context>")) == "hello"
+}
+
+test "saved screen lines replay on /resume: thinking time, error, turn summary" {
+  let pal = tui.CliPalette{}
+  let z = time.utc()
+  expect(format_display_event(DisplayEvent{at: 1, kind: "thinking", message: "{\"ms\":15000,\"text\":\"x\"}"}, pal, z).contains("Thought for 15s")) == true
+  expect(format_display_event(DisplayEvent{at: 1, kind: "thinking", message: "{\"ms\":0,\"text\":\"\"}"}, pal, z)) == ""
+  expect(format_display_event(DisplayEvent{at: 2, kind: "error", message: "LLM HTTP 400: bad"}, pal, z).contains("[error] LLM HTTP 400: bad")) == true
+  let td = format_display_event(DisplayEvent{at: 3, kind: "turn_done", message: "{\"elapsed_ms\":134000,\"turns\":2,\"tool_calls\":1,\"input_tokens\":23200,\"output_tokens\":1800,\"stopped_by\":\"model\"}", ts_ms: 1765856880000}, pal, z)
+  expect(td.contains("2 turns")) == true
+  expect(td.contains("1 tool")) == true
+  // Saved in the session file and read back.
+  var s = Session{id: "a", workspace: "/w", mode: "edit", status: "idle", cancel_flag: Atomic.new(false), live_stream_chars: Atomic.new(0)}
+  s.display_events = [DisplayEvent{at: 3, kind: "turn_done", message: "{}", ts_ms: 5}]
+  let back = decode_session_value(encode_session_value(s))
+  expect(back.display_events.len()) == 1
+  expect(back.display_events[0].kind) == "turn_done"
+  expect(back.display_events[0].at) == 3
 }
