@@ -5598,3 +5598,27 @@ test "Lsp follows the shell's folder, as the file tools do" {
   let abs = rebase_tool_args("Lsp", ambient.jobj([("op", ambient.jstr("hover")), ("file_path", ambient.jstr("/x/a.xo"))]), b)
   expect(ambient.get_str(abs, "file_path")) == "/x/a.xo"
 }
+
+test "incoming_calls by position answers from the file's own tree, for the right declaration" uses (clock, env, fs, proc) {
+  expect(xo_position_arg(os.fs, "/w", "a/x.xo", 3, 6, "fn dup() -> Int { 1 }", "dup")) == "/w/a/x.xo:3:4"
+  expect(xo_position_arg(os.fs, "/w", "", 3, 6, "fn dup()", "dup")) == ""
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let d = "${canonicalize_path(o.fs, "/tmp")}/hxo_icpos_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${d}/a")?
+    o.fs.create_dir_all("${d}/b")?
+    o.fs.write("${d}/xo.mod", "module example.com/icpos\n\nedition 2026\n".bytes())?
+    o.fs.write("${d}/a/a.xo", "pub fn dup() -> Int { 1 }\n\npub fn use_a() -> Int { dup() }\n".bytes())?
+    o.fs.write("${d}/b/b.xo", "pub fn dup() -> Int { 2 }\n\npub fn use_b() -> Int { dup() }\n".bytes())?
+    var insts: List[LspInstance] = []
+    for sp in default_lsp_specs(o.env.get("HOME") ?? "") { insts.push(LspInstance{spec: sp, status: "idle"}) }
+    // Run from another tree (this checkout): the position decides.
+    let pos = xo_position_arg(o.fs, d, "a/a.xo", 1, 8, "pub fn dup() -> Int { 1 }", "dup")
+    let out = xo_incoming_calls(o, insts, ".", "dup", pos) ?? e => fault(e)
+    expect(out.contains("use_a")) == true
+    expect(out.contains("use_b")) == false
+    expect(out.contains("${d}/a/a.xo:3")) == true
+    let _ = o.fs.remove_all(d).ignore_err("cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

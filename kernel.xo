@@ -924,6 +924,8 @@ pub fn run_hxo_turn(
   // Keys from the config never reach the model through a tool result
   // (a `cat ~/.hxo/config.json` sent them to the provider on 2026-12-15).
   let secret_vals = config_secret_values(cfg)
+  // The "relative paths resolved from" note is given once per folder in a turn.
+  var noted_rebase = ""
   let turn_start_offset = s.messages.len()
   let next_user_turn = s.turns + 1
   s.turn_msg_offsets.put(next_user_turn, turn_start_offset)
@@ -1415,7 +1417,10 @@ pub fn run_hxo_turn(
         if calls.len() > 1 { st.push_event(os.clock, sid, "tool_batch_done", s.turns, "${calls.len()} ${par_dur_ms}") }
         for (idx, c) in calls.indexed() {
           var out_txt = par_outs.with(fn(m: Map[Int, Str]) -> Str { m.get(idx) ?? "error: missing parallel result" })
-          if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
+          if (rebased_ids.get(c.id) ?? false) && rel_base != noted_rebase {
+            out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root; this holds for the rest of this turn's calls]"
+            noted_rebase = rel_base
+          }
           out_txt = redact_secrets(out_txt, secret_vals)
           match tool_map.get(c.name) {
             Some(tdu) => { out_txt = "${out_txt}${unknown_args_note(tdu, c.input)}" }
@@ -1531,7 +1536,10 @@ pub fn run_hxo_turn(
       }
       let tool_dur_ms = os.clock.now().unix_millis() - tool_t0
 
-      if rebased_ids.get(c.id) ?? false { out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root]" }
+      if (rebased_ids.get(c.id) ?? false) && rel_base != noted_rebase {
+            out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root; this holds for the rest of this turn's calls]"
+            noted_rebase = rel_base
+          }
       out_txt = redact_secrets(out_txt, secret_vals)
       match tool_map.get(c.name) {
         Some(tdu) => { out_txt = "${out_txt}${unknown_args_note(tdu, c.input)}" }

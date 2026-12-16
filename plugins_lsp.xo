@@ -1279,7 +1279,7 @@ fn exec_lsp_query_on_inst(
 
   if op == "workspace_symbols" {
     let res = lsp_request(inst, os.clock, "workspace/symbol", ambient.jobj([("query", ambient.jstr(query_str))]), 10s)?
-    return Ok(format_lsp_symbols(res, workspace))
+    return Ok(format_lsp_symbols(res, workspace, 100000))
   }
 
   let is_diag = op == "diagnostics"
@@ -1296,7 +1296,8 @@ fn exec_lsp_query_on_inst(
       wait_for_lsp_diagnostics(inst, os.clock, uri, 300ms)
     }
     let fmt = format_lsp_diagnostics(rel, diags, true, 40)
-    return Ok(if fmt == "" { "No diagnostics for ${rel}." } else { fmt })
+    // The full path: a relative one could be read as another tree's file.
+    return Ok(if fmt == "" { "No diagnostics for ${abs_path}." } else { fmt })
   }
 
   let pos_params = ambient.jobj([
@@ -1330,7 +1331,7 @@ fn exec_lsp_query_on_inst(
       ("textDocument", ambient.jobj([("uri", ambient.jstr(uri))])),
     ])
     let res = lsp_request(inst, os.clock, "textDocument/documentSymbol", sym_params, 10s)?
-    return Ok(format_lsp_symbols(res, workspace))
+    return Ok(format_lsp_symbols(res, workspace, 100000))
   }
   if op == "incoming_calls" || op == "outgoing_calls" {
     let prep = lsp_request(inst, os.clock, "textDocument/prepareCallHierarchy", pos_params, 10s)?
@@ -1414,7 +1415,8 @@ pub fn run_lsp_bridge(
         let path_arg = ambient.get_str(args, "path").trim()
         // A file given as path (the scope argument of the xo_* ops) is the file.
         let fp = if fp0 == "" && path_arg != "" && (path_arg.ends_with(".xo") || path_arg.contains(".")) && os.fs.read_text(lsp_resolve_abs(os.fs, eff_ws, path_arg)).is_ok() { path_arg } else { fp0 }
-        if fp == "" && (op == "symbols" || op == "diagnostics" || op == "hover" || op == "definition" || op == "type_definition" || op == "references" || op == "incoming_calls" || op == "outgoing_calls") {
+        let named_ic = op == "incoming_calls" && sym_given(args)
+        if fp == "" && !named_ic && (op == "symbols" || op == "diagnostics" || op == "hover" || op == "definition" || op == "type_definition" || op == "references" || op == "incoming_calls" || op == "outgoing_calls") {
           let _ = rch.send(Err("${op} needs file_path (the file to look in)${if path_arg != "" { "; path is the directory scope of xo_def, xo_refs and xo_doc" } else { "" }}"))
           continue
         }
@@ -1469,10 +1471,13 @@ pub fn run_lsp_bridge(
         // xo lsp's references stay in the file's package; xo refs covers the module.
         if op == "references" && fp.ends_with(".xo") {
           let nm = if sym_arg != "" { sym_arg } else { ident_at_column(pos_line, col_1) }
+          // By position (FILE:LINE:COL): the file's own tree and the exact
+          // declaration, even when the name is declared more than once.
+          let at_pos = xo_position_arg(os.fs, eff_ws, fp, line_1, col_1, pos_line, nm)
           if nm == "" {
             let _ = rch.send(Err("references: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
           } else {
-            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, "refs", nm, "", ambient.get_bool(args, "testdata", false)) {
+            let _ = rch.send(match run_xo_name_lookup(os, insts, eff_ws, "refs", if at_pos != "" { at_pos } else { nm }, "", ambient.get_bool(args, "testdata", false)) {
               Ok(t) => {
                 let (t2, s2) = drop_seen_notes(t, seen_notes)
                 seen_notes = s2
@@ -1485,7 +1490,7 @@ pub fn run_lsp_bridge(
           continue
         }
         // xo has no call hierarchy: build it from `xo refs` and the source.
-        if (op == "incoming_calls" || op == "outgoing_calls") && fp.ends_with(".xo") {
+        if (op == "incoming_calls" || op == "outgoing_calls") && (fp.ends_with(".xo") || (named_ic && (fp == "" && (lang_arg == "" || lang_arg == "xo")))) {
           if op == "outgoing_calls" {
             let abs_fp = lsp_resolve_abs(os.fs, eff_ws, fp)
             let fl = (os.fs.read_text(abs_fp) ?? _ => "").split("\n")
@@ -1495,7 +1500,8 @@ pub fn run_lsp_bridge(
             if nm == "" {
               let _ = rch.send(Err("incoming_calls: no name at line ${line_1} column ${col_1} ${column_hint(pos_line, col_1)}"))
             } else {
-              let _ = rch.send(match xo_incoming_calls(os, insts, eff_ws, nm) {
+              let at_pos = xo_position_arg(os.fs, eff_ws, fp, line_1, col_1, pos_line, nm)
+              let _ = rch.send(match xo_incoming_calls(os, insts, eff_ws, nm, at_pos) {
                 Ok(t) => {
                   let (t2, s2) = drop_seen_notes(t, seen_notes)
                   seen_notes = s2
@@ -1895,8 +1901,24 @@ fn next_fn_hint(lines: List[Str], line_1: Int) -> Str {
 }
 
 /// `incoming_calls` for xo: each `xo refs` location with the function it sits in.
-pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str) -> Str ! Str uses (fs.read, proc) {
-  let refs = run_xo_name_lookup(os, insts, ws, "refs", name, "")?
+/// Whether the call names its symbol (symbol= or query=).
+fn sym_given(args: json.Value) -> Bool {
+  ambient.get_str(args, "symbol").trim() != "" || ambient.get_str(args, "query").trim() != ""
+}
+
+/// "ABS_FILE:LINE:COL" of `name` on the line, for `xo refs` by position;
+/// "" when there is no file or the name is not on the line.
+pub fn xo_position_arg(fs: Fs, ws: Str, fp: Str, line_1: Int, col_1: Int, pos_line: Str, name: Str) -> Str uses fs.read {
+  if fp == "" || line_1 < 1 || name == "" || pos_line == "" { return "" }
+  if ident_at_column(pos_line, col_1) != name { return "" }
+  // The name's first column, so the position names the identifier itself.
+  var c = col_1
+  while c > 1 && ident_at_column(pos_line, c - 1) == name { c = c - 1 }
+  "${lsp_resolve_abs(fs, ws, fp)}:${line_1}:${c}"
+}
+
+pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str, at_pos: Str = "") -> Str ! Str uses (fs.read, proc) {
+  let refs = run_xo_name_lookup(os, insts, ws, "refs", if at_pos != "" { at_pos } else { name }, "")?
   if refs.starts_with("(no match") { return Ok(refs) }
   var out: List[Str] = []
   var cache: Map[Str, List[Str]] = {}
