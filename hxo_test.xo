@@ -5502,3 +5502,16 @@ test "ds round 4: workspace_symbols leaves testdata out unless asked" uses (cloc
   }, os)
   expect(rc) == 0
 }
+
+test "ds round 5: a new file under workspace scratch/ points to scratch:" uses (clock, env, fs) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let d = "${canonicalize_path(o.fs, "/tmp")}/hxo_slip_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(d)?
+    let st = new_session_store("")
+    let out = exec_write_file(o.fs, o.env, st, "", 1, d, ambient.jobj([("file_path", ambient.jstr("scratch/t/a.txt")), ("content", ambient.jstr("x\n"))]), [])
+    expect(out.contains("the project scratch dir is written scratch:t/a.txt")) == true
+    let _ = o.fs.remove_all(d).ignore_err("cleanup")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

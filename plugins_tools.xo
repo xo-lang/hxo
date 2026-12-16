@@ -1206,7 +1206,9 @@ fn exec_write_file(
     Some(old_t) => "Wrote ${home_short(env, fp)} (${content.len()} bytes)\n${format_unified_diff(home_short(env, fp), old_t, content, 20)}"
     None => {
       let ls = text_lines(content.replace("\r\n", "\n"))
-      var prev_lines: List[Str] = ["Wrote ${home_short(env, fp)} (${content.len()} bytes, ${ls.len()} lines)", "+++ ${diff_header_path(home_short(env, fp), "b")}"]
+      // A new file under a workspace scratch/ dir is likely meant for the scratch dir.
+      let slip = if fp.starts_with("scratch/") { " [this is in the workspace; the project scratch dir is written scratch:${fp["scratch/".len()..fp.len()]}]" } else { "" }
+      var prev_lines: List[Str] = ["Wrote ${home_short(env, fp)} (${content.len()} bytes, ${ls.len()} lines)${slip}", "+++ ${diff_header_path(home_short(env, fp), "b")}"]
       let lim = if ls.len() < 10 { ls.len() } else { 10 }
       var i = 0
       while i < lim {

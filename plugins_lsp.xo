@@ -1429,6 +1429,15 @@ pub fn run_lsp_bridge(
           continue
         }
         var col_1 = ambient.get_int(args, "character", 1)
+        // An explicit column on a keyword (pub, fn) names no symbol: say so.
+        if sym_arg == "" && pos_op && fp.ends_with(".xo") && ambient.get_int(args, "character", 0) > 0 && pos_line != "" && xo_keyword(ident_at_column(pos_line, col_1)) {
+          let hint = match first_name_column(pos_line) {
+            Some((c, nm)) => "; the name on this line is ${nm} at column ${c} (or pass symbol=${nm})"
+            None => ""
+          }
+          let _ = rch.send(Err("column ${col_1} of line ${line_1} is on the keyword ${ident_at_column(pos_line, col_1)}${hint}"))
+          continue
+        }
         // No column and no symbol: take the line's first name, not column 1.
         var auto_note = ""
         if sym_arg == "" && ambient.get_int(args, "character", 0) <= 0 && pos_line != "" && (ident_at_column(pos_line, 1) == "" || xo_keyword(ident_at_column(pos_line, 1))) {
