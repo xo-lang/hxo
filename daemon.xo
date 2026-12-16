@@ -29,7 +29,7 @@ fn save_uploaded_images(os: Os, state_dir: Str, v: json.Value) -> List[Str] uses
     _ => return paths
   }
   if items.is_empty() { return paths }
-  let base_dir = if state_dir != "" && state_dir != ":memory:" { state_dir } else { "/tmp/hxo-web" }
+  let base_dir = if state_dir != "" && state_dir != ":memory:" { state_dir } else { "${tmp_root()}/hxo-web" }
   let up_dir = path.join(base_dir, "uploads")
   let _ = os.fs.create_dir_all(up_dir).ignore_err("mkdir uploads")
   let ts = os.clock.now().unix_millis()

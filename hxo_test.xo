@@ -5562,9 +5562,9 @@ test "TodoWrite's schema lists updates, so it is not called unknown" uses (clock
 }
 
 test "each session has its own scratch dir; an active one is not pruned" uses (clock, fs) {
-  expect(session_scratch_dir("/Users/jo/.hxo/projects/-src-app", "brave-owl-1")) == "/tmp/hxo-jo/-src-app/scratch/brave-owl-1"
-  expect(session_scratch_dir("/Users/jo/.hxo/projects/-src-app", "")) == "/tmp/hxo-jo/-src-app/scratch"
-  expect(session_scratch_dir("/s", "x")) == "/tmp/hxo-user/s/scratch/x"
+  expect(session_scratch_dir("/Users/jo/.hxo/projects/-src-app", "brave-owl-1")) == "${tmp_root()}/hxo-jo/-src-app/scratch/brave-owl-1"
+  expect(session_scratch_dir("/Users/jo/.hxo/projects/-src-app", "")) == "${tmp_root()}/hxo-jo/-src-app/scratch"
+  expect(session_scratch_dir("/s", "x")) == "${tmp_root()}/hxo-user/s/scratch/x"
   expect(session_scratch_dir("", "x")) == ""
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let d = "${canonicalize_path(o.fs, "/tmp")}/hxo_prune_${o.clock.now().unix_millis()}"
@@ -5639,4 +5639,10 @@ test "symbol= with no line finds the declaring line" {
   expect(symbol_line(ls, "lexer.is_hex")) == 4
   expect(symbol_line(["fn a() { b() }"], "b")) == 1
   expect(symbol_line(["x", "fn a() { zz() }"], "zz")) == 2
+}
+
+test "temp paths use /private/tmp on macOS, the folder /tmp links to" {
+  let r = tmp_root()
+  expect(r == "/private/tmp" || r == "/tmp") == true
+  expect(project_scratch_dir("/Users/jo/.hxo/projects/-a").starts_with("${r}/hxo-jo/")) == true
 }

@@ -2592,7 +2592,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                     Ok(eff_cwd) => {
                       let fgn = fg_seq.add(1)
                       let fg_key = "fg-${fgn}"
-                      let fg_cwd_p = "/tmp/hxo-fg-${run_nonce}-${fgn}.cwd"
+                      let fg_cwd_p = "${tmp_root()}/hxo-fg-${run_nonce}-${fgn}.cwd"
                       let wrapped_fg = "trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s}"
                       var fg_cmd = os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd).merge_stderr().new_group()
                       for (ek, ev) in bash_env {

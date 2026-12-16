@@ -22,7 +22,15 @@ pub fn session_scratch_dir(state_dir: Str, sid: Str) -> Str {
 }
 
 /// The project's scratch root, under /tmp so a reboot clears it:
-/// /tmp/hxo-USER/PROJECT/scratch, from a state dir ~USER/.hxo/projects/PROJECT.
+/// The shared temp root that a reboot clears: /private/tmp on macOS (where
+/// /tmp is a link to it, so paths shown match what the shell's pwd and
+/// realpath print), /tmp elsewhere. Not $TMPDIR, which on macOS is a
+/// per-user /var/folders/... directory.
+pub fn tmp_root() -> Str {
+  if target.os == TargetOs.Darwin { "/private/tmp" } else { "/tmp" }
+}
+
+/// TMP/hxo-USER/PROJECT/scratch (TMP from tmp_root), from a state dir ~USER/.hxo/projects/PROJECT.
 pub fn project_scratch_dir(state_dir: Str) -> Str {
   let sd = state_dir.trim().trim_suffix("/")
   if sd == "" || sd == ":memory:" { return "" }
@@ -33,7 +41,7 @@ pub fn project_scratch_dir(state_dir: Str) -> Str {
     None => "user"
   }
   let owner = if user == "" || user == "/" { "user" } else { user }
-  path.join(path.join(path.join("/tmp", "hxo-${owner}"), project), "scratch")
+  path.join(path.join(path.join(tmp_root(), "hxo-${owner}"), project), "scratch")
 }
 
 pub fn project_memory_dir(state_dir: Str) -> Str {

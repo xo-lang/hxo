@@ -998,7 +998,7 @@ fn try_read_clipboard_image(os: Os, state_dir: Str) -> Str? uses (clock, fs, pro
     }
     Err(_) => {}
   }
-  let dir = if state_dir != "" { state_dir } else { "/tmp/hxo-clipboard" }
+  let dir = if state_dir != "" { state_dir } else { "${tmp_root()}/hxo-clipboard" }
   let _ = os.fs.create_dir_all(dir).ignore_err("mkdir clip dir")
   let out_path = "${dir}/clip-${os.clock.now().unix_millis()}.png"
   let script = "try\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file \"${out_path}\" with write permission\nwrite d to f\nclose access f\nreturn \"ok\"\nend try\nreturn \"\""
