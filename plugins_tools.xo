@@ -1163,46 +1163,102 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
     o_end = o_end - 1
     n_end = n_end - 1
   }
-  // The hunk covers up to 2 unchanged lines on each side, as its header counts.
-  let ctx_start = if pre >= 2 { pre - 2 } else { 0 }
-  let tail_n = if old_ls.len() - o_end < 2 { old_ls.len() - o_end } else { 2 }
-  var out: List[Str] = [
-    "--- ${diff_header_path(fp, "a")}",
-    "+++ ${diff_header_path(fp, "b")}",
-    "@@ -${ctx_start + 1},${o_end - ctx_start + tail_n} +${ctx_start + 1},${n_end - ctx_start + tail_n} @@",
-  ]
-  var ci = ctx_start
-  while ci < pre {
-    out.push(" ${old_ls[ci]}")
-    ci = ci + 1
-  }
+  // Ops over the whole file: ' ' kept, '-' removed, '+' added, each with the
+  // old and new line index it sits at. Between the first and last change a
+  // longest-common-subsequence diff keeps unchanged lines as context, so two
+  // edits far apart are two hunks, not one block removed and added again.
+  var ops: List[(Str, Int, Int)] = []
+  var k = 0
+  while k < pre { ops.push((" ", k, k)); k = k + 1 }
+  for op in diff_middle(old_ls, new_ls, pre, o_end, pre, n_end) { ops.push(op) }
+  var t = 0
+  while o_end + t < old_ls.len() { ops.push((" ", o_end + t, n_end + t)); t = t + 1 }
+  // Hunks: each change with 2 lines of context; changes up to 4 lines apart share one.
+  var out: List[Str] = ["--- ${diff_header_path(fp, "a")}", "+++ ${diff_header_path(fp, "b")}"]
   var shown = 0
-  var oi = pre
-  while oi < o_end {
-    if shown >= max_lines {
-      out.push("... (${o_end - oi} more removed lines; diff cut, Read the file to see the rest)")
-      break
+  var idx = 0
+  while idx < ops.len() {
+    let (kind0, _, _) = ops[idx]
+    if kind0 == " " { idx = idx + 1; continue }
+    let h_start = if idx >= 2 { idx - 2 } else { 0 }
+    var h_end = idx
+    var gap = 0
+    var m = idx
+    while m < ops.len() {
+      let (km, _, _) = ops[m]
+      if km == " " { gap = gap + 1; if gap > 4 { break } } else { gap = 0; h_end = m }
+      m = m + 1
     }
-    out.push("-${old_ls[oi]}")
-    shown = shown + 1
-    oi = oi + 1
-  }
-  var ni = pre
-  while ni < n_end {
-    if shown >= max_lines {
-      out.push("... (${n_end - ni} more added lines; diff cut, Read the file to see the rest)")
-      break
+    let last = if h_end + 2 < ops.len() { h_end + 2 } else { ops.len() - 1 }
+    let (_, o0, n0) = ops[h_start]
+    var oc = 0
+    var nc = 0
+    var q = h_start
+    while q <= last {
+      let (kq, _, _) = ops[q]
+      if kq != "+" { oc = oc + 1 }
+      if kq != "-" { nc = nc + 1 }
+      q = q + 1
     }
-    out.push("+${new_ls[ni]}")
-    shown = shown + 1
-    ni = ni + 1
-  }
-  var ce = o_end
-  while ce < o_end + tail_n {
-    out.push(" ${old_ls[ce]}")
-    ce = ce + 1
+    out.push("@@ -${o0 + 1},${oc} +${n0 + 1},${nc} @@")
+    q = h_start
+    while q <= last {
+      let (kq, oq, nq) = ops[q]
+      if kq != " " && shown >= max_lines {
+        out.push("... (diff cut at ${max_lines} changed lines; Read the file to see the rest)")
+        return out.join("\n")
+      }
+      if kq == " " { out.push(" ${old_ls[oq]}") } else if kq == "-" { out.push("-${old_ls[oq]}"); shown = shown + 1 } else { out.push("+${new_ls[nq]}"); shown = shown + 1 }
+      q = q + 1
+    }
+    idx = last + 1
   }
   out.join("\n")
+}
+
+/// The edit ops between old[a0..a1] and new[b0..b1]: a longest-common-
+/// subsequence diff, or (past about a million cells) all removed then added.
+fn diff_middle(old_ls: List[Str], new_ls: List[Str], a0: Int, a1: Int, b0: Int, b1: Int) -> List[(Str, Int, Int)] {
+  let na = a1 - a0
+  let nb = b1 - b0
+  var ops: List[(Str, Int, Int)] = []
+  if na * nb > 1000000 || na == 0 || nb == 0 {
+    var i = a0
+    while i < a1 { ops.push(("-", i, b0)); i = i + 1 }
+    var j = b0
+    while j < b1 { ops.push(("+", a1, j)); j = j + 1 }
+    return ops
+  }
+  // dp[i * (nb + 1) + j]: LCS length of old[a0+i..a1] and new[b0+j..b1].
+  let w = nb + 1
+  var dp: List[Int] = []
+  var c = 0
+  while c < (na + 1) * w { dp.push(0); c = c + 1 }
+  var i = na - 1
+  while i >= 0 {
+    var j = nb - 1
+    while j >= 0 {
+      dp[i * w + j] = if old_ls[a0 + i] == new_ls[b0 + j] { dp[(i + 1) * w + j + 1] + 1 } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] { dp[(i + 1) * w + j] } else { dp[i * w + j + 1] }
+      j = j - 1
+    }
+    i = i - 1
+  }
+  var x = 0
+  var y = 0
+  while x < na || y < nb {
+    if x < na && y < nb && old_ls[a0 + x] == new_ls[b0 + y] {
+      ops.push((" ", a0 + x, b0 + y))
+      x = x + 1
+      y = y + 1
+    } else if y >= nb || (x < na && dp[(x + 1) * w + y] >= dp[x * w + y + 1]) {
+      ops.push(("-", a0 + x, b0 + y))
+      x = x + 1
+    } else {
+      ops.push(("+", a0 + x, b0 + y))
+      y = y + 1
+    }
+  }
+  ops
 }
 
 fn exec_write_file(
@@ -1760,7 +1816,7 @@ fn session_rel_base(
   }
 }
 
-/// "\n[cwd: DIR]" when the session shell is outside the workspace root, else "".
+/// A note naming where the session shell is now, when is outside the workspace root, else "".
 fn bash_cwd_note(
   fs: Fs,
   env: Env,
@@ -1773,7 +1829,7 @@ fn bash_cwd_note(
 ) -> Str uses (env, fs.read, sync) {
   if sid == "" { return "" }
   let d = session_rel_base(fs, env, ws, session_cwds, st, sid, allowed_dirs, disallowed_dirs)
-  if d == "" { "" } else { "\n[cwd: ${d}]" }
+  if d == "" { "" } else { "\n[the shell is now in ${d}: the next Bash call starts there, and relative paths in file tools resolve from it]" }
 }
 
 /// Joins a relative path onto `base`; absolute, `~` and empty paths are unchanged.
@@ -2629,7 +2685,10 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                       st.set_bash_cwd(sid, valid_dir)
                                     }
                                   }
-                                  Err(_) => {}
+                                  Err(_) => {
+                                    // Say so, or the agent would think it is still there.
+                                    cd_note = "\n[cd to ${home_short(os.env, cwd_done)} not kept: it is outside the allowed folders; the next call starts in ${home_short(os.env, eff_cwd)}]"
+                                  }
                                 }
                               }
                               let body = spill_or_truncate(os.fs, cfg.state_dir, sid, "bash", spill_seq.add(1), out_done, cfg.bash_max_bytes)

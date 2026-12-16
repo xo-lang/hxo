@@ -2835,7 +2835,7 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
       ])) ?? e => fault(e)
       expect(r_pwd.encode().contains("/sub")) == true
       // The result names the directory the shell is in, outside the workspace root.
-      expect(r_pwd.encode().contains("[cwd: ")) == true
+      expect(r_pwd.encode().contains("[the shell is now in ")) == true
 
       // Disallowed/outside cd (/etc) must NOT hijack persisted cwd
       let _ = rt.call_service("tool:Bash", ambient.jobj([
@@ -5569,4 +5569,20 @@ test "each session has its own scratch dir; an active one is not pruned" uses (c
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "a diff of two edits apart keeps the unchanged lines between them" {
+  let old_s = "fn alpha() {\n  1\n}\n\nfn beta() {\n  2\n}\n\nfn gamma() {\n  3\n}\n"
+  let new_s = "fn alpha() {\n  10\n}\n\nfn beta() {\n  2\n}\n\nfn gamma() {\n  30\n}\n"
+  let d = format_unified_diff("/w/a.xo", old_s, new_s)
+  expect(d.contains("-fn beta() {")) == false
+  expect(d.split("\n").filter(fn(l: Str) -> Bool { l.starts_with("@@") }).len()) == 2
+  // Edits 3 lines apart share one hunk, with the line between as context.
+  let close = format_unified_diff("/w/a.xo", "a\nb\nc\nd\ne\n", "a\nB\nc\nD\ne\n")
+  expect(close.contains(" c\n")) == true
+  expect(close.contains("-c")) == false
+  expect(d.contains("-  1\n+  10")) == true
+  expect(d.contains("-  3\n+  30")) == true
+  let near = format_unified_diff("/w/a.xo", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n", "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nK\nl\n")
+  expect(near.split("\n").filter(fn(l: Str) -> Bool { l.starts_with("@@") }).len()) == 2
 }
