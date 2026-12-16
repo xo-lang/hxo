@@ -166,6 +166,8 @@ pub struct SessionStore {
   /// Save the session file before every model call, not only at a turn's
   /// end (a subagent's store: the Web UI shows its transcript as it works).
   pub live_persist: Bool = false
+  /// This process in `active/<sid>.host` files ("" = no hosting checks).
+  host_tag: Mutex[Str]
 }
 
 pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore {
@@ -183,6 +185,7 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
     snap_seq: Atomic.new(0),
     session_dirs: Mutex.new({}),
     session_envs: Mutex.new({}),
+    host_tag: Mutex.new(""),
   }
 }
 
@@ -952,6 +955,116 @@ pub fn remove_active_presence(fs: Fs, state_dir: Str, sid: Str) uses fs {
 
 /// List currently live cross-process sessions from `<state_dir>/active/*.json`,
 /// pruning stale records older than `ttl_ms`. Sorted newest heartbeat first.
+/// How long a host's heartbeat counts: past it, another process may take the session over.
+pub const SESSION_HOST_TTL_MS: Int = 30000
+
+/// Names this process in host files (its pid); unset, no hosting checks are made.
+pub fn (st: SessionStore) set_host_tag(tag: Str) uses sync {
+  let _ = st.host_tag.with(fn(var t: Str) -> Int { t = tag; 0 })
+}
+
+pub fn (st: SessionStore) get_host_tag() -> Str uses sync {
+  st.host_tag.with(fn(var t: Str) -> Str { t })
+}
+
+/// `<bus>/active/<sid>.host`: which hxo process hosts the session, the one
+/// that created it, last ran a turn of it, or has it open in a terminal.
+/// Only the host wakes it for a mailbox message: on 2026-12-16 a second
+/// hxo in the same folder, showing a fresh session of its own, ran another
+/// terminal's session from its mailbox, out of sight.
+pub fn session_host_path(st: SessionStore, sid: Str) -> Str {
+  let d = st.effective_bus_dir()
+  if d == "" || d == ":memory:" || sid == "" { return "" }
+  path.join(path.join(d, "active"), "${sid}.host")
+}
+
+/// Makes this process the session's host (and refreshes its heartbeat).
+pub fn claim_session_host(fs: Fs, clock: Clock, st: SessionStore, sid: Str) uses (clock, fs, sync) {
+  let tag = st.get_host_tag()
+  let p = session_host_path(st, sid)
+  if tag == "" || p == "" { return }
+  let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir host dir")
+  let body = ambient.jobj([("tag", ambient.jstr(tag)), ("ms", ambient.jint(clock.now().unix_millis()))]).encode()
+  let _ = fs.write(p, "${body}\n".bytes()).ignore_err("write session host")
+}
+
+/// The tag of another live process hosting `sid`, or "" when this process
+/// hosts it, no one does, or its host stopped heartbeating.
+pub fn session_host_elsewhere(fs: Fs, clock: Clock, st: SessionStore, sid: Str) -> Str uses (clock, fs, sync) {
+  let tag = st.get_host_tag()
+  let p = session_host_path(st, sid)
+  if tag == "" || p == "" { return "" }
+  let raw = fs.read_text(p) ?? _ => return ""
+  let v = json.parse_value(raw) ?? _ => return ""
+  let other = ambient.get_str(v, "tag")
+  if other == "" || other == tag { return "" }
+  if clock.now().unix_millis() - ambient.get_int(v, "ms", 0) > SESSION_HOST_TTL_MS { return "" }
+  other
+}
+
+/// Refreshes the heartbeat of every loaded session this process hosts.
+pub fn refresh_session_hosts(fs: Fs, clock: Clock, st: SessionStore) uses (clock, fs, sync) {
+  let tag = st.get_host_tag()
+  if tag == "" { return }
+  for ss in st.list_sessions() {
+    let p = session_host_path(st, ss.id)
+    if p == "" { continue }
+    let raw = fs.read_text(p) ?? _ => continue
+    let v = json.parse_value(raw) ?? _ => continue
+    if ambient.get_str(v, "tag") == tag { claim_session_host(fs, clock, st, ss.id) }
+  }
+}
+
+/// The file whose OS lock a running turn holds (`<bus>/active/<sid>.run`),
+/// so two hxo processes (or two workers of one) never run a session at
+/// once: on 2026-12-16 a remote-control server and a project daemon each
+/// started a turn of one session from its mailbox, and the two edited the
+/// same clone. The OS drops the lock when its process exits, so a crashed
+/// hxo leaves nothing stale. The file is never deleted (a new file would
+/// be a new lock). "" when the store keeps no files.
+pub fn session_run_lock_path(st: SessionStore, sid: Str) -> Str {
+  let d = st.effective_bus_dir()
+  if d == "" || d == ":memory:" || sid == "" { return "" }
+  path.join(path.join(d, "active"), "${sid}.run")
+}
+
+/// Takes the session's run lock: (true, Some(lock)) when taken, (true, None)
+/// when the store keeps no files or the lock cannot be made (a turn is never
+/// blocked by a file system error), (false, None) when another run holds it
+/// for longer than `wait_ms` (a waker's probe holds it only for an instant).
+pub fn acquire_session_run_lock(fs: Fs, clock: Clock, st: SessionStore, sid: Str, wait_ms: Int = 1500) -> (Bool, FileLock?) uses (clock, fs) {
+  let p = session_run_lock_path(st, sid)
+  if p == "" { return (true, None) }
+  let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir run lock dir")
+  var waited = 0
+  while true {
+    match fs.try_lock(p) {
+      Ok(Some(l)) => return (true, Some(l))
+      Ok(None) => {}
+      Err(_) => return (true, None)
+    }
+    if waited >= wait_ms { break }
+    clock.sleep(100ms)
+    waited = waited + 100
+  }
+  (false, None)
+}
+
+/// Whether a turn of `sid` is running now, here or in another hxo process.
+pub fn session_run_locked(fs: Fs, st: SessionStore, sid: Str) -> Bool uses fs {
+  let p = session_run_lock_path(st, sid)
+  if p == "" { return false }
+  if !(fs.exists(p) ?? _ => false) { return false }
+  match fs.try_lock(p) {
+    Ok(Some(l)) => {
+      l.unlock()
+      false
+    }
+    Ok(None) => true
+    Err(_) => false
+  }
+}
+
 pub fn list_active_presences(fs: Fs, clock: Clock, state_dir: Str, ttl_ms: Int = PRESENCE_TTL_MS) -> List[ActivePresence] uses (clock, fs) {
   if state_dir == "" || state_dir == ":memory:" { return [] }
   let adir = path.join(state_dir, "active")

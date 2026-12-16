@@ -103,7 +103,7 @@ fn rpc_err(id: Int, msg: Str) -> Str {
   jobj([("jsonrpc", jstr("2.0")), ("id", jint(id)), ("error", jobj([("code", jint(-32000)), ("message", jstr(msg))]))]).encode()
 }
 
-pub fn main(os: Os) -> Int uses (fs.read, stdio) {
+pub fn main(os: Os) uses (fs.read, stdio) {
   let cwd = "."
   while true {
     let maybe = os.stdio.read_line() ?? _ => None
@@ -157,5 +157,4 @@ pub fn main(os: Os) -> Int uses (fs.read, stdio) {
       os.stdio.println(rpc_err(id, "unknown method: ${method}"))
     }
   }
-  0
 }

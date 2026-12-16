@@ -125,7 +125,7 @@ function renderBlocks(chunk) {
         rows.push(`<tr>${cells}</tr>`);
         i++;
       }
-      out.push(`<table><thead><tr>${hdr}</tr></thead><tbody>${rows.join('')}</tbody></table>`);
+      out.push(`<div class="md-table"><button class="btn btn-sm md-expand" onclick="openViewer(this)" title="Expand (zoom, pan, export)" aria-label="Expand"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5h4.5V8M8 16.5H3.5V12M16.5 3.5L11 9M3.5 16.5L9 11"/></svg></button><table><thead><tr>${hdr}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`);
       continue;
     }
     if (tr.startsWith('> ') || tr === '>') {
@@ -175,6 +175,201 @@ function renderBlocks(chunk) {
   }
   return out.join('');
 }
+
+// ── Viewer: a table or diagram, full screen ─────────────────────────────
+// Zoom (buttons, ⌘/Ctrl+wheel, + / - / 0 keys), drag or wheel to pan, Fit;
+// exports: a diagram as SVG, PNG or its Mermaid source, a table as CSV or
+// Markdown. Esc closes.
+const vw = { zoom: 1, x: 0, y: 0, kind: '', src: '', svg: '', table: null };
+
+function openViewer(btn) {
+  const mm = btn.closest('.md-mermaid');
+  const tb = btn.closest('.md-table');
+  let content = '';
+  if (mm) {
+    const svgEl = mm.querySelector('.mermaid-svg svg');
+    vw.kind = 'mermaid';
+    vw.src = (mm.querySelector('.mermaid-src code') || {}).textContent || '';
+    vw.svg = svgEl ? svgEl.outerHTML : '';
+    content = vw.svg || `<pre class="vw-pre">${esc(vw.src)}</pre>`;
+  } else if (tb) {
+    vw.kind = 'table';
+    vw.table = tb.querySelector('table');
+    content = `<div class="msg-prose vw-table">${vw.table.outerHTML}</div>`;
+  } else return;
+  const exports = vw.kind === 'mermaid'
+    ? `<button class="vw-btn" onclick="vwExport('svg', this)">SVG</button><button class="vw-btn" onclick="vwExport('png', this)">PNG</button><button class="vw-btn" onclick="vwExport('mmd', this)">.mmd</button><button class="vw-btn" onclick="vwExport('copy-src', this)">Copy source</button>`
+    : `<button class="vw-btn" onclick="vwExport('csv', this)">CSV</button><button class="vw-btn" onclick="vwExport('copy-csv', this)">Copy CSV</button><button class="vw-btn" onclick="vwExport('copy-md', this)">Copy Markdown</button>`;
+  const box = document.createElement('div');
+  box.id = 'viewer';
+  box.className = 'vw';
+  box.innerHTML =
+    `<div class="vw-top"><span class="vw-title">${vw.kind === 'mermaid' ? 'Diagram' : 'Table'}</span>` +
+    `<div class="vw-tools"><button class="vw-btn" onclick="vwZoom(-1)" aria-label="Zoom out">−</button>` +
+    `<button id="vw-pct" class="vw-btn vw-pct" onclick="vwZoom(0)" title="Actual size">100%</button>` +
+    `<button class="vw-btn" onclick="vwZoom(1)" aria-label="Zoom in">+</button>` +
+    `<button class="vw-btn" onclick="vwFit()">Fit</button><span class="vw-sep"></span>${exports}<span class="vw-sep"></span>` +
+    `<button class="vw-btn" onclick="closeViewer()" aria-label="Close" title="Close (Esc)">✕</button></div></div>` +
+    `<div class="vw-stage"><div class="vw-canvas">${content}</div></div>`;
+  document.body.appendChild(box);
+  const stage = box.querySelector('.vw-stage');
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      const r = stage.getBoundingClientRect();
+      vwZoomAt(vw.zoom * Math.exp(-e.deltaY * 0.0025), e.clientX - r.left, e.clientY - r.top);
+    } else {
+      vw.x -= e.deltaX;
+      vw.y -= e.deltaY;
+      vwApply();
+    }
+  }, { passive: false });
+  let drag = null;
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || (vw.kind === 'table' && window.getSelection().toString())) return;
+    drag = { x: e.clientX - vw.x, y: e.clientY - vw.y };
+    stage.setPointerCapture(e.pointerId);
+    stage.classList.add('dragging');
+  });
+  stage.addEventListener('pointermove', (e) => { if (drag) { vw.x = e.clientX - drag.x; vw.y = e.clientY - drag.y; vwApply(); } });
+  const end = () => { drag = null; stage.classList.remove('dragging'); };
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', end);
+  stage.addEventListener('dblclick', () => vwFit());
+  requestAnimationFrame(() => vwFit());
+}
+
+function closeViewer() {
+  const b = el('viewer');
+  if (b) b.remove();
+}
+
+function vwApply() {
+  const c = document.querySelector('#viewer .vw-canvas');
+  if (c) c.style.transform = `translate(${vw.x}px, ${vw.y}px) scale(${vw.zoom})`;
+  const p = el('vw-pct');
+  if (p) p.textContent = `${Math.round(vw.zoom * 100)}%`;
+}
+
+function vwZoomAt(z, cx, cy) {
+  z = Math.min(8, Math.max(0.1, z));
+  vw.x = cx - (cx - vw.x) * (z / vw.zoom);
+  vw.y = cy - (cy - vw.y) * (z / vw.zoom);
+  vw.zoom = z;
+  vwApply();
+}
+
+function vwZoom(dir) {
+  const stage = document.querySelector('#viewer .vw-stage');
+  if (!stage) return;
+  const cx = stage.clientWidth / 2;
+  const cy = stage.clientHeight / 2;
+  if (dir === 0) { vwZoomAt(1, cx, cy); return; }
+  vwZoomAt(vw.zoom * (dir > 0 ? 1.25 : 0.8), cx, cy);
+}
+
+function vwFit() {
+  const stage = document.querySelector('#viewer .vw-stage');
+  const c = document.querySelector('#viewer .vw-canvas');
+  if (!stage || !c) return;
+  c.style.transform = 'none';
+  const w = c.scrollWidth || 1;
+  const h = c.scrollHeight || 1;
+  const pad = 48;
+  let z = Math.min((stage.clientWidth - pad) / w, (stage.clientHeight - pad) / h);
+  if (vw.kind === 'table') z = Math.min(z, 1);
+  vw.zoom = Math.min(4, Math.max(0.1, z));
+  vw.x = (stage.clientWidth - w * vw.zoom) / 2;
+  vw.y = vw.kind === 'table' ? pad / 2 : (stage.clientHeight - h * vw.zoom) / 2;
+  vwApply();
+}
+
+function tableRows(t) {
+  return Array.from(t.querySelectorAll('tr')).map((tr) => Array.from(tr.children).map((c) => c.textContent.trim()));
+}
+
+function csvOf(rows) {
+  return rows.map((r) => r.map((v) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)).join(',')).join('\n') + '\n';
+}
+
+function mdOf(rows) {
+  if (!rows.length) return '';
+  const line = (r) => `| ${r.map((v) => v.replace(/\|/g, '\\|')).join(' | ')} |`;
+  return [line(rows[0]), `| ${rows[0].map(() => '---').join(' | ')} |`, ...rows.slice(1).map(line)].join('\n') + '\n';
+}
+
+function saveBlob(b, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(b);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+// A Mermaid SVG standing alone: its own size, a background, labels drawn as
+// SVG text where it can (an HTML label taints a canvas, so PNG needs those).
+async function mermaidExportSvg() {
+  let svgText = vw.svg;
+  const m = await ensureMermaid();
+  if (m && vw.src) {
+    try {
+      const res = await m.render(`mmdx_${++mermaidSeq}`, '%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%\n' + vw.src);
+      if (res && res.svg) svgText = res.svg;
+    } catch (_) {}
+  }
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  const s = doc.documentElement;
+  const vb = (s.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+  const w = vb.length === 4 ? vb[2] : parseFloat(s.getAttribute('width')) || 800;
+  const h = vb.length === 4 ? vb[3] : parseFloat(s.getAttribute('height')) || 600;
+  s.setAttribute('width', String(w));
+  s.setAttribute('height', String(h));
+  s.removeAttribute('style');
+  s.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  const bg = doc.createElementNS('http://www.w3.org/2000/svg', 'rect');
+  bg.setAttribute('width', '100%');
+  bg.setAttribute('height', '100%');
+  bg.setAttribute('fill', state.palette === 'dark' ? '#111114' : '#ffffff');
+  s.insertBefore(bg, s.firstChild);
+  return { text: new XMLSerializer().serializeToString(s), w, h };
+}
+
+async function vwExport(kind, btn) {
+  const flash = (t) => { if (!btn) return; const o = btn.textContent; btn.textContent = t; setTimeout(() => { btn.textContent = o; }, 1200); };
+  try {
+    if (kind === 'mmd') saveBlob(new Blob([vw.src], { type: 'text/plain' }), 'diagram.mmd');
+    else if (kind === 'copy-src') { await navigator.clipboard.writeText(vw.src); flash('Copied'); }
+    else if (kind === 'svg') { const s = await mermaidExportSvg(); saveBlob(new Blob([s.text], { type: 'image/svg+xml' }), 'diagram.svg'); }
+    else if (kind === 'png') {
+      const s = await mermaidExportSvg();
+      const img = new Image();
+      await new Promise((ok, bad) => { img.onload = ok; img.onerror = bad; img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(s.text); });
+      const scale = 2;
+      const c = document.createElement('canvas');
+      c.width = Math.ceil(s.w * scale);
+      c.height = Math.ceil(s.h * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const b = await new Promise((ok, bad) => c.toBlob((x) => (x ? ok(x) : bad(new Error('png'))), 'image/png'));
+      saveBlob(b, 'diagram.png');
+    }
+    else if (kind === 'csv') saveBlob(new Blob([csvOf(tableRows(vw.table))], { type: 'text/csv' }), 'table.csv');
+    else if (kind === 'copy-csv') { await navigator.clipboard.writeText(csvOf(tableRows(vw.table))); flash('Copied'); }
+    else if (kind === 'copy-md') { await navigator.clipboard.writeText(mdOf(tableRows(vw.table))); flash('Copied'); }
+  } catch (_) {
+    flash('Failed');
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!el('viewer')) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeViewer(); }
+  else if (e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) return;
+  else if (e.key === '+' || e.key === '=') { e.preventDefault(); vwZoom(1); }
+  else if (e.key === '-') { e.preventDefault(); vwZoom(-1); }
+  else if (e.key === '0') { e.preventDefault(); vwZoom(0); }
+  else if (e.key === 'f') { e.preventDefault(); vwFit(); }
+}, true);
 
 let mermaidLoadPromise = null;
 let mermaidSeq = 0;
@@ -271,6 +466,7 @@ function renderMarkdown(raw) {
           `<div class="md-code-head"><span>mermaid</span>` +
           `<div style="display:flex;gap:6px;">` +
           `<button class="btn btn-sm mermaid-toggle" hidden onclick="toggleMermaidSource(this)">Source</button>` +
+          `<button class="btn btn-sm md-expand" onclick="openViewer(this)" title="Expand (zoom, pan, export)" aria-label="Expand"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5h4.5V8M8 16.5H3.5V12M16.5 3.5L11 9M3.5 16.5L9 11"/></svg></button>` +
           `<button class="btn btn-sm" onclick="copyMermaid(this)">Copy</button>` +
           `</div></div>` +
           `<div class="mermaid-svg" hidden></div>` +
@@ -376,7 +572,7 @@ let thinkLiveTok = 0;
 function setTurnRunning(on) {
   document.body.classList.toggle('turn-running', !!on);
   // A finished turn: no "Worked for" line is live any more.
-  try { if (!on && chatSig.value.some((i) => i.type === 'work' && i.live)) chatSig.value = chatSig.value.map((i) => (i.type === 'work' && i.live ? { ...i, live: false } : i)); } catch (_) {}
+  try { if (!on && chatSig.value.some((i) => (i.type === 'work' || i.type === 'todo') && i.live)) chatSig.value = chatSig.value.map((i) => ((i.type === 'work' || i.type === 'todo') && i.live ? { ...i, live: false } : i)); } catch (_) {}
 }
 
 function showThinking() {
@@ -3391,17 +3587,24 @@ function Card({ item }) {
   return html`<div class=${cls}>${item.label ? html`<span style=${'color:' + (item.color || 'var(--accent)') + ';font-weight:600;'}>${item.label}</span>${' '}` : null}${item.text}</div>`;
 }
 
+function turnRunningNow() {
+  return document.body.classList.contains('turn-running');
+}
+
 function Todo({ item }) {
   const steps = item.steps;
   const doneN = steps.filter((s) => s.status === 'done').length;
-  return html`<details class="card todo-live-card" style="padding:10px 14px;">
+  // Its current step moves only while the turn that last updated it runs.
+  return html`<details class=${'card todo-live-card' + (item.live ? ' is-live' : '')} style="padding:10px 14px;">
     <summary>⠿ ${doneN}/${steps.length} steps</summary>
     <div style="margin-top:4px;">${steps.map((s, i) => {
       const st = String(s.status || 'pending');
       let icon = html`<span style="color:var(--muted)">○</span>`;
       let label = html`<span style="color:var(--muted)">${s.title || ''}</span>`;
       if (st === 'in_progress') {
-        icon = html`<${Braille} />`;
+        // Moves only while a turn runs; a stopped or finished turn leaves a
+        // still marker (CSS: a card that is not .is-live).
+        icon = html`<span class="todo-spin"><${Braille} /></span><span class="todo-idle">◐</span>`;
         label = html`<span class="todo-sweep-text">${s.title || ''}</span>`;
       } else if (st === 'done') {
         icon = html`<span style="color:var(--ok,#6bbf8a)">✓</span>`;
@@ -3618,9 +3821,9 @@ function renderEvent(ev) {
       if (ex) chatRemove((i) => i === ex);
     } else if (ex) {
       // Keep the card's id (and open state) and move it to the end.
-      chatSig.value = [...chatSig.value.filter((i) => i !== ex), { ...ex, steps }];
+      chatSig.value = [...chatSig.value.filter((i) => i !== ex), { ...ex, steps, live: turnRunningNow() }];
     } else {
-      chatAdd({ type: 'todo', steps });
+      chatAdd({ type: 'todo', steps, live: turnRunningNow() });
     }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
     loadTasksSoon();

@@ -1151,3 +1151,87 @@ test "files pane reads the repo's other git worktrees and the allowed dirs, noth
   }, os)
   expect(rc) == 0
 }
+
+test "a session runs one turn at a time across hxo processes (the run lock)" uses (clock, env, fs, net.dial, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_runlock_${o.clock.now().unix_millis()}"
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    o.fs.create_dir_all(base)?
+    // Two processes' stores over one ~/.hxo: a remote-control server and a project daemon.
+    let a = new_session_store(base, base)
+    let b = new_session_store(base, base)
+    let s = a.create_session(o.clock, base, "edit")
+    expect(session_run_lock_path(a, s.id)) == "${base}/active/${s.id}.run"
+    expect(session_run_locked(o.fs, b, s.id)) == false
+    let (got, lk) = acquire_session_run_lock(o.fs, o.clock, a, s.id)
+    expect(got) == true
+    expect(lk.is_some()) == true
+    // The other store sees the turn and cannot start a second one.
+    expect(session_run_locked(o.fs, b, s.id)) == true
+    let (got2, _) = acquire_session_run_lock(o.fs, o.clock, b, s.id, 200)
+    expect(got2) == false
+    // run_hxo_turn refuses before it touches the session or the model.
+    let sb = b.create_session(o.clock, base, "edit", s.id)
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let out = run_hxo_turn(o, rt, b, sb.id, "hello", HxoConfig{workspace: base})
+    expect(out.stopped_by) == "busy"
+    expect(out.error.contains("already running a turn")) == true
+    expect((b.get_session(sb.id) ?? fault("missing")).messages.len()) == 0
+    rt.shutdown()
+    // Released: the next turn may start, in either process.
+    match lk {
+      Some(l) => l.unlock()
+      None => {}
+    }
+    expect(session_run_locked(o.fs, b, s.id)) == false
+    let (got3, lk3) = acquire_session_run_lock(o.fs, o.clock, b, s.id, 0)
+    expect(got3) == true
+    match lk3 {
+      Some(l) => l.unlock()
+      None => {}
+    }
+    // A store with no files never locks.
+    let (got4, lk4) = acquire_session_run_lock(o.fs, o.clock, new_session_store(":memory:"), "x")
+    expect(got4) == true
+    expect(lk4.is_none()) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "only the hxo process hosting a session wakes it for mail" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_host_${o.clock.now().unix_millis()}"
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    o.fs.create_dir_all(base)?
+    // The terminal that made the session (a) and a second hxo in the same folder (b).
+    let a = new_session_store(base, base)
+    let b = new_session_store(base, base)
+    a.set_host_tag("111")
+    b.set_host_tag("222")
+    let s = a.create_session(o.clock, base, "edit")
+    expect(session_host_elsewhere(o.fs, o.clock, b, s.id)) == ""
+    claim_session_host(o.fs, o.clock, a, s.id)
+    expect(session_host_path(a, s.id)) == "${base}/active/${s.id}.host"
+    expect(session_host_elsewhere(o.fs, o.clock, a, s.id)) == ""
+    expect(session_host_elsewhere(o.fs, o.clock, b, s.id)) == "111"
+    // A store with no tag (tests, one-shot runs) makes no hosting checks.
+    expect(session_host_elsewhere(o.fs, o.clock, new_session_store(base, base), s.id)) == ""
+    // Opening it in b's terminal moves it there.
+    claim_session_host(o.fs, o.clock, b, s.id)
+    expect(session_host_elsewhere(o.fs, o.clock, a, s.id)) == "222"
+    expect(session_host_elsewhere(o.fs, o.clock, b, s.id)) == ""
+    // A host that stopped heartbeating (its hxo exited) can be taken over.
+    let old = o.clock.now().unix_millis() - SESSION_HOST_TTL_MS - 1000
+    o.fs.write(session_host_path(a, s.id), "{\"tag\":\"222\",\"ms\":${old}}\n".bytes())?
+    expect(session_host_elsewhere(o.fs, o.clock, a, s.id)) == ""
+    // The heartbeat refresh keeps only this process's own sessions fresh.
+    refresh_session_hosts(o.fs, o.clock, a)
+    expect(session_host_elsewhere(o.fs, o.clock, a, s.id)) == ""
+    let sb = b.create_session(o.clock, base, "edit", s.id)
+    refresh_session_hosts(o.fs, o.clock, b)
+    expect(session_host_elsewhere(o.fs, o.clock, a, sb.id)) == "222"
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

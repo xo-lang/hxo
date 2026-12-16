@@ -179,8 +179,8 @@ fn att_switch_session(os: Os, sh: AttShared, sid: Str, cursor: Int) uses net.dia
 }
 
 /// Runs a slash command on the server: (ok, output, raw result).
-fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str) -> (Bool, Str, json.Value) uses net.dial {
-  let cb = ambient.jobj([("command", ambient.jstr(cmd))]).encode()
+fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str, ansi: Bool = false) -> (Bool, Str, json.Value) uses net.dial {
+  let cb = ambient.jobj([("command", ambient.jstr(cmd)), ("ansi", ambient.jbool(ansi))]).encode()
   match daemon_http_json(net, "POST", "${base_url}/sessions/${sid}/command", cb, 15000) {
     Ok((200, v)) => {
       if !ambient.get_bool(v, "handled", false) {
@@ -869,7 +869,8 @@ fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, al
       let sp = sh.spin.with(fn(var s: AttSpin) -> AttSpin { s.frame = s.frame + 1; s })
       if sp.start_ms > 0 {
         let elapsed = (now - sp.start_ms) / 1000
-        let cur_tip = if sp.tip != "" && elapsed > 5 { sp.tip } else { "" }
+        // A long turn moves on to the next tip every 30 s, not one tip for minutes.
+        let cur_tip = if sp.tip != "" && elapsed > 5 { tui.pick_cli_tip(sp.start_ms / 4000 + (elapsed - 5) / 30) } else { "" }
         scr.set_activity(os.stdio, pal, tui.format_spinner_line(sp.frame, sp.word, sp.detail, elapsed, sp.live_tok, pal), cur_tip)
       }
     }
@@ -1939,7 +1940,7 @@ fn run_attached_tui(
                     // Handled here (pickers, session switch).
                     att_sync_telemetry(os, scr, pal, sh)
                   } else if tr_exp.starts_with("/") && sp.image_paths.is_empty() {
-                    let (ok, out_s, rv) = attached_slash_command(os.net, base_url, kb_sid, tr_exp)
+                    let (ok, out_s, rv) = attached_slash_command(os.net, base_url, kb_sid, tr_exp, pal.ansi)
                     if ambient.get_bool(rv, "handled", true) {
                       let nm = ambient.get_str(rv, "mode")
                       if nm != "" {

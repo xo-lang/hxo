@@ -1863,3 +1863,35 @@ html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grays
 /* Model picker chevron: tucked next to the name */
 #model-picker .dd-chev { margin-left: 2px; }
 #model-picker .dd-chev svg { width: 13px; height: 13px; }
+
+/* A todo's current step: animated only while the turn that updated it runs */
+.todo-idle { display: none; color: var(--muted); }
+.todo-live-card:not(.is-live) .todo-spin { display: none; }
+.todo-live-card:not(.is-live) .todo-idle { display: inline; }
+.todo-live-card:not(.is-live) .todo-sweep-text { animation: none !important; background: none !important; -webkit-text-fill-color: currentColor !important; color: var(--text); }
+
+/* Tables and diagrams: an Expand button; the full-screen viewer */
+.md-table { position: relative; }
+.md-table > .md-expand { position: absolute; top: 6px; right: 6px; opacity: 0; transition: opacity .12s; z-index: 1; }
+.md-table:hover > .md-expand { opacity: 1; }
+.md-expand { display: inline-flex; align-items: center; justify-content: center; padding: 4px 7px; }
+.vw { position: fixed; inset: 0; z-index: 400; display: flex; flex-direction: column; background: rgba(7,7,8,.97); }
+.vw-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 48px; padding: 0 12px 0 18px; border-bottom: 1px solid #1f1f22; flex-shrink: 0; }
+.vw-title { color: var(--muted); font-size: 13px; }
+.vw-tools { display: flex; align-items: center; gap: 4px; }
+.vw-btn { border: 1px solid #26262b; background: #141417; color: #d6d6db; font: inherit; font-size: 12.5px; padding: 4px 10px; border-radius: 8px; cursor: pointer; min-width: 30px; }
+.vw-btn:hover { background: #1f1f24; color: #fff; }
+.vw-pct { min-width: 56px; font-variant-numeric: tabular-nums; }
+.vw-sep { width: 1px; height: 20px; background: #26262b; margin: 0 6px; }
+.vw-stage { position: relative; flex: 1; overflow: hidden; cursor: grab; }
+.vw-stage.dragging { cursor: grabbing; }
+.vw-canvas { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+.vw-canvas > svg { display: block; max-width: none !important; height: auto; }
+.vw-table { cursor: auto; user-select: text; }
+.vw-table table { margin: 0; }
+.vw-pre { color: var(--text); font-family: var(--font-mono); font-size: 13px; }
+[data-palette='light'] .vw { background: rgba(250,250,250,.97); }
+[data-palette='light'] .vw-top { border-color: var(--border); }
+[data-palette='light'] .vw-btn { background: var(--surface); border-color: var(--border); color: var(--text); }
+.vw { background: #070708; }
+[data-palette='light'] .vw { background: #fafafa; }

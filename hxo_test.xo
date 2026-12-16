@@ -2532,6 +2532,14 @@ test "Claude-style /context breakdown renders 10x10 grid, categories, memory fil
     expect(txt.contains("AGENTS.md")) == true
     expect(txt.contains(".hxo/HXO.md")) == true
     expect(txt.contains("review:")) == true
+    // Colored categories when the palette has ANSI; a Claude id gets a short name.
+    expect(txt.contains("\x1b[38;2;242;204;96m⛁")) == true
+    expect(model_display_name("claude-opus-5-5")) == "Opus 5.5"
+    expect(model_display_name("claude-sonnet-4-5-20250929")) == "Sonnet 4.5"
+    expect(model_display_name("subconscious/deepseek-v4.1-flash-marathon")) == ""
+    let named = format_context_report(bd, "claude-opus-5-5", cli_default_palette())
+    expect(named.contains("Opus 5.5")) == true
+    expect(named.contains("claude-opus-5-5")) == true
 
     rt.shutdown()
     let _ = o.fs.remove_all(base).ignore_err("cleanup ctx report test")

@@ -641,6 +641,7 @@ fn run_with_runtime(
 ) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
+  st.set_host_tag("${os.proc.pid()}")
   let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg.clone_config())
   let bridge = ext_os_bridge ?? new_os_bridge()
   let sub_bridge = new_subagent_bridge()
@@ -1336,6 +1337,24 @@ fn push_tree_items(var lines: List[Str], items: List[ContextItem], pal: tui.CliP
   }
 }
 
+/// "claude-opus-5-5" -> "Opus 5.5", "claude-sonnet-4-5-20250929" -> "Sonnet 4.5";
+/// "" for a model id that is not a Claude family name.
+pub fn model_display_name(model: Str) -> Str {
+  let m = model.trim().to_lower()
+  let rest = if m.starts_with("claude-") { m[7..m.len()] } else { return "" }
+  var fam = ""
+  var nums: List[Str] = []
+  for part in rest.split("-") {
+    if part == "opus" || part == "sonnet" || part == "haiku" || part == "fable" {
+      fam = part[0..1].to_upper() + part[1..part.len()]
+    } else if part != "" && part.len() <= 2 && part.find_where(fn(r: Rune) -> Bool { r < '0' || r > '9' }).is_none() {
+      nums.push(part)
+    }
+  }
+  if fam == "" { return "" }
+  if nums.is_empty() { fam } else { "${fam} ${nums.join(".")}" }
+}
+
 pub fn format_context_report(cb: ContextBreakdown, model: Str, pal: tui.CliPalette) -> Str {
   let c_sys = if pal.ansi { "\x1b[38;2;156;163;175m" } else { "" }
   let c_st = if pal.ansi { "\x1b[38;2;130;148;176m" } else { "" }
@@ -1398,14 +1417,19 @@ pub fn format_context_report(cb: ContextBreakdown, model: Str, pal: tui.CliPalet
   } else {
     "${fmt_ctx_tokens(cb.total_tokens)} tokens (auto-compact disabled)"
   }
-  var right: List[Str] = [
-    "${pal.bold}${model}${pal.reset}",
-    "${pal.muted}${budget_hdr}${pal.reset}",
+  let disp = model_display_name(model)
+  var right: List[Str] = []
+  if disp != "" { right.push("${pal.bold}${disp}${pal.reset}") }
+  right.push(if disp != "" { "${pal.muted}${model}${pal.reset}" } else { "${pal.bold}${model}${pal.reset}" })
+  right.push("${pal.muted}${budget_hdr}${pal.reset}")
+  for extra in [
     "",
     "${pal.muted}Estimated tokens by category${pal.reset}",
     "${c_sys}${chip}${pal.reset} System prompt: ${fmt_ctx_tokens(cb.system_prompt_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.system_prompt_tokens, denom)})${pal.reset}",
     "${c_st}${chip}${pal.reset} System tools: ${fmt_ctx_tokens(cb.system_tools_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.system_tools_tokens, denom)})${pal.reset}",
-  ]
+  ] {
+    right.push(extra)
+  }
   if cb.mcp_tools_tokens > 0 || !cb.mcp_tool_items.is_empty() {
     right.push("${c_mcp}${chip}${pal.reset} MCP tools: ${fmt_ctx_tokens(cb.mcp_tools_tokens)} ${pal.muted}(${fmt_ctx_pct(cb.mcp_tools_tokens, denom)})${pal.reset}")
   }
@@ -3458,6 +3482,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       }
     } else {
       let s = st.create_session(os.clock, cfg.workspace, mode, st.new_session_id(os.fs, os.clock))
+      claim_session_host(os.fs, os.clock, st, s.id)
       st.set_session_model(s.id, chat_cfg.provider, chat_cfg.model)
       if cli.session_name.trim() != "" {
         let _ = st.rename_session(s.id, cli.session_name)
@@ -3507,6 +3532,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         let web_url = if hub0 != "" { web_link(hub0, "/s/${sid}") } else { web_link(url_with_token(base_url, token), "/s/${sid}") }
         // Published to a hub, it is reached through the tunnel alone.
         if cfg.web_enabled && hub0 == "" {
+          warn_other_hxo_in_folder(os, cfg.state_dir)
           write_daemon_info(os.fs, cfg.state_dir, base_url, sid, cfg.workspace, token, "", os.proc.pid())
         }
         defer { remove_daemon_info_if_owner(os.fs, cfg.state_dir, base_url, os.proc.pid()) }
@@ -3700,6 +3726,17 @@ fn loopback_base_url(addr: Str) -> Str {
   "http://${a}"
 }
 
+/// A second hxo in a folder another live hxo serves: each runs the sessions
+/// it hosts, and a session open in the other terminal is not shown here.
+fn warn_other_hxo_in_folder(os: Os, state_dir: Str) uses (fs, net.dial, proc, stdio) {
+  let raw = os.fs.read_text(daemon_info_path(state_dir)) ?? _ => return
+  let v = json.parse_value(raw) ?? _ => return
+  let pid = ambient.get_int(v, "pid", 0)
+  if pid == 0 || pid == os.proc.pid() { return }
+  if discover_live_daemon(os.net, os.fs, state_dir).is_none() { return }
+  os.stdio.eprintln("[hxo] another hxo (pid ${pid}) is already open in this folder. Each one runs only its own sessions; a session open there is not run here. Close one of them to keep everything in one place.")
+}
+
 fn run_daemon_inbox_waker(
   os: Os,
   st: SessionStore,
@@ -3718,6 +3755,7 @@ fn run_daemon_inbox_waker(
     // when nobody lists agents.
     if tick % 40 == 0 {
       let _ = list_active_presences(os.fs, os.clock, st.effective_bus_dir())
+      refresh_session_hosts(os.fs, os.clock, st)
     }
     let skip_sid = match skip_sid_box {
       Some(m) => read_active_sid(m)
@@ -3729,6 +3767,12 @@ fn run_daemon_inbox_waker(
     }
     for ss in st.list_sessions() {
       if ss.status != "idle" || ss.id == skip_sid { continue }
+      // Another hxo process is running this session: its messages stay in
+      // the mailbox for that process (or for this one once the turn ends).
+      if session_run_locked(os.fs, st, ss.id) { continue }
+      // Hosted by another live hxo (created there, run there or open in its
+      // terminal): that process wakes it, where its user can see the turn.
+      if session_host_elsewhere(os.fs, os.clock, st, ss.id) != "" { continue }
       let msgs = drain_all_agent_messages(os.fs, st, ss.id)
       if msgs.is_empty() || !alive.get() { continue }
       let formatted = format_agent_messages_for_prompt(msgs)
@@ -4711,11 +4755,8 @@ fn cmd_plugin(os: Os, args: List[Str]) -> Int uses (clock, env, fs, proc, stdio)
   2
 }
 
-pub fn main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
-  // xo (0.62) does not turn main's result into the exit status: exit with it.
-  let rc = hxo_main(os)
-  if rc != 0 { os.proc.exit(rc) }
-  0
+pub fn main(os: Os) -> ExitCode uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  ExitCode(hxo_main(os))
 }
 
 fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {

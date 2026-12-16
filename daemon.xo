@@ -1278,6 +1278,7 @@ pub fn build_daemon_router(
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()
     var s = st.create_session(os.clock, ws, mode, st.new_session_id(os.fs, os.clock))
+    claim_session_host(os.fs, os.clock, st, s.id)
     // A session of another folder is saved in that folder's state dir.
     st.set_session_state_dir(s.id, st.project_state_dir_for(os.fs, ws))
     // The terminal that asked for it: its tools run with that environment.
@@ -1324,6 +1325,8 @@ pub fn build_daemon_router(
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let vars = body_env(v)
     st.set_session_env(sid, vars)
+    // A terminal opened it here: this process hosts it now.
+    claim_session_host(os.fs, os.clock, st, sid)
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("vars", ambient.jint(vars.len()))]).encode()))
   })
 
@@ -1658,7 +1661,8 @@ pub fn build_daemon_router(
     if cmd == "" {
       return Ok(json_err(400, "missing 'command'"))
     }
-    let (handled, res_v) = dispatch_ambient_command(rt, sid, cmd, false)
+    // An attached terminal asks for colored output; the Web UI does not.
+    let (handled, res_v) = dispatch_ambient_command(rt, sid, cmd, ambient.get_bool(v, "ansi", false))
     if !handled {
       return Ok(json_resp(200, ambient.jobj([("handled", ambient.jbool(false))]).encode()))
     }

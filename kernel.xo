@@ -927,6 +927,37 @@ pub fn run_hxo_turn(
   cfg: HxoConfig,
   image_paths: List[Str] = [],
 ) -> RunOutcome uses (clock, fs, net.dial, sync) {
+  // One turn of a session at a time, across every hxo process (session_run_lock_path).
+  let (got, lk) = acquire_session_run_lock(os.fs, os.clock, st, sid)
+  if !got {
+    let msg = "This session is already running a turn (in this or another hxo process), so this prompt was not started. Stop that turn or wait for it, then send again."
+    let t0 = match st.get_session(sid) {
+      Some(s) => s.turns
+      None => 0
+    }
+    st.push_event(os.clock, sid, "error", t0, msg)
+    return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "busy", error: msg}
+  }
+  defer {
+    match lk {
+      Some(l) => l.unlock()
+      None => {}
+    }
+  }
+  // The process running a turn hosts the session: its mailbox wakes it here.
+  claim_session_host(os.fs, os.clock, st, sid)
+  run_hxo_turn_held(os, rt, st, sid, user_prompt, cfg, image_paths)
+}
+
+fn run_hxo_turn_held(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  user_prompt: Str,
+  cfg: HxoConfig,
+  image_paths: List[Str],
+) -> RunOutcome uses (clock, fs, net.dial, sync) {
   let s0 = match st.get_session(sid) {
     Some(s) => s
     None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "session not found: ${sid}"}
