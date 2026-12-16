@@ -176,6 +176,8 @@ fn merged_session_list(os: Os, st: SessionStore, owners: OwnerCache, owned_only:
   load_all_sessions(os, st, skip)
   for sm in sessions_with_worktrees(os.fs, st) {
     if owned_only && st.session_state_dir(sm.id) != st.state_dir { continue }
+    // A session nothing was said in is not listed (it is still open where it was started).
+    if summary_is_blank(sm) { continue }
     if ids.get(sm.id) ?? false { continue }
     ids.put(sm.id, true)
     out.push(json.parse_value(json.encode_str(sm)) ?? _ => ambient.jobj([]))
@@ -695,41 +697,163 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("workspace", ambient.jstr(cfg.workspace)), ("files", ambient.jlist(vals))]).encode()))
   })
 
+  r.handle("GET /workspace/dir", fn(req: http.Request) -> http.Response ! Str {
+    Ok(workspace_dir_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
+  })
+
   r.handle("GET /workspace/file", fn(req: http.Request) -> http.Response ! Str {
-    let rel = (req.query("path") ?? "").trim()
-    if rel == "" {
-      return Ok(json_err(400, "missing query param 'path'"))
-    }
-    let abs_p = match resolve_safe_path(os.fs, cfg.workspace, rel) {
-      Ok(p) => p
-      Err(e) => return Ok(json_err(403, e))
-    }
-    let txt = match os.fs.read_text(abs_p) {
-      Ok(s) => truncate_head_tail(s, 131072)
-      Err(e) => return Ok(json_err(404, "read failed: ${e}"))
-    }
-    Ok(json_resp(200, ambient.jobj([("path", ambient.jstr(rel)), ("content", ambient.jstr(txt))]).encode()))
+    Ok(workspace_read_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
   })
 
   r.handle("POST /workspace/file", fn(req: http.Request) -> http.Response ! Str {
     if (rt.get_label("mode") ?? "edit") == "plan" {
       return Ok(json_err(403, "workspace file editing is disabled in read-only plan mode"))
     }
-    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
-    let rel = ambient.get_str(v, "path").trim()
-    if rel == "" {
-      return Ok(json_err(400, "missing 'path'"))
+    Ok(workspace_write_resp(os.fs, cfg.workspace, req.body.to_str_lossy()))
+  })
+
+  // The Files pane of a session: its own workspace (these paths relay to the
+  // terminal that runs the session, like every /sessions/{id} path).
+  // Reads (folders, files, images, links) also reach the repo's other git
+  // worktrees and the allowed_dirs, by absolute or ~ path; saving stays
+  // inside the workspace.
+  r.handle("GET /sessions/{id}/dir", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
+    Ok(workspace_dir_resp(os.fs, root, p))
+  })
+
+  r.handle("GET /sessions/{id}/file", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
+    Ok(workspace_read_resp(os.fs, root, p))
+  })
+
+  r.handle("GET /workspace/find", fn(req: http.Request) -> http.Response ! Str {
+    Ok(workspace_find_resp(os.fs, cfg.workspace, req.query("q") ?? ""))
+  })
+
+  r.handle("GET /workspace/resolve", fn(req: http.Request) -> http.Response ! Str {
+    Ok(workspace_resolve_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
+  })
+
+  r.handle("GET /sessions/{id}/find", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    Ok(workspace_find_resp(os.fs, s.workspace, req.query("q") ?? ""))
+  })
+
+  r.handle("GET /sessions/{id}/resolve", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    let q = req.query("path") ?? ""
+    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, q)
+    if root != s.workspace {
+      // A file of another worktree or an allowed dir: named by its absolute path.
+      match os.fs.stat(p) {
+        Ok(Some(info)) => if !info.is_dir {
+          return Ok(json_resp(200, ambient.jobj([("path", ambient.jstr(p)), ("abs", ambient.jstr(p))]).encode()))
+        }
+        _ => {}
+      }
+      return Ok(json_err(404, "no such file: ${q}"))
     }
-    let content = ambient.get_str(v, "content")
-    let abs_p = match resolve_safe_path(os.fs, cfg.workspace, rel) {
-      Ok(p) => p
-      Err(e) => return Ok(json_err(403, e))
+    let resp = workspace_resolve_resp(os.fs, s.workspace, p)
+    if resp.status != 404 { return Ok(resp) }
+    // Not in the workspace: a relative path the agent wrote from another
+    // worktree (its Bash folder first) or an allowed dir.
+    match resolve_elsewhere(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, st.get_bash_cwd(s.id), p) {
+      Some(abs_p) => Ok(json_resp(200, ambient.jobj([("path", ambient.jstr(abs_p)), ("abs", ambient.jstr(abs_p))]).encode()))
+      None => Ok(resp)
     }
-    let bs = content.bytes()
-    match os.fs.write(abs_p, bs) {
-      Ok(_) => Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("path", ambient.jstr(rel)), ("bytes", ambient.jint(bs.len()))]).encode()))
-      Err(e) => Ok(json_err(500, "write failed: ${e}"))
+  })
+
+  r.handle("GET /workspace/raw", fn(req: http.Request) -> http.Response ! Str {
+    Ok(workspace_raw_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
+  })
+
+  // An image file of the session's workspace, as itself (the pane's image viewer).
+  r.handle("GET /sessions/{id}/raw", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
+    Ok(workspace_raw_resp(os.fs, root, p))
+  })
+
+  // The images attached to the user messages: {"turns": {"<turn>": count}}.
+  r.handle("GET /sessions/{id}/images", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    var f: List[(Str, json.Value)] = []
+    for (turn, _) in s.turn_msg_offsets {
+      let n = turn_images(s, turn).len()
+      if n > 0 { f.push(("${turn}", ambient.jint(n))) }
     }
+    Ok(json_resp(200, ambient.jobj([("turns", ambient.jobj(f))]).encode()))
+  })
+
+  r.handle("GET /sessions/{id}/images/{turn}/{n}", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    let turn = Int.parse(req.param("turn")) ?? return Ok(json_err(400, "bad turn"))
+    let n = Int.parse(req.param("n")) ?? return Ok(json_err(400, "bad index"))
+    let imgs = turn_images(s, turn)
+    if n < 0 || n >= imgs.len() { return Ok(json_err(404, "no such image")) }
+    let (mt, b64) = imgs[n]
+    let bs = base64.decode(b64) ?? _ => return Ok(json_err(500, "bad image data"))
+    Ok(image_resp(mt, bs))
+  })
+
+  // The background tasks of a session (newest first) and one task's output.
+  // Background tasks: the running process's, then the ones the session's
+  // file keeps (from earlier runs). Newest first.
+  r.handle("GET /sessions/{id}/bg", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    Ok(json_resp(200, ambient.jobj([("tasks", ambient.jlist(session_tasks(st, os_bridge, sid).map(fn(tk: BgTask) -> json.Value { bg_task_json(tk, false) })))]).encode()))
+  })
+
+  r.handle("GET /sessions/{id}/bg/{tid}", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let key = req.param("tid")
+    for tk in session_tasks(st, os_bridge, sid) {
+      if bg_task_key(tk) == key || tk.id == key {
+        // A live task's whole output; a saved one keeps its last 64 KB.
+        let full = match os_bridge {
+          Some(br) => match br.get_bg_task(tk.id) {
+            Some(live) => if live.owner_sid == sid && live.started_ms == tk.started_ms { live } else { tk }
+            None => tk
+          }
+          None => tk
+        }
+        return Ok(json_resp(200, bg_task_json(full, true).encode()))
+      }
+    }
+    Ok(json_err(404, "no such task"))
+  })
+
+  // Subagents the session started (newest first), and one's transcript.
+  r.handle("GET /sessions/{id}/subagents", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    var vals: List[json.Value] = []
+    var i = s.runs.len() - 1
+    while i >= 0 {
+      let rr = s.runs[i]
+      if rr.kind == "subagent" { vals.push(run_record_json(rr, false)) }
+      i = i - 1
+    }
+    Ok(json_resp(200, ambient.jobj([("subagents", ambient.jlist(vals))]).encode()))
+  })
+
+  r.handle("GET /sessions/{id}/subagents/{cid}", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let _ = ensure_session_loaded(os, st, sid)
+    let rr = st.get_run(sid, "subagent", req.param("cid")) ?? return Ok(json_err(404, "no such subagent"))
+    Ok(json_resp(200, subagent_detail_json(os.fs, rr).encode()))
+  })
+
+  r.handle("POST /sessions/{id}/file", fn(req: http.Request) -> http.Response ! Str {
+    let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
+    if s.mode == "plan" {
+      return Ok(json_err(403, "file editing is off in plan mode"))
+    }
+    Ok(workspace_write_resp(os.fs, s.workspace, req.body.to_str_lossy()))
   })
 
   r.handle("GET /health", fn(_req: http.Request) -> http.Response ! Str {
@@ -1679,4 +1803,530 @@ pub fn running_session_count(st: SessionStore) -> Int uses sync {
 /// Adds `d` to the count of `k`.
 fn bump_count(m: Mutex[Map[Str, Int]], k: Str, d: Int) uses sync {
   m.with(fn(var x: Map[Str, Int]) { x.put(k, (x.get(k) ?? 0) + d) })
+}
+
+/// Largest file the Files pane opens (bigger ones are not shown, so a save
+/// never writes back a cut-down copy).
+const FILES_PANE_MAX_BYTES: Int = 1048576
+
+/// One folder of `workspace` for the Files pane: folders first, then files,
+/// each by name. `rel` "" is the workspace itself.
+pub fn workspace_dir_resp(fs: Fs, workspace: Str, rel: Str) -> http.Response uses fs.read {
+  let root = canonicalize_path(fs, workspace)
+  let r = rel.trim()
+  let dir = if r == "" || r == "." { root } else {
+    match resolve_safe_path(fs, workspace, r) {
+      Ok(p) => p
+      Err(e) => return json_err(403, e)
+    }
+  }
+  let entries = fs.read_dir(dir) ?? e => return json_err(404, "cannot open ${r}: ${e}")
+  var dirs: List[Str] = []
+  var files: List[Str] = []
+  for ent in entries {
+    if ent.is_dir { dirs.push(ent.name) } else { files.push(ent.name) }
+  }
+  let prefix = if r == "" || r == "." { "" } else { r.trim_suffix("/") + "/" }
+  var vals: List[json.Value] = []
+  var n = 0
+  let sorted_dirs = dirs.sort_by[Str, Str](fn(a: Str) -> Str ! Str { Ok(a.to_lower() + "\u{0}" + a) }) ?? _ => dirs.sort()
+  for nm in sorted_dirs {
+    if n >= 3000 { break }
+    vals.push(ambient.jobj([("name", ambient.jstr(nm)), ("path", ambient.jstr(prefix + nm)), ("dir", ambient.jbool(true))]))
+    n = n + 1
+  }
+  let sorted_files = files.sort_by[Str, Str](fn(a: Str) -> Str ! Str { Ok(a.to_lower() + "\u{0}" + a) }) ?? _ => files.sort()
+  for nm in sorted_files {
+    if n >= 3000 { break }
+    vals.push(ambient.jobj([("name", ambient.jstr(nm)), ("path", ambient.jstr(prefix + nm)), ("dir", ambient.jbool(false))]))
+    n = n + 1
+  }
+  json_resp(200, ambient.jobj([
+    ("root", ambient.jstr(path.base(root))),
+    ("path", ambient.jstr(prefix.trim_suffix("/"))),
+    ("entries", ambient.jlist(vals)),
+    ("more", ambient.jbool(dirs.len() + files.len() > n)),
+  ]).encode())
+}
+
+/// One file of `workspace` for the Files pane. Too big or binary: no content,
+/// and `too_big` or `binary` says why.
+pub fn workspace_read_resp(fs: Fs, workspace: Str, rel: Str) -> http.Response uses fs.read {
+  let r = rel.trim()
+  if r == "" { return json_err(400, "missing query param 'path'") }
+  let abs_p = match resolve_safe_path(fs, workspace, r) {
+    Ok(p) => p
+    Err(e) => return json_err(403, e)
+  }
+  let size = match fs.stat(abs_p) {
+    Ok(Some(info)) => {
+      if info.is_dir { return json_err(400, "${r} is a folder") }
+      info.size
+    }
+    _ => return json_err(404, "no such file: ${r}")
+  }
+  var fields: List[(Str, json.Value)] = [("path", ambient.jstr(r)), ("abs", ambient.jstr(abs_p)), ("size", ambient.jint(size))]
+  if size > FILES_PANE_MAX_BYTES {
+    fields.push(("too_big", ambient.jbool(true)))
+    return json_resp(200, ambient.jobj(fields).encode())
+  }
+  let bs = fs.read(abs_p) ?? e => return json_err(404, "read failed: ${e}")
+  var binary = false
+  let probe = if bs.len() < 8000 { bs.len() } else { 8000 }
+  for i in 0..probe {
+    if bs[i] == 0 {
+      binary = true
+      break
+    }
+  }
+  if binary {
+    fields.push(("binary", ambient.jbool(true)))
+  } else {
+    fields.push(("content", ambient.jstr(bs.to_str_lossy())))
+  }
+  json_resp(200, ambient.jobj(fields).encode())
+}
+
+/// Save a file of `workspace` from the Files pane ({"path","content"}).
+pub fn workspace_write_resp(fs: Fs, workspace: Str, body: Str) -> http.Response uses fs {
+  let v = json.parse_value(body) ?? e => return json_err(400, "invalid JSON: ${e}")
+  let rel = ambient.get_str(v, "path").trim()
+  if rel == "" { return json_err(400, "missing 'path'") }
+  let abs_p = match resolve_safe_path(fs, workspace, rel) {
+    Ok(p) => p
+    Err(e) => return json_err(403, e)
+  }
+  let bs = ambient.get_str(v, "content").bytes()
+  match fs.write(abs_p, bs) {
+    Ok(_) => json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("path", ambient.jstr(rel)), ("bytes", ambient.jint(bs.len()))]).encode())
+    Err(e) => json_err(500, "write failed: ${e}")
+  }
+}
+
+fn bg_task_json(tk: BgTask, with_output: Bool) -> json.Value {
+  var f: List[(Str, json.Value)] = [
+    ("id", ambient.jstr(tk.id)),
+    ("key", ambient.jstr(bg_task_key(tk))),
+    ("command", ambient.jstr(tk.command)),
+    ("description", ambient.jstr(tk.description)),
+    ("workdir", ambient.jstr(tk.workdir)),
+    ("status", ambient.jstr(tk.status)),
+    ("exit_code", ambient.jint(tk.exit_code)),
+    ("started_ms", ambient.jint(tk.started_ms)),
+    ("finished_ms", ambient.jint(tk.finished_ms)),
+  ]
+  if with_output { f.push(("output", ambient.jstr(tk.output))) }
+  ambient.jobj(f)
+}
+
+/// Files of `workspace` whose name or path matches `q` (case ignored), best first:
+/// the name equal, then starting with it, then containing it, then the path
+/// containing it, then the letters in order. At most 50.
+pub fn workspace_find_resp(fs: Fs, workspace: Str, q0: Str) -> http.Response uses fs.read {
+  let q = q0.trim().to_lower()
+  if q == "" { return json_resp(200, ambient.jobj([("files", ambient.jlist([]))]).encode()) }
+  let root = canonicalize_path(fs, workspace)
+  var all: List[Str] = []
+  walk_files(fs, root, root, all, 30000)
+  var scored: List[(Int, Str)] = []
+  for rel in all {
+    let lo = rel.to_lower()
+    let name = path.base(lo)
+    let sc = if name == q { 0 } else if name.starts_with(q) { 1 } else if name.contains(q) { 2 } else if lo.contains(q) { 3 } else if subseq_match(lo, q) { 4 } else { -1 }
+    if sc >= 0 { scored.push((sc, rel)) }
+  }
+  let ranked = scored.sort_by[(Int, Int, Str), Str](fn(x: (Int, Str)) -> (Int, Int, Str) ! Str { Ok((x.0, x.1.len(), x.1)) }) ?? _ => scored
+  var vals: List[json.Value] = []
+  for (_, rel) in ranked {
+    if vals.len() >= 50 { break }
+    vals.push(ambient.jstr(rel))
+  }
+  json_resp(200, ambient.jobj([("files", ambient.jlist(vals))]).encode())
+}
+
+fn subseq_match(s: Str, q: Str) -> Bool {
+  let sb = s.bytes()
+  let qb = q.bytes()
+  var j = 0
+  for i in 0..sb.len() {
+    if j < qb.len() && sb[i] == qb[j] { j = j + 1 }
+  }
+  j == qb.len()
+}
+
+/// A path the agent mentioned (absolute, relative, or just a tail such as
+/// `src/main.xo`) as a file of `workspace`: {path, abs}. A tail matches the
+/// shortest file path that ends with it.
+pub fn workspace_resolve_resp(fs: Fs, workspace: Str, p0: Str) -> http.Response uses fs.read {
+  var p = p0.trim()
+  if p.starts_with("./") { p = p[2..p.len()] }
+  if p == "" { return json_err(400, "missing 'path'") }
+  let root = canonicalize_path(fs, workspace)
+  let root_s = if root.ends_with("/") { root } else { "${root}/" }
+  let found = fn(abs_p: Str) -> http.Response {
+    let rel = if abs_p.starts_with(root_s) { abs_p[root_s.len()..abs_p.len()] } else { abs_p }
+    json_resp(200, ambient.jobj([("path", ambient.jstr(rel)), ("abs", ambient.jstr(abs_p))]).encode())
+  }
+  match resolve_safe_path(fs, workspace, p) {
+    Ok(abs_p) => {
+      match fs.stat(abs_p) {
+        Ok(Some(info)) => if !info.is_dir { return found(abs_p) }
+        _ => {}
+      }
+    }
+    Err(_) => {}
+  }
+  if path.is_abs(p) {
+    // An image the agent saved in a temp folder (a screenshot) opens too.
+    let c = canonicalize_path(fs, p)
+    if image_type_of(c) != "" && in_temp_dir(c) && (fs.exists(c) ?? _ => false) {
+      return json_resp(200, ambient.jobj([("path", ambient.jstr(c)), ("abs", ambient.jstr(c))]).encode())
+    }
+    return json_err(404, "not a file of this workspace: ${p}")
+  }
+  var all: List[Str] = []
+  walk_files(fs, root, root, all, 30000)
+  var best = ""
+  let tail = "/" + p
+  for rel in all {
+    if rel == p || rel.ends_with(tail) {
+      if best == "" || rel.len() < best.len() { best = rel }
+    }
+  }
+  if best == "" { return json_err(404, "no file ${p} in this workspace") }
+  found(path.join(root, best))
+}
+
+/// The images (media type, base64) of the user message that started `turn`.
+fn turn_images(s: Session, turn: Int) -> List[(Str, Str)] {
+  var out: List[(Str, Str)] = []
+  let off = s.turn_msg_offsets.get(turn) ?? return out
+  if off < 0 || off >= s.messages.len() { return out }
+  let m = s.messages[off]
+  if m.role != "user" { return out }
+  match m.content {
+    json.Value.List(blocks) => {
+      for b in blocks {
+        if ambient.get_str(b, "type") != "image" { continue }
+        match b.get("source") {
+          Some(src) => {
+            let data = ambient.get_str(src, "data")
+            if data != "" { out.push((ambient.get_str(src, "media_type"), data)) }
+          }
+          None => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn image_resp(mt: Str, bs: Bytes) -> http.Response {
+  let ctype = if mt == "image/png" || mt == "image/jpeg" || mt == "image/gif" || mt == "image/webp" || mt == "image/svg+xml" || mt == "image/bmp" || mt == "image/x-icon" { mt } else { "application/octet-stream" }
+  http.Response{status: 200, headers: {
+    "Content-Type": ctype,
+    "Cache-Control": "private, max-age=300",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+  }, body: bs}
+}
+
+/// The media type of an image file by its name ("" when it is not one).
+pub fn image_type_of(p: Str) -> Str {
+  let lo = p.to_lower()
+  let pairs: List[(Str, Str)] = [(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".svg", "image/svg+xml"), (".bmp", "image/bmp"), (".ico", "image/x-icon")]
+  for (ext, mt) in pairs {
+    if lo.ends_with(ext) { return mt }
+  }
+  ""
+}
+
+/// An image file of `workspace` (other files are refused; 25 MB at most).
+pub fn workspace_raw_resp(fs: Fs, workspace: Str, rel: Str) -> http.Response uses fs.read {
+  let r = rel.trim()
+  let mt = image_type_of(r)
+  if mt == "" { return json_err(415, "not an image: ${r}") }
+  let abs_p = match resolve_safe_path(fs, workspace, r) {
+    Ok(p) => p
+    Err(e) => {
+      let c = canonicalize_path(fs, r)
+      if !path.is_abs(r) || !in_temp_dir(c) { return json_err(403, e) }
+      c
+    }
+  }
+  match fs.stat(abs_p) {
+    Ok(Some(info)) => if info.is_dir || info.size > 26214400 { return json_err(413, "too big or a folder: ${r}") }
+    _ => return json_err(404, "no such file: ${r}")
+  }
+  let bs = fs.read(abs_p) ?? e => return json_err(404, "read failed: ${e}")
+  image_resp(mt, bs)
+}
+
+/// A path in the system's temp folders (where tools save screenshots).
+fn in_temp_dir(p: Str) -> Bool {
+  for root in ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"] {
+    if p.starts_with(root) && !p.contains("/../") { return true }
+  }
+  false
+}
+
+/// A task's key in the Web UI: its id and start (ids restart at bg-1 in each
+/// process, so a session that was resumed can have two bg-1).
+fn bg_task_key(tk: BgTask) -> Str {
+  "${tk.id}@${tk.started_ms}"
+}
+
+/// The tasks of session `sid`, newest first: the running process's, then
+/// the ones its file keeps. A kept task still "running" that this process
+/// does not run ended with an earlier process.
+fn session_tasks(st: SessionStore, os_bridge: OsBridge?, sid: Str) -> List[BgTask] {
+  var live: List[BgTask] = []
+  match os_bridge {
+    Some(br) => { live = br.list_bg_tasks(sid) }
+    None => {}
+  }
+  var out: List[BgTask] = []
+  for tk in live { out.push(tk) }
+  match st.get_session(sid) {
+    Some(s) => {
+      var i = s.runs.len() - 1
+      while i >= 0 {
+        let rr = s.runs[i]
+        i = i - 1
+        if rr.kind != "task" { continue }
+        var dup = false
+        for tk in live {
+          if tk.id == rr.id && tk.started_ms == rr.started_ms { dup = true }
+        }
+        if dup { continue }
+        out.push(BgTask{
+          id: rr.id,
+          owner_sid: sid,
+          command: rr.detail,
+          description: rr.title,
+          workdir: rr.workdir,
+          status: if rr.status == "running" { "ended" } else { rr.status },
+          exit_code: rr.exit_code,
+          output: rr.output,
+          started_ms: rr.started_ms,
+          finished_ms: rr.finished_ms,
+        })
+      }
+    }
+    None => {}
+  }
+  out.sort_by[Int, Str](fn(tk: BgTask) -> Int ! Str { Ok(0 - tk.started_ms) }) ?? _ => out
+}
+
+fn run_record_json(rr: RunRecord, with_output: Bool) -> json.Value {
+  var f: List[(Str, json.Value)] = [
+    ("id", ambient.jstr(rr.id)),
+    ("title", ambient.jstr(rr.title)),
+    ("task", ambient.jstr(rr.detail)),
+    ("role", ambient.jstr(rr.role)),
+    ("workdir", ambient.jstr(rr.workdir)),
+    ("status", ambient.jstr(rr.status)),
+    ("started_ms", ambient.jint(rr.started_ms)),
+    ("finished_ms", ambient.jint(rr.finished_ms)),
+    ("turns", ambient.jint(rr.turns)),
+    ("tool_calls", ambient.jint(rr.tool_calls)),
+  ]
+  if with_output { f.push(("output", ambient.jstr(rr.output))) }
+  ambient.jobj(f)
+}
+
+/// A subagent's record and its own messages (after what a fork inherited),
+/// read from its session file: text, and tool calls with their input. Tool
+/// results are left out except whether they failed.
+fn subagent_detail_json(fs: Fs, rr: RunRecord) -> json.Value uses fs.read {
+  var items: List[json.Value] = []
+  var live = false
+  if rr.transcript != "" {
+    match fs.read_text(rr.transcript) {
+      Ok(raw) => match json.parse_value(raw) {
+        Ok(v) => {
+          live = true
+          match v.get("messages") {
+            Some(json.Value.List(ms)) => {
+              var i = 0
+              for m in ms {
+                i = i + 1
+                if i <= rr.skip { continue }
+                let role = ambient.get_str(m, "role")
+                match m.get("content") {
+                  Some(json.Value.Str(t)) => if t.trim() != "" {
+                    items.push(ambient.jobj([("type", ambient.jstr("text")), ("role", ambient.jstr(role)), ("text", ambient.jstr(t))]))
+                  }
+                  Some(json.Value.List(bs)) => {
+                    for b in bs {
+                      let ty = ambient.get_str(b, "type")
+                      if ty == "text" {
+                        let t = ambient.get_str(b, "text")
+                        if t.trim() != "" {
+                          items.push(ambient.jobj([("type", ambient.jstr("text")), ("role", ambient.jstr(role)), ("text", ambient.jstr(t))]))
+                        }
+                      } else if ty == "tool_use" {
+                        items.push(ambient.jobj([
+                          ("type", ambient.jstr("tool")),
+                          ("id", ambient.jstr(ambient.get_str(b, "id"))),
+                          ("name", ambient.jstr(ambient.get_str(b, "name"))),
+                          ("input", b.get("input") ?? ambient.jobj([])),
+                        ]))
+                      } else if ty == "tool_result" && ambient.get_bool(b, "is_error", false) {
+                        items.push(ambient.jobj([("type", ambient.jstr("tool_error")), ("id", ambient.jstr(ambient.get_str(b, "tool_use_id")))]))
+                      }
+                    }
+                  }
+                  _ => {}
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+        Err(_) => {}
+      }
+      Err(_) => {}
+    }
+  }
+  var f: List[(Str, json.Value)] = [("subagent", run_record_json(rr, true)), ("items", ambient.jlist(items)), ("has_transcript", ambient.jbool(live))]
+  ambient.jobj(f)
+}
+
+/// Where the pane may read a path: `(root, path)` for the workspace_*_resp
+/// helpers. A relative path, or one in the workspace, reads from the
+/// workspace. An absolute or `~/` path in another worktree of the
+/// workspace's git repo, or in one of `allowed`, reads from that folder.
+/// Anything else stays with the workspace (and is refused there).
+pub fn read_root_for(fs: Fs, home: Str, workspace: Str, allowed: List[Str], p0: Str) -> (Str, Str) uses fs.read {
+  var p = p0.trim()
+  if home != "" && (p == "~" || p.starts_with("~/")) { p = home + p[1..p.len()] }
+  if !path.is_abs(p) { return (workspace, p) }
+  let c = canonicalize_path(fs, path.clean(p))
+  let ws = canonicalize_path(fs, workspace)
+  if under_dir(c, ws) { return (workspace, p) }
+  var roots = git_worktree_roots(fs, ws)
+  for a0 in allowed {
+    var a = a0.trim()
+    if home != "" && a.starts_with("~/") { a = home + a[1..a.len()] }
+    if a != "" && path.is_abs(a) { roots.push(canonicalize_path(fs, a)) }
+  }
+  var best = ""
+  for r in roots {
+    if r != "/" && under_dir(c, r) && r.len() > best.len() { best = r }
+  }
+  if best != "" { return (best, c) }
+  (workspace, p)
+}
+
+fn under_dir(p: Str, dir: Str) -> Bool {
+  let d = if dir.ends_with("/") { dir } else { "${dir}/" }
+  p == dir || p.starts_with(d)
+}
+
+/// Every worktree of the git repo holding `ws` (the main one too), from the
+/// repo's files: `.git/worktrees/<name>/gitdir` names each one's `.git` file.
+pub fn git_worktree_roots(fs: Fs, ws: Str) -> List[Str] uses fs.read {
+  var dir = ws
+  var git = ""
+  while dir != "" && dir != "/" {
+    let g = path.join(dir, ".git")
+    if fs.exists(g) ?? _ => false {
+      git = g
+      break
+    }
+    dir = path.dir(dir)
+  }
+  if git == "" { return [] }
+  var common = git
+  match fs.stat(git) {
+    Ok(Some(info)) => if !info.is_dir {
+      // A linked worktree: "gitdir: <repo>/.git/worktrees/<name>".
+      let t = (fs.read_text(git) ?? _ => "").trim()
+      if !t.starts_with("gitdir:") { return [] }
+      let gd = t[7..t.len()].trim()
+      common = path.dir(path.dir(gd))
+    }
+    _ => return []
+  }
+  var out: List[Str] = [canonicalize_path(fs, path.dir(common))]
+  let wt_dir = path.join(common, "worktrees")
+  for ent in fs.read_dir(wt_dir) ?? _ => [] {
+    if !ent.is_dir { continue }
+    let gf = (fs.read_text(path.join(path.join(wt_dir, ent.name), "gitdir")) ?? _ => "").trim()
+    if gf == "" { continue }
+    let root = canonicalize_path(fs, path.dir(gf))
+    if !out.contains(root) { out.push(root) }
+  }
+  out
+}
+
+/// A relative path that is not in the workspace, looked up in the session's
+/// Bash folder (and the worktree holding it), then in the repo's other
+/// worktrees and the allowed dirs; of those, the most recently changed file.
+pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], cwd: Str, p0: Str) -> Str? uses fs.read {
+  var p = p0.trim()
+  if p.starts_with("./") { p = p[2..p.len()] }
+  if p == "" || path.is_abs(p) || p.starts_with("~") || p.contains("..") { return None }
+  let is_file = fn(c: Str) -> Bool {
+    match fs.stat(c) {
+      Ok(Some(info)) => !info.is_dir
+      _ => false
+    }
+  }
+  if cwd != "" && path.is_abs(cwd) {
+    let c = path.join(cwd, p)
+    if is_file(c) { return Some(canonicalize_path(fs, c)) }
+    for r in git_worktree_roots(fs, cwd) {
+      if under_dir(canonicalize_path(fs, cwd), r) {
+        let c2 = path.join(r, p)
+        if is_file(c2) { return Some(canonicalize_path(fs, c2)) }
+      }
+    }
+  }
+  var roots = git_worktree_roots(fs, canonicalize_path(fs, workspace))
+  for a0 in allowed {
+    var a = a0.trim()
+    if home != "" && a.starts_with("~/") { a = home + a[1..a.len()] }
+    if a != "" && path.is_abs(a) { roots.push(canonicalize_path(fs, a)) }
+  }
+  var best = ""
+  var best_ms = -1
+  for r in roots {
+    let c = path.join(r, p)
+    match fs.stat(c) {
+      Ok(Some(info)) => if !info.is_dir {
+        let ms = info.modified.unix_millis()
+        if ms > best_ms {
+          best = c
+          best_ms = ms
+        }
+      }
+      _ => {}
+    }
+  }
+  if best != "" { return Some(canonicalize_path(fs, best)) }
+  // Still nothing: a name or partial path, matched by its ending, searched
+  // only in the worktree of the session's Bash folder (one walk, like the
+  // workspace's; walking every worktree took seconds and the hovers that
+  // ask piled up).
+  if cwd == "" || !path.is_abs(cwd) { return None }
+  let cw = canonicalize_path(fs, cwd)
+  let ws_c = canonicalize_path(fs, workspace)
+  var root = ""
+  for r in roots {
+    if under_dir(cw, r) && r.len() > root.len() { root = r }
+  }
+  if root == "" || root == ws_c { return None }
+  var all: List[Str] = []
+  walk_files(fs, root, root, all, 30000)
+  let tail = "/" + p
+  for rel in all {
+    if rel == p || rel.ends_with(tail) {
+      if best == "" || rel.len() < best.len() { best = rel }
+    }
+  }
+  if best == "" { return None }
+  Some(path.join(root, best))
 }

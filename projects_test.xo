@@ -92,8 +92,12 @@ test "daemon /projects: sessions get a project, rename, archive, delete removes 
     let pid = ambient.get_str(v1, "project_id")
     expect(pid.starts_with("p-")) == true
     let c2 = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"workspace\":\"${ws2}\"}".bytes()))
-    let pid2 = ambient.get_str(json.parse_value(c2.body.to_str_lossy())?, "project_id")
+    let v2 = json.parse_value(c2.body.to_str_lossy())?
+    let pid2 = ambient.get_str(v2, "project_id")
     expect(pid2 != pid) == true
+    // Listed once something is said in them.
+    st.append_received_messages(ambient.get_str(v1, "id"), "hi")
+    st.append_received_messages(ambient.get_str(v2, "id"), "hi")
 
     let lp = r.call(http.new_request("GET", "http://x/projects", {}, b""))
     expect(lp.status) == 200
@@ -151,9 +155,11 @@ test "sessions of every folder: listed together, saved in their own folder, work
     // A CLI in folder b saves a session in b's state dir; so does one in the worktree.
     let st_b = new_session_store(dir_b, home)
     let sb = st_b.create_session(o.clock, ws_b, "edit", st_b.new_session_id(o.fs, o.clock))
+    st_b.append_received_messages(sb.id, "hi")
     st_b.persist_session_file(o.fs, sb.id)?
     let st_w = new_session_store(dir_wt, home)
     let sw = st_w.create_session(o.clock, wt, "edit", st_w.new_session_id(o.fs, o.clock))
+    st_w.append_received_messages(sw.id, "hi")
     st_w.persist_session_file(o.fs, sw.id)?
 
     // The server runs in folder a.
@@ -179,6 +185,9 @@ test "sessions of every folder: listed together, saved in their own folder, work
     // A new web session in folder b is saved in b's state dir.
     let c = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"workspace\":\"${ws_b}\"}".bytes()))
     let nid = ambient.get_str(json.parse_value(c.body.to_str_lossy())?, "id")
+    expect(o.fs.exists("${dir_b}/sessions/${nid}.json") ?? _ => false) == false
+    st.append_received_messages(nid, "hi")
+    st.persist_session_file(o.fs, nid)?
     expect(o.fs.exists("${dir_b}/sessions/${nid}.json") ?? _ => false) == true
 
     // A fresh server finds b's session by id alone (a /s/<sid> link).
@@ -245,6 +254,8 @@ test "relay: a session of a folder with its own live server is that server's; ot
       let cb = rb.call(http.new_request("POST", "http://127.0.0.1/sessions", {"Authorization": "Bearer tok-b"}, b""))
       let sid = ambient.get_str(json.parse_value(cb.body.to_str_lossy())?, "id")
       expect(sid != "") == true
+      st_b.append_received_messages(sid, "hi")
+      st_b.persist_session_file(o.fs, sid)?
 
       // a lists b's session (as b reports it) and forwards its requests to b.
       let ls = ra.call(http.new_request("GET", "http://x/sessions", {}, b"")).body.to_str_lossy()
@@ -320,6 +331,8 @@ test "a session's tools run with exactly the environment its terminal sent" uses
     let c = r.call(http.new_request("POST", "http://x/sessions", {}, "{\"env\":{\"AWS_PROFILE\":\"dev\",\"SECRET_TOKEN\":\"abc\"}}".bytes()))
     let sid = ambient.get_str(json.parse_value(c.body.to_str_lossy())?, "id")
     expect(st.session_env(sid).get("AWS_PROFILE") ?? "") == "dev"
+    st.append_received_messages(sid, "hi")
+    st.persist_session_file(o.fs, sid)?
     expect(o.fs.read_text("${base}/state/sessions/${sid}.json")?.contains("SECRET_TOKEN")) == false
     let u = r.call(http.new_request("POST", "http://x/sessions/${sid}/env", {}, "{\"env\":{\"AWS_PROFILE\":\"prod\"}}".bytes()))
     expect(u.status) == 200
@@ -679,6 +692,8 @@ test "remote control: a terminal publishes its sessions to the hub over a connec
       // Another session of the same folder that no terminal has open: not claimed.
       let cb2 = rterm.call(http.new_request("POST", "http://127.0.0.1/sessions", {"Authorization": "Bearer tok-term"}, "{\"workspace\":\"${ws_t}\"}".bytes()))
       let idle_sid = ambient.get_str(json.parse_value(cb2.body.to_str_lossy())?, "id")
+      st_t.append_received_messages(idle_sid, "earlier work")
+      st_t.persist_session_file(o.fs, idle_sid)?
       tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_t, "term (test)", term_alive, connected) })
       var waited = 0
       while tunnel_hub_url(connected) == "" && waited < 5000 {
@@ -937,6 +952,201 @@ test "sign-in page: a browser without the token gets a form; the right token bec
     // A sign-in posted from another site is refused.
     let xs = r.call(http.new_request("POST", "${u}/signin", {"Host": "hub.example.com", "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"}, "token=s3cret".bytes()))
     expect(xs.status) == 403
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "blank sessions: not saved and not listed until something is said in them" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_blank_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${base}/state")?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+    let sid = ambient.get_str(json.parse_value(r.call(http.new_request("POST", "http://x/sessions", {}, b"")).body.to_str_lossy())?, "id")
+    let file = "${base}/state/sessions/${sid}.json"
+    // Opened, model changed, nothing said: no file, not listed, still served.
+    st.set_session_model(sid, "local", "qwen4")
+    st.persist_session_file(o.fs, sid)?
+    expect(o.fs.exists(file) ?? _ => false) == false
+    expect(r.call(http.new_request("GET", "http://x/sessions", {}, b"")).body.to_str_lossy().contains(sid)) == false
+    expect(r.call(http.new_request("GET", "http://x/sessions/${sid}", {}, b"")).status) == 200
+    expect(list_saved_sessions(o.fs, "${base}/state").len()) == 0
+    // The first message: saved and listed.
+    st.append_received_messages(sid, "hello")
+    st.persist_session_file(o.fs, sid)?
+    expect(o.fs.exists(file) ?? _ => false) == true
+    expect(r.call(http.new_request("GET", "http://x/sessions", {}, b"")).body.to_str_lossy().contains(sid)) == true
+    // A named session is kept even with nothing said.
+    let named = st.create_session(o.clock, base, "edit", "named-1")
+    let _ = st.rename_session(named.id, "backend")
+    st.persist_session_file(o.fs, named.id)?
+    expect(o.fs.exists("${base}/state/sessions/named-1.json") ?? _ => false) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "files pane: a session's workspace, one folder at a time; files read and saved inside it only" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_filespane_${o.clock.now().unix_millis()}"
+    let ws = "${base}/proj"
+    o.fs.create_dir_all("${ws}/src/deep")?
+    o.fs.create_dir_all("${base}/state")?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    o.fs.write("${ws}/README.md", "hi".bytes())?
+    o.fs.write("${ws}/b.txt", "b".bytes())?
+    o.fs.write("${ws}/src/main.xo", "fn main() {}\n".bytes())?
+    o.fs.write("${ws}/bin.dat", b"\x00\x01\x02")?
+    o.fs.write("${base}/secret.txt", "no".bytes())?
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: base, model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+    let sid = ambient.get_str(json.parse_value(r.call(http.new_request("POST", "http://x/sessions", {}, "{\"workspace\":\"${ws}\"}".bytes())).body.to_str_lossy())?, "id")
+    let get = fn(p: Str) -> (Int, Str) { let resp = r.call(http.new_request("GET", "http://x/sessions/${sid}${p}", {}, b"")); (resp.status, resp.body.to_str_lossy()) }
+    // Root: folders first, then files by name.
+    let (c0, b0) = get("/dir?path=")
+    expect(c0) == 200
+    expect(b0.contains("\"root\":\"proj\"")) == true
+    let i_src = b0.find("\"src\"") ?? 99999
+    let i_b = b0.find("\"b.txt\"") ?? 99999
+    let i_readme = b0.find("\"README.md\"") ?? 0
+    expect(i_src < i_readme) == true
+    expect(i_b < i_readme) == true
+    let (c1, b1) = get("/dir?path=src")
+    expect(c1) == 200
+    expect(b1.contains("\"path\":\"src/main.xo\"")) == true
+    expect(b1.contains("\"path\":\"src/deep\"")) == true
+    // Outside the workspace: refused.
+    expect(get("/dir?path=..").0) == 403
+    expect(get("/file?path=../secret.txt").0) == 403
+    let (fc, fb) = get("/file?path=src/main.xo")
+    expect(fc) == 200
+    expect(fb.contains("fn main()")) == true
+    expect(get("/file?path=bin.dat").1.contains("\"binary\":true")) == true
+    // Save.
+    let sv = r.call(http.new_request("POST", "http://x/sessions/${sid}/file", {}, "{\"path\":\"b.txt\",\"content\":\"changed\"}".bytes()))
+    expect(sv.status) == 200
+    expect(o.fs.read_text("${ws}/b.txt")?) == "changed"
+    expect(r.call(http.new_request("POST", "http://x/sessions/${sid}/file", {}, "{\"path\":\"../secret.txt\",\"content\":\"x\"}".bytes())).status) == 403
+    // Find by name; resolve a mentioned path (a tail, a relative path, outside: refused).
+    let (sc, sb) = get("/find?q=mai")
+    expect(sc) == 200
+    expect(sb.contains("src/main.xo")) == true
+    expect(get("/find?q=zzzz").1.contains("src/")) == false
+    let (rc1, rb1) = get("/resolve?path=main.xo")
+    expect(rc1) == 200
+    expect(rb1.contains("\"path\":\"src/main.xo\"")) == true
+    expect(rb1.contains("\"abs\":\"${ws}/src/main.xo\"")) == true
+    expect(get("/resolve?path=src/main.xo").0) == 200
+    expect(get("/resolve?path=nope.xo").0) == 404
+    expect(get("/resolve?path=${base}/secret.txt").0) == 404
+    // Background tasks: none yet, and a missing one is 404.
+    expect(get("/bg").1) == "{\"tasks\":[]}"
+    expect(get("/bg/bg-9").0) == 404
+    // Images: a workspace image as itself; other files refused.
+    o.fs.write("${ws}/shot.png", b"\x89PNG\r\n")?
+    let ri = r.call(http.new_request("GET", "http://x/sessions/${sid}/raw?path=shot.png", {}, b""))
+    expect(ri.status) == 200
+    expect(ri.header("Content-Type") ?? "") == "image/png"
+    expect(get("/raw?path=README.md").0) == 415
+    expect(get("/raw?path=../secret.png").0) == 403
+    expect(get("/images").1) == "{\"turns\":{}}"
+    // Records of subagents and tasks: listed, a subagent's transcript read
+    // (after what a fork inherited), a kept "running" task ended earlier.
+    let tr = "${base}/state/subagents/${sid}/sessions/c1.json"
+    o.fs.create_dir_all("${base}/state/subagents/${sid}/sessions")?
+    o.fs.write(tr, "{\"messages\":[{\"role\":\"user\",\"content\":\"old\"},{\"role\":\"user\",\"content\":\"Find it\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Looking\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.xo\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":true,\"content\":\"no\"}]}]}".bytes())?
+    st.put_run(sid, RunRecord{kind: "subagent", id: "c1", title: "Finder", detail: "Find it", status: "done", started_ms: 5, transcript: tr, skip: 1})
+    st.put_run(sid, RunRecord{kind: "task", id: "bg-1", detail: "sleep 9", status: "running", started_ms: 7, output: "zz"})
+    st.put_run(sid, RunRecord{kind: "task", id: "bg-1", detail: "sleep 9", status: "running", started_ms: 7, output: "zzz"})
+    let (sac, sab) = get("/subagents")
+    expect(sac) == 200
+    expect(sab.contains("\"title\":\"Finder\"")) == true
+    let (dc, db) = get("/subagents/c1")
+    expect(dc) == 200
+    expect(db.contains("old")) == false
+    expect(db.contains("\"text\":\"Find it\"")) == true
+    expect(db.contains("\"name\":\"Read\"")) == true
+    expect(db.contains("tool_error")) == true
+    expect(get("/subagents/nope").0) == 404
+    let (bc, bb) = get("/bg")
+    expect(bc) == 200
+    expect(bb.contains("\"status\":\"ended\"")) == true
+    expect(bb.contains("\"key\":\"bg-1@7\"")) == true
+    expect(get("/bg/bg-1@7").1.contains("zzz")) == true
+    // Kept in the session's file.
+    let cur = st.get_session(sid) ?? return Ok(())
+    let again = decode_session_value(json.parse_value(encode_session_value(cur).encode())?)
+    expect(again.runs.len()) == 2
+    expect(again.runs[1].output) == "zzz"
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "files pane reads the repo's other git worktrees and the allowed dirs, nothing else" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_wt_${o.clock.now().unix_millis()}"
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    // A main checkout and one linked worktree, as git lays them out.
+    o.fs.create_dir_all("${base}/main/.git/worktrees/feat")?
+    o.fs.create_dir_all("${base}/wt/feat/src")?
+    o.fs.create_dir_all("${base}/notes")?
+    o.fs.create_dir_all("${base}/other")?
+    o.fs.write("${base}/main/.git/worktrees/feat/gitdir", "${base}/wt/feat/.git\n".bytes())?
+    o.fs.write("${base}/wt/feat/.git", "gitdir: ${base}/main/.git/worktrees/feat\n".bytes())?
+    o.fs.write("${base}/wt/feat/src/a.xo", "fn a() {}\n".bytes())?
+    o.fs.write("${base}/notes/n.md", "# n\n".bytes())?
+    o.fs.write("${base}/other/x.txt", "no".bytes())?
+    let roots = git_worktree_roots(o.fs, "${base}/main")
+    expect(roots.len()) == 2
+    expect(roots.contains("${base}/wt/feat")) == true
+    // From the worktree, the main checkout is found too.
+    expect(git_worktree_roots(o.fs, "${base}/wt/feat/src").contains("${base}/main")) == true
+    let (r1, p1) = read_root_for(o.fs, "", "${base}/main", [], "${base}/wt/feat/src/a.xo")
+    expect(r1) == "${base}/wt/feat"
+    expect(p1) == "${base}/wt/feat/src/a.xo"
+    let (r2, _) = read_root_for(o.fs, "", "${base}/main", ["${base}/notes"], "${base}/notes/n.md")
+    expect(r2) == "${base}/notes"
+    let (r3, _) = read_root_for(o.fs, "", "${base}/main", ["${base}/notes"], "${base}/other/x.txt")
+    expect(r3) == "${base}/main"
+    let (r4, p4) = read_root_for(o.fs, base, "${base}/main", [], "~/wt/feat/src/a.xo")
+    expect(r4) == "${base}/wt/feat"
+    expect(p4) == "${base}/wt/feat/src/a.xo"
+    let (r5, p5) = read_root_for(o.fs, "", "${base}/main", [], "src/x.xo")
+    expect(r5) == "${base}/main"
+    expect(p5) == "src/x.xo"
+    // Through the routes: read from the worktree; outside stays refused.
+    let st = new_session_store("${base}/state")
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: "${base}/main", model: "qwen4", models: ["qwen4"]}
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)))
+    let sid = ambient.get_str(json.parse_value(r.call(http.new_request("POST", "http://x/sessions", {}, "{\"workspace\":\"${base}/main\"}".bytes())).body.to_str_lossy())?, "id")
+    let get = fn(p: Str) -> (Int, Str) { let resp = r.call(http.new_request("GET", "http://x/sessions/${sid}${p}", {}, b"")); (resp.status, resp.body.to_str_lossy()) }
+    let (fc, fb) = get("/file?path=${base}/wt/feat/src/a.xo")
+    expect(fc) == 200
+    expect(fb.contains("fn a()")) == true
+    expect(get("/resolve?path=${base}/wt/feat/src/a.xo").0) == 200
+    expect(get("/file?path=${base}/other/x.txt").0) == 403
+    expect(get("/resolve?path=${base}/other/x.txt").0) == 404
+    // A relative path found only in the worktree.
+    let (rc2, rb2) = get("/resolve?path=src/a.xo")
+    expect(rc2) == 200
+    expect(rb2.contains("${base}/wt/feat/src/a.xo")) == true
+    expect(resolve_elsewhere(o.fs, "", "${base}/main", ["${base}/notes"], "", "n.md")) == Some("${base}/notes/n.md")
+    expect(resolve_elsewhere(o.fs, "", "${base}/main", [], "", "../other/x.txt")) == None
+    // A bare name: searched in the Bash folder's worktree only.
+    expect(resolve_elsewhere(o.fs, "", "${base}/main", [], "${base}/wt/feat/src", "a.xo")) == Some("${base}/wt/feat/src/a.xo")
+    expect(resolve_elsewhere(o.fs, "", "${base}/main", [], "${base}/main", "a.xo")) == None
+    expect(resolve_elsewhere(o.fs, "", "${base}/main", [], "", "a.xo")) == None
     Ok(())
   }, os)
   expect(rc) == 0

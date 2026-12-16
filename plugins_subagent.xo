@@ -6,6 +6,7 @@
 // stay bounded and never bloat the parent's context window.
 use github.com/xo-lang/ambient
 use std/json
+use std/path
 
 pub enum SubagentOp {
   Run(parent_sid: Str, workspace: Str, args: json.Value, reply: Chan[Str])
@@ -117,7 +118,8 @@ fn execute_subagent_fork(
   }
 
   let child_rt = ambient.new_ambient({"mode": child_mode})
-  let child_st = new_session_store("")
+  var child_st = new_session_store(subagent_record_dir(parent_st, psid))
+  child_st.live_persist = true
   let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("fork readonly")
   // Keep full tool catalog mounted so the forked child can reuse the parent's cached tool prefix;
   // `policy_plugin` blocks mutations when child_mode == "plan"!
@@ -158,6 +160,7 @@ fn execute_subagent_fork(
     }
   }
 
+  let rec0 = subagent_record_start(os, parent_st, child_st, psid, cs.id, ambient.get_str(args, "name").trim(), task, "fork:${role}", eff_ws, inherited_n)
   let wt_note = match wt_opt {
     Some(wt) => "\nIsolated git worktree: `${wt.path}` on branch `${wt.branch}` (all paths resolve inside this worktree)."
     None => ""
@@ -169,6 +172,7 @@ fn execute_subagent_fork(
   }
   let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
   child_rt.shutdown()
+  subagent_record_done(os, parent_st, psid, rec0, out)
 
   var wt_footer = ""
   match wt_opt {
@@ -239,7 +243,8 @@ fn execute_subagent_once(
   }
 
   let child_rt = ambient.new_ambient({"mode": child_mode})
-  let child_st = new_session_store("")
+  var child_st = new_session_store(subagent_record_dir(parent_st, psid))
+  child_st.live_persist = true
   let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("child readonly")
   if role == "worker" {
     let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("child edit")
@@ -263,6 +268,7 @@ fn execute_subagent_once(
   if sub_name != "" {
     let _ = child_st.rename_session(cs.id, sub_name)
   }
+  let rec0 = subagent_record_start(os, parent_st, child_st, psid, cs.id, sub_name, task, role, eff_ws, 0)
   let wt_note = match wt_opt {
     Some(wt) => "\nIsolated git worktree: `${wt.path}` on branch `${wt.branch}` (all paths resolve inside this worktree)."
     None => ""
@@ -274,6 +280,7 @@ fn execute_subagent_once(
   }
   let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
   child_rt.shutdown()
+  subagent_record_done(os, parent_st, psid, rec0, out)
 
   var wt_footer = ""
   match wt_opt {
@@ -376,4 +383,57 @@ pub fn subagent_plugin(sb: SubagentBridge) -> ambient.PluginSpec {
       Ok(())
     },
   }
+}
+
+/// Where a session's subagents keep their own sessions (transcripts):
+/// `<state dir>/subagents/<parent sid>/sessions/<child sid>.json`. Empty
+/// (kept in memory only) without a parent session or a state dir.
+fn subagent_record_dir(parent_st: SessionStore, psid: Str) -> Str {
+  if psid == "" || parent_st.state_dir == "" || parent_st.state_dir == ":memory:" { return "" }
+  path.join(path.join(parent_st.session_state_dir(psid), "subagents"), psid)
+}
+
+/// Note a subagent's start in its parent's session (the Web UI lists it).
+fn subagent_record_start(
+  os: Os,
+  parent_st: SessionStore,
+  child_st: SessionStore,
+  psid: Str,
+  cid: Str,
+  name: Str,
+  task: Str,
+  role: Str,
+  ws: Str,
+  skip: Int,
+) -> RunRecord uses (clock, fs) {
+  let dir = child_st.state_dir
+  let rec = RunRecord{
+    kind: "subagent",
+    id: cid,
+    title: if name != "" { name } else { single_line_cmd_preview(task, 120) },
+    detail: task,
+    role: role,
+    workdir: ws,
+    status: "running",
+    started_ms: os.clock.now().unix_millis(),
+    transcript: if dir != "" { path.join(path.join(dir, "sessions"), "${cid}.json") } else { "" },
+    skip: skip,
+  }
+  if psid != "" {
+    parent_st.put_run(psid, rec)
+    let _ = parent_st.persist_session_file(os.fs, psid).ignore_err("persist subagent record")
+  }
+  rec
+}
+
+fn subagent_record_done(os: Os, parent_st: SessionStore, psid: Str, rec0: RunRecord, out: RunOutcome) uses (clock, fs) {
+  if psid == "" { return () }
+  var rec = rec0
+  rec.status = if out.error != "" { "error" } else { "done" }
+  rec.finished_ms = os.clock.now().unix_millis()
+  rec.turns = out.turns
+  rec.tool_calls = out.tool_calls
+  rec.output = if out.error != "" { "error: ${out.error}" } else { truncate_head_tail(out.final_text.trim(), 16000) }
+  parent_st.put_run(psid, rec)
+  let _ = parent_st.persist_session_file(os.fs, psid).ignore_err("persist subagent record")
 }

@@ -1248,6 +1248,9 @@ pub fn run_hxo_turn(
       s.cached_memory = live_mem_body
     }
     let _ = st.save_session_preserving_live(sid, s)
+    if st.live_persist {
+      let _ = st.persist_session_file(os.fs, sid).ignore_err("persist subagent step")
+    }
     s.live_stream_chars.set(0)
     rt.emit("turn_llm", ambient.jobj([
       ("kind", ambient.jstr("turn_llm")),
@@ -1455,7 +1458,7 @@ pub fn run_hxo_turn(
         if calls.len() > 1 { st.push_event(os.clock, sid, "tool_batch", s.turns, "${calls.len()}") }
         for c in calls {
           s.tool_calls = s.tool_calls + 1
-          st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
+          st.push_event(os.clock, sid, "tool_start", s.turns, tool_start_text(st, sid, s.workspace, c.name, c.input))
         }
         scope p {
           for (idx, c) in calls.indexed() {
@@ -1539,7 +1542,7 @@ pub fn run_hxo_turn(
         break
       }
       s.tool_calls = s.tool_calls + 1
-      st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
+      st.push_event(os.clock, sid, "tool_start", s.turns, tool_start_text(st, sid, s.workspace, c.name, c.input))
 
       let call_cls = tool_call_class(tool_map.get(c.name), c.name, c.input)
       let (call_perm, _) = effective_tool_permission(cfg, c.name, call_cls)
@@ -1744,4 +1747,25 @@ pub fn run_hxo_turn(
     error: run_err,
     pending_approval: pending_apr,
   }
+}
+
+/// A `tool_start` event's text: the tool and its input. A Bash call also
+/// names the folder it runs in (`_cwd`, for the Web UI's prompt) when its
+/// input names none.
+fn tool_start_text(st: SessionStore, sid: Str, ws: Str, name: Str, input: json.Value) -> Str {
+  var inp = input
+  if name == "Bash" && ambient.get_str(input, "workdir") == "" {
+    let saved = st.get_bash_cwd(sid).trim()
+    let cwd = if saved != "" { saved } else { ws }
+    match input {
+      json.Value.Object(pairs) => {
+        var f: List[(Str, json.Value)] = []
+        for (key, v) in pairs { f.push((key, v)) }
+        f.push(("_cwd", ambient.jstr(cwd)))
+        inp = ambient.jobj(f)
+      }
+      _ => {}
+    }
+  }
+  "${name} ${truncate_head_tail(inp.encode(), 4096)}"
 }

@@ -19,6 +19,8 @@ pub struct BgTask {
   pub owner_sid: Str
   pub pid: Int = 0
   pub command: Str
+  /// What the command does, in a few words (the Bash call's `description`).
+  pub description: Str = ""
   pub workdir: Str
   pub status: Str
   pub exit_code: Int
@@ -2140,6 +2142,26 @@ fn bg_task_put(m: Mutex[Map[Str, BgTask]], id: Str, t: BgTask) {
   let _ = m.with(fn(var tbl: Map[Str, BgTask]) -> Int { tbl.put(id, t); 0 })
 }
 
+/// Keep task `id` in its session's file (output: the last 64 KB), so the
+/// Web UI lists it after a restart.
+fn bg_task_record(fs: Fs, st: SessionStore, m: Mutex[Map[Str, BgTask]], id: Str) uses fs {
+  let tk = m.with(fn(tbl: Map[Str, BgTask]) -> BgTask? { tbl.get(id) }) ?? return ()
+  if tk.owner_sid == "" { return () }
+  st.put_run(tk.owner_sid, RunRecord{
+    kind: "task",
+    id: tk.id,
+    title: tk.description,
+    detail: tk.command,
+    workdir: tk.workdir,
+    status: tk.status,
+    exit_code: tk.exit_code,
+    started_ms: tk.started_ms,
+    finished_ms: tk.finished_ms,
+    output: tail_bytes(tk.output, 65536),
+  })
+  let _ = st.persist_session_file(fs, tk.owner_sid).ignore_err("persist task record")
+}
+
 fn bg_task_set_output(m: Mutex[Map[Str, BgTask]], id: Str, out_s: Str) {
   let _ = m.with(fn(var tbl: Map[Str, BgTask]) -> Int {
     match tbl.get(id) {
@@ -2508,6 +2530,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                           owner_sid: sid,
                           pid: ch.pid(),
                           command: cmd_s,
+                          description: ambient.get_str(args, "description").trim(),
                           workdir: run_dir,
                           status: "running",
                           exit_code: 0,
@@ -2517,9 +2540,10 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                           active_waiters: 0,
                         }
                         bg_task_put(bg_tasks, tid, tk0)
+                        bg_task_record(os.fs, st, bg_tasks, tid)
                         let _ = bg_children.with(fn(var m: Map[Str, Child]) -> Int { m.put(tid, ch); 0 })
                         let owner_sid = sid
-                        bg_sc.spawn(fn() uses (clock, proc, sync) {
+                        bg_sc.spawn(fn() uses (clock, fs, proc, sync) {
                           let timed_out = Atomic.new(false)
                           let res_ch: Chan[(Int, Str)] = Chan.new(1)
                           scope run_sc {
@@ -2567,6 +2591,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               None => (false, false, 0)
                             }
                           })
+                          bg_task_record(os.fs, st, bg_tasks, tid)
                           if was_running && owner_sid != "" {
                             let cmd_short = single_line_cmd_preview(cmd_s, 64)
                             st.push_event(os.clock, owner_sid, "bg_done", 0, "${tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
@@ -2673,6 +2698,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                   None => (false, false, 0)
                                 }
                               })
+                              bg_task_record(os.fs, st, bg_tasks, promo_tid)
                               if was_running && owner_sid != "" {
                                 let cmd_short = single_line_cmd_preview(cmd_s, 64)
                                 st.push_event(os.clock, owner_sid, "bg_done", 0, "${promo_tid} finished (exit=${rc}, ${elapsed_s}s): ${cmd_short}")
@@ -2769,6 +2795,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                     owner_sid: sid,
                                     pid: ch.pid(),
                                     command: cmd_s,
+                                    description: ambient.get_str(args, "description").trim(),
                                     workdir: eff_cwd,
                                     status: "running",
                                     exit_code: 0,
@@ -2778,6 +2805,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                     active_waiters: 0,
                                   }
                                   bg_task_put(bg_tasks, tid, tk_promo)
+                                  bg_task_record(os.fs, st, bg_tasks, tid)
                                   let _ = bg_children.with(fn(var m: Map[Str, Child]) -> Int { m.put(tid, ch); 0 })
                                   fs0.promoted_tid = tid
                                   (true, tid, 0, fs0.output, "")
@@ -3023,6 +3051,7 @@ fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([
         ("command", ambient.jobj([("type", ambient.jstr("string"))])),
+        ("description", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("What the command does, in 5 to 10 words (shown as the task's title)."))])),
         ("workdir", ambient.jobj([("type", ambient.jstr("string"))])),
         ("timeout", ambient.jobj([("type", ambient.jstr("integer"))])),
         ("background", ambient.jobj([("type", ambient.jstr("boolean"))])),

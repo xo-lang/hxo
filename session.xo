@@ -78,9 +78,41 @@ pub struct Session {
   pub cached_memory: Str = ""
   pub freeze_prefix: Bool = false
   pub bash_cwd: Str = ""
+  pub runs: List[RunRecord] = []
   pub cancel_flag: Atomic[Bool]
   pub live_stream_chars: Atomic[Int]
 }
+
+/// A subagent or background task the session started. Kept in the session's
+/// file, so the Web UI still lists them (with a subagent's transcript and a
+/// task's output) after the terminal or the daemon restarts.
+pub struct RunRecord {
+  /// "subagent" or "task".
+  pub kind: Str
+  /// The child session's id, or the task's id (bg-N, unique with started_ms).
+  pub id: Str
+  pub title: Str = ""
+  /// The subagent's task, or the task's command.
+  pub detail: Str = ""
+  pub role: Str = ""
+  pub workdir: Str = ""
+  /// running, done, error, killed, timeout.
+  pub status: Str = "running"
+  pub exit_code: Int = 0
+  pub started_ms: Int = 0
+  pub finished_ms: Int = 0
+  pub turns: Int = 0
+  pub tool_calls: Int = 0
+  /// A task's output (its last 64 KB), or a subagent's reply.
+  pub output: Str = ""
+  /// The file of a subagent's own session (its transcript).
+  pub transcript: Str = ""
+  /// Messages a forked subagent inherited from the parent (not its own).
+  pub skip: Int = 0
+} derive Json
+
+/// The most run records a session keeps (the oldest are dropped).
+pub const MAX_RUN_RECORDS: Int = 300
 
 pub struct SessionSummary {
   pub id: Str
@@ -98,6 +130,8 @@ pub struct SessionSummary {
   pub model: Str = ""
   pub effort: Str = ""
   pub project_id: Str = ""
+  /// Messages in the conversation (0: nothing said yet).
+  pub messages: Int = 0
   /// The worktree folder name when the session started in a git worktree of
   /// its project (filled in by the server's session list).
   pub worktree: Str = ""
@@ -129,6 +163,9 @@ pub struct SessionStore {
   /// sid -> the environment of the terminal that opened it (in memory only:
   /// it can hold secrets). Tools of the session run with exactly this.
   session_envs: Mutex[Map[Str, Map[Str, Str]]]
+  /// Save the session file before every model call, not only at a turn's
+  /// end (a subagent's store: the Web UI shows its transcript as it works).
+  pub live_persist: Bool = false
 }
 
 pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore {
@@ -343,6 +380,7 @@ pub fn (s: Session) summary() -> SessionSummary {
     model: s.model,
     effort: s.effort,
     project_id: s.project_id,
+    messages: s.messages.len(),
   }
 }
 
@@ -1272,6 +1310,7 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("snapshots", ambient.jlist(snap_vals)),
     ("todos", ambient.jlist(todo_vals)),
     ("display_events", ambient.jlist(display_event_values(s.display_events))),
+    ("runs", run_record_values(s.runs)),
     ("last_response_id", ambient.jstr(s.last_response_id)),
     ("synced_msg_count", ambient.jint(s.synced_msg_count)),
     ("last_llm_ms", ambient.jint(s.last_llm_ms)),
@@ -1372,7 +1411,22 @@ fn synth_tool_result_text(blk: json.Value) -> Str {
 /// `raw` without the blocks hxo adds to a user message for the model only:
 /// <hook-context> and <system-reminder> (the stored per-turn reminder).
 pub fn strip_hook_context_blocks(raw: Str) -> Str {
-  strip_tag_blocks(strip_tag_blocks(raw, "hook-context"), "system-reminder")
+  strip_legacy_reminders(strip_tag_blocks(strip_tag_blocks(raw, "hook-context"), "system-reminder"))
+}
+
+/// Sessions saved before reminders were tagged hold them as plain
+/// paragraphs: the checklist nudge ("[TODO: 2/5 done ... turns since last
+/// update) ...]") and the plan-mode note. Left out the same way.
+fn strip_legacy_reminders(raw: Str) -> Str {
+  if !raw.contains("[TODO: ") && !raw.contains("Plan mode is still on") { return raw }
+  var keep: List[Str] = []
+  for p in raw.split("\n\n") {
+    let t = p.trim()
+    let todo = t.starts_with("[TODO: ") && t.ends_with("]") && t.contains(" turns since last update)")
+    let plan = t.starts_with("Plan mode is still on: read-only;")
+    if !todo && !plan { keep.push(p) }
+  }
+  keep.join("\n\n").trim()
 }
 
 fn strip_tag_blocks(raw: Str, tag: Str) -> Str {
@@ -1565,6 +1619,10 @@ pub fn decode_session_value(v: json.Value) -> Session {
     }
     _ => {}
   }
+  let runs: List[RunRecord] = match v.get("runs") {
+    Some(rv) => json.decode_str[List[RunRecord]](rv.encode()) ?? _ => []
+    None => []
+  }
   var display_events: List[DisplayEvent] = []
   match v.get("display_events") {
     Some(json.Value.List(items)) => {
@@ -1638,6 +1696,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     provider: ambient.get_str(v, "provider"),
     model: if ambient.get_str(v, "model") != "" { ambient.get_str(v, "model") } else { ambient.get_str(v, "cached_model") },
     bash_cwd: ambient.get_str(v, "bash_cwd"),
+    runs: runs,
     cancel_flag: Atomic.new(false),
     live_stream_chars: Atomic.new(0),
   }
@@ -1660,9 +1719,14 @@ pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str use
     s = st.assign_project(fs, sid) ?? s
   }
   let dir = path.join(st.session_state_dir(sid), "sessions")
+  let fp = path.join(dir, "${sid}.json")
+  // Nothing said yet and no name: not worth a file (a terminal opened and
+  // closed, a new chat never sent). Written on its first message. A saved
+  // session that becomes empty (/clear) is still written.
+  if session_is_blank(s) && !(fs.exists(fp) ?? _ => false) { return Ok(()) }
   fs.create_dir_all(dir) ?? e => return Err("mkdir sessions: ${e}")
   let payload = encode_session_value(s).encode()
-  fs.write(path.join(dir, "${sid}.json"), payload.bytes()) ?? e => return Err("write session: ${e}")
+  fs.write(fp, payload.bytes()) ?? e => return Err("write session: ${e}")
   Ok(())
 }
 
@@ -1817,6 +1881,12 @@ pub fn list_saved_sessions(fs: Fs, state_dir: Str, limit: Int = 15) -> List[Save
     let id = ambient.get_str(v, "id")
     if id == "" { continue }
     let sname = ambient.get_str(v, "name")
+    // Saved before blank sessions stopped being written: still not listed.
+    let n_msgs = match v.get("messages") {
+      Some(json.Value.List(ms)) => ms.len()
+      _ => 0
+    }
+    if n_msgs == 0 && sname.trim() == "" { continue }
     let mode = if ambient.get_str(v, "mode") != "" { ambient.get_str(v, "mode") } else { "edit" }
     let turns = ambient.get_int(v, "turns", 0)
     let upd = ambient.get_int(v, "updated_ms", ambient.get_int(v, "created_ms", 0))
@@ -2219,4 +2289,77 @@ pub fn compact_session_now(
     messages_before: msgs_before,
     messages_after: cur_msgs.len(),
   })
+}
+
+/// A session with nothing in it: no message, no name, not running.
+pub fn session_is_blank(s: Session) -> Bool {
+  s.messages.is_empty() && s.name.trim() == "" && s.status != "running"
+}
+
+/// The summary of a blank session (see session_is_blank): left out of session lists.
+pub fn summary_is_blank(sm: SessionSummary) -> Bool {
+  sm.messages == 0 && sm.name.trim() == "" && sm.status != "running"
+}
+
+fn run_record_values(rs: List[RunRecord]) -> json.Value {
+  var out: List[json.Value] = []
+  for r in rs {
+    out.push(json.parse_value(json.encode_str(r)) ?? _ => ambient.jobj([]))
+  }
+  ambient.jlist(out)
+}
+
+/// Add or replace (same kind, id and start) a run record of session `sid`.
+pub fn (st: SessionStore) put_run(sid: Str, rec: RunRecord) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        var out: List[RunRecord] = []
+        var put = false
+        for r in s.runs {
+          if r.kind == rec.kind && r.id == rec.id && r.started_ms == rec.started_ms {
+            out.push(rec)
+            put = true
+          } else {
+            out.push(r)
+          }
+        }
+        if !put { out.push(rec) }
+        if out.len() > MAX_RUN_RECORDS {
+          out = out[out.len() - MAX_RUN_RECORDS..out.len()]
+        }
+        s.runs = out
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+/// The run record of `sid` with this kind and id (the latest one).
+pub fn (st: SessionStore) get_run(sid: Str, kind: Str, id: Str) -> RunRecord? {
+  let s = st.get_session(sid) ?? return None
+  var found: RunRecord? = None
+  for r in s.runs {
+    if r.kind == kind && r.id == id { found = Some(r) }
+  }
+  found
+}
+
+/// The last `max` bytes of `s` (on a line start when one is near).
+pub fn tail_bytes(s: Str, max: Int) -> Str {
+  if s.len() <= max { return s }
+  let bs = s.bytes()
+  var cut = s.len() - max
+  while cut < s.len() && (Int(bs[cut]) & 0xC0) == 0x80 {
+    cut = cut + 1
+  }
+  let rest = s[cut..s.len()]
+  match rest.find("\n") {
+    Some(i) => if i < 4096 { cut = cut + i + 1 }
+    None => {}
+  }
+  s[cut..s.len()]
 }

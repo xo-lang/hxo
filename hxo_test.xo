@@ -2634,6 +2634,7 @@ test "todo Ambient plugin executes TodoWrite, emits todo_update, and persists ac
     o.fs.create_dir_all(ws)?
     let st = new_session_store(ws)
     let s = st.create_session(o.clock, ws, "edit")
+    st.append_received_messages(s.id, "plan the work")
     let rt = ambient.new_ambient({"mode": "edit"})
     let _ = rt.mount(todo_plugin(st))?
 
@@ -3300,6 +3301,7 @@ test "bash cwd persists in session JSON across restart and resume" uses (clock, 
     let st1 = new_session_store(state_dir)
     let s1 = st1.create_session(o.clock, ws, "edit")
     let sid = s1.id
+    st1.append_received_messages(sid, "cd somewhere")
     let rt1 = ambient.new_ambient({"mode": "edit"})
     let br1 = new_os_bridge()
     let _ = rt1.mount(bash_tools_plugin(br1))?
@@ -3313,6 +3315,8 @@ test "bash cwd persists in session JSON across restart and resume" uses (clock, 
       expect(r1.encode().contains("worktree_sub")) == true
       // Verify save_session_preserving_live keeps bash_cwd updated by Bash tool
       let _ = st1.save_session_preserving_live(sid, s1)
+      // (the snapshot has no messages: say something so the session is saved)
+      st1.append_received_messages(sid, "cd somewhere")
       st1.persist_session_file(o.fs, sid)?
       br1.stop()
     }
@@ -3387,6 +3391,7 @@ test "unified /model lists all authenticated providers and resume restores per-s
 
   let st = new_session_store(state_dir)
   let s = st.create_session(os.clock, ws, "edit")
+  st.append_received_messages(s.id, "hello")
   var init_env: Map[Str, Str] = {}
   init_env.put("SUBCONSCIOUS_API_KEY", "sk-sub-multi-111")
   init_env.put("ANTHROPIC_API_KEY", "sk-ant-multi-222")
@@ -5908,4 +5913,11 @@ test "a mode switch is kept: a turn's save of an older copy does not undo it" us
   expect(st.session_mode(s.id) ?? "") == "plan"
   expect(st.set_session_mode(s.id, "bogus")) == false
   expect(st.set_session_mode("nope", "edit")) == false
+}
+
+test "replay leaves out untagged reminders of older sessions" {
+  expect(strip_hook_context_blocks("[TODO: 4/5 done, in_progress=\"Run tools\" (4 turns since last update) — call TodoWrite in parallel with your next tool call to keep statuses current, or pass [] to clear]")) == ""
+  expect(strip_hook_context_blocks("Fix the bug\n\n[TODO: 0/3 done (5 turns since last update) — call TodoWrite]")) == "Fix the bug"
+  expect(strip_hook_context_blocks("Plan mode is still on: read-only; when the plan is complete, present it with PlanReady.")) == ""
+  expect(strip_hook_context_blocks("[TODO: write docs]")) == "[TODO: write docs]"
 }

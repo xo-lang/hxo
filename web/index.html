@@ -18,9 +18,13 @@
         <button class="icon-btn" onclick="toggleSidebar()" title="Toggle sidebar" aria-label="Toggle sidebar"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2.5"/><path d="M7.75 3.75v12.5"/></svg></button>
       </div>
       <span id="sess-pill" class="sess-title"></span>
+      <div class="appbar-right">
+        <button id="overview-btn" class="icon-btn" onclick="toggleOverview()" title="Toggle overview panel (⌥⌘O)" aria-label="Toggle overview panel"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="3.75" y="2.75" width="12.5" height="14.5" rx="2"/><path d="M7 7h6M7 10h6M7 13h4"/></svg></button>
+      </div>
     </header>
     <div class="app-grid">
     <aside class="left">
+      <div class="resizer resizer-left" data-resize="left" title="Drag to resize, double-click to reset"></div>
       <nav class="left-nav">
         <button id="new-chat-btn" class="nav-new-btn active" onclick="newSession()">
           <span class="nav-new-plus">+</span>
@@ -39,6 +43,7 @@
     </aside>
 
     <main id="main-pane" class="main is-new-chat">
+      <div id="overview-card" class="overview-card"></div>
       <section id="chat" class="chat"></section>
 
       <footer class="composer-wrap">
@@ -52,7 +57,8 @@
           <div id="composer-box" class="composer-box">
             <div id="slash-menu" class="slash-menu" hidden></div>
             <div id="attach-bar" class="attach-bar" hidden></div>
-            <textarea id="prompt-input" rows="1" placeholder="Type / for commands · paste or drop images · Enter to send"></textarea>
+            <div id="ctx-bar" class="ctx-bar" hidden></div>
+            <textarea id="prompt-input" rows="1" placeholder="Ask anything, / for commands, paste or drop images"></textarea>
             <input id="img-file-input" type="file" accept="image/*" multiple hidden/>
             <div class="composer-foot">
               <div class="composer-foot-left">
@@ -63,7 +69,7 @@
                 </span>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
-                <button id="stop-btn" class="btn btn-sm composer-stop-btn" onclick="cancelRun()">Stop</button>
+                <button id="stop-btn" class="send-btn composer-stop-btn" onclick="cancelRun()" title="Stop" aria-label="Stop"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
                 <button class="send-btn" onclick="sendPrompt()" title="Send (Enter)" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
               </div>
             </div>
@@ -73,8 +79,14 @@
     </main>
 
     <aside class="right">
-      <div id="right-tabs" class="right-tabs"></div>
-      <div id="right-body" class="right-body"></div>
+      <div class="resizer resizer-right" data-resize="right" title="Drag to resize, double-click to reset"></div>
+      <div class="pane-head">
+        <div id="pane-title" class="pane-title"></div>
+        <button id="pane-max-btn" class="icon-btn" onclick="toggleMaxPane()" data-tip="Maximize Pane" aria-label="Maximize pane"></button>
+        <button class="icon-btn" onclick="closePane()" title="Close (Esc)" aria-label="Close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button>
+      </div>
+      <div id="pane-body" class="pane-body"></div>
+      <div class="pane-ask"><input id="pane-ask-in" placeholder="Ask anything" autocomplete="off"/><button class="icon-btn" onclick="paneAsk()" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div>
     </aside>
     </div>
   </div>

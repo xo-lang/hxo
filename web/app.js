@@ -11,7 +11,10 @@ const state = {
   mode: 'edit',
   palette: (document.body && document.body.dataset.palette) || 'dark',
   manifest: null,
-  rightTab: 'files',
+  pane: null,
+  tabs: [],
+  activeTab: null,
+  panels: [],
   liveId: null,
   liveTurn: 0,
   liveRaw: '',
@@ -56,13 +59,27 @@ function copyCode(btn) {
 function renderInline(txt) {
   const codes = [];
   let s = esc(txt).replace(/`([^`\n]+)`/g, (_, c) => {
-    codes.push(`<code>${c}</code>`);
+    const raw = c.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    codes.push(looksLikeFileRef(raw) ? fileLinkHtml(raw, c) : `<code>${c}</code>`);
     return `@@CODE_${codes.length - 1}@@`;
   });
-  s = s.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-  );
+  // ![alt](src) and [text](url): images and local files open in the pane.
+  s = s.replace(/!?\[([^\]]*)\]\(([^\s)]+)\)/g, (m, label, url) => {
+    const isImg = isImagePath(url);
+    const shown = label || url.split('/').pop();
+    if (/^https?:\/\//.test(url)) {
+      return isImg
+        ? `<a href="${url}" class="img-link" data-imgurl="${url}">${shown}</a>`
+        : `<a href="${url}" target="_blank" rel="noopener noreferrer">${shown}</a>`;
+    }
+    const raw = url.replace(/&amp;/g, '&');
+    if (looksLikeFileRef(raw) || isImg) return fileLinkHtml(raw, shown);
+    return m;
+  });
+  // A bare absolute path to an image (a screenshot a tool saved).
+  s = s.replace(/(^|[\s(])((?:~|\/)[\w./@+-]+\.(?:png|jpe?g|gif|webp))(?=[\s).,;:]|$)/gi, (m, pre, p) => `${pre}<span class="file-ref" data-fileref="${p}">${p}</span>`);
+  // A bare http(s) link to an image.
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+\.(?:png|jpe?g|gif|webp|svg)(?:\?[^\s<)]*)?)/gi, (m, pre, url) => `${pre}<a href="${url}" class="img-link" data-imgurl="${url}">${url}</a>`);
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   s = s.replace(
@@ -289,7 +306,8 @@ function toolSummary(msg, prefix) {
     brief = rest.slice(2).trim().split('\n')[0];
   }
   if (brief.length > 56) brief = `${brief.slice(0, 56)}…`;
-  return `${prefix} ${esc(name)}${brief ? ` · <span style="font-weight:400;opacity:0.85;">${esc(brief)}</span>` : ''}`;
+  const isPath = brief && looksLikeFileRef(brief) && /^(Read|Edit|Write|MultiEdit|NotebookEdit)$/.test(name);
+  return `${prefix} ${esc(name)}${brief ? ` · <span style="font-weight:400;opacity:0.85;"${isPath ? ` class="file-ref" data-fileref="${esc(brief)}"` : ''}>${esc(brief)}</span>` : ''}`;
 }
 
 function renderEditDiff(msg) {
@@ -355,7 +373,11 @@ function pastTenseWord(w) {
 let thinkLiveTok = 0;
 
 // Stop shows only while a turn of the open session runs.
-function setTurnRunning(on) { document.body.classList.toggle('turn-running', !!on); }
+function setTurnRunning(on) {
+  document.body.classList.toggle('turn-running', !!on);
+  // A finished turn: no "Worked for" line is live any more.
+  try { if (!on && chatSig.value.some((i) => i.type === 'work' && i.live)) chatSig.value = chatSig.value.map((i) => (i.type === 'work' && i.live ? { ...i, live: false } : i)); } catch (_) {}
+}
 
 function showThinking() {
   setTurnRunning(true);
@@ -431,10 +453,11 @@ function applyTheme(m) {
   const title = th.brand_title || 'Hxo';
   const bt = el('brand-title');
   if (bt) bt.textContent = title;
-  document.title = title;
   document.documentElement.setAttribute('data-palette', state.palette);
+  document.body.setAttribute('data-palette', state.palette);
   setModeBadge((m && m.mode) || 'edit');
-  renderRightPanels((m && m.panels) || []);
+  renderOverview((m && m.panels) || []);
+  updateDocTitle();
 }
 
 function greetingForHour() {
@@ -532,6 +555,7 @@ async function setSessionMode(mode) {
 function togglePalette() {
   state.palette = state.palette === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-palette', state.palette);
+  document.body.setAttribute('data-palette', state.palette);
   renderMermaidBlocks(el('chat'));
 }
 
@@ -550,36 +574,6 @@ async function refreshHealth() {
 async function refreshManifest() {
   const r = await api('/ui/manifest');
   if (r.ok) applyTheme(r.data);
-}
-
-function renderRightPanels(panels) {
-  const app = el('app-root');
-  const tabs = el('right-tabs');
-  if (!panels || panels.length === 0) {
-    app.classList.remove('has-right');
-    tabs.innerHTML = '';
-    el('right-body').innerHTML = '';
-    return;
-  }
-  app.classList.add('has-right');
-  if (!panels.some((p) => p.id === state.rightTab)) {
-    state.rightTab = panels[0].id;
-  }
-  tabs.innerHTML = panels
-    .map(
-      (p) =>
-        `<button class="btn btn-sm ${p.id === state.rightTab ? 'btn-accent' : ''}" onclick="selectRightTab('${esc(p.id)}')">${esc(p.title || p.id)}</button>`
-    )
-    .join('');
-  const cur = panels.find((p) => p.id === state.rightTab) || panels[0];
-  if (cur.kind === 'workspace_files') {
-    loadWorkspaceFiles();
-  } else if (cur.kind === 'team_bus') {
-    loadTeamPanel();
-  } else {
-    el('right-body').innerHTML =
-      cur.html || `<div style="color:var(--muted)">Plugin panel: ${esc(cur.title || cur.id)}</div>`;
-  }
 }
 
 async function loadTeamPanel() {
@@ -646,102 +640,1636 @@ async function sendTeamPanelMsg() {
   }
 }
 
-function selectRightTab(id) {
-  state.rightTab = id;
-  renderRightPanels((state.manifest && state.manifest.panels) || []);
+// ── Overview panel and the slide-out pane ───────────────────────────────
+// The overview card (top right of the chat) lists what the pane can show.
+// The pane holds tabs: files, background task output, team, plugin panels,
+// and a new tab that searches all of them.
+
+const OV_KEY = 'hxo.overview';
+const svg = (w, body, extra = '') => `<svg width="${w}" height="${w}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${body}</svg>`;
+const ICONS = {
+  file: svg(16, '<path d="M5 2.75h6.5L15.25 6.5v10.75H5z"/><path d="M11.5 2.75V6.5h3.75"/>'),
+  folder: svg(16, '<path d="M2.75 5.25a1.5 1.5 0 0 1 1.5-1.5h3.5l1.75 2h6.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5z"/>'),
+  team: svg(16, '<circle cx="7.5" cy="7" r="2.75"/><path d="M2.75 16c.5-2.75 2.4-4.25 4.75-4.25S11.75 13.25 12.25 16"/><circle cx="13.75" cy="7.75" r="2.25"/><path d="M13 11.9c2.1-.2 3.7 1.1 4.25 3.6"/>'),
+  panel: svg(16, '<rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2"/><path d="M12.25 3.75v12.5"/>'),
+  term: svg(16, '<rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2"/><path d="M6 8l2.5 2L6 12M10.5 12.5h3.5"/>'),
+  ok: svg(16, '<circle cx="10" cy="10" r="7.25"/><path d="M7 10.25l2 2 4-4.5"/>'),
+  fail: svg(16, '<circle cx="10" cy="10" r="7.25"/><path d="M7.5 7.5l5 5M12.5 7.5l-5 5"/>'),
+  run: svg(16, '<circle cx="10" cy="10" r="7.25" stroke-dasharray="3 3"/>', 'class="spin"'),
+  agent: svg(16, '<circle cx="10" cy="10" r="7.25"/><path d="M7 10.25l2 2 4-4.5"/>'),
+  search: svg(16, '<circle cx="8.75" cy="8.75" r="5.25"/><path d="M12.75 12.75l4 4"/>'),
+  copy: svg(15, '<rect x="6.75" y="6.75" width="10.5" height="10.5" rx="2"/><path d="M13.25 6.75V4.75a2 2 0 0 0-2-2h-6.5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h2"/>'),
+  download: svg(15, '<path d="M10 3v9.5M6 9l4 4 4-4M4 16.5h12"/>'),
+  more: '<svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="10" cy="4.5" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="10" cy="15.5" r="1.4"/></svg>',
+  plus: svg(16, '<path d="M10 4v12M4 10h12"/>'),
+  refresh: svg(15, '<path d="M16 10a6 6 0 1 1-1.76-4.24"/><path d="M16.25 3.5v3.25H13"/>'),
+  close: svg(14, '<path d="M5 5l10 10M15 5L5 15"/>'),
+  up: svg(14, '<path d="M5 12.5l5-5 5 5"/>'),
+  down: svg(14, '<path d="M5 7.5l5 5 5-5"/>'),
+  chev: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>',
+};
+
+// File-type badges (a few common ones; others get the plain file icon).
+const FILE_BADGES = { json: ['{ }', '#f6c177'], md: ['M↓', '#82aaff'], go: ['GO', '#7fd4f0'], mod: ['GO', '#e57ab8'], c: ['C', '#82aaff'], h: ['H', '#c792ea'], js: ['JS', '#f2d36b'], mjs: ['JS', '#f2d36b'], ts: ['TS', '#5aa9e6'], tsx: ['TS', '#5aa9e6'], py: ['PY', '#7fc8a9'], xo: ['XO', '#e0876a'], rs: ['RS', '#e0a36a'], sh: ['$', '#a5d6a7'], css: ['#', '#82aaff'], html: ['<>', '#e0876a'], yml: ['Y', '#f28b82'], yaml: ['Y', '#f28b82'], toml: ['T', '#c792ea'] };
+
+function fileGlyph(name) {
+  const n = String(name || '');
+  const ext = n.includes('.') ? n.split('.').pop().toLowerCase() : '';
+  const b = FILE_BADGES[ext];
+  return b ? `<span class="fbadge" style="color:${b[1]}">${b[0]}</span>` : ICONS.file;
 }
 
-async function loadWorkspaceFiles() {
-  const rb = el('right-body');
-  rb.innerHTML = '<div style="color:var(--muted);margin-bottom:6px;">Loading workspace...</div>';
-  const r = await api('/workspace/files');
-  if (!r.ok) {
-    rb.innerHTML = '<div style="color:var(--err)">Failed to list files</div>';
+function overviewShown() {
+  try { return localStorage.getItem(OV_KEY) !== '0'; } catch (_) { return true; }
+}
+
+const paneData = { tasks: [], subagents: [] };
+
+function taskTitle(t) {
+  return t.description || singleLine(t.command, 80);
+}
+
+function singleLine(s, n) {
+  const f = String(s || '').replace(/\s+/g, ' ').trim();
+  return f.length > n ? `${f.slice(0, n - 1)}…` : f;
+}
+
+function taskIcon(t) {
+  if (t.status === 'running') return ICONS.run;
+  if (t.status !== 'done' || t.exit_code) return ICONS.fail;
+  return ICONS.term;
+}
+
+function panelIcon(p) {
+  if (p.kind === 'workspace_files') return ICONS.file;
+  if (p.kind === 'team_bus') return ICONS.team;
+  return ICONS.panel;
+}
+
+function renderOverview(panels) {
+  if (panels) state.panels = panels;
+  const card = el('overview-card');
+  if (!card) return;
+  const items = (state.panels || []).map((p) =>
+    `<button class="ov-item" onclick="openPanel('${esc(p.id)}')"><span class="ov-ic">${panelIcon(p)}</span><span>${esc(p.title || p.id)}</span></button>`).join('');
+  const sec = (label, what, list, row) => {
+    if (!list.length) return '';
+    const open = ovOpen(what);
+    const all = ovAll[what];
+    const shown = all ? list : list.slice(0, OV_ROWS);
+    const more = list.length - shown.length;
+    return `<div class="ov-sep"></div><button class="ov-item ov-sec" onclick="ovToggle('${what}')" aria-expanded="${open}"><span>${label}</span><span class="ov-count">${list.length}</span><span class="ov-caret${open ? ' open' : ''}">${svg(14, '<path d="M6 8l4 4 4-4"/>')}</span></button>` +
+      (open ? shown.map(row).join('') + (more > 0 ? `<button class="ov-more" onclick="ovShowAll('${what}')">Show ${more} more ${label.toLowerCase()}</button>` : '') : '');
+  };
+  card.innerHTML =
+    `<div class="ov-head">Overview</div>` +
+    (items || `<div class="ov-empty">No panels. Turn on Files or Team in Settings, Plugins.</div>`) +
+    sec('Subagents', 'subagents', paneData.subagents, (a) =>
+      `<button class="ov-item ov-run" onclick="openSubagent('${esc(a.id)}')" data-tip="${esc(singleLine(a.task, 300))}"><span class="ov-ic ${runClass(a.status)}">${runIcon(a.status)}</span><span class="ov-label">${esc(a.title || 'Subagent')}${a.tool_calls ? `<span class="ov-dim"> (${a.tool_calls} tool calls)</span>` : ''}</span></button>`) +
+    sec('Background Tasks', 'tasks', paneData.tasks, (k) =>
+      `<button class="ov-item ov-run" onclick="showTask('${esc(k.key || k.id)}')" data-tip="${esc(singleLine(k.command, 300))}"><span class="ov-ic ${runClass(k.status, k.exit_code)}">${runIcon(k.status, k.exit_code)}</span><span class="ov-label">${esc(taskTitle(k))}</span></button>`);
+  syncOverview();
+}
+
+// Overview sections: open or folded (kept), and whether every row shows.
+const OV_ROWS = 8;
+const ovAll = {};
+
+function ovOpen(what) {
+  try { const v = localStorage.getItem(`hxo.ov.${what}`); return v === null ? what === 'subagents' : v === '1'; } catch (_) { return true; }
+}
+
+function ovToggle(what) {
+  try { localStorage.setItem(`hxo.ov.${what}`, ovOpen(what) ? '0' : '1'); } catch (_) {}
+  renderOverview();
+}
+
+function ovShowAll(what) {
+  ovAll[what] = true;
+  renderOverview();
+}
+
+function runClass(status, code) {
+  if (status === 'running') return 'run';
+  if (status === 'error' || status === 'ended' || status === 'stopped' || code) return 'bad';
+  return 'ok';
+}
+
+function runIcon(status, code) {
+  if (status === 'running') return ICONS.run;
+  if (status === 'error' || code) return ICONS.fail;
+  if (status === 'ended' || status === 'stopped') return ICONS.fail;
+  return ICONS.ok;
+}
+
+function syncOverview() {
+  const app = el('app-root');
+  app.classList.toggle('overview-open', overviewShown() && !state.pane);
+  const b = el('overview-btn');
+  if (b) b.classList.toggle('on', overviewShown() || !!state.pane);
+}
+
+function toggleOverview() {
+  if (state.pane) {
+    closePane();
+    try { localStorage.setItem(OV_KEY, '1'); } catch (_) {}
+  } else {
+    try { localStorage.setItem(OV_KEY, overviewShown() ? '0' : '1'); } catch (_) {}
+  }
+  syncOverview();
+}
+
+// ── Tabs ────────────────────────────────────────────────────────────────
+
+let tabSeq = 0;
+
+function activeTab() {
+  return state.tabs.find((t) => t.id === state.activeTab) || null;
+}
+
+function showPane() {
+  state.pane = true;
+  el('app-root').classList.add('pane-open');
+  syncOverview();
+}
+
+// Maximize: the pane takes the whole window; a small box below still sends
+// to the chat.
+const MAX_ICON = svg(17, '<path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4"/>');
+const RESTORE_ICON = svg(17, '<path d="M7.5 3.5v4h-4M16.5 7.5h-4v-4M12.5 16.5v-4h4M3.5 12.5h4v4"/>');
+
+function syncMaxBtn() {
+  const b = el('pane-max-btn');
+  if (!b) return;
+  const on = el('app-root').classList.contains('pane-max');
+  b.innerHTML = on ? RESTORE_ICON : MAX_ICON;
+  b.setAttribute('data-tip', on ? 'Restore Pane' : 'Maximize Pane');
+}
+
+function toggleMaxPane(force) {
+  const app = el('app-root');
+  const on = force != null ? force : !app.classList.contains('pane-max');
+  app.classList.toggle('pane-max', on);
+  syncMaxBtn();
+}
+
+function paneAsk() {
+  const inp = el('pane-ask-in');
+  const v = inp.value.trim();
+  if (!v && !ctx.comments.length && !ctx.quotes.length) return;
+  inp.value = '';
+  el('prompt-input').value = v;
+  sendPrompt();
+}
+
+function closePane() {
+  state.pane = null;
+  toggleMaxPane(false);
+  el('app-root').classList.remove('pane-open');
+  syncOverview();
+}
+
+function addTab(t, replaceId) {
+  t.id = t.id || `t${++tabSeq}`;
+  const i = replaceId ? state.tabs.findIndex((x) => x.id === replaceId) : -1;
+  if (i >= 0) state.tabs[i] = t; else state.tabs.push(t);
+  state.activeTab = t.id;
+  showPane();
+  renderPane();
+  return t;
+}
+
+function selectTab(id) {
+  state.activeTab = id;
+  showPane();
+  renderPane();
+}
+
+async function closeTab(id, ev) {
+  if (ev) ev.stopPropagation();
+  let i = state.tabs.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  const t = state.tabs[i];
+  if (t.editing && !(await uiConfirm('Discard changes?', `Your edits to ${t.path} are not saved.`, { okLabel: 'Discard', danger: true }))) return;
+  i = state.tabs.indexOf(t);
+  if (i < 0) return;
+  state.tabs.splice(i, 1);
+  if (state.activeTab === id) {
+    const n = state.tabs[Math.min(i, state.tabs.length - 1)];
+    state.activeTab = n ? n.id : null;
+  }
+  if (!state.tabs.length) { closePane(); return; }
+  renderPane();
+}
+
+function tabLabel(t) {
+  if (t.kind === 'file') return t.path ? t.path.split('/').pop() : 'Open File';
+  if (t.kind === 'task') { const k = findTask(t.tid); return k ? taskTitle(k) : 'Background Task'; }
+  if (t.kind === 'new') return 'New Tab';
+  if (t.kind === 'image') return t.title || 'Image';
+  if (t.kind === 'subagent') { const a = findSubagent(t.said); return a ? a.title : 'Subagent'; }
+  return t.title || 'Panel';
+}
+
+function tabIcon(t) {
+  if (t.kind === 'file') return t.path ? fileGlyph(t.path.split('/').pop()) : ICONS.file;
+  if (t.kind === 'task') return ICONS.term;
+  if (t.kind === 'image') return svg(16, '<rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2"/><circle cx="7.5" cy="8.25" r="1.5"/><path d="M17.25 13l-4-4-7.5 7.25"/>');
+  if (t.kind === 'new') return ICONS.search;
+  if (t.kind === 'team') return ICONS.team;
+  if (t.kind === 'subagent') return ICONS.agent;
+  return ICONS.panel;
+}
+
+function tabTip(t) {
+  if (t.kind === 'file' && t.path) return t.abs || t.path;
+  if (t.kind === 'image') return t.src;
+  return tabLabel(t);
+}
+
+function renderTabs() {
+  const host = el('pane-title');
+  host.innerHTML =
+    `<div class="ptabs">` +
+    state.tabs.map((t) =>
+      `<div class="ptab${t.id === state.activeTab ? ' active' : ''}" onclick="selectTab('${t.id}')" data-tip="${esc(tabTip(t))}" data-tip-below="1">` +
+      `<span class="ptab-ic">${tabIcon(t)}</span><span class="ptab-name">${esc(tabLabel(t))}</span>` +
+      `<button class="ptab-x" onclick="closeTab('${t.id}', event)" aria-label="Close tab">${ICONS.close}</button></div>`).join('') +
+    `<button class="ptab-new" onclick="openNewTab()" data-tip="New Tab" data-tip-below="1" aria-label="New tab">${ICONS.plus}</button></div>`;
+}
+
+function renderPane() {
+  renderTabs();
+  const t = activeTab();
+  const body = el('pane-body');
+  if (!t) { body.innerHTML = ''; return; }
+  if (body.dataset.tab === t.id && body.dataset.kind === t.kind && t.kind !== 'team' && t.kind !== 'panel') {
+    renderTabBody(t, false);
     return;
   }
-  const fs = (r.data && r.data.files) || [];
-  let html =
-    `<div class="files-head"><span style="color:var(--muted)">${fs.length} files</span>` +
-    `<button class="btn btn-sm" onclick="loadWorkspaceFiles()">Refresh</button></div>`;
-  html +=
-    `<div id="file-list">` +
-    fs.map((f) => `<div class="file-row" onclick="openWorkspaceFile('${encodeURIComponent(f)}')">${esc(f)}</div>`).join('') +
-    `</div><div id="file-preview"></div>`;
-  rb.innerHTML = html;
+  body.dataset.tab = t.id;
+  body.dataset.kind = t.kind;
+  renderTabBody(t, true);
 }
 
-let openFilePath = '';
-let openFileContent = '';
-
-function renderFilePreview(editing, note) {
-  const pv = el('file-preview');
-  if (!pv || !openFilePath) return;
-  const noteHtml = note ? `<span style="color:var(--ok);font-size:11px;">${esc(note)}</span>` : '';
-  if (editing) {
-    pv.innerHTML =
-      `<div class="file-actions">` +
-      `<span style="font-weight:600;font-size:11.5px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;">${esc(openFilePath)}</span>` +
-      `<div style="display:flex;gap:4px;">` +
-      `<button class="btn btn-sm btn-accent" onclick="saveOpenFile()">Save</button>` +
-      `<button class="btn btn-sm" onclick="renderFilePreview(false)">Cancel</button>` +
-      `</div></div>` +
-      `<textarea id="file-editor-ta" class="file-edit"></textarea>`;
-    const ta = el('file-editor-ta');
-    if (ta) {
-      ta.value = openFileContent;
-      ta.addEventListener('keydown', (e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-          e.preventDefault();
-          saveOpenFile();
-        }
-      });
+function renderTabBody(t, fresh) {
+  const body = el('pane-body');
+  if (t.kind === 'file') {
+    if (fresh || !el('fv-main')) {
+      body.className = 'pane-body pane-split';
+      body.innerHTML =
+        `<div class="fv"><div id="fv-bar" class="fv-bar"></div><div id="fv-find" class="fv-find" hidden></div><div id="fv-main" class="fv-main"></div></div>` +
+        `<div class="ft"><div class="resizer resizer-tree" data-resize="tree" title="Drag to resize, double-click to reset"></div>` +
+        `<div class="ft-head"><span>Workspace</span><button class="icon-btn" onclick="refreshTree()" title="Refresh" aria-label="Refresh">${ICONS.refresh}</button></div>` +
+        `<div id="ft-tree" class="ft-tree"></div></div>`;
+      if (files.forSid !== state.sid || !files.dirs.has('')) { treeReset(); loadTreeRoot(); } else renderTree();
     }
-    return;
+    renderFileView(t);
+  } else if (t.kind === 'task') {
+    body.className = 'pane-body pane-split';
+    body.innerHTML =
+      `<div class="fv"><div class="fv-bar"><div class="fv-crumbs"><span class="fv-cur">Background Task Output</span></div></div><div id="task-main" class="fv-main"></div></div>` +
+      `<div class="ft"><div class="resizer resizer-tree" data-resize="tree" title="Drag to resize, double-click to reset"></div>` +
+      `<div class="ft-head"><span>Background Tasks</span><button class="icon-btn" onclick="loadTasks(true)" title="Refresh" aria-label="Refresh">${ICONS.refresh}</button></div>` +
+      `<div id="task-list" class="ft-tree"></div></div>`;
+    renderTaskList(t);
+    loadTaskOutput(t);
+  } else if (t.kind === 'new') {
+    body.className = 'pane-body';
+    if (fresh || !el('nt-input')) {
+      body.innerHTML =
+        `<div class="nt"><div class="nt-box">${ICONS.search}<input id="nt-input" class="nt-input" placeholder="Search tabs, files and more" autocomplete="off" spellcheck="false"/>` +
+        `<button id="nt-clear" class="icon-btn" onclick="ntClear()" aria-label="Clear" hidden>${ICONS.close}</button></div><div id="nt-results" class="nt-results"></div></div>`;
+      const inp = el('nt-input');
+      inp.value = t.q || '';
+      inp.addEventListener('input', () => { t.q = inp.value; t.sel = 0; ntSearch(t); });
+      inp.addEventListener('keydown', (e) => ntKey(e, t));
+      setTimeout(() => inp.focus(), 30);
+    }
+    ntSearch(t);
+  } else if (t.kind === 'image') {
+    body.className = 'pane-body pane-image';
+    body.innerHTML = `<div class="fv"><div class="fv-bar"><div class="fv-crumbs"><span class="fv-cur" title="${esc(t.src)}">${esc(t.title)}</span></div>` +
+      `<div class="fv-actions">${imageZoomBar(t.zoom)}<button class="icon-btn" onclick="imageMenu(this)" data-tip="More" aria-label="More">${ICONS.more}</button></div></div>` +
+      `<div class="fv-main">${imageViewHtml(t.src, t.zoom)}</div></div>`;
+  } else if (t.kind === 'subagent') {
+    const a = findSubagent(t.said) || {};
+    body.className = 'pane-body pane-sa';
+    body.innerHTML = `<div class="sa"><div class="sa-bar"><div id="sa-head" class="sa-head"><span class="ov-ic ${runClass(a.status)}">${runIcon(a.status)}</span><span class="sa-name">${esc(a.title || 'Subagent')}</span></div>` +
+      `<button class="icon-btn" onclick="copyText(${esc(JSON.stringify(a.task || ''))}, this)" data-tip="Copy task" aria-label="Copy task">${ICONS.copy}</button></div>` +
+      `<div id="sa-main" class="sa-main"><div class="fv-empty">${ICONS.run}</div></div></div>`;
+    loadSubagentView(t);
+  } else {
+    body.className = 'pane-body';
+    body.innerHTML = `<div id="right-body" class="right-body"></div>`;
+    if (t.kind === 'team') loadTeamPanel();
+    else el('right-body').innerHTML = t.html || `<div style="color:var(--muted)">Plugin panel: ${esc(t.title || '')}</div>`;
   }
-  pv.innerHTML =
-    `<div class="file-actions">` +
-    `<span style="font-weight:600;font-size:11.5px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;">${esc(openFilePath)}</span>` +
-    `<div style="display:flex;align-items:center;gap:6px;">${noteHtml}` +
-    `<button class="btn btn-sm" onclick="renderFilePreview(true)">Edit</button></div></div>` +
-    `<pre class="file-view">${esc(openFileContent)}</pre>`;
 }
 
-async function openWorkspaceFile(encPath) {
-  const p = decodeURIComponent(encPath);
-  const r = await api(`/workspace/file?path=${encPath}`);
-  const pv = el('file-preview');
-  if (!pv) return;
-  if (!r.ok) {
-    pv.innerHTML = `<div style="color:var(--err);margin-top:8px;">${esc((r.data && r.data.error) || 'Read failed')}</div>`;
-    return;
-  }
-  openFilePath = p;
-  openFileContent = r.data.content || '';
-  renderFilePreview(false);
+// The overview card's panels: Files opens (or shows) a file tab.
+function openPanel(id) {
+  const p = (state.panels || []).find((x) => x.id === id);
+  if (!p) return;
+  if (p.kind === 'workspace_files') { openFilesTab(); return; }
+  const kind = p.kind === 'team_bus' ? 'team' : 'panel';
+  const have = state.tabs.find((t) => t.kind === kind && t.pid === p.id);
+  if (have) { selectTab(have.id); return; }
+  addTab({ kind, pid: p.id, title: p.title || p.id, html: p.html || '' });
 }
 
-async function saveOpenFile() {
-  const ta = el('file-editor-ta');
-  if (!ta || !openFilePath) return;
-  const nextContent = ta.value;
-  const r = await api('/workspace/file', {
+function openFilesTab(replaceId) {
+  const cur = activeTab();
+  if (!replaceId && cur && cur.kind === 'file') { showPane(); renderPane(); return; }
+  const have = state.tabs.find((t) => t.kind === 'file');
+  if (!replaceId && have) { selectTab(have.id); return; }
+  addTab({ kind: 'file', path: '' }, replaceId);
+}
+
+function openNewTab(section) {
+  addTab({ kind: 'new', q: '', sel: 0, expand: section || '' });
+}
+
+// A session switch: tabs belong to the session that was open.
+function paneSessionChanged() {
+  paneData.subagents = [];
+  paneData.tasks = [];
+  state.tabs = state.tabs.filter((t) => t.kind === 'team' || t.kind === 'panel' || t.kind === 'new');
+  if (!state.tabs.some((t) => t.id === state.activeTab)) state.activeTab = state.tabs.length ? state.tabs[0].id : null;
+  treeReset();
+  if (state.pane) { if (state.tabs.length) renderPane(); else closePane(); }
+  loadTasks(false);
+  loadSubagents();
+  renderOverview();
+}
+
+// ── Background tasks ────────────────────────────────────────────────────
+
+let taskPoll = null;
+let tasksSoon = null;
+
+function loadTasksSoon() {
+  clearTimeout(tasksSoon);
+  tasksSoon = setTimeout(() => loadTasks(), 400);
+}
+
+async function loadTasks(rerender) {
+  if (!state.sid) { paneData.tasks = []; renderOverview(); return; }
+  const sid = state.sid;
+  const r = await api(`/sessions/${encodeURIComponent(sid)}/bg`);
+  if (sid !== state.sid) return;
+  paneData.tasks = (r.ok && r.data && r.data.tasks) || [];
+  renderOverview();
+  const t = activeTab();
+  if (state.pane && t && (t.kind === 'task' || (t.kind === 'new' && rerender !== false))) {
+    if (t.kind === 'task') renderTaskList(t); else ntSearch(t);
+  }
+}
+
+function renderTaskList(t) {
+  const list = el('task-list');
+  if (!list) return;
+  list.innerHTML = paneData.tasks.length
+    ? paneData.tasks.map((k) =>
+      `<div class="ft-row tk-row${(k.key || k.id) === t.tid ? ' current' : ''}" onclick="showTask('${esc(k.key || k.id)}')" data-tip="${esc(singleLine(k.command, 200))}">` +
+      `<span class="ft-ic tk-ic ${k.status === 'running' ? 'run' : (k.exit_code || k.status !== 'done') ? 'bad' : ''}">${taskIcon(k)}</span><span class="ft-name">${esc(taskTitle(k))}</span></div>`).join('')
+    : `<div class="ft-row ft-muted">No background tasks in this session.</div>`;
+}
+
+function findTask(key) {
+  return paneData.tasks.find((x) => (x.key || x.id) === key) || null;
+}
+
+function showTask(tid) {
+  const t = activeTab();
+  if (t && t.kind === 'task') { t.tid = tid; renderTabs(); renderTaskList(t); loadTaskOutput(t); }
+  else addTab({ kind: 'task', tid });
+}
+
+async function loadTaskOutput(t) {
+  clearTimeout(taskPoll);
+  const main = el('task-main');
+  if (!main || !state.sid) return;
+  if (!t.tid) { main.innerHTML = `<div class="fv-empty">Pick a task.</div>`; return; }
+  const r = await api(`/sessions/${encodeURIComponent(state.sid)}/bg/${encodeURIComponent(t.tid)}`);
+  if (activeTab() !== t || !el('task-main')) return;
+  if (!r.ok) { main.innerHTML = `<div class="fv-empty">${esc((r.data && r.data.error) || 'This task is gone.')}</div>`; return; }
+  const k = r.data;
+  const keep = main.scrollTop + main.clientHeight >= main.scrollHeight - 8;
+  const out = String(k.output || '');
+  const lines = out.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  const status = k.status === 'running' ? `<span class="tk-status run">running</span>` : `<span class="tk-status ${k.exit_code || k.status !== 'done' ? 'bad' : ''}">${k.status === 'done' ? `exit ${k.exit_code}` : k.status === 'ended' ? 'ended with an earlier run' : esc(k.status)}</span>`;
+  main.innerHTML =
+    `<div class="tk-cmd"><pre>${esc(k.command)}</pre><div class="tk-cmd-side">${status}<button class="icon-btn" onclick="copyText(${esc(JSON.stringify(k.command))}, this)" data-tip="Copy command" aria-label="Copy command">${ICONS.copy}</button></div></div>` +
+    (out ? `<div class="fv-code"><pre class="fv-nums" aria-hidden="true">${lines.map((_, i) => i + 1).join('\n')}</pre><pre class="fv-text">${esc(lines.join('\n'))}</pre></div>` : `<div class="fv-empty" style="height:auto;padding:30px">No output yet.</div>`);
+  if (keep && k.status === 'running') main.scrollTop = main.scrollHeight;
+  if (k.status === 'running') taskPoll = setTimeout(() => { if (activeTab() === t) { loadTaskOutput(t); loadTasks(false); } }, 1500);
+}
+
+function copyText(s, btn) {
+  navigator.clipboard.writeText(String(s)).then(() => {
+    if (!btn) return;
+    const old = btn.getAttribute('data-tip');
+    btn.setAttribute('data-tip', 'Copied');
+    setTimeout(() => btn.setAttribute('data-tip', old || 'Copy'), 1200);
+  }, () => {});
+}
+
+// Subagents: the session keeps a record of each (and its transcript).
+let saSoon = null;
+let saPoll = null;
+
+function noteSubagent() {
+  clearTimeout(saSoon);
+  saSoon = setTimeout(() => loadSubagents(), 300);
+}
+
+async function loadSubagents() {
+  clearTimeout(saPoll);
+  if (!state.sid) { paneData.subagents = []; renderOverview(); return; }
+  const sid = state.sid;
+  const r = await api(`/sessions/${encodeURIComponent(sid)}/subagents`);
+  if (sid !== state.sid) return;
+  paneData.subagents = (r.ok && r.data && r.data.subagents) || [];
+  renderOverview();
+  const t = activeTab();
+  if (state.pane && t && t.kind === 'new') ntSearch(t);
+  if (paneData.subagents.some((a) => a.status === 'running')) saPoll = setTimeout(loadSubagents, 4000);
+}
+
+function openSubagent(id) {
+  const have = state.tabs.find((t) => t.kind === 'subagent' && t.said === id);
+  if (have) { selectTab(have.id); return; }
+  addTab({ kind: 'subagent', said: id });
+}
+
+function findSubagent(id) {
+  return paneData.subagents.find((a) => a.id === id) || null;
+}
+
+let saViewPoll = null;
+
+async function loadSubagentView(t) {
+  clearTimeout(saViewPoll);
+  const main = el('sa-main');
+  if (!main || !state.sid) return;
+  const r = await api(`/sessions/${encodeURIComponent(state.sid)}/subagents/${encodeURIComponent(t.said)}`);
+  if (activeTab() !== t || !el('sa-main')) return;
+  if (!r.ok) { main.innerHTML = `<div class="fv-empty">${esc((r.data && r.data.error) || 'This subagent is gone.')}</div>`; return; }
+  const a = r.data.subagent;
+  const keep = main.scrollTop + main.clientHeight >= main.scrollHeight - 8;
+  const head = el('sa-head');
+  if (head) head.innerHTML = `<span class="ov-ic ${runClass(a.status)}">${runIcon(a.status)}</span><span class="sa-name" title="${esc(a.title)}">${esc(a.title || 'Subagent')}</span>`;
+  main.innerHTML = subagentBody(a, r.data.items || [], r.data.has_transcript, t);
+  if (keep && a.status === 'running') main.scrollTop = main.scrollHeight;
+  if (a.status === 'running') saViewPoll = setTimeout(() => { if (activeTab() === t) loadSubagentView(t); }, 2000);
+}
+
+function fmtSpan(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60 ? `${s % 60}s` : ''}`.trim();
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+// The transcript: its task, then text, with runs of tool calls folded into
+// "Worked: N tool calls" (click to see them).
+function subagentBody(a, items, hasTranscript, t) {
+  t.open = t.open || {};
+  let first = true;
+  const blocks = [];
+  let tools = [];
+  const flush = () => {
+    if (!tools.length) return;
+    const k = blocks.length;
+    const open = !!t.open[k];
+    const errs = tools.filter((x) => x.err).length;
+    blocks.push(`<div class="sa-work"><button class="sa-worked" onclick="saFold(${k})">${open ? 'Hide' : 'Worked:'} ${tools.length} tool ${tools.length === 1 ? 'call' : 'calls'}${errs ? `, ${errs} failed` : ''} <span class="ov-caret${open ? ' open' : ''}">${svg(13, '<path d="M8 6l4 4-4 4"/>')}</span></button>` +
+      (open ? `<div class="sa-tools">${tools.map((x) => `<div class="sa-tool${x.err ? ' bad' : ''}">${toolSummary(`${x.name} ${JSON.stringify(x.input || {})}`, '')}</div>`).join('')}</div>` : '') + `</div>`);
+    tools = [];
+  };
+  const errIds = new Set(items.filter((x) => x.type === 'tool_error').map((x) => x.id));
+  for (const it of items) {
+    if (it.type === 'tool') { tools.push({ name: it.name, input: it.input, err: errIds.has(it.id) }); continue; }
+    if (it.type !== 'text') continue;
+    flush();
+    if (it.role === 'user') {
+      if (first) { first = false; continue; }
+      blocks.push(`<div class="sa-user">${esc(it.text)}</div>`);
+    } else {
+      blocks.push(`<div class="sa-text md">${renderMarkdown(it.text)}</div>`);
+    }
+  }
+  flush();
+  const meta = [a.role, a.turns ? `${a.turns} turns` : '', a.tool_calls ? `${a.tool_calls} tool calls` : '',
+    a.finished_ms && a.started_ms ? `took ${fmtSpan(a.finished_ms - a.started_ms)}` : a.started_ms ? `started ${agoText(a.started_ms)}` : ''].filter(Boolean).join(' · ');
+  const tail = a.status === 'running'
+    ? `<div class="sa-live">${ICONS.run}<span>Working…</span></div>`
+    : (!hasTranscript && a.output ? `<div class="sa-text md">${renderMarkdown(a.output)}</div>` : '');
+  return `<details class="sa-task"><summary>Task</summary><pre>${esc(a.task)}</pre></details>` +
+    (blocks.length ? blocks.join('') : (a.status === 'running' ? '' : `<div class="fv-empty" style="height:auto;padding:24px">${hasTranscript ? 'No messages.' : 'No transcript was kept for this subagent.'}</div>`)) +
+    tail + `<div class="sa-meta">${esc(meta)}</div>`;
+}
+
+function saFold(k) {
+  const t = activeTab();
+  if (!t || t.kind !== 'subagent') return;
+  t.open = t.open || {};
+  t.open[k] = !t.open[k];
+  loadSubagentView(t);
+}
+
+// ── New tab: search tabs, files and more ────────────────────────────────
+
+let ntTimer = null;
+let ntFiles = { q: '', list: [] };
+
+function ntClear() {
+  const t = activeTab();
+  if (!t || t.kind !== 'new') return;
+  t.q = '';
+  el('nt-input').value = '';
+  el('nt-input').focus();
+  ntSearch(t);
+}
+
+function ntItems(t) {
+  const q = (t.q || '').trim().toLowerCase();
+  const groups = [];
+  const has = (s) => String(s || '').toLowerCase().includes(q);
+  if (!q) {
+    const acts = [{ icon: ICONS.file, label: 'Open File', go: () => openFilesTab(t.id) }];
+    for (const p of state.panels || []) {
+      if (p.kind === 'workspace_files') continue;
+      acts.push({ icon: panelIcon(p), label: p.title || p.id, go: () => { closeTab(t.id); openPanel(p.id); } });
+    }
+    groups.push({ items: acts });
+  } else {
+    const tabs = state.tabs.filter((x) => x.id !== t.id && x.kind !== 'new' && has(tabLabel(x) + ' ' + (x.path || '')));
+    if (tabs.length) groups.push({ label: 'Tabs', items: tabs.map((x) => ({ icon: tabIcon(x), label: tabLabel(x), sub: x.path ? dirOf(x.path) : '', go: () => { closeTab(t.id); selectTab(x.id); } })) });
+    if (ntFiles.q === q && ntFiles.list.length) groups.push({ label: 'Files', items: ntFiles.list.map((p) => ({ icon: fileGlyph(p.split('/').pop()), label: p.split('/').pop(), sub: dirOf(p), go: () => openFileTab(p, 0, 0, t.id) })) });
+  }
+  const sa = paneData.subagents.map((a, i) => ({ a, i })).filter(({ a }) => !q || has(`${a.title} ${a.task}`));
+  if (sa.length) {
+    const all = t.expand === 'subagents' || !!q;
+    groups.push({ label: 'Subagents', count: q ? 0 : paneData.subagents.length, more: !all && sa.length > 4 ? 'subagents' : '', items: (all ? sa : sa.slice(0, 4)).map(({ a }) => ({ icon: runIcon(a.status), label: a.title, go: () => addTab({ kind: 'subagent', said: a.id }, t.id) })) });
+  }
+  const tk = paneData.tasks.filter((k) => !q || has(taskTitle(k) + ' ' + k.command));
+  if (tk.length) {
+    const all = t.expand === 'tasks' || !!q;
+    groups.push({ label: 'Background Tasks', count: q ? 0 : paneData.tasks.length, more: !all && tk.length > 4 ? 'tasks' : '', items: (all ? tk : tk.slice(0, 4)).map((k) => ({ icon: taskIcon(k), label: taskTitle(k), tail: q ? singleLine(k.command, 300) : '', go: () => addTab({ kind: 'task', tid: k.key || k.id }, t.id) })) });
+  }
+  return groups;
+}
+
+function dirOf(p) {
+  const i = p.lastIndexOf('/');
+  return i > 0 ? p.slice(0, i) : '';
+}
+
+function ntSearch(t) {
+  const q = (t.q || '').trim().toLowerCase();
+  const clr = el('nt-clear');
+  if (clr) clr.hidden = !q;
+  ntRender(t);
+  if (q && ntFiles.q !== q) {
+    clearTimeout(ntTimer);
+    ntTimer = setTimeout(async () => {
+      const r = await api(`${filesBase()}/find?q=${encodeURIComponent(q)}`);
+      ntFiles = { q, list: (r.ok && r.data && r.data.files) || [] };
+      if (activeTab() === t && (t.q || '').trim().toLowerCase() === q) ntRender(t);
+    }, 120);
+  }
+}
+
+function ntRender(t) {
+  const box = el('nt-results');
+  if (!box) return;
+  const groups = ntItems(t);
+  t.flat = [];
+  let html = '';
+  for (const g of groups) {
+    if (g.label) html += `<div class="nt-label">${esc(g.label)}${g.count ? ` <span class="ov-count">${g.count}</span>` : ''}</div>`;
+    for (const it of g.items) {
+      const i = t.flat.length;
+      t.flat.push(it);
+      html += `<div class="nt-item${i === (t.sel || 0) && (t.q || '').trim() ? ' sel' : ''}" data-i="${i}" onmousemove="ntHover(${i})" onclick="ntGo(${i})">` +
+        `<span class="nt-ic">${it.icon}</span><span class="nt-name">${esc(it.label)}</span>` +
+        (it.sub ? `<span class="nt-sub">${esc(it.sub)}</span>` : '') +
+        (it.tail ? `<span class="nt-tail">${esc(it.tail)}</span>` : '') + `</div>`;
+    }
+    if (g.more) html += `<button class="nt-more" onclick="ntExpand('${g.more}')">See all</button>`;
+  }
+  if (!t.flat.length) html = `<div class="nt-none">${(t.q || '').trim() ? (ntFiles.q === (t.q || '').trim().toLowerCase() ? 'Nothing found.' : 'Searching…') : ''}</div>`;
+  box.innerHTML = html;
+}
+
+function ntHover(i) {
+  const t = activeTab();
+  if (!t || t.sel === i) return;
+  t.sel = i;
+  document.querySelectorAll('.nt-item').forEach((n) => n.classList.toggle('sel', +n.dataset.i === i));
+}
+
+function ntGo(i) {
+  const t = activeTab();
+  const it = t && t.flat && t.flat[i];
+  if (it) it.go();
+}
+
+function ntExpand(what) {
+  const t = activeTab();
+  if (!t) return;
+  t.expand = what;
+  ntRender(t);
+}
+
+function ntKey(e, t) {
+  const n = (t.flat || []).length;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!n) return;
+    t.sel = ((t.sel || 0) + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+    document.querySelectorAll('.nt-item').forEach((x) => x.classList.toggle('sel', +x.dataset.i === t.sel));
+    const s = document.querySelector('.nt-item.sel');
+    if (s) s.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    ntGo(t.sel || 0);
+  } else if (e.key === 'Escape' && t.q) {
+    e.stopPropagation();
+    ntClear();
+  }
+}
+
+// ── Files ───────────────────────────────────────────────────────────────
+// The tree loads one folder at a time; the session's own workspace when a
+// session is open (those paths relay to the terminal that runs it).
+
+const files = { root: '', open: new Set(['']), dirs: new Map(), loading: new Set(), forSid: undefined };
+
+function filesBase() {
+  return state.sid ? `/sessions/${encodeURIComponent(state.sid)}` : '/workspace';
+}
+
+function treeReset() {
+  files.forSid = state.sid;
+  files.dirs = new Map();
+  files.loading = new Set();
+  files.open = new Set(['']);
+  files.root = '';
+}
+
+async function loadDir(rel) {
+  files.loading.add(rel);
+  const r = await api(`${filesBase()}/dir?path=${encodeURIComponent(rel)}`);
+  files.loading.delete(rel);
+  if (r.ok) {
+    if (rel === '') files.root = r.data.root || 'workspace';
+    files.dirs.set(rel, { entries: r.data.entries || [], more: !!r.data.more });
+  } else {
+    files.dirs.set(rel, { entries: [], err: (r.data && r.data.error) || 'Cannot list this folder' });
+  }
+}
+
+async function loadTreeRoot() {
+  await loadDir('');
+  renderTree();
+  const t = activeTab();
+  if (t && t.kind === 'file' && t.path && !t.editing && el('fv-bar')) renderFileView(t);
+}
+
+async function refreshTree() {
+  const open = [...files.open];
+  files.dirs = new Map();
+  await Promise.all(open.map((d) => loadDir(d)));
+  renderTree();
+  const t = activeTab();
+  if (t && t.kind === 'file' && t.path && !t.editing) openFileTab(t.path, t.line, t.lineEnd, null, true);
+}
+
+async function revealInTree(p) {
+  const parts = p.split('/');
+  let cur = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = cur ? `${cur}/${parts[i]}` : parts[i];
+    files.open.add(cur);
+    if (!files.dirs.has(cur)) await loadDir(cur);
+  }
+  renderTree();
+  const row = document.querySelector('.ft-row.current');
+  if (row) row.scrollIntoView({ block: 'nearest' });
+}
+
+async function toggleDir(enc) {
+  const rel = decodeURIComponent(enc);
+  if (files.open.has(rel)) {
+    files.open.delete(rel);
+  } else {
+    files.open.add(rel);
+    if (!files.dirs.has(rel)) { renderTree(); await loadDir(rel); }
+  }
+  renderTree();
+}
+
+function treeRows(rel, depth, curPath) {
+  const d = files.dirs.get(rel);
+  if (!d) return files.loading.has(rel) ? `<div class="ft-row ft-muted" style="--d:${depth}">Loading…</div>` : '';
+  if (d.err) return `<div class="ft-row ft-err" style="--d:${depth}">${esc(d.err)}</div>`;
+  let out = '';
+  for (const e of d.entries) {
+    const enc = encodeURIComponent(e.path);
+    if (e.dir) {
+      const open = files.open.has(e.path);
+      out += `<div class="ft-row${open ? ' open' : ''}" style="--d:${depth}" onclick="toggleDir('${enc}')">` +
+        `<span class="ft-chev">${ICONS.chev}</span><span class="ft-ic">${ICONS.folder}</span><span class="ft-name">${esc(e.name)}</span></div>`;
+      if (open) out += treeRows(e.path, depth + 1, curPath);
+    } else {
+      out += `<div class="ft-row${e.path === curPath ? ' current' : ''}" style="--d:${depth}" onclick="openFileTab(decodeURIComponent('${enc}'))">` +
+        `<span class="ft-chev"></span><span class="ft-ic">${fileGlyph(e.name)}</span><span class="ft-name">${esc(e.name)}</span></div>`;
+    }
+  }
+  if (d.more) out += `<div class="ft-row ft-muted" style="--d:${depth}">… more not shown</div>`;
+  if (!d.entries.length) out += `<div class="ft-row ft-muted" style="--d:${depth}">Empty</div>`;
+  return out;
+}
+
+function renderTree() {
+  const tr = el('ft-tree');
+  if (!tr) return;
+  const t = activeTab();
+  const curPath = t && t.kind === 'file' ? t.path : '';
+  const open = files.open.has('');
+  tr.innerHTML =
+    `<div class="ft-row${open ? ' open' : ''}" style="--d:0" onclick="toggleDir('')">` +
+    `<span class="ft-chev">${ICONS.chev}</span><span class="ft-ic">${ICONS.folder}</span><span class="ft-name">${esc(files.root || '…')}</span></div>` +
+    (open ? treeRows('', 1, curPath) : '');
+}
+
+// Open `rel` in a file tab: the tab already showing it, else the active file
+// tab (or `replaceId`), else a new one. `line`/`lineEnd` mark a range.
+async function openFileTab(rel, line, lineEnd, replaceId, quiet) {
+  let t = state.tabs.find((x) => x.kind === 'file' && x.path === rel);
+  if (!t) {
+    const cur = replaceId ? state.tabs.find((x) => x.id === replaceId) : activeTab();
+    if (cur && ((cur.kind === 'file' && !cur.editing) || cur.id === replaceId)) {
+      t = { kind: 'file', id: cur.id };
+      state.tabs[state.tabs.indexOf(cur)] = t;
+    } else {
+      t = { kind: 'file' };
+      state.tabs.push(t);
+      t.id = `t${++tabSeq}`;
+    }
+  }
+  t.path = rel;
+  t.line = line || 0;
+  t.lineEnd = lineEnd || line || 0;
+  state.activeTab = t.id;
+  showPane();
+  t.image = isImagePath(rel);
+  if (t.image) {
+    t.loading = false;
+    t.err = '';
+    t.zoom = t.zoom || 1;
+    renderPane();
+    if (!rel.startsWith('/')) revealInTree(rel);
+    resolveRef(rel).then((v) => { if (v && t.path === rel) { t.abs = v.abs; renderTabs(); } });
+    return;
+  }
+  if (!quiet) { t.loading = true; t.err = ''; }
+  renderPane();
+  if (!rel.startsWith('/')) revealInTree(rel);
+  const r = await api(`${filesBase()}/file?path=${encodeURIComponent(rel)}`);
+  if (t.path !== rel) return;
+  t.loading = false;
+  t.err = '';
+  t.content = '';
+  if (!r.ok) t.err = (r.data && r.data.error) || 'Cannot read this file';
+  else if (r.data.too_big) t.err = `This file is ${Math.round((r.data.size || 0) / 1024)} KB, too big to show here.`;
+  else if (r.data.binary) t.err = 'This is a binary file.';
+  else t.content = r.data.content || '';
+  if (r.ok) t.abs = r.data.abs || '';
+  if (activeTab() === t) { renderTabs(); renderFileView(t); }
+}
+
+function crumbsHtml(t) {
+  // A file outside the workspace (another worktree): its absolute path, with
+  // the home folder as ~.
+  const outside = t.path.startsWith('/');
+  const parts = (outside ? t.path.replace(/^\/Users\/[^/]+/, '~') : t.path).split('/').filter(Boolean);
+  const head = [outside ? '' : files.root, ...parts.slice(0, -1)].filter(Boolean).map((p) => `<span class="fv-crumb">${esc(p)}</span><span class="fv-sep">${ICONS.chev}</span>`).join('');
+  const last = parts[parts.length - 1];
+  return head + `<span class="fv-crumb fv-cur"><span class="ft-ic">${fileGlyph(last)}</span>${esc(last)}</span>`;
+}
+
+const LINE_PX = 20;
+
+function renderFileView(t) {
+  const bar = el('fv-bar');
+  const main = el('fv-main');
+  if (!bar || !main) return;
+  renderTree();
+  if (!t.path) {
+    bar.innerHTML = '';
+    main.innerHTML = `<div class="fv-empty"><button class="btn" onclick="openNewTab()">Open File</button><div class="fv-hint">or pick one in the workspace tree</div></div>`;
+    return;
+  }
+  if (t.image) {
+    bar.innerHTML = `<div class="fv-crumbs">${crumbsHtml(t)}</div><div class="fv-actions">${imageZoomBar(t.zoom)}` +
+      `<button class="icon-btn" onclick="imageMenu(this)" data-tip="More" aria-label="More">${ICONS.more}</button></div>`;
+    main.innerHTML = imageViewHtml(rawUrl(t.path), t.zoom);
+    return;
+  }
+  const note = t.note ? `<span class="fv-note">${esc(t.note)}</span>` : '';
+  const actions = t.editing
+    ? `<button class="btn btn-sm btn-accent" onclick="saveFile()">Save</button><button class="btn btn-sm" onclick="cancelEdit()">Cancel</button>`
+    : `${note}` + (isMarkdownPath(t.path) && t.content != null && !t.err
+      ? `<div class="seg md-seg"><button class="${mdPreview(t) ? 'on' : ''}" onclick="setMdView('preview')">Preview</button><button class="${mdPreview(t) ? '' : 'on'}" onclick="setMdView('raw')">Raw</button></div>`
+      : '') +
+      `<button class="icon-btn" onclick="fileMenu(this)" data-tip="More" aria-label="More">${ICONS.more}</button>` +
+      `<button class="icon-btn" onclick="reloadFile()" data-tip="Reload" aria-label="Reload">${ICONS.refresh}</button>`;
+  bar.innerHTML = `<div class="fv-crumbs">${crumbsHtml(t)}</div><div class="fv-actions">${actions}</div>`;
+  if (t.loading) {
+    main.innerHTML = `<div class="fv-empty">Loading…</div>`;
+  } else if (t.err) {
+    main.innerHTML = `<div class="fv-empty">${esc(t.err)}</div>`;
+  } else if (t.editing) {
+    main.innerHTML = `<textarea id="fv-edit" class="fv-edit" spellcheck="false"></textarea>`;
+    const ta = el('fv-edit');
+    ta.value = t.draft != null ? t.draft : t.content;
+    ta.addEventListener('input', () => { t.draft = ta.value; });
+    ta.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); }
+      if (e.key === 'Tab') { e.preventDefault(); ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end'); t.draft = ta.value; }
+    });
+    ta.focus();
+  } else {
+    main.innerHTML = fileBodyHtml(t);
+    if (t.line && !mdPreview(t)) main.scrollTop = Math.max(0, (t.line - 1) * LINE_PX - main.clientHeight / 3);
+    if (t.find && t.find.q) applyFind(t, false);
+  }
+}
+
+// Markdown opens as a preview; Raw shows the source with line numbers (and
+// is what a link to a line opens).
+function isMarkdownPath(p) {
+  return /\.(md|markdown|mdx)$/i.test(String(p || ''));
+}
+
+function mdPreview(t) {
+  if (!isMarkdownPath(t.path)) return false;
+  if (t.mdView) return t.mdView === 'preview';
+  return !t.line;
+}
+
+function setMdView(v) {
+  const t = activeTab();
+  if (!t || t.kind !== 'file') return;
+  t.mdView = v;
+  renderFileView(t);
+}
+
+function fileBodyHtml(t) {
+  if (mdPreview(t)) return `<div class="md-preview msg-prose">${renderMarkdown(t.content || '')}</div>`;
+  return codeHtml(t.content, t.path, t.line, t.lineEnd);
+}
+
+function reloadFile() {
+  const t = activeTab();
+  if (t && t.kind === 'file' && t.path) openFileTab(t.path, t.line, t.lineEnd, null, true);
+}
+
+function editFile() {
+  const t = activeTab();
+  t.editing = true; t.note = ''; t.draft = null;
+  closeFind();
+  renderFileView(t);
+}
+
+function cancelEdit() {
+  const t = activeTab();
+  t.editing = false; t.draft = null;
+  renderFileView(t);
+}
+
+async function saveFile() {
+  const t = activeTab();
+  const ta = el('fv-edit');
+  if (!t || !ta || !t.path) return;
+  const content = ta.value;
+  const r = await api(`${filesBase()}/file`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: openFilePath, content: nextContent }),
+    body: JSON.stringify({ path: t.path, content }),
   });
-  if (!r.ok) {
-    const pv = el('file-preview');
-    if (pv) {
-      const err = document.createElement('div');
-      err.style.color = 'var(--err)';
-      err.style.marginTop = '6px';
-      err.textContent = (r.data && r.data.error) || 'Save failed';
-      pv.appendChild(err);
+  if (!r.ok) { await uiAlert('Not saved', (r.data && r.data.error) || 'Save failed'); return; }
+  t.content = content;
+  t.editing = false;
+  t.draft = null;
+  t.note = 'Saved';
+  renderFileView(t);
+}
+
+// The ⋮ menu of a file.
+function fileMenu(btn) {
+  const t = activeTab();
+  if (!t) return;
+  popMenu(btn, [
+    { icon: ICONS.copy, label: 'Copy Content', go: () => navigator.clipboard.writeText(t.content || '') },
+    { icon: ICONS.download, label: 'Download File', go: () => downloadText(t.path.split('/').pop(), t.content || '') },
+    { icon: ICONS.copy, label: 'Copy Path', go: () => navigator.clipboard.writeText(t.abs || t.path) },
+    { icon: ICONS.search, label: 'Search', go: () => openFind() },
+  ]);
+}
+
+function popMenu(anchor, items) {
+  document.querySelectorAll('.act-menu').forEach((m) => m.remove());
+  const m = document.createElement('div');
+  m.className = 'act-menu';
+  m.innerHTML = items.map((it, i) => `<button class="act-item" data-i="${i}"><span class="ov-ic">${it.icon}</span><span>${esc(it.label)}</span></button>`).join('');
+  document.body.appendChild(m);
+  const r = anchor.getBoundingClientRect();
+  m.style.top = `${r.bottom + 6}px`;
+  m.style.left = `${Math.max(8, Math.min(window.innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth))}px`;
+  m.addEventListener('click', (e) => {
+    const b = e.target.closest('.act-item');
+    if (!b) return;
+    m.remove();
+    items[+b.dataset.i].go();
+  });
+  setTimeout(() => {
+    const off = (e) => { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('mousedown', off); } };
+    document.addEventListener('mousedown', off);
+  }, 0);
+}
+
+function downloadText(name, text) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' }));
+  a.download = name || 'file';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+// Find in the open file: every match is marked; Enter / Shift+Enter walk them.
+function openFind() {
+  const t = activeTab();
+  const box = el('fv-find');
+  if (!t || !box || t.editing) return;
+  t.find = t.find || { q: '', idx: 0 };
+  box.hidden = false;
+  box.innerHTML = `${ICONS.search}<input id="fv-find-in" class="fv-find-in" placeholder="Find in file" spellcheck="false"/>` +
+    `<span id="fv-find-n" class="fv-find-n"></span>` +
+    `<button class="icon-btn" onclick="findStep(-1)" aria-label="Previous match">${ICONS.up}</button>` +
+    `<button class="icon-btn" onclick="findStep(1)" aria-label="Next match">${ICONS.down}</button>` +
+    `<button class="icon-btn" onclick="closeFind()" aria-label="Close find">${ICONS.close}</button>`;
+  const inp = el('fv-find-in');
+  inp.value = t.find.q;
+  inp.addEventListener('input', () => { t.find.q = inp.value; t.find.idx = 0; applyFind(t, true); });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); findStep(e.shiftKey ? -1 : 1); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeFind(); }
+  });
+  inp.focus();
+  inp.select();
+  applyFind(t, true);
+}
+
+function closeFind() {
+  const t = activeTab();
+  const box = el('fv-find');
+  if (box) box.hidden = true;
+  if (t && t.find) { t.find.q = ''; if (t.kind === 'file' && !t.editing && el('fv-main') && t.content != null && !t.err && t.path) { const m = el('fv-main'); const st = m.scrollTop; m.innerHTML = fileBodyHtml(t); m.scrollTop = st; } }
+}
+
+function applyFind(t, scroll) {
+  const main = el('fv-main');
+  const pre = main && main.querySelector('.fv-text');
+  if (!pre) return;
+  const st = main.scrollTop;
+  main.innerHTML = fileBodyHtml(t);
+  main.scrollTop = st;
+  const q = (t.find.q || '').toLowerCase();
+  const n = el('fv-find-n');
+  if (!q) { if (n) n.textContent = ''; return; }
+  const text = main.querySelector('.fv-text');
+  const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const s = node.nodeValue;
+    const lo = s.toLowerCase();
+    let i = lo.indexOf(q);
+    if (i < 0) continue;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    while (i >= 0) {
+      frag.appendChild(document.createTextNode(s.slice(last, i)));
+      const mk = document.createElement('mark');
+      mk.className = 'fv-mark';
+      mk.textContent = s.slice(i, i + q.length);
+      frag.appendChild(mk);
+      last = i + q.length;
+      i = lo.indexOf(q, last);
     }
+    frag.appendChild(document.createTextNode(s.slice(last)));
+    node.parentNode.replaceChild(frag, node);
+  }
+  const marks = text.querySelectorAll('.fv-mark');
+  if (n) n.textContent = marks.length ? `${Math.min(t.find.idx, marks.length - 1) + 1} of ${marks.length}` : 'No results';
+  if (marks.length) {
+    t.find.idx = Math.min(t.find.idx, marks.length - 1);
+    const cur = marks[t.find.idx];
+    cur.classList.add('cur');
+    if (scroll) cur.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+}
+
+function findStep(d) {
+  const t = activeTab();
+  if (!t || !t.find) return;
+  const marks = document.querySelectorAll('#fv-main .fv-mark');
+  if (!marks.length) return;
+  t.find.idx = (t.find.idx + d + marks.length) % marks.length;
+  marks.forEach((m, i) => m.classList.toggle('cur', i === t.find.idx));
+  marks[t.find.idx].scrollIntoView({ block: 'center', inline: 'nearest' });
+  const n = el('fv-find-n');
+  if (n) n.textContent = `${t.find.idx + 1} of ${marks.length}`;
+}
+
+// ── Files named in the chat ─────────────────────────────────────────────
+// Inline code and tool cards that look like a path (`src/main.xo:12-20`)
+// open the file in the pane, the range marked. Hover shows the full path.
+
+const FILE_REF_RE = /^(?:~?\/|\.{1,2}\/)?(?:[\w@+.-]+\/)*[\w@+-][\w@+.-]*\.[A-Za-z][\w]{0,7}(?::(\d+)(?:[-–](\d+))?)?$/;
+
+function looksLikeFileRef(s) {
+  const t = String(s || '').trim();
+  if (t.length < 3 || t.length > 300 || !FILE_REF_RE.test(t)) return false;
+  return !/^\d/.test(t) && !/^(e\.g|i\.e|etc)\./i.test(t);
+}
+
+function splitFileRef(s) {
+  const m = /^(.*?)(?::(\d+)(?:[-–](\d+))?)?$/.exec(String(s).trim());
+  return { path: m[1], line: m[2] ? +m[2] : 0, lineEnd: m[3] ? +m[3] : 0 };
+}
+
+const refCache = new Map();
+
+// One lookup at a time, each asked once: hovering over many links must not
+// take every connection the browser keeps to the daemon.
+let refChain = Promise.resolve();
+
+function resolveRef(p) {
+  const key = `${state.sid || ''}|${p}`;
+  if (refCache.has(key)) return Promise.resolve(refCache.get(key));
+  const url = `${filesBase()}/resolve?path=${encodeURIComponent(p)}`;
+  const job = refChain.then(async () => {
+    const r = await api(url);
+    const v = r.ok ? r.data : null;
+    refCache.set(key, v);
+    return v;
+  }).catch(() => null);
+  refCache.set(key, job);
+  job.then((v) => refCache.set(key, v));
+  refChain = job;
+  return job;
+}
+
+async function openFileRef(ref) {
+  const { path: p, line, lineEnd } = splitFileRef(ref);
+  const v = await resolveRef(p);
+  if (!v) return; // the link's tooltip already says it is not found
+  openFileTab(v.path, line, lineEnd, null);
+}
+
+document.addEventListener('click', (e) => {
+  const im = e.target.closest && e.target.closest('[data-imgurl]');
+  if (im && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault();
+    e.stopPropagation();
+    openImageUrl(im.dataset.imgurl);
     return;
   }
-  openFileContent = nextContent;
-  renderFilePreview(false, 'Saved');
+  const r = e.target.closest && e.target.closest('[data-fileref]');
+  if (!r) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openFileRef(r.dataset.fileref);
+}, true);
+
+document.addEventListener('mouseover', async (e) => {
+  const r = e.target.closest && e.target.closest('[data-fileref]');
+  if (!r || r.dataset.tip || r.dataset.checking) return;
+  r.dataset.checking = '1';
+  const v = await resolveRef(splitFileRef(r.dataset.fileref).path);
+  // Only the tooltip changes: the link keeps its look either way (a click on
+  // one that names no file of the workspace says so in the chat).
+  r.dataset.tip = v ? v.abs : 'Not found in this workspace';
+});
+
+// A file named in a reply: its type's icon, then the name, in link color
+// (no code box). `inner` is already escaped.
+function fileLinkHtml(raw, inner) {
+  const name = splitFileRef(raw).path.split('/').pop();
+  return `<span class="file-ref file-link" data-fileref="${esc(raw)}" data-label="${esc(raw)}" role="link" tabindex="0"><span class="fl-ic">${fileGlyph(name)}</span>${inner}</span>`;
+}
+
+// A small highlighter: strings, comments, numbers, keywords; one line at a
+// time, carrying an open block comment to the next line.
+const HL_KEYWORDS = new Set('fn func function def let var const pub use uses import from export return if else elif for while loop in match case switch break continue struct enum type interface impl trait class extends new try catch finally throw raise async await yield defer go package module mod self this true false null nil None True False and or not with as is static public private protected void int bool string Str Int Bool'.split(' '));
+
+function hlLang(p) {
+  const name = p.split('/').pop().toLowerCase();
+  const ext = name.includes('.') ? name.split('.').pop() : name;
+  if (['json'].includes(ext)) return { line: null, block: false, json: true };
+  if (['py', 'sh', 'bash', 'zsh', 'yml', 'yaml', 'toml', 'rb', 'makefile', 'dockerfile', 'conf', 'ini', 'env', 'gitignore'].includes(ext)) return { line: '#', block: false };
+  if (['css'].includes(ext)) return { line: null, block: true };
+  if (['md', 'markdown', 'mdx'].includes(ext)) return { md: true };
+  if (['txt'].includes(ext)) return { plain: true };
+  return { line: '//', block: true };
+}
+
+// Markdown source: headings, fences, `code`, **bold**, list markers, links.
+function hlMdLine(s, st) {
+  if (/^\s*(```|~~~)/.test(s)) { st.fence = !st.fence; return `<span class="md-fence">${esc(s)}</span>`; }
+  if (st.fence) return `<span class="md-code">${esc(s)}</span>`;
+  if (/^#{1,6}\s/.test(s)) return `<span class="md-h">${esc(s)}</span>`;
+  let h = esc(s);
+  h = h.replace(/`[^`]+`/g, (m) => `<span class="md-code">${m}</span>`);
+  h = h.replace(/\*\*[^*]+\*\*/g, (m) => `<span class="md-b">${m}</span>`);
+  h = h.replace(/\[[^\]]+\]\([^)]+\)/g, (m) => `<span class="md-link">${m}</span>`);
+  h = h.replace(/^(\s*)([-*+]|\d+\.)(\s)/, '$1<span class="md-li">$2</span>$3');
+  h = h.replace(/^(\s*)(&gt;)/, '$1<span class="md-li">$2</span>');
+  return h;
+}
+
+function hlLine(s, lang, st) {
+  if (lang.plain) return esc(s);
+  if (lang.md) return hlMdLine(s, st);
+  let out = '';
+  let i = 0;
+  const n = s.length;
+  const span = (cls, t) => `<span class="hl-${cls}">${esc(t)}</span>`;
+  while (i < n) {
+    if (st.block) {
+      const e = s.indexOf('*/', i);
+      if (e < 0) { out += span('com', s.slice(i)); return out; }
+      out += span('com', s.slice(i, e + 2)); i = e + 2; st.block = false; continue;
+    }
+    const c = s[i];
+    if (lang.block && c === '/' && s[i + 1] === '*') { st.block = true; continue; }
+    if (lang.line && s.startsWith(lang.line, i) && (lang.line !== '#' || i === 0 || /\s/.test(s[i - 1]))) { out += span('com', s.slice(i)); return out; }
+    if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1;
+      while (j < n && s[j] !== c) j += s[j] === '\\' ? 2 : 1;
+      const str = s.slice(i, Math.min(j + 1, n));
+      const isKey = lang.json && /^\s*:/.test(s.slice(j + 1));
+      out += span(isKey ? 'key' : 'str', str); i = j + 1; continue;
+    }
+    if (/[0-9]/.test(c) && (i === 0 || !/[\w$]/.test(s[i - 1]))) {
+      const m = /^(0x[0-9a-fA-F_]+|[0-9][0-9_]*(\.[0-9_]+)?([eE][+-]?[0-9]+)?)/.exec(s.slice(i));
+      out += span('num', m[0]); i += m[0].length; continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      const m = /^[A-Za-z_$][\w$]*/.exec(s.slice(i));
+      out += HL_KEYWORDS.has(m[0]) ? span('kw', m[0]) : esc(m[0]); i += m[0].length; continue;
+    }
+    out += esc(c); i++;
+  }
+  return out;
+}
+
+function codeHtml(text, p, line, lineEnd) {
+  const lang = hlLang(p);
+  const st = { block: false };
+  const lines = String(text).split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  const nums = lines.map((_, i) => i + 1).join('\n');
+  const code = lines.map((l) => hlLine(l, lang, st)).join('\n');
+  const range = line > 0 ? `<div class="fv-range" style="top:${10 + (line - 1) * LINE_PX}px;height:${(Math.max(lineEnd || line, line) - line + 1) * LINE_PX}px"></div>` : '';
+  return `<div class="fv-code">${range}<pre class="fv-nums" aria-hidden="true">${nums}</pre><pre class="fv-text">${code}</pre></div>`;
+}
+
+// ── Comment and quote ───────────────────────────────────────────────────
+// Select text in a file, a task's output or a reply: a small bar offers
+// Comment (C) and Quote (⌘I). Both wait above the composer and go with the
+// next message; comments can be edited or deleted, quotes deleted.
+
+const ctx = { comments: [], quotes: [], seq: 0 };
+let selInfo = null;
+
+function selectionSource() {
+  const s = window.getSelection();
+  if (!s || s.isCollapsed || !s.rangeCount) return null;
+  const text = s.toString();
+  if (!text.trim()) return null;
+  const r = s.getRangeAt(0);
+  const node = r.commonAncestorContainer.nodeType === 1 ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
+  const t = activeTab();
+  const pre = node.closest && node.closest('#fv-main .fv-text, #task-main .fv-text');
+  if (pre && t) {
+    const before = document.createRange();
+    before.setStart(pre, 0);
+    before.setEnd(r.startContainer, r.startOffset);
+    const line = before.toString().split('\n').length;
+    const lineEnd = line + (text.replace(/\n$/, '').split('\n').length - 1);
+    if (t.kind === 'file') return { kind: 'file', label: t.path.split('/').pop(), path: t.path, line, lineEnd, text, rect: r.getBoundingClientRect() };
+    const k = findTask(t.tid);
+    return { kind: 'task', label: k ? taskTitle(k) : 'Background task', path: '', tid: t.tid, line, lineEnd, text, rect: r.getBoundingClientRect() };
+  }
+  if (node.closest && node.closest('.msg-assistant')) return { kind: 'reply', label: 'Reply', path: '', line: 0, lineEnd: 0, text, rect: r.getBoundingClientRect() };
+  return null;
+}
+
+function hideSelBar() {
+  const b = el('sel-bar');
+  if (b) b.remove();
+}
+
+function showSelBar(info) {
+  hideSelBar();
+  selInfo = info;
+  const b = document.createElement('div');
+  b.id = 'sel-bar';
+  b.className = 'sel-bar';
+  b.innerHTML = `<button class="sel-btn" onmousedown="event.preventDefault()" onclick="startComment()">Comment <kbd>C</kbd></button>` +
+    `<button class="sel-btn" onmousedown="event.preventDefault()" onclick="addQuote()">Quote <kbd>⌘I</kbd></button>`;
+  document.body.appendChild(b);
+  const r = info.rect;
+  b.style.top = `${Math.min(window.innerHeight - 50, r.bottom + 8)}px`;
+  b.style.left = `${Math.max(8, Math.min(window.innerWidth - b.offsetWidth - 8, r.left + r.width / 2 - b.offsetWidth / 2))}px`;
+}
+
+document.addEventListener('mouseup', (e) => {
+  if (e.target.closest && e.target.closest('#sel-bar, .cm-pop')) return;
+  setTimeout(() => {
+    const info = selectionSource();
+    if (info) showSelBar(info); else hideSelBar();
+  }, 0);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!el('sel-bar') || !selInfo) return;
+  const typing = document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'c') { e.preventDefault(); startComment(); }
+  else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'i') { e.preventDefault(); addQuote(); }
+  else if (e.key === 'Escape') hideSelBar();
+});
+
+function srcRef(x) {
+  if (!x.line) return x.label;
+  return `${x.path || x.label}:${x.line}${x.lineEnd > x.line ? `-${x.lineEnd}` : ''}`;
+}
+
+function lineTag(x) {
+  return x.line ? `L${x.line}${x.lineEnd > x.line ? `-${x.lineEnd}` : ''}` : '';
+}
+
+function addQuote() {
+  const info = selInfo;
+  hideSelBar();
+  if (!info) return;
+  ctx.quotes.push({ ...info, id: ++ctx.seq, rect: null });
+  window.getSelection().removeAllRanges();
+  renderCtxBar();
+  el('prompt-input').focus();
+}
+
+// The comment box: a new comment (from the selection) or an edit (by id).
+function startComment(editId) {
+  const ed = editId ? ctx.comments.find((c) => c.id === editId) : null;
+  const info = ed || selInfo;
+  hideSelBar();
+  if (!info) return;
+  document.querySelectorAll('.cm-pop').forEach((p) => p.remove());
+  const pop = document.createElement('div');
+  pop.className = 'cm-pop';
+  pop.innerHTML = `<textarea class="cm-in" rows="2" placeholder="Add a comment"></textarea>` +
+    `<div class="cm-foot">${ed ? '<button class="cm-link cm-del">Delete</button>' : ''}<span style="flex:1"></span>` +
+    `<button class="cm-link cm-cancel">Cancel</button><button class="btn btn-accent cm-save">${ed ? 'Save Comment' : 'Add Comment'}</button></div>`;
+  document.body.appendChild(pop);
+  const r = ed ? el('ctx-bar').getBoundingClientRect() : info.rect;
+  const top = ed ? r.top - pop.offsetHeight - 8 : Math.min(window.innerHeight - pop.offsetHeight - 8, r.bottom + 8);
+  pop.style.top = `${Math.max(8, top)}px`;
+  pop.style.left = `${Math.max(8, Math.min(window.innerWidth - pop.offsetWidth - 8, r.left))}px`;
+  const ta = pop.querySelector('.cm-in');
+  ta.value = ed ? ed.comment : '';
+  ta.focus();
+  const close = () => pop.remove();
+  const save = () => {
+    const v = ta.value.trim();
+    if (!v) { ta.focus(); return; }
+    if (ed) ed.comment = v;
+    else ctx.comments.push({ ...info, id: ++ctx.seq, rect: null, comment: v });
+    window.getSelection().removeAllRanges();
+    close();
+    renderCtxBar();
+  };
+  pop.querySelector('.cm-save').onclick = save;
+  pop.querySelector('.cm-cancel').onclick = close;
+  if (ed) pop.querySelector('.cm-del').onclick = () => { deleteComment(ed.id); close(); };
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); save(); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+}
+
+function deleteComment(id) {
+  ctx.comments = ctx.comments.filter((c) => c.id !== id);
+  renderCtxBar();
+}
+
+function deleteQuote(id, ev) {
+  if (ev) ev.stopPropagation();
+  ctx.quotes = ctx.quotes.filter((q) => q.id !== id);
+  renderCtxBar();
+}
+
+function openCtxSource(x) {
+  if (x.kind === 'file' && x.path) openFileTab(x.path, x.line, x.lineEnd);
+  else if (x.kind === 'task' && x.tid) showTask(x.tid);
+}
+
+function renderCtxBar() {
+  const bar = el('ctx-bar');
+  if (!bar) return;
+  const nc = ctx.comments.length;
+  bar.hidden = !nc && !ctx.quotes.length;
+  let h = '';
+  if (nc) {
+    const groups = new Map();
+    for (const c of ctx.comments) {
+      const k = c.path || c.label;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(c);
+    }
+    let card = '';
+    for (const [, cs] of groups) {
+      card += `<div class="cc-file"><span class="ft-ic">${cs[0].kind === 'file' ? fileGlyph(cs[0].label) : ICONS.term}</span><span class="cc-name">${esc(cs[0].label)}</span><span class="ov-count">${cs.length}</span></div>` +
+        cs.map((c) => `<div class="cc-item" onclick="openCtxSource(ctx.comments.find((x) => x.id === ${c.id}))">` +
+          `<div class="cc-top"><span class="cc-line">${esc(lineTag(c))}</span><span class="cc-acts">` +
+          `<button class="ua-btn" data-tip="Edit comment" onclick="event.stopPropagation();startComment(${c.id})" aria-label="Edit comment">${svg(14, '<path d="M12.5 4.5l3 3L8 15H5v-3z"/>')}</button>` +
+          `<button class="ua-btn" data-tip="Delete comment" onclick="event.stopPropagation();deleteComment(${c.id})" aria-label="Delete comment">${svg(14, '<path d="M4.5 6h11M8 6V4.5h4V6M6 6l.75 10h6.5L14 6"/>')}</button></span></div>` +
+          `<div class="cc-text">${esc(c.comment)}</div></div>`).join('');
+    }
+    h += `<div class="ctx-comments"><span class="ctx-count">${svg(15, '<path d="M3.75 4.75h12.5v8.5h-7.5l-3.5 3v-3h-1.5z"/>')} ${nc} Comment${nc === 1 ? '' : 's'}</span><div class="cc-card">${card}</div></div>`;
+  }
+  if (ctx.quotes.length) {
+    h += `<div class="ctx-quotes">` + ctx.quotes.map((q) =>
+      `<span class="ctx-quote" onclick="openCtxSource(ctx.quotes.find((x) => x.id === ${q.id}))" data-tip="${esc(singleLine(q.text, 160))}">` +
+      `<span class="ft-ic">${q.kind === 'file' ? fileGlyph(q.label) : q.kind === 'task' ? ICONS.term : svg(14, '<path d="M3.75 4.75h12.5v8.5h-7.5l-3.5 3v-3h-1.5z"/>')}</span>` +
+      `<span class="cq-name">${esc(q.label)}</span><span class="cq-text">"${esc(singleLine(q.text, 28))}"</span>` +
+      `<button class="ptab-x" style="opacity:1" onclick="deleteQuote(${q.id}, event)" aria-label="Remove quote">${ICONS.close}</button></span>`).join('') + `</div>`;
+  }
+  bar.innerHTML = h;
+}
+
+// What the comments and quotes add to the message (then cleared).
+function takeCtxText() {
+  const parts = [];
+  if (ctx.quotes.length) {
+    parts.push(ctx.quotes.map((q) => `Quoted from ${srcRef(q)}:\n${q.text.replace(/\n$/, '').split('\n').map((l) => `> ${l}`).join('\n')}`).join('\n\n'));
+  }
+  if (ctx.comments.length) {
+    parts.push('Comments:\n' + ctx.comments.map((c) => `- ${srcRef(c)}, on \`${singleLine(c.text, 120)}\`: ${c.comment}`).join('\n'));
+  }
+  ctx.comments = [];
+  ctx.quotes = [];
+  renderCtxBar();
+  return parts.join('\n\n');
+}
+
+// ── Images ──────────────────────────────────────────────────────────────
+// Attached images show as thumbnails above the user's message; a click opens
+// them full size (zoom, copy, download). Image files and image links the
+// agent names open in the pane.
+
+const IMG_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico)(\?.*)?$/i;
+
+function isImagePath(p) {
+  return IMG_RE.test(String(p || '').split('#')[0]);
+}
+
+function UserImages({ item }) {
+  if (!item.imgs || !item.imgs.length) return null;
+  return html`<div class="user-imgs">${item.imgs.map((src, i) => html`<button key=${i} class="user-img" onClick=${() => openLightbox(item.imgs, i)} aria-label=${`Image ${i + 1}`}><img src=${src} alt="" loading="lazy" /></button>`)}</div>`;
+}
+
+// After a session's history loads: the images of each user turn.
+async function loadTurnImages(sid) {
+  const r = await api(`/sessions/${encodeURIComponent(sid)}/images`);
+  if (state.sid !== sid || !r.ok || !r.data || !r.data.turns) return;
+  const turns = r.data.turns;
+  chatSig.value = chatSig.value.map((i) => {
+    if (i.type !== 'user' || !i.bar || !i.bar.turn || i.imgs) return i;
+    const n = turns[String(i.bar.turn)] || 0;
+    if (!n) return i;
+    const imgs = [];
+    for (let k = 0; k < n; k++) imgs.push(`/sessions/${encodeURIComponent(sid)}/images/${i.bar.turn}/${k}`);
+    return { ...i, imgs, text: stripImageTags(i.text) };
+  });
+}
+
+function stripImageTags(s) {
+  return String(s || '').replace(/\[Image #\d+\]\s*/g, '').trim();
+}
+
+// The lightbox.
+const lb = { srcs: [], i: 0, zoom: 1 };
+
+function openLightbox(srcs, i) {
+  lb.srcs = srcs;
+  lb.i = i || 0;
+  lb.zoom = 1;
+  let box = el('lightbox');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'lightbox';
+    box.className = 'lightbox';
+    box.innerHTML =
+      `<div class="lb-top"><button class="lb-btn" onclick="lbCopy(this)" data-tip="Copy image" aria-label="Copy image">${ICONS.copy}</button>` +
+      `<button class="lb-btn" onclick="lbDownload()" data-tip="Download" aria-label="Download">${ICONS.download}</button>` +
+      `<button class="lb-btn" onclick="closeLightbox()" data-tip="Close (Esc)" aria-label="Close">${svg(18, '<path d="M5 5l10 10M15 5L5 15"/>')}</button></div>` +
+      `<button class="lb-nav lb-prev" onclick="lbStep(-1)" aria-label="Previous image">${svg(22, '<path d="M12.5 4.5L7 10l5.5 5.5"/>')}</button>` +
+      `<div class="lb-stage" onclick="if(event.target===this)closeLightbox()"><img id="lb-img" alt=""/></div>` +
+      `<button class="lb-nav lb-next" onclick="lbStep(1)" aria-label="Next image">${svg(22, '<path d="M7.5 4.5L13 10l-5.5 5.5"/>')}</button>` +
+      `<div class="lb-zoom"><button class="lb-btn" onclick="lbZoom(-1)" aria-label="Zoom out">${svg(18, '<path d="M5 10h10"/>')}</button>` +
+      `<button id="lb-pct" class="lb-pct" onclick="lbZoom(0)" data-tip="Reset zoom">100%</button>` +
+      `<button class="lb-btn" onclick="lbZoom(1)" aria-label="Zoom in">${svg(18, '<path d="M10 5v10M5 10h10"/>')}</button></div>`;
+    document.body.appendChild(box);
+    box.querySelector('.lb-stage').addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      lbZoom(e.deltaY < 0 ? 1 : -1);
+    }, { passive: false });
+  }
+  box.classList.add('open');
+  lbShow();
+}
+
+function lbShow() {
+  const img = el('lb-img');
+  img.src = lb.srcs[lb.i];
+  img.style.transform = `scale(${lb.zoom})`;
+  el('lb-pct').textContent = `${Math.round(lb.zoom * 100)}%`;
+  const multi = lb.srcs.length > 1;
+  document.querySelectorAll('.lb-nav').forEach((b) => { b.hidden = !multi; });
+}
+
+const LB_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+
+function lbZoom(d) {
+  if (d === 0) lb.zoom = 1;
+  else {
+    const i = LB_STEPS.findIndex((z) => z >= lb.zoom - 0.001);
+    const j = Math.max(0, Math.min(LB_STEPS.length - 1, (i < 0 ? LB_STEPS.length - 1 : i) + d));
+    lb.zoom = LB_STEPS[j];
+  }
+  lbShow();
+}
+
+function lbStep(d) {
+  if (lb.srcs.length < 2) return;
+  lb.i = (lb.i + d + lb.srcs.length) % lb.srcs.length;
+  lb.zoom = 1;
+  lbShow();
+}
+
+function closeLightbox() {
+  const box = el('lightbox');
+  if (box) box.classList.remove('open');
+}
+
+async function imageBlob(src) {
+  const r = await fetch(src, { credentials: 'same-origin' });
+  return r.blob();
+}
+
+async function lbCopy(btn) {
+  try {
+    let b = await imageBlob(lb.srcs[lb.i]);
+    if (b.type !== 'image/png') b = await toPng(b);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]);
+    if (btn) { btn.setAttribute('data-tip', 'Copied'); setTimeout(() => btn.setAttribute('data-tip', 'Copy image'), 1200); }
+  } catch (_) {
+    if (btn) btn.setAttribute('data-tip', 'Copy failed');
+  }
+}
+
+// Clipboards take PNG: other formats are drawn on a canvas first.
+function toPng(blob) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      c.getContext('2d').drawImage(img, 0, 0);
+      c.toBlob((b) => (b ? resolve(b) : reject(new Error('png'))), 'image/png');
+      URL.revokeObjectURL(img.src);
+    };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(blob);
+  });
+}
+
+async function lbDownload() {
+  downloadUrl(lb.srcs[lb.i]);
+}
+
+async function downloadUrl(src, name) {
+  const b = await imageBlob(src);
+  const ext = (b.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(b);
+  a.download = name || `image.${ext}`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+document.addEventListener('keydown', (e) => {
+  const box = el('lightbox');
+  if (!box || !box.classList.contains('open')) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeLightbox(); }
+  else if (e.key === 'ArrowLeft') lbStep(-1);
+  else if (e.key === 'ArrowRight') lbStep(1);
+  else if (e.key === '+' || e.key === '=') lbZoom(1);
+  else if (e.key === '-') lbZoom(-1);
+  else if (e.key === '0') lbZoom(0);
+}, true);
+
+// Image links in replies (http or a path): open in the pane.
+function openImageUrl(url) {
+  const name = decodeURIComponent(url.split('?')[0].split('/').pop() || 'image');
+  const have = state.tabs.find((t) => t.kind === 'image' && t.src === url);
+  if (have) { selectTab(have.id); return; }
+  addTab({ kind: 'image', src: url, title: name, zoom: 1 });
+}
+
+function imageViewHtml(src, zoom) {
+  return `<div class="iv" ondblclick="openLightbox([this.querySelector('img').src], 0)"><img src="${esc(src)}" alt="" style="transform:scale(${zoom || 1})" onerror="this.parentElement.innerHTML='<div class=&quot;fv-empty&quot;>This image could not be loaded.</div>'"/></div>`;
+}
+
+function imageZoomBar(z) {
+  return `<button class="icon-btn" onclick="paneZoom(-1)" aria-label="Zoom out">${svg(16, '<path d="M5 10h10"/>')}</button>` +
+    `<button class="btn btn-sm iv-pct" onclick="paneZoom(0)" data-tip="Reset zoom">${Math.round((z || 1) * 100)}%</button>` +
+    `<button class="icon-btn" onclick="paneZoom(1)" aria-label="Zoom in">${svg(16, '<path d="M10 5v10M5 10h10"/>')}</button>`;
+}
+
+function paneZoom(d) {
+  const t = activeTab();
+  if (!t) return;
+  if (d === 0) t.zoom = 1;
+  else {
+    const i = LB_STEPS.findIndex((z) => z >= (t.zoom || 1) - 0.001);
+    t.zoom = LB_STEPS[Math.max(0, Math.min(LB_STEPS.length - 1, i + d))];
+  }
+  const img = document.querySelector('.iv img');
+  if (img) img.style.transform = `scale(${t.zoom})`;
+  const p = document.querySelector('.iv-pct');
+  if (p) p.textContent = `${Math.round(t.zoom * 100)}%`;
+}
+
+function imageMenu(btn) {
+  const t = activeTab();
+  if (!t) return;
+  const src = t.kind === 'image' ? t.src : rawUrl(t.path);
+  popMenu(btn, [
+    { icon: ICONS.copy, label: 'Copy Image', go: () => { lb.srcs = [src]; lb.i = 0; lbCopy(); } },
+    { icon: ICONS.download, label: 'Download File', go: () => downloadUrl(src, (t.path || t.title || '').split('/').pop()) },
+    { icon: ICONS.copy, label: t.kind === 'image' ? 'Copy URL' : 'Copy Path', go: () => navigator.clipboard.writeText(t.kind === 'image' ? new URL(src, location.href).href : (t.abs || t.path)) },
+    { icon: svg(15, '<path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4"/>'), label: 'Open Full Size', go: () => openLightbox([src], 0) },
+  ]);
+}
+
+function rawUrl(p) {
+  return `${filesBase()}/raw?path=${encodeURIComponent(p)}`;
+}
+
+// The page title: project / session.
+function updateDocTitle() {
+  const brand = (state.manifest && state.manifest.theme && state.manifest.theme.brand_title) || 'Hxo';
+  const cur = state.sid ? sessionsSig.value.find((s) => s.id === state.sid) : null;
+  const sess = cur ? (cur.name || cur.id) : (state.sid || '');
+  const proj = cur && cur.project_id ? projectById(cur.project_id) : null;
+  const parts = [proj && proj.name, sess].filter(Boolean);
+  document.title = parts.length ? `${parts.join(' / ')} · ${brand}` : brand;
+  // The top bar too: "project / session", the project dimmed.
+  const pill = el('sess-pill');
+  if (pill) {
+    let pre = pill.querySelector('.sess-proj');
+    const name = proj && pill.textContent.trim() ? proj.name : '';
+    if (!name) { if (pre) pre.remove(); }
+    else {
+      if (!pre) { pre = document.createElement('span'); pre.className = 'sess-proj'; pill.prepend(pre); }
+      pre.innerHTML = `${esc(name)}<span class="sess-sep">/</span>`;
+    }
+  }
 }
 
 function fmtAge(ms) {
@@ -757,6 +2285,7 @@ function fmtAge(ms) {
 // Sessions sidebar: a Preact component fed by signals (vendor.js bundles
 // Preact, htm and signals; no build step).
 const { html, render: renderUI, signal, useState, useEffect } = HxoUI;
+const CHEV_DOWN = html`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>`;
 
 // ---- Composer model picker (model, effort, usage) --------------------------
 const modelSig = signal(document.body.dataset.model || '');
@@ -851,7 +2380,7 @@ function ModelPicker() {
   const effLabel = eff ? eff[0].toUpperCase() + eff.slice(1) : '';
   return html`<span class="model-picker" ref=${ref}>
     <button class="composer-chip" title="Model, effort and usage" onClick=${() => { setOpen(!open); setUsage(false); }}>
-      <span>${cur || 'model'}</span>${effLabel ? html`<span class="chip-sub">${effLabel}</span>` : null}<span class="chip-sub">▾</span>
+      <span>${cur || 'model'}</span>${effLabel ? html`<span class="chip-sub">${effLabel}</span>` : null}<span class="dd-chev">${CHEV_DOWN}</span>
     </button>
     ${open ? html`<div class="pop-menu">
       <div class="pop-head"><span>Model</span><span>${state.sid ? 'this session' : 'new session'}</span></div>
@@ -895,6 +2424,66 @@ function toggleSidebar() {
 }
 try { if (localStorage.getItem('hxo_left_hidden') === '1') el('app-root').classList.add('left-hidden'); } catch (_) {}
 
+// Resizable panes: drag a .resizer; the width is kept in localStorage.
+// Double-click puts the default back.
+const RESIZE = {
+  left: { v: '--left-w', key: 'hxo.w.left', sign: 1, min: () => 180, max: () => Math.min(520, window.innerWidth * 0.45) },
+  right: { v: '--right-w', key: 'hxo.w.right', sign: -1, min: () => 360, max: () => window.innerWidth - (el('app-root').classList.contains('left-hidden') ? 0 : sideWidth()) - 340 },
+  tree: { v: '--tree-w', key: 'hxo.w.tree', sign: -1, min: () => 160, max: () => (el('pane-body') ? el('pane-body').clientWidth - 240 : 600) },
+};
+
+function sideWidth() {
+  const l = document.querySelector('.left');
+  return l ? l.getBoundingClientRect().width : 250;
+}
+
+function applySavedWidths() {
+  const app = el('app-root');
+  for (const r of Object.values(RESIZE)) {
+    try {
+      const w = parseInt(localStorage.getItem(r.key) || '', 10);
+      if (w > 0) app.style.setProperty(r.v, `${w}px`);
+    } catch (_) {}
+  }
+}
+applySavedWidths();
+
+document.addEventListener('pointerdown', (e) => {
+  const h = e.target.closest && e.target.closest('.resizer');
+  if (!h || e.button !== 0) return;
+  const r = RESIZE[h.dataset.resize];
+  if (!r) return;
+  e.preventDefault();
+  const app = el('app-root');
+  const box = h.parentElement.getBoundingClientRect();
+  const x0 = e.clientX;
+  const w0 = box.width;
+  let w = w0;
+  app.classList.add('resizing');
+  h.classList.add('dragging');
+  const move = (ev) => {
+    w = Math.round(Math.max(r.min(), Math.min(r.max(), w0 + r.sign * (ev.clientX - x0))));
+    app.style.setProperty(r.v, `${w}px`);
+  };
+  const up = () => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    app.classList.remove('resizing');
+    h.classList.remove('dragging');
+    if (w !== w0) { try { localStorage.setItem(r.key, String(w)); } catch (_) {} }
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up);
+});
+
+document.addEventListener('dblclick', (e) => {
+  const h = e.target.closest && e.target.closest('.resizer');
+  const r = h && RESIZE[h.dataset.resize];
+  if (!r) return;
+  el('app-root').style.removeProperty(r.v);
+  try { localStorage.removeItem(r.key); } catch (_) {}
+});
+
 function autoGrow() {
   const ta = el('prompt-input');
   if (!ta) return;
@@ -910,6 +2499,7 @@ function rcShort(name) { return String(name || '').replace(/\s*\(pid \d+\)$/, ''
 function setSessPill(name, rc) {
   const p = el('sess-pill');
   p.textContent = name || '';
+  updateDocTitle();
   if (rc) {
     const b = document.createElement('span');
     b.className = 'sess-rc';
@@ -930,8 +2520,9 @@ function SessionList() {
   });
   if (!visible.length) return html`<div class="sess-empty">No sessions${filter ? ' in this project' : ''} yet.</div>`;
   return visible.map((s) => html`
-    <div key=${s.id} class=${'sess-item' + (s.id === active ? ' active' : '')} onClick=${() => selectSession(s.id, true)}>
-      <span class="sess-title-cell" title=${s.worktree ? `${s.id} (worktree ${s.worktree})` : s.id}>${s.name || s.id}${s.worktree ? html` <span class="sess-wt" title=${'Worktree: ' + s.worktree}>⑂ ${s.worktree}</span>` : null}${s.remote_control ? html` <span class="sess-rc" title=${'Running in the terminal ' + s.remote_control + ' (Remote Control)'}>▣ ${rcShort(s.remote_control)}</span>` : null}</span>
+    <div key=${s.id} class=${'sess-item' + (s.id === active ? ' active' : '')} onClick=${() => { sessHoverOut(); selectSession(s.id, true); }}
+      onMouseEnter=${(e) => sessHoverIn(s.id, e.currentTarget)} onMouseLeave=${sessHoverOut}>
+      <span class="sess-title-cell">${s.name || s.id}${s.worktree ? html` <span class="sess-wt">⑂ ${s.worktree}</span>` : null}${s.remote_control ? html` <span class="sess-rc">▣ ${rcShort(s.remote_control)}</span>` : null}</span>
       <span class="sess-meta">
         <span class="sess-age">${fmtAge(s.updated_ms)}</span>
         <span class="sess-actions">
@@ -942,6 +2533,55 @@ function SessionList() {
     </div>`);
 }
 
+// Hovering a session in the sidebar shows a card beside it with more about it.
+const sessHoverSig = signal(null);
+let sessHoverTimer = null;
+
+function sessHoverIn(id, row) {
+  clearTimeout(sessHoverTimer);
+  const show = () => {
+    const r = row.getBoundingClientRect();
+    sessHoverSig.value = { id, top: r.top, left: r.right + 10 };
+  };
+  if (sessHoverSig.value) show(); else sessHoverTimer = setTimeout(show, 350);
+}
+
+function sessHoverOut() {
+  clearTimeout(sessHoverTimer);
+  sessHoverTimer = setTimeout(() => { sessHoverSig.value = null; }, 80);
+}
+
+function fmtWhen(ms) {
+  const d = new Date(ms);
+  return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+const HC_FOLDER = html`<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2.75 5.25a1.5 1.5 0 0 1 1.5-1.5h3.5l1.75 2h6.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5z"/></svg>`;
+const HC_CLOCK = html`<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.25"/><path d="M10 6v4.25l2.75 1.75"/></svg>`;
+const HC_MODEL = html`<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.75l6.25 3.6v7.3L10 17.25l-6.25-3.6v-7.3z"/><path d="M3.75 6.35L10 10l6.25-3.65M10 10v7.25"/></svg>`;
+const HC_TERM = html`<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2"/><path d="M6 8l2.5 2L6 12M10.5 12.5h3.5"/></svg>`;
+const HC_CHAT = html`<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M3.75 4.75h12.5v8.5h-7.5l-3.5 3v-3h-1.5z"/></svg>`;
+
+function SessionHoverCard() {
+  const h = sessHoverSig.value;
+  if (!h) return null;
+  const s = sessionsSig.value.find((x) => x.id === h.id);
+  if (!s) return null;
+  const p = projectById(s.project_id);
+  const where = p ? p.name : (s.workspace || '').split('/').filter(Boolean).pop() || s.workspace;
+  const top = Math.min(h.top, window.innerHeight - 190);
+  const model = [s.model, s.effort, s.mode].filter(Boolean).join(' · ');
+  return html`<div class="sess-hover" style=${`top:${Math.max(8, top)}px;left:${h.left}px`}
+      onMouseEnter=${() => clearTimeout(sessHoverTimer)} onMouseLeave=${sessHoverOut}>
+    <div class="sh-title">${s.name || s.id}${s.status === 'running' ? html` <span class="sh-run">running</span>` : null}</div>
+    ${s.name ? html`<div class="sh-id">${s.id}</div>` : null}
+    ${where ? html`<div class="sh-row" title=${s.workspace}>${HC_FOLDER}<span>${where}${s.worktree ? html` <span class="sh-dim">⑂ ${s.worktree}</span>` : null}</span></div>` : null}
+    ${s.updated_ms ? html`<div class="sh-row">${HC_CLOCK}<span>Updated ${fmtWhen(s.updated_ms)}</span></div>` : null}
+    ${s.turns ? html`<div class="sh-row">${HC_CHAT}<span>${s.turns} turn${s.turns === 1 ? '' : 's'}${s.tool_calls ? `, ${s.tool_calls} tool call${s.tool_calls === 1 ? '' : 's'}` : ''}</span></div>` : null}
+    ${model ? html`<div class="sh-row">${HC_MODEL}<span>${model}</span></div>` : null}
+    ${s.remote_control ? html`<div class="sh-row">${HC_TERM}<span>Running in the terminal ${s.remote_control}</span></div>` : null}
+  </div>`;
+}
 
 // ---- Projects ---------------------------------------------------------------
 // One project per folder (server: projects.xo). The sidebar dropdown filters
@@ -956,6 +2596,7 @@ async function loadProjects() {
   if (!r.ok || !r.data) return;
   projectsSig.value = (r.data.projects || []).slice().sort((a, b) => (b.updated_ms || 0) - (a.updated_ms || 0));
   if (projectFilterSig.value && !projectsSig.value.some((p) => p.id === projectFilterSig.value)) setProjectFilter('');
+  updateDocTitle();
 }
 
 function projectById(id) {
@@ -1104,7 +2745,7 @@ function ProjectPicker() {
     <button class="proj-btn" onClick=${() => setOpen(!open)} title=${cur ? cur.path : 'Sessions from every project'}>
       <span class="proj-icon">${FOLDER_ICON}</span>
       <span class="proj-name">${cur ? projectLabel(cur, all) : 'All projects'}</span>
-      <span class="chip-sub">▾</span>
+      <span class="dd-chev">${CHEV_DOWN}</span>
     </button>
     ${open ? html`<div class="pop-menu proj-menu">
       <div class=${'proj-row' + (!cur ? ' selected' : '')} onClick=${() => pick(null)}>
@@ -1135,7 +2776,7 @@ function ProjectChip() {
   const label = cur ? projectLabel(cur, all) : workspaceDisplayLabel(serverWsSig.value);
   return html`<span class="model-picker" ref=${ref}>
     <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? cur.path : serverWsSig.value}>
-      <span class="opt-icon">${FOLDER_ICON}</span><span>${label}</span><span class="chip-sub">▾</span>
+      <span class="opt-icon">${FOLDER_ICON}</span><span>${label}</span><span class="dd-chev">${CHEV_DOWN}</span>
     </button>
     ${open ? html`<div class="pop-menu pop-down">
       <div class="pop-head"><span>Start in project</span></div>
@@ -1153,82 +2794,131 @@ function ProjectChip() {
   </span>`;
 }
 
-// Built-in folder browser: walk folders on the server's disk and pick one.
-function FolderBrowser({ value, onChange }) {
-  const [view, setView] = useState(null);
-  const [hidden, setHidden] = useState(false);
-  const [err, setErr] = useState('');
-  async function go(p, hid) {
-    const h = hid === undefined ? hidden : hid;
-    const r = await api(`/fs/browse?path=${encodeURIComponent(p || '')}${h ? '&hidden=1' : ''}`);
-    if (!r.ok || !r.data) { setErr((r.data && r.data.error) || 'Cannot open that folder'); return; }
-    setErr('');
-    setView(r.data);
-    onChange(r.data.path);
-  }
-  useEffect(() => { go(value || ''); }, []);
-  if (!view) return html`<div class="fb"><div class="fb-empty">${err || 'Loading…'}</div></div>`;
-  const parts = view.path.split('/').filter(Boolean);
-  const crumbs = [{ name: '/', path: '/' }, ...parts.map((nm, i) => ({ name: nm, path: '/' + parts.slice(0, i + 1).join('/') }))];
-  return html`<div class="fb">
-    <div class="fb-bar">
-      <button class="icon-btn" title="Up one folder" disabled=${!view.parent} onClick=${() => go(view.parent)}>↑</button>
-      <button class="icon-btn" title="Home folder" onClick=${() => go('~')}>⌂</button>
-      <div class="fb-crumbs">${crumbs.map((c, i) => html`<span key=${c.path}>${i > 1 ? html`<span class="fb-sep">/</span>` : null}<button class="fb-crumb" onClick=${() => go(c.path)}>${c.name}</button></span>`)}</div>
-      <label class="fb-hidden"><input type="checkbox" checked=${hidden} onChange=${(e) => { setHidden(e.currentTarget.checked); go(view.path, e.currentTarget.checked); }} /> hidden</label>
-    </div>
-    ${err ? html`<div class="fb-err">${err}</div>` : null}
-    <div class="fb-list">
-      ${view.dirs.length ? view.dirs.map((d) => html`<button key=${d.path} class="fb-item" onClick=${() => go(d.path)} title=${d.path}>
-        <span class="proj-icon">${FOLDER_ICON}</span><span class="fb-name">${d.name}</span>${d.git ? html`<span class="fb-git">git</span>` : null}<span class="pop-arrow">›</span>
-      </button>`) : html`<div class="fb-empty">No subfolders</div>`}
-    </div>
-  </div>`;
+// The folder picker: a path field over the folders of its last directory.
+// Typing filters the list (a name's start first, then anywhere in it);
+// ↑/↓ move, Enter or Tab goes into the highlighted folder, ⌘/Ctrl+Enter or
+// OK takes the folder in the field, ".." goes up, Escape cancels.
+// Resolves to the chosen absolute folder, or null.
+function pickFolder(start = '~/') {
+  return new Promise((resolve) => {
+    const prev = document.activeElement;
+    const wrap = document.createElement('div');
+    wrap.className = 'fp-wrap';
+    wrap.innerHTML = '<div class="fp" role="dialog" aria-modal="true">' +
+      '<div class="fp-head"><input class="fp-in" autocomplete="off" spellcheck="false" placeholder="Type a folder path"/>' +
+      '<button class="fp-ok" type="button">OK</button></div><div class="fp-list"></div><div class="fp-err" hidden></div></div>';
+    document.body.appendChild(wrap);
+    const input = wrap.querySelector('.fp-in');
+    const list = wrap.querySelector('.fp-list');
+    const errEl = wrap.querySelector('.fp-err');
+    const cache = new Map();
+    let home = '';
+    let rows = [];
+    let hi = 0;
+    let seq = 0;
+    const done = (v) => {
+      document.removeEventListener('keydown', onKey, true);
+      wrap.remove();
+      if (prev && prev.focus) prev.focus();
+      resolve(v);
+    };
+    const split = (v) => {
+      const i = v.lastIndexOf('/');
+      return i < 0 ? { dir: '~', part: v } : { dir: v.slice(0, i + 1) || '/', part: v.slice(i + 1) };
+    };
+    const expand = (p) => (home && (p === '~' || p.startsWith('~/')) ? home + p.slice(1) : p);
+    async function browse(dir) {
+      const key = expand(dir);
+      if (cache.has(key)) return cache.get(key);
+      const r = await api(`/fs/browse?path=${encodeURIComponent(key)}&hidden=1`);
+      const v = r.ok && r.data ? r.data : null;
+      if (v && v.home) home = v.home;
+      cache.set(key, v);
+      return v;
+    }
+    function draw() {
+      list.innerHTML = rows.map((r, i) => `<div class="fp-row${i === hi ? ' on' : ''}" data-i="${i}">` +
+        `<span class="fp-ic">${r.up ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>' : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></svg>'}</span>` +
+        `<span class="fp-name">${esc(r.name)}</span>${r.git ? '<span class="fp-git">git</span>' : ''}</div>`).join('') ||
+        '<div class="fp-empty">No matching folders</div>';
+      const on = list.querySelector('.fp-row.on');
+      if (on) on.scrollIntoView({ block: 'nearest' });
+    }
+    async function refresh() {
+      const my = ++seq;
+      const { dir, part } = split(input.value);
+      const v = await browse(dir);
+      if (my !== seq) return;
+      if (!v) { rows = []; errEl.hidden = false; errEl.textContent = `Cannot open ${dir}`; draw(); return; }
+      errEl.hidden = true;
+      const q = part.toLowerCase();
+      let dirs = v.dirs || [];
+      if (q) {
+        const a = dirs.filter((d) => d.name.toLowerCase().startsWith(q));
+        const b = dirs.filter((d) => !d.name.toLowerCase().startsWith(q) && d.name.toLowerCase().includes(q));
+        dirs = a.concat(b);
+      } else {
+        // Hidden folders last, unless the name typed starts with a dot.
+        dirs = dirs.filter((d) => !d.name.startsWith('.')).concat(dirs.filter((d) => d.name.startsWith('.')));
+      }
+      rows = (v.parent && !q ? [{ up: true, name: '..', path: v.parent }] : []).concat(dirs.map((d) => ({ name: d.name, path: d.path, git: d.git })));
+      // Nothing typed after the slash: no row is chosen, so Enter takes the
+      // folder in the field; a name typed: its first match is.
+      hi = q ? 0 : -1;
+      draw();
+    }
+    const into = (p) => { input.value = (p === '/' ? '' : p) + '/'; refresh(); };
+    const take = async () => {
+      const raw = input.value.trim();
+      if (!raw) return;
+      const v = await browse(raw.endsWith('/') ? raw : raw + '/');
+      if (!v) { errEl.hidden = false; errEl.textContent = `Not a folder: ${raw}`; return; }
+      done(v.path);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); return; }
+      if (e.target !== input) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); if (rows.length) { hi = (hi + 1) % rows.length; draw(); } }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); if (rows.length) { hi = hi <= 0 ? rows.length - 1 : hi - 1; draw(); } }
+      else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); take(); }
+      else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        if (rows[hi]) into(rows[hi].path);
+        else if (e.key === 'Enter') take();
+        else if (rows.length) { hi = 0; draw(); }
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    input.addEventListener('input', refresh);
+    list.addEventListener('mousedown', (e) => e.preventDefault());
+    list.addEventListener('click', (e) => { const r = e.target.closest('.fp-row'); if (r) into(rows[+r.dataset.i].path); });
+    list.addEventListener('dblclick', (e) => { const r = e.target.closest('.fp-row'); if (r) done(rows[+r.dataset.i].path); });
+    wrap.querySelector('.fp-ok').addEventListener('click', take);
+    wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) done(null); });
+    (async () => {
+      await browse('~');
+      input.value = start === '~/' && home ? home + '/' : start;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      refresh();
+    })();
+  });
 }
 
-function NewProjectForm() {
-  const [p, setP] = useState('');
-  const [name, setName] = useState('');
-  const [err, setErr] = useState('');
-  const [key, setKey] = useState(0);
-  async function create() {
-    setErr('');
-    const r = await api('/projects', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: p.trim(), name: name.trim() }),
-    });
-    if (!r.ok) { setErr((r.data && r.data.error) || 'Could not create the project'); return; }
-    await loadProjects();
-    setProjectFilter(r.data.id);
-    draftProjectSig.value = r.data.id;
-    closeDrawer();
-  }
-  const base = p.replace(/\/+$/, '').split('/').pop() || p;
-  return html`<div class="np-form">
-    <div style="color:var(--muted);font-size:12px;">A project is one folder. Sessions started in it belong to it; a subfolder is its own project.</div>
-    <${FolderBrowser} key=${key} value=${p} onChange=${setP} />
-    <label class="np-label">Folder</label>
-    <input class="np-input" value=${p} placeholder="~/code/my-app" onInput=${(e) => setP(e.currentTarget.value)}
-      onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); setKey(key + 1); } }} title="Type a path and press Enter to browse it" />
-    <label class="np-label">Name <span class="proj-parent">(optional, defaults to "${base}")</span></label>
-    <input class="np-input" value=${name} onInput=${(e) => setName(e.currentTarget.value)} onKeyDown=${(e) => { if (e.key === 'Enter') create(); }} />
-    ${err ? html`<div style="color:var(--err);font-size:12px;">${err}</div>` : null}
-    <div style="display:flex;justify-content:flex-end;gap:8px;">
-      <button class="btn" onClick=${closeDrawer}>Cancel</button>
-      <button class="btn btn-accent" onClick=${create} disabled=${!p.trim()}>Create project from this folder</button>
-    </div>
-  </div>`;
-}
-
-function openNewProjectDrawer() {
-  el('drawer').classList.add('open');
-  el('drawer-title').textContent = 'New project from folder';
-  const body = el('drawer-body');
-  body.innerHTML = '';
-  const host = document.createElement('div');
-  body.appendChild(host);
-  renderUI(html`<${NewProjectForm} />`, host);
+// New project: pick its folder; the project takes the folder's name
+// (rename it later from the projects menu).
+async function openNewProjectDrawer() {
+  const p = await pickFolder('~/');
+  if (!p) return;
+  const r = await api('/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: p, name: '' }),
+  });
+  if (!r.ok) { uiAlert('Could not create the project', (r.data && r.data.error) || ''); return; }
+  await loadProjects();
+  setProjectFilter(r.data.id);
+  draftProjectSig.value = r.data.id;
 }
 
 let sessionListMounted = false;
@@ -1239,6 +2929,9 @@ async function loadSessions() {
   if (!sessionListMounted) {
     sessionListMounted = true;
     renderUI(html`<${SessionList}/>`, el('sess-list'));
+    const hc = document.createElement('div');
+    document.body.appendChild(hc);
+    renderUI(html`<${SessionHoverCard}/>`, hc);
     renderUI(html`<${ProjectPicker}/>`, el('project-picker'));
     renderUI(html`<${ProjectChip}/>`, el('project-chip'));
   }
@@ -1334,6 +3027,8 @@ async function newSession(pushUrl) {
   hideThinking();
   chatClear();
   el('sess-pill').textContent = '';
+  updateDocTitle();
+  paneSessionChanged();
   state.sessMeta = null;
   updateTokenPill(null);
   el('prompt-input').value = '';
@@ -1367,6 +3062,7 @@ async function selectSession(sid, pushUrl, keepDraft) {
   const known = sessionsSig.value.find((x) => x.id === sid);
   setTurnRunning(known && known.status === 'running');
   setSessPill(known ? (known.name || sid) : sid, known && known.remote_control);
+  paneSessionChanged();
   state.sessMeta = known ? { model: known.model, effort: known.effort, mode: known.mode, provider: known.provider } : null;
   syncComposerOpts();
   syncUrl(sid, !!pushUrl);
@@ -1385,7 +3081,8 @@ async function selectSession(sid, pushUrl, keepDraft) {
       if (item.seq > state.after) state.after = item.seq;
       renderEvent(item);
     }
-    if (snap.data.status !== 'running') hideThinking();
+    if (snap.data.status !== 'running') { hideThinking(); setTurnRunning(false); }
+    loadTurnImages(sid);
     renderMermaidBlocks(el('chat'));
   }
   connectStream(sid);
@@ -1430,6 +3127,7 @@ function chatRemove(pred) {
 function chatClear() {
   chatSig.value = [];
   state.workId = null;
+  toolWaiting = [];
 }
 function chatNote(text, cls) {
   chatAdd({ type: 'card', cls: cls || '', text });
@@ -1463,10 +3161,131 @@ function Braille() {
 }
 
 function Step({ s }) {
+  if (s.bash) return html`<${BashStep} s=${s} />`;
+  if (s.tool) return html`<${ToolStep} s=${s} />`;
   return html`<details class=${'card ' + s.cls} open=${s.open}>
     <summary dangerouslySetInnerHTML=${{ __html: s.summary }}></summary>
     ${s.diff != null ? html`<div class="diff-box" dangerouslySetInnerHTML=${{ __html: s.diff }}></div>` : html`<pre>${s.pre}</pre>`}
   </details>`;
+}
+
+// A Bash call: "Ran <what it does>", then a box with the command (a copy
+// button on hover) and, under a line, its output.
+function BashStep({ s }) {
+  const b = s.bash;
+  const running = b.out == null;
+  const head = b.desc || singleLine(b.cmd, 90);
+  const icon = running ? html`<span class="bx-ic run" dangerouslySetInnerHTML=${{ __html: ICONS.run }}></span>` : b.err ? html`<span class="bx-ic bad">✕</span>` : null;
+  const copy = (e) => { e.preventDefault(); e.stopPropagation(); copyText(b.cmd, e.currentTarget); };
+  return html`<details class="bx" open=${s.open}>
+    <summary class="bx-sum">${icon}<span class="bx-verb">${running ? 'Running' : 'Ran'}</span><span class="bx-what">${head}</span><span class="bx-caret" dangerouslySetInnerHTML=${{ __html: svg(14, '<path d="M6 8l4 4 4-4"/>') }}></span></summary>
+    <div class="bx-box">
+      <div class="bx-cmd"><span class="bx-ps">${b.dir ? `${shortDir(b.dir)} $` : '$'}</span><pre class="bx-code" dangerouslySetInnerHTML=${{ __html: shellHtml(b.cmd) }}></pre>
+        <button class="icon-btn bx-copy" onClick=${copy} data-tip="Copy command" aria-label="Copy command" dangerouslySetInnerHTML=${{ __html: ICONS.copy }}></button></div>
+      ${running ? null : html`<pre class=${'bx-out' + (b.err ? ' bad' : '')}>${b.out.trim() ? b.out.replace(/\s+$/, '') : '(no output)'}</pre>`}
+    </div>
+  </details>`;
+}
+
+function shortDir(d) {
+  const parts = String(d).replace(/^\/Users\/[^/]+/, '~').split('/').filter(Boolean);
+  return parts.length > 2 ? `${parts[0] === '~' ? '~' : ''}/…/${parts[parts.length - 1]}` : parts.join('/') || '/';
+}
+
+// Shell highlighting: each command's first word, strings, flags, numbers,
+// comments, and the operators between commands.
+function shellHtml(src) {
+  const out = [];
+  let i = 0;
+  let cmdStart = true;
+  const s = String(src || '');
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== c) { if (c === '"' && s[j] === '\\') j++; j++; }
+      out.push(`<span class="sh-str">${esc(s.slice(i, j + 1))}</span>`);
+      i = j + 1; cmdStart = false; continue;
+    }
+    if (c === '#' && (i === 0 || /\s/.test(s[i - 1]))) {
+      const j = s.indexOf('\n', i);
+      const e = j < 0 ? s.length : j;
+      out.push(`<span class="sh-com">${esc(s.slice(i, e))}</span>`);
+      i = e; continue;
+    }
+    const op = /^(&&|\|\||\||;|\n|\$\(|\()/.exec(s.slice(i));
+    if (op) { out.push(op[0] === '\n' ? '\n' : `<span class="sh-op">${esc(op[0])}</span>`); i += op[0].length; cmdStart = true; continue; }
+    if (/\s/.test(c)) { out.push(c); i++; continue; }
+    let j = i;
+    while (j < s.length && !/[\s'";|&()]/.test(s[j])) j++;
+    if (j === i) { out.push(esc(c)); i++; continue; }
+    const w = s.slice(i, j);
+    let cls = '';
+    if (cmdStart && !/^\w+=/.test(w)) { cls = 'sh-cmd'; cmdStart = false; }
+    else if (/^-/.test(w)) cls = 'sh-flag';
+    else if (/^\d+(\.\d+)?$/.test(w)) cls = 'sh-num';
+    else if (/^\$/.test(w)) cls = 'sh-var';
+    out.push(cls ? `<span class="${cls}">${esc(w)}</span>` : esc(w));
+    i = j;
+  }
+  return out.join('');
+}
+
+// Tool calls waiting for their result, oldest first: a result goes to the
+// oldest call of its tool.
+let toolWaiting = [];
+
+// "Read daemon.xo", "Searched for foo": the verb by tool, then what it acted on.
+const TOOL_VERBS = {
+  Read: ['Reading', 'Read'], Grep: ['Searching for', 'Searched for'], Glob: ['Finding', 'Found'],
+  Edit: ['Editing', 'Edited'], MultiEdit: ['Editing', 'Edited'], Write: ['Writing', 'Wrote'], ApplyPatch: ['Patching', 'Patched'],
+  NotebookEdit: ['Editing', 'Edited'], WebFetch: ['Fetching', 'Fetched'], WebSearch: ['Searching the web for', 'Searched the web for'],
+  Agent: ['Running subagent', 'Ran subagent'], SubagentFork: ['Running fork', 'Ran fork'], TodoWrite: ['Updating', 'Updated'],
+  TaskOutput: ['Reading output of', 'Read output of'], TaskStop: ['Stopping', 'Stopped'], LS: ['Listing', 'Listed'],
+};
+
+function toolObject(name, inp) {
+  if (!inp) return '';
+  if (name === 'TodoWrite') return 'the checklist';
+  const p = inp.file_path || inp.path || inp.notebook_path || '';
+  if (p && looksLikeFileRef(p)) return { file: p };
+  return inp.pattern || inp.query || inp.url || inp.task_id || inp.name || singleLine(inp.task || inp.description || inp.command || p || '', 90);
+}
+
+function ToolStep({ s }) {
+  const t = s.tool;
+  const running = t.out == null;
+  const verbs = TOOL_VERBS[t.name] || ['Calling', 'Called'];
+  const obj = toolObject(t.name, t.input);
+  const what = obj && obj.file
+    ? html`<span dangerouslySetInnerHTML=${{ __html: fileLinkHtml(obj.file, esc(obj.file.split('/').pop())) }}></span>`
+    : html`<span class="bx-what">${obj || ''}</span>`;
+  const icon = running ? html`<span class="bx-ic run" dangerouslySetInnerHTML=${{ __html: ICONS.run }}></span>` : t.err ? html`<span class="bx-ic bad">✕</span>` : null;
+  const lead = TOOL_VERBS[t.name] ? (running ? verbs[0] : verbs[1]) : `${running ? verbs[0] : verbs[1]} ${t.name}`;
+  const body = t.diff
+    ? html`<div class="bx-box"><div class="diff-box bx-diff" dangerouslySetInnerHTML=${{ __html: t.diff }}></div></div>`
+    : running ? null : html`<div class="bx-box"><pre class=${'bx-out bx-only' + (t.err ? ' bad' : '')}>${String(t.out || '').replace(/\s+$/, '') || '(no output)'}</pre></div>`;
+  return html`<details class="bx" open=${s.open}>
+    <summary class="bx-sum">${icon}<span class="bx-verb">${lead}</span>${what}<span class="bx-caret" dangerouslySetInnerHTML=${{ __html: svg(14, '<path d="M6 8l4 4 4-4"/>') }}></span></summary>
+    ${body}
+  </details>`;
+}
+
+function updateStep(key, fn) {
+  chatSig.value = chatSig.value.map((it) => {
+    if (it.type === 'step' && it.step.key === key) return { ...it, step: fn(it.step) };
+    if (it.type === 'work' && it.steps.some((x) => x.key === key)) return { ...it, steps: it.steps.map((x) => (x.key === key ? fn(x) : x)) };
+    return it;
+  });
+}
+
+function bashInput(msg) {
+  const rest = String(msg || '').replace(/^Bash\s*/, '');
+  try {
+    const o = JSON.parse(rest);
+    if (o && typeof o.command === 'string') return { cmd: o.command, desc: String(o.description || '').trim(), dir: o.workdir || o._cwd || o.cwd || '' };
+  } catch (_) {}
+  return null;
 }
 
 function fmtDur(ms) {
@@ -1478,9 +3297,12 @@ function fmtDur(ms) {
 
 function Work({ item }) {
   const n = item.steps.length;
-  const label = `Worked for ${fmtDur(item.t1 - item.t0)} (${n} step${n === 1 ? '' : 's'})`;
-  return html`<details class="work-group">
-    <summary>${label}</summary>
+  const label = `Worked for ${fmtDur(item.t1 - item.t0)}`;
+  const tip = `${n} step${n === 1 ? '' : 's'}`;
+  const todo = item.live ? chatSig.value.find((i) => i.type === 'todo') : null;
+  const prog = todo && todo.steps.length ? `${todo.steps.filter((x) => x.status === 'done').length}/${todo.steps.length} steps` : '';
+  return html`<details class="work-group" title=${tip}>
+    <summary>${label}<span class="wg-caret" dangerouslySetInnerHTML=${{ __html: svg(14, '<path d="M8 6l4 4-4 4"/>') }}></span>${item.live ? html`<span class="wg-live"><span class="wg-spin"></span>${prog}</span>` : null}</summary>
     <div class="work-body">${item.steps.map((s) => html`<${Step} key=${s.key} s=${s} />`)}</div>
   </details>`;
 }
@@ -1490,7 +3312,35 @@ function Bar({ b }) {
   if (b.kind === 'sending') return html`<div class="turn-bar"><span>Sending…</span></div>`;
   if (b.kind === 'failed') return html`<div class="turn-bar"><span style="color:var(--err)">Send failed</span></div>`;
   if (b.kind === 'steer') return html`<div class="turn-bar"><span>↳ Steered at turn ${b.turn}</span></div>`;
-  return html`<div class="turn-bar"><button class="btn btn-sm" onClick=${() => rewindTurn(b.turn)}>↺ Rewind</button></div>`;
+  return null;
+}
+
+function fullTime(ms) {
+  const d = new Date(ms);
+  return `${d.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })} at ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+function agoText(ms) {
+  const a = fmtAge(ms);
+  return a === 'now' ? 'just now' : `${a} ago`;
+}
+
+const ICON_COPY = html`<svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="6.75" y="6.75" width="10.5" height="10.5" rx="2"/><path d="M13.25 6.75V4.75a2 2 0 0 0-2-2h-6.5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h2"/></svg>`;
+const ICON_CHECK = html`<svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>`;
+const ICON_REWIND = html`<svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.5 4.5L4 8l3.5 3.5"/><path d="M4 8h8a4.25 4.25 0 0 1 0 8.5H9.5"/></svg>`;
+
+// Under a user message, on hover: when it was sent, copy, rewind.
+function UserActions({ item }) {
+  const [copied, setCopied] = useState(false);
+  const b = item.bar || {};
+  const copy = () => {
+    navigator.clipboard.writeText(item.text || '').then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
+  };
+  return html`<div class="user-actions">
+    ${item.ts ? html`<span class="ua-time" data-tip=${fullTime(item.ts)}>${agoText(item.ts)}</span>` : null}
+    <button class="ua-btn" data-tip=${copied ? 'Copied' : 'Copy'} aria-label="Copy" onClick=${copy}>${copied ? ICON_CHECK : ICON_COPY}</button>
+    ${b.kind === 'rewind' ? html`<button class="ua-btn" data-tip="Rewind to here" aria-label="Rewind to here" onClick=${() => rewindTurn(b.turn)}>${ICON_REWIND}</button>` : null}
+  </div>`;
 }
 
 function Approval({ item }) {
@@ -1530,6 +3380,12 @@ function Question({ item }) {
 }
 
 function Card({ item }) {
+  if (item.fold) {
+    return html`<details class="bx fold-card">
+      <summary class="bx-sum"><span class="fold-ic" dangerouslySetInnerHTML=${{ __html: item.icon || '' }}></span><span class="bx-what">${item.fold}</span><span class="bx-caret" dangerouslySetInnerHTML=${{ __html: svg(14, '<path d="M6 8l4 4 4-4"/>') }}></span></summary>
+      <div class="bx-box"><pre class="bx-out bx-only fold-body">${item.text}</pre></div>
+    </details>`;
+  }
   const cls = 'card' + (item.cls ? ' ' + item.cls : '');
   if (item.html != null) return html`<div class=${cls} dangerouslySetInnerHTML=${{ __html: item.html }}></div>`;
   return html`<div class=${cls}>${item.label ? html`<span style=${'color:' + (item.color || 'var(--accent)') + ';font-weight:600;'}>${item.label}</span>${' '}` : null}${item.text}</div>`;
@@ -1563,14 +3419,14 @@ function Todo({ item }) {
 
 function ChatItem({ item }) {
   switch (item.type) {
-    case 'user': return html`<div class="msg msg-user">${item.text}</div><${Bar} b=${item.bar} />`;
+    case 'user': return html`<div class="user-turn"><${UserImages} item=${item} />${item.text ? html`<div class="msg msg-user">${item.text}</div>` : null}<${Bar} b=${item.bar} />${item.bar && (item.bar.kind === 'sending' || item.bar.kind === 'failed') ? null : html`<${UserActions} item=${item} />`}</div>`;
     case 'assistant': return html`<div class="msg msg-assistant"><div class="msg-prose" dangerouslySetInnerHTML=${{ __html: item.html }}></div></div>`;
     case 'work': return html`<${Work} item=${item} />`;
     case 'step': return html`<${Step} s=${item.step} />`;
     case 'todo': return html`<${Todo} item=${item} />`;
     case 'approval': return html`<${Approval} item=${item} />`;
     case 'question': return html`<${Question} item=${item} />`;
-    case 'bar': return html`<div class="turn-bar">${item.text}</div>`;
+    case 'bar': return html`<div class=${'turn-bar' + (item.done ? ' turn-done' : '')}>${item.text}</div>`;
     case 'pending': return html`<${Pending} />`;
     default: return html`<${Card} item=${item} />`;
   }
@@ -1599,12 +3455,13 @@ function addWork(step, ts) {
   const t = ts || Date.now();
   const cur = state.workId && chatSig.value.find((i) => i.id === state.workId);
   if (!cur) {
-    state.workId = chatAdd({ type: 'work', steps: [step], t0: t, t1: t });
+    state.workId = chatAdd({ type: 'work', steps: [step], t0: t, t1: t, live: document.body.classList.contains('turn-running') });
   } else {
     chatUpdate(cur.id, (i) => ({ ...i, steps: [...i.steps, step], t1: t }));
   }
 }
 function closeWork() {
+  if (state.workId) chatUpdate(state.workId, (i) => (i.live ? { ...i, live: false } : i));
   state.workId = null;
 }
 
@@ -1647,11 +3504,11 @@ function renderEvent(ev) {
   if (ev.kind === 'user') {
     closeWork();
     if (state.pendingUser !== null) {
-      if (state.pendingId) chatUpdate(state.pendingId, (i) => ({ ...i, bar: { kind: 'rewind', turn: ev.turn } }));
+      if (state.pendingId) chatUpdate(state.pendingId, (i) => ({ ...i, ts: ev.ts_ms || i.ts, bar: { kind: 'rewind', turn: ev.turn } }));
       state.pendingUser = null;
       state.pendingId = null;
     } else {
-      chatAdd({ type: 'user', text: ev.message, bar: { kind: 'rewind', turn: ev.turn } });
+      chatAdd({ type: 'user', text: ev.message, ts: ev.ts_ms || 0, bar: { kind: 'rewind', turn: ev.turn } });
       // Prompt originated from CLI or another connected client: start live thinking indicator.
       showThinking();
     }
@@ -1665,20 +3522,47 @@ function renderEvent(ev) {
     addWork({ cls: '', open: false, summary: 'Thinking', pre: ev.message }, ev.ts_ms);
   } else if (ev.kind === 'tool_start') {
     hideThinking();
-    const diff = renderEditDiff(ev.message);
-    if (diff) {
-      addWork({ cls: 'tool-card', open: true, summary: toolSummary(ev.message, '✎'), diff }, ev.ts_ms);
+    const msg = String(ev.message || '');
+    const name = msg.split(/\s/, 1)[0];
+    const bi = name === 'Bash' ? bashInput(msg) : null;
+    let step;
+    if (bi) {
+      step = { cls: 'tool-card', open: true, bash: { ...bi, out: null } };
     } else {
-      addWork({ cls: 'tool-card', open: false, summary: toolSummary(ev.message, '⚙'), pre: ev.message }, ev.ts_ms);
+      let input = {};
+      try { input = JSON.parse(msg.slice(name.length).trim() || '{}'); } catch (_) { input = null; }
+      const diff = renderEditDiff(msg);
+      step = { cls: 'tool-card', open: !!diff, tool: { name, input, raw: msg, diff, out: null } };
     }
+    addWork(step, ev.ts_ms);
+    toolWaiting.push({ name, key: step.key });
   } else if (ev.kind === 'tool_done') {
+    if (/^(Bash|TaskStop)\b/.test(String(ev.message || ''))) loadTasksSoon();
     const rawMsg = String(ev.message || '');
     const isErr = rawMsg.includes('error:') || rawMsg.includes('exit ');
+    const arrow = rawMsg.indexOf(' -> ');
+    const name = arrow >= 0 ? rawMsg.slice(0, arrow).trim() : rawMsg.split(/\s/, 1)[0];
+    const out = arrow >= 0 ? rawMsg.slice(arrow + 4) : '';
+    const wi = toolWaiting.findIndex((w) => w.name === name);
+    if (wi >= 0) {
+      const { key } = toolWaiting.splice(wi, 1)[0];
+      const first = out.split('\n')[0];
+      updateStep(key, (st) => {
+        if (st.bash) {
+          const err = /^error:|\bexit(ed)? (code )?[1-9]/.test(first) || /\n\[?exit(ed)? (code |status )?[1-9]\d*\]?\s*$/.test(out);
+          return { ...st, bash: { ...st.bash, out, err } };
+        }
+        const err = /^(error|Error)\b|^error:/.test(first);
+        const hasDiff = out.includes('\n--- a/') || out.includes('\n+++ b/');
+        return { ...st, tool: { ...st.tool, out, err, diff: hasDiff ? doneDiffHtml(out) : st.tool.diff } };
+      });
+      return;
+    }
+    // A result with no start seen (a session opened mid-turn).
     const cls = `tool-card ${isErr ? 'tool-err' : 'tool-ok'}`;
     const summary = toolSummary(rawMsg, isErr ? '✕' : '✓');
     if (rawMsg.includes('\n--- a/') || rawMsg.includes('\n+++ b/')) {
-      const idx = rawMsg.indexOf(' -> ');
-      addWork({ cls, open: true, summary, diff: doneDiffHtml(idx >= 0 ? rawMsg.slice(idx + 4) : rawMsg) }, ev.ts_ms);
+      addWork({ cls, open: true, summary, diff: doneDiffHtml(out || rawMsg) }, ev.ts_ms);
     } else {
       addWork({ cls, open: false, summary, pre: rawMsg }, ev.ts_ms);
     }
@@ -1703,15 +3587,24 @@ function renderEvent(ev) {
       state.pendingUser = null;
       state.pendingId = null;
     } else {
-      chatAdd({ type: 'user', text: ev.message, bar: { kind: 'steer', turn: ev.turn } });
+      chatAdd({ type: 'user', text: ev.message, ts: ev.ts_ms || 0, bar: { kind: 'steer', turn: ev.turn } });
     }
   } else if (ev.kind === 'subagent_start' || ev.kind === 'subagent_done') {
-    chatAdd({ type: 'card', label: '◎ Subagent:', text: ev.message });
+    const m = String(ev.message || '');
+    const sm = /^\[([^\]]*)\]\s*/.exec(m);
+    const body = sm ? m.slice(sm[0].length) : m;
+    chatAdd({ type: 'card', icon: ICONS.agent, fold: ev.kind === 'subagent_start' ? `Subagent started: ${singleLine(body, 80)}` : 'Subagent finished', text: ev.kind === 'subagent_start' ? body : m });
+    noteSubagent(ev);
   } else if (ev.kind === 'agent_msg') {
-    chatAdd({ type: 'card', label: '⇄ Agent Message:', text: ev.message });
-    if (state.rightTab === 'team') loadTeamPanel();
+    const m = String(ev.message || '');
+    const am = /^\[Incoming message from (?:agent )?([^\]]*)\]:?\s*/.exec(m);
+    chatAdd({ type: 'card', icon: svg(15, '<path d="M3.75 5.25h12.5v8.5h-7.5l-3.5 3v-3h-1.5z"/>'), fold: am ? `Incoming message from ${am[1]}` : 'Incoming message', text: am ? m.slice(am[0].length) : m });
+    if (state.pane && activeTab() && activeTab().kind === 'team') loadTeamPanel();
   } else if (ev.kind === 'bg_done') {
-    chatAdd({ type: 'card', label: '⚙ Background Task:', text: ev.message });
+    const m = String(ev.message || '');
+    const bm = /^(bg-\d+) finished \(([^)]*)\)/.exec(m);
+    chatAdd({ type: 'card', icon: ICONS.term, fold: bm ? `Background task ${bm[1]} finished (${bm[2]})` : 'Background task finished', text: m });
+    loadTasksSoon();
   } else if (ev.kind === 'tool_progress') {
     showThinking();
   } else if (ev.kind === 'llm_retry') {
@@ -1730,13 +3623,14 @@ function renderEvent(ev) {
       chatAdd({ type: 'todo', steps });
     }
   } else if (ev.kind === 'turn_done' || ev.kind === 'canceled' || ev.kind === 'done') {
+    loadTasksSoon();
     hideThinking();
     setTurnRunning(false);
     if (ev.kind !== 'done' && thinkStartMs > 0) {
       const secs = Math.max(1, Math.floor((Date.now() - thinkStartMs) / 1000));
       const doneAt = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
       const label = ev.kind === 'canceled' ? `Canceled after ${secs}s` : `${pastTenseWord(thinkWordCur)} for ${secs}s`;
-      chatAdd({ type: 'bar', text: `✻ ${label} · done ${doneAt}` });
+      chatAdd({ type: 'bar', text: `${label} · done ${doneAt}`, done: true });
       thinkStartMs = 0;
     } else if (ev.kind === 'done') {
       thinkStartMs = 0;
@@ -1794,7 +3688,7 @@ async function rewindTurn(turn) {
   });
   if (r.ok) {
     chatNote(`↺ Rewound to turn ${turn} (files restored: ${r.data.files_restored})`);
-    loadWorkspaceFiles();
+    if (state.pane) refreshTree();
   }
 }
 
@@ -2134,9 +4028,12 @@ function scrollChatToBottom() {
 
 async function sendPrompt() {
   const ta = el('prompt-input');
-  const txt = ta.value.trim();
+  const typed = ta.value.trim();
   const imgs = pendingImages.slice();
-  if (!txt && !imgs.length) return;
+  const hasCtx = ctx.comments.length || ctx.quotes.length;
+  if (!typed && !imgs.length && !hasCtx) return;
+  const extra = typed.startsWith('/') && !hasCtx ? '' : takeCtxText();
+  const txt = [typed, extra].filter(Boolean).join('\n\n');
   ta.value = '';
   autoGrow();
   pendingImages = [];
@@ -2156,7 +4053,7 @@ async function sendPrompt() {
 
   const imgTags = imgs.map((_, i) => `[Image #${i + 1}]`).join(' ');
   const userText = [imgTags, txt].filter(Boolean).join(' ');
-  const userId = chatAdd({ type: 'user', text: userText, bar: { kind: 'sending' } });
+  const userId = chatAdd({ type: 'user', text: imgs.length ? txt : userText, imgs: imgs.length ? imgs.map((im) => im.preview || `data:${im.media_type};base64,${im.data}`) : null, ts: Date.now(), bar: { kind: 'sending' } });
   state.pendingUser = userText;
   state.pendingId = userId;
   showThinking();
@@ -2382,6 +4279,13 @@ function closeDrawer() {
   el('drawer').classList.remove('open');
 }
 document.addEventListener('keydown', (e) => {
+  if (e.altKey && (e.metaKey || e.ctrlKey) && (e.code === 'KeyO')) { e.preventDefault(); toggleOverview(); return; }
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f' && state.pane && (document.querySelector('.right:hover') || (document.activeElement && document.activeElement.closest && document.activeElement.closest('.right')))) {
+    const t = activeTab();
+    if (t && t.kind === 'file' && t.path && !t.editing && !t.err) { e.preventDefault(); openFind(); return; }
+  }
+  if (e.key === 'Escape' && el('app-root').classList.contains('pane-max') && !document.querySelector('.ui-dialog-wrap, .cm-pop, #sel-bar') && !el('fv-find-in')) { toggleMaxPane(false); return; }
+  if (e.key === 'Escape' && state.pane && !(activeTab() && activeTab().editing) && !el('fv-find-in') && !document.querySelector('.ui-dialog-wrap, .settings-modal.open, .drawer.open')) { closePane(); return; }
   if (e.key === 'Escape' && el('drawer') && el('drawer').classList.contains('open') && !document.querySelector('.ui-dialog-wrap')) closeDrawer();
 });
 
@@ -2499,4 +4403,22 @@ window.addEventListener('DOMContentLoaded', async () => {
   restoreDraft('new');
   autoGrow();
   ta.focus();
+});
+
+// Tooltips for elements inside scrolling rows (the pane's tabs): a fixed
+// element below them, since a CSS tooltip there would be clipped.
+document.addEventListener('mouseover', (e) => {
+  const t = e.target.closest && e.target.closest('.ptabs [data-tip]');
+  let tip = el('pane-tip');
+  if (!t) { if (tip) tip.remove(); return; }
+  if (!tip) { tip = document.createElement('div'); tip.id = 'pane-tip'; document.body.appendChild(tip); }
+  tip.textContent = t.getAttribute('data-tip');
+  const r = t.getBoundingClientRect();
+  tip.style.top = `${r.bottom + 6}px`;
+  tip.style.left = `${Math.max(8, Math.min(window.innerWidth - tip.offsetWidth - 8, r.left))}px`;
+});
+
+syncMaxBtn();
+document.addEventListener('keydown', (e) => {
+  if (e.target && e.target.id === 'pane-ask-in' && e.key === 'Enter') { e.preventDefault(); paneAsk(); }
 });
