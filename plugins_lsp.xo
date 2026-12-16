@@ -1868,5 +1868,5 @@ pub fn xo_outgoing_calls(lines: List[Str], line_1: Int, decls: Map[Str, Str] = {
     i = i + 1
   }
   if out.is_empty() { return "(${fname} makes no calls)" }
-  "${fname} (line ${start}) calls ${out.len()} names (first line each; -> where the package declares it):\n${out.join("\n")}"
+  "${fname} (line ${start}) calls ${out.len()} ${if out.len() == 1 { "name" } else { "names" }} (first line each; -> where the package declares it):\n${out.join("\n")}"
 }

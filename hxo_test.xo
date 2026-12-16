@@ -5436,3 +5436,12 @@ test "round 4: scratch alias, builtin-type hint, scratch paths shortened" {
   expect(diff_header_path("scratch:a.txt", "b")) == "scratch:a.txt"
   expect(column_hint("  src: Bytes", 9).contains("a builtin type")) == true
 }
+
+test "round 5: HTML comments removed, pre keeps indentation, tail_lines counts lines" {
+  let t = strip_html_to_text("<p>Intro</p><!-- Do not send CLs removing <b>tags</b> -->\n<pre>for i := range 10 {\n    fmt.Println(i)\n}</pre><p>After</p>")
+  expect(t.contains("Do not send")) == false
+  expect(t.contains("for i := range 10 {\n    fmt.Println(i)\n}")) == true
+  expect(t.contains("After")) == true
+  expect(tail_lines_text("line 1\nline 2\nline 3\n", 3)) == "line 1\nline 2\nline 3\n"
+  expect(tail_lines_text("a\nb\nc\nd\n", 2)) == "c\nd"
+}

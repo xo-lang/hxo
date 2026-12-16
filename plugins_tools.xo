@@ -732,6 +732,8 @@ fn exec_glob_files(
   if end < total || offset > 0 {
     let rest = if end < total { "; pass offset=${end} for more. Where the rest are: ${dir_breakdown(ordered[end..total], 5)}" } else { "" }
     out = "${out}\n(showing ${offset + 1}-${end} of ${total} files, ${order_s}${rest})"
+  } else if ambient.get_int(args, "head_limit", 0) > 0 {
+    out = "${out}\n(all ${total} matching files shown)"
   }
   if ign != "" && end < total { out = "${out}\n${ign.trim()}" }
   if walk_cut { out = "${out}\n${cut_note}" }
@@ -1970,8 +1972,10 @@ fn exec_bash_cmd(
   out_s
 }
 
-fn tail_lines_text(raw: Str, max_lines: Int) -> Str {
-  let ls = raw.split("\n")
+pub fn tail_lines_text(raw: Str, max_lines: Int) -> Str {
+  // A final newline ends the last line; it does not start another.
+  let body = if raw.ends_with("\n") { raw[0..raw.len() - 1] } else { raw }
+  let ls = body.split("\n")
   if ls.len() <= max_lines { return raw }
   ls[ls.len() - max_lines..ls.len()].join("\n")
 }

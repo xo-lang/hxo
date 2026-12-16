@@ -141,7 +141,7 @@ pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
                   evidence: ev,
                 }
                 m.put(sid, next_g)
-                "Goal marked ${new_st} (round ${next_g.round}/${next_g.max_rounds}): ${next_g.objective}"
+                "Goal marked ${new_st} after ${next_g.round} of ${next_g.max_rounds} continuation rounds (a round is a turn the goal started on its own): ${next_g.objective}"
               }
               None => "No active goal to mark ${new_st}."
             }

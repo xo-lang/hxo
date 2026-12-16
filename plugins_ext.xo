@@ -461,23 +461,53 @@ fn strip_html_blocks(raw: Str, tag: Str) -> Str {
   cur
 }
 
+/// Removes `<!-- ... -->` comments (their text can hold `>`, which the tag
+/// scan would read as a tag's end).
+pub fn strip_html_comments(raw: Str) -> Str {
+  if !raw.contains("<!--") { return raw }
+  var out = StrBuilder.new()
+  var i = 0
+  while i < raw.len() {
+    let rel = raw[i..raw.len()].find("<!--") ?? break
+    out.write(raw[i..i + rel])
+    let after = i + rel + 4
+    match raw[after..raw.len()].find("-->") {
+      Some(e) => { i = after + e + 3 }
+      None => { i = raw.len() }
+    }
+  }
+  if i < raw.len() { out.write(raw[i..raw.len()]) }
+  out.freeze()
+}
+
 /// Convert HTML into clean, compact readable text (UTF-8 safe).
 pub fn strip_html_to_text(raw: Str) -> Str {
   var s = strip_html_blocks(raw, "script")
   s = strip_html_blocks(s, "style")
   s = strip_html_blocks(s, "noscript")
+  s = strip_html_comments(s)
   let bs = s.bytes()
   let n = bs.len()
   var out = StrBuilder.new()
   var i = 0
   var chunk = 0
+  // Lines inside <pre> keep their indentation: each is marked with \u{1}
+  // so the cleanup below leaves it as it is.
+  var in_pre = false
   while i < n {
     if Int(bs[i]) == 60 {
-      if i > chunk { out.write(s[chunk..i]) }
+      if i > chunk { out.write(if in_pre { s[chunk..i].replace("\n", "\n\u{1}") } else { s[chunk..i] }) }
       var j = i + 1
       while j < n && Int(bs[j]) != 62 { j = j + 1 }
       if j < n {
         let tag_raw = s[i + 1..j].trim().to_lower()
+        if tag_raw == "pre" || tag_raw.starts_with("pre ") {
+          in_pre = true
+          out.write("\n\u{1}")
+        } else if tag_raw == "/pre" {
+          in_pre = false
+          out.write("\n")
+        }
         let is_brk = tag_raw.starts_with("br") || tag_raw.starts_with("/p") || tag_raw.starts_with("/div") || tag_raw.starts_with("/li") || tag_raw.starts_with("/h") || tag_raw.starts_with("/tr") || tag_raw.starts_with("p ") || tag_raw == "p" || tag_raw.starts_with("li")
         if is_brk { out.write("\n") }
         i = j + 1
@@ -487,12 +517,17 @@ pub fn strip_html_to_text(raw: Str) -> Str {
     }
     i = i + 1
   }
-  if i > chunk { out.write(s[chunk..i]) }
+  if i > chunk { out.write(if in_pre { s[chunk..i].replace("\n", "\n\u{1}") } else { s[chunk..i] }) }
   var txt = out.freeze()
   txt = html_unescape(txt)
   var clean_lines: List[Str] = []
   var prev_blank = true
   for ln in txt.replace("\r\n", "\n").split("\n") {
+    if ln.starts_with("\u{1}") {
+      clean_lines.push(ln[1..ln.len()].trim_end())
+      prev_blank = false
+      continue
+    }
     let tr = ln.trim()
     if tr == "" {
       if !prev_blank {
