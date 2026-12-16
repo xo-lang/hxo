@@ -264,15 +264,31 @@ pub fn is_unbounded_recursive_bash_search(cmd: Str) -> Bool {
         }
       }
     } else if bin == "find" {
-      var shallow = false
+      // find only lists names, so it is cheap anywhere but a broad root
+      // (., /, ~): there it is blocked unless it is shallow, prunes, or is
+      // plainly a script (time tests, -delete).
+      var starts: List[Str] = []
       var ti = 1
-      while ti + 1 < toks.len() {
-        if toks[ti] == "-maxdepth" && (toks[ti + 1] == "1" || toks[ti + 1] == "2") {
-          shallow = true
-        }
+      while ti < toks.len() && !toks[ti].starts_with("-") && toks[ti] != "(" && toks[ti] != "!" {
+        starts.push(toks[ti])
         ti = ti + 1
       }
-      if !shallow {
+      var broad = starts.is_empty()
+      for sp in starts {
+        let t = sp.trim_suffix("/")
+        if t == "" || t == "." || t == "~" || t == "$HOME" || t == "$" + "{HOME}" || t == "/" || t == ".git" || t.starts_with(".git/") || t.starts_with("./.git") {
+          broad = true
+        }
+      }
+      var bounded = false
+      var tj = 1
+      while tj < toks.len() {
+        let tk = toks[tj]
+        if tk == "-maxdepth" && tj + 1 < toks.len() && (toks[tj + 1] == "1" || toks[tj + 1] == "2") { bounded = true }
+        if tk == "-prune" || tk == "-newer" || tk.starts_with("-newer") || tk == "-mtime" || tk == "-mmin" || tk == "-delete" { bounded = true }
+        tj = tj + 1
+      }
+      if broad && !bounded {
         return true
       }
     }
@@ -700,7 +716,7 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
               ("input", inp),
               ("decision", ambient.jstr("redirect")),
               ("policy_class", ambient.jstr("tool_hint")),
-              ("reason", ambient.jstr("use built-in Grep/Glob tools (Grep supports glob and files_only), git grep (for regex), or non-recursive grep on explicit files instead of recursive Bash grep/find so .git, binaries, and large checkpoints are skipped")),
+              ("reason", ambient.jstr("use built-in Grep/Glob tools (Grep supports glob and files_only), git grep (for regex), or non-recursive grep on explicit files instead of recursive Bash grep/find so .git, binaries, and large checkpoints are skipped; find in a specific folder (find compiler/lexer -name '*.xo') is allowed, and so is find at the root with -maxdepth 1|2, -prune, -newer, -mtime, -mmin or -delete")),
             ]))
           }
           for pat in ask_bash {

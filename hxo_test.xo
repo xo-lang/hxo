@@ -364,6 +364,16 @@ test "policy blocks recursive Bash grep/find, Bash kills full pipeline on timeou
   expect(is_unbounded_recursive_bash_search("git grep \"mermaid\"")) == false
   expect(is_unbounded_recursive_bash_search("git log --oneline | grep fix | head -10")) == false
   expect(is_unbounded_recursive_bash_search("find . -maxdepth 1 -type f")) == false
+  // find in a specific folder, or a scripted one at the root, is allowed.
+  expect(is_unbounded_recursive_bash_search("find compiler/lexer -name '*.xo'")) == false
+  expect(is_unbounded_recursive_bash_search("find \"$HXO_SCRATCH\" -type f")) == false
+  expect(is_unbounded_recursive_bash_search("find . -path ./.git -prune -o -name '*.xo' -print")) == false
+  expect(is_unbounded_recursive_bash_search("find . -newer stamp -type f")) == false
+  expect(is_unbounded_recursive_bash_search("find build -name '*.o' -delete")) == false
+  expect(is_unbounded_recursive_bash_search("find / -name x")) == true
+  expect(is_unbounded_recursive_bash_search("find ~ -name x")) == true
+  expect(is_unbounded_recursive_bash_search("find -name x")) == true
+  expect(is_unbounded_recursive_bash_search("find .git -name x")) == true
 
   let rt = ambient.new_ambient({})
   let _ = rt.mount(policy_plugin())?
