@@ -1299,13 +1299,14 @@ pub fn render_tui_banner(
   version: Str = "",
 ) -> Str {
   let ver = if version.trim() != "" { " ${pal.muted}${version.trim()}${pal.reset}" } else { "" }
-  // Line 1: name, version and model; line 2: folder, session, tools, plugins.
+  // Lines: name, version and model; session, tools, plugins; folder; Web link.
   let _ = api_format
   let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset}${ver} ${pal.muted}· ${model}${pal.reset}"
-  let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${workspace} · ${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
+  let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
+  let ws_ln = "               ${pal.muted}${workspace}${pal.reset}"
   let web_ln = if web_url.trim() != "" { "\n               ${pal.muted}Web: ${pal.reset}${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
   let cmds = "  ${pal.muted}Type / for commands · Shift+Tab to cycle ask/edit/plan${pal.reset}"
-  "${logo1}\n${logo2}${web_ln}\n\n${cmds}\n"
+  "${logo1}\n${logo2}\n${ws_ln}${web_ln}\n\n${cmds}\n"
 }
 
 pub struct PickerItem {
