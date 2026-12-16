@@ -1328,6 +1328,32 @@ pub struct PickerMenu {
 }
 
 /// `s` broken at spaces into lines of at most `w` columns (a word longer
+/// The rows a list shows: an even count (so the list has a middle row),
+/// at most `max_rows`.
+pub fn list_rows(max_rows: Int) -> Int { if max_rows > 2 && max_rows % 2 == 1 { max_rows - 1 } else { max_rows } }
+
+/// The window [start, end) of a list of `n` with `sel` selected and `rows`
+/// shown: the cursor walks down to the middle row, then stays there while
+/// the list scrolls under it, and walks on to the end once the last item
+/// shows (the same going up).
+pub fn list_window(sel: Int, n: Int, rows: Int) -> (Int, Int) {
+  if n <= rows || rows <= 0 { return (0, n) }
+  let mid = rows / 2 - 1
+  var start = sel - mid
+  if start < 0 { start = 0 }
+  if start > n - rows { start = n - rows }
+  (start, start + rows)
+}
+
+/// The line under a scrolled list: "↑ N more  ↓ M more" (either part
+/// left out at its end).
+pub fn list_more_line(start: Int, end: Int, n: Int) -> Str {
+  var parts: List[Str] = []
+  if start > 0 { parts.push("↑ ${start} more") }
+  if n - end > 0 { parts.push("↓ ${n - end} more") }
+  parts.join("  ")
+}
+
 /// than `w` is split); at most `max_lines`, the last ending in "…" when cut.
 pub fn wrap_cols(s: Str, w: Int, max_lines: Int = 0) -> List[Str] {
   if w <= 0 { return [s] }
@@ -1778,12 +1804,11 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
     sb.write("\r\n\r\x1b[2K    ${pal.muted}(no options available)${pal.reset}")
     lines_after_rule = lines_after_rule + 1
   } else {
-    let max_rows = if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 }
+    let max_rows = list_rows(if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 })
     var sel = pm.selected
     if sel < 0 { sel = 0 }
     if sel >= n { sel = n - 1 }
-    let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
-    let win_end = if win_start + max_rows < n { win_start + max_rows } else { n }
+    let (win_start, win_end) = list_window(sel, n, max_rows)
     // Compute label column width dynamically from terminal width and visible
     // items so long model names (e.g. `subconscious/deepseek-v4.1-flash-128k`)
     // are never truncated unnecessarily when the terminal has room.
@@ -1816,10 +1841,6 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
     if lbl_col > max_lbl_cap { lbl_col = max_lbl_cap }
     let desc_budget = if st.cols > 4 + num_w + lbl_col + 3 { st.cols - (4 + num_w + lbl_col + 3) } else { 0 }
 
-    if win_start > 0 {
-      sb.write("\r\n\r\x1b[2K    ${pal.muted}↑ ${win_start} more${pal.reset}")
-      lines_after_rule = lines_after_rule + 1
-    }
     var idx = win_start
     while idx < win_end {
       let it = pm.items[idx]
@@ -1859,9 +1880,8 @@ fn build_picker_ansi(st: TuiState, pm: PickerMenu, pal: CliPalette) -> Str {
       }
       idx = idx + 1
     }
-    let rem = n - win_end
-    if rem > 0 {
-      sb.write("\r\n\r\x1b[2K    ${pal.muted}↓ ${rem} more${pal.reset}")
+    if n > win_end - win_start {
+      sb.write("\r\n\r\x1b[2K    ${pal.muted}${list_more_line(win_start, win_end, n)}${pal.reset}")
       lines_after_rule = lines_after_rule + 1
     }
   }
@@ -2050,12 +2070,11 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   let matches = active_slash_matches(st)
   var tail_lines = 2
   if !matches.is_empty() {
-    let max_rows = if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 }
+    let max_rows = list_rows(if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 })
     var sel = st.slash_sel
     if sel < 0 { sel = 0 }
     if sel >= matches.len() { sel = matches.len() - 1 }
-    let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
-    let win_end = if win_start + max_rows < matches.len() { win_start + max_rows } else { matches.len() }
+    let (win_start, win_end) = list_window(sel, matches.len(), max_rows)
     let name_col = if st.cols > 56 { 22 } else { 14 }
     let desc_budget = if st.cols > name_col + 5 { st.cols - name_col - 5 } else { 0 }
     let hi = if pal.ansi { "\x1b[38;2;166;176;246m" } else { "" }
@@ -2075,9 +2094,8 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
       tail_lines = tail_lines + 1
       idx = idx + 1
     }
-    let rem = matches.len() - win_end
-    if rem > 0 {
-      sb.write("\r\n\r\x1b[2K   ${pal.muted}↓ ${rem} more${pal.reset}")
+    if matches.len() > win_end - win_start {
+      sb.write("\r\n\r\x1b[2K   ${pal.muted}${list_more_line(win_start, win_end, matches.len())}${pal.reset}")
       tail_lines = tail_lines + 1
     }
   } else {
@@ -2214,15 +2232,13 @@ fn footer_visual_rows(st: TuiState) -> Int {
       if n == 0 {
         total = total + 1
       } else {
-        let max_rows = if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 }
+        let max_rows = list_rows(if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 })
         var sel = pm.selected
         if sel < 0 { sel = 0 }
         if sel >= n { sel = n - 1 }
-        let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
-        let win_end = if win_start + max_rows < n { win_start + max_rows } else { n }
-        if win_start > 0 { total = total + 1 }
+        let (win_start, win_end) = list_window(sel, n, max_rows)
         total = total + (win_end - win_start)
-        if win_end < n { total = total + 1 }
+        if n > win_end - win_start { total = total + 1 }
       }
       total = total + 2 // blank + hint
       return total
@@ -2242,13 +2258,12 @@ fn footer_visual_rows(st: TuiState) -> Int {
   total = total + 1
   let matches = active_slash_matches(st)
   if !matches.is_empty() {
-    let max_rows = if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 }
+    let max_rows = list_rows(if st.rows > 16 { 10 } else if st.rows > 9 { st.rows - 6 } else { 4 })
     var sel = st.slash_sel
     if sel < 0 { sel = 0 }
     if sel >= matches.len() { sel = matches.len() - 1 }
-    let win_start = if sel >= max_rows { sel - max_rows + 1 } else { 0 }
-    let win_end = if win_start + max_rows < matches.len() { win_start + max_rows } else { matches.len() }
-    total = total + (win_end - win_start) + (if matches.len() > win_end { 1 } else { 0 })
+    let (win_start, win_end) = list_window(sel, matches.len(), max_rows)
+    total = total + (win_end - win_start) + (if matches.len() > win_end - win_start { 1 } else { 0 })
   } else {
     total = total + 2
   }

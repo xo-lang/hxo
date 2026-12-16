@@ -760,3 +760,20 @@ test "wrap_cols breaks at spaces and caps lines" {
   expect(wrap_cols("aa bb cc dd ee", 5, 2)) == ["aa bb", "cc d…"]
   expect(wrap_cols("", 5)) == [""]
 }
+
+test "a long list keeps the cursor in the middle row while it scrolls" {
+  expect(list_rows(10)) == 10
+  expect(list_rows(7)) == 6
+  // 26 items, 10 rows: the cursor walks to row 5, then the list moves under it.
+  expect(list_window(0, 26, 10)) == (0, 10)
+  expect(list_window(4, 26, 10)) == (0, 10)
+  expect(list_window(5, 26, 10)) == (1, 11)
+  expect(list_window(12, 26, 10)) == (8, 18)
+  expect(list_window(20, 26, 10)) == (16, 26)
+  expect(list_window(25, 26, 10)) == (16, 26)
+  // A list that fits never scrolls.
+  expect(list_window(3, 6, 10)) == (0, 6)
+  expect(list_more_line(0, 10, 26)) == "↓ 16 more"
+  expect(list_more_line(8, 18, 26)) == "↑ 8 more  ↓ 8 more"
+  expect(list_more_line(16, 26, 26)) == "↑ 16 more"
+}
