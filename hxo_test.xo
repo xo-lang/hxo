@@ -5515,3 +5515,25 @@ test "ds round 5: a new file under workspace scratch/ points to scratch:" uses (
   }, os)
   expect(rc) == 0
 }
+
+test "TodoWrite's schema lists updates, so it is not called unknown" uses (clock, fs, sync) {
+  let st = new_session_store("")
+  let rt = ambient.new_ambient({"mode": "edit"})
+  rt.mount(todo_plugin(st)).ignore_err("mount todo")
+  var found = false
+  for td in active_tool_defs(rt) {
+    if td.name == "TodoWrite" {
+      found = true
+      // Every top-level schema key is a JSON Schema keyword, not a stray argument.
+      match td.input_schema {
+        json.Value.Object(m) => {
+          for (k, _) in m { expect(k == "type" || k == "properties" || k == "required") == true }
+        }
+        _ => {}
+      }
+      expect(unknown_args_note(td, ambient.jobj([("updates", ambient.jlist([]))]))) == ""
+      expect(unknown_args_note(td, ambient.jobj([("steps", ambient.jlist([]))]))) == ""
+    }
+  }
+  expect(found) == true
+}

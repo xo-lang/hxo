@@ -220,7 +220,6 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
                 ("required", ambient.jlist([ambient.jstr("title"), ambient.jstr("status")])),
               ])),
             ])),
-          ])),
           ("updates", ambient.jobj([
             ("type", ambient.jstr("array")),
             ("items", ambient.jobj([
@@ -231,6 +230,7 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
               ])),
               ("required", ambient.jlist([ambient.jstr("step"), ambient.jstr("status")])),
             ])),
+          ])),
           ])),
         ]),
         read_only: true,
