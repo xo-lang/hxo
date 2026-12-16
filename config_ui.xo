@@ -128,6 +128,7 @@ pub fn build_perm_picker(rows: List[ToolPermRow], selected: Int) -> tui.PickerMe
 pub fn config_settings() -> List[ConfigSetting] {
   [
     ConfigSetting{key: "parallel_display", tab: "Display", label: "Parallel tool calls", help: "tree: a header and a branch per call; flat: one call after another", choices: ["tree", "flat"]},
+    ConfigSetting{key: "file_links", tab: "Display", label: "File links", help: "true: file names in replies link to their files (terminal and Web UI); false: plain text", choices: ["true", "false"]},
     ConfigSetting{key: "web_collapse", tab: "Web UI", label: "Collapse thinking and tool calls", help: "true: fold them under one \"Worked\" group per turn; false: show each inline", choices: ["true", "false"]},
     ConfigSetting{key: "web_palette", tab: "Web UI", label: "Palette", help: "dark or light colors for the Web UI", choices: ["dark", "light"]},
     ConfigSetting{key: "remote_control", tab: "Web UI", label: "Remote Control", help: "off: each terminal serves its own Web UI; local: terminals publish their sessions to the daemon's Web UI; or a saved remote's name (hxo remote add)", choices: ["off", "local"], applies: "new terminals"},
@@ -159,6 +160,7 @@ pub fn config_value(cfg: HxoConfig, key: Str) -> Str {
   if key == "effort" { return effort_label(cfg.model, cfg.effort) }
   if key == "stream" { return if cfg.stream { "true" } else { "false" } }
   if key == "web_collapse" { return if cfg.web_collapse { "true" } else { "false" } }
+  if key == "file_links" { return if cfg.file_links { "true" } else { "false" } }
   if key == "prompt_caching" { return if cfg.prompt_caching { "true" } else { "false" } }
   ""
 }
@@ -182,6 +184,7 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
   if key == "effort" { c2.effort = val }
   if key == "stream" { c2.stream = val == "true" }
   if key == "web_collapse" { c2.web_collapse = val == "true" }
+  if key == "file_links" { c2.file_links = val == "true" }
   if key == "prompt_caching" { c2.prompt_caching = val == "true" }
   Ok(c2)
 }
@@ -190,7 +193,7 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
 pub fn config_json_value(key: Str, val: Str) -> json.Value {
   if key == "bash_timeout_s" { return ambient.jint(Int.parse(val) ?? 120) }
 
-  if key == "stream" || key == "prompt_caching" || key == "web_collapse" { return ambient.jbool(val == "true") }
+  if key == "stream" || key == "prompt_caching" || key == "web_collapse" || key == "file_links" { return ambient.jbool(val == "true") }
   ambient.jstr(val)
 }
 

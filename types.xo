@@ -27,6 +27,8 @@ pub struct HxoConfig {
   pub prompt_caching: Bool = true
   /// Web UI: fold thinking and tool calls under one "Worked" group.
   pub web_collapse: Bool = true
+  /// File names in replies' code spans link to their files (terminal and Web UI).
+  pub file_links: Bool = true
   /// The Web UI's palette: "dark", "light", or "" for the theme's own.
   pub web_palette: Str = ""
   pub repeat_breaker: Bool = false
@@ -114,6 +116,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     stream: c.stream,
     prompt_caching: c.prompt_caching,
     web_collapse: c.web_collapse,
+    file_links: c.file_links,
     web_palette: c.web_palette,
     repeat_breaker: c.repeat_breaker,
     bash_timeout_s: c.bash_timeout_s,

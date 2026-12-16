@@ -6022,3 +6022,37 @@ test "a diff of small edits far apart in a big file is small hunks" {
   let cut = format_unified_diff("spec/core.md", "${old_ls.join("\n")}\n", "${new_ls.join("\n")}\n", 1)
   expect(cut.contains("diff cut at 1 changed lines: 4 more changed line(s); 1 more hunk(s) at line 3992")) == true
 }
+
+test "file lookups list a folder with git: repos it holds by their index, untracked files after, the rest walked" uses (clock, env, fs, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws0 = "/tmp/hxo_fileindex_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${ws0}/repo/kb")?
+    let ws = canonicalize_path(o.fs, ws0)
+    o.fs.create_dir_all("${ws}/plain")?
+    o.fs.write("${ws}/plain/p.md", "x".bytes())?
+    o.fs.write("${ws}/repo/kb/test-policy.md", "x".bytes())?
+    o.fs.write("${ws}/repo/.gitignore", "build/\n".bytes())?
+    o.fs.create_dir_all("${ws}/repo/build")?
+    o.fs.write("${ws}/repo/build/out.md", "x".bytes())?
+    let _ = o.proc.cmd("git", ["init", "-q"]).dir("${ws}/repo").output().ignore_err("git init")
+    let _ = o.proc.cmd("git", ["add", "kb/test-policy.md", ".gitignore"]).dir("${ws}/repo").output().ignore_err("git add")
+    o.fs.write("${ws}/repo/new.md", "x".bytes())?
+    // The folder is not a repo: its plain files are walked, the repo's tracked ones come from git.
+    let (tracked, repos) = list_tracked_files(o, ws, 1000)
+    expect(repos) == [("${ws}/repo", "repo/")]
+    expect(tracked) == ["plain/p.md", "repo/.gitignore", "repo/kb/test-policy.md"]
+    // Untracked, not ignored: in; ignored build output: out.
+    expect(list_untracked_files(o, repos)) == ["repo/new.md"]
+    // Inside the repo itself, paths are relative to it.
+    let (inner, _) = list_tracked_files(o, "${ws}/repo", 1000)
+    expect(inner) == [".gitignore", "kb/test-policy.md"]
+    // A saved list comes back for its own folder only.
+    save_file_index(o, ws, ["a.md", "kb/b.md"])
+    expect(load_file_index(o, ws)) == Some(["a.md", "kb/b.md"])
+    expect(load_file_index(o, "${ws}/repo")) == None
+    let _ = o.fs.remove(file_index_path(o, ws)).ignore_err("cleanup saved index")
+    let _ = o.fs.remove_all(ws).ignore_err("cleanup file index ws")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

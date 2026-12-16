@@ -60,7 +60,7 @@ function renderInline(txt) {
   const codes = [];
   let s = esc(txt).replace(/`([^`\n]+)`/g, (_, c) => {
     const raw = c.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-    codes.push(looksLikeFileRef(raw) ? fileLinkHtml(raw, c) : `<code>${c}</code>`);
+    codes.push(state.fileLinks !== false && looksLikeFileRef(raw) ? fileLinkHtml(raw, c) : `<code>${c}</code>`);
     return `@@CODE_${codes.length - 1}@@`;
   });
   // ![alt](src) and [text](url): images and local files open in the pane.
@@ -4304,10 +4304,12 @@ const SETTINGS_PAGES = [
 // Words for the stored values, per setting.
 const SETTING_CHOICE_LABELS = {
   web_collapse: { true: 'Grouped', false: 'Inline' },
+  file_links: { true: 'On', false: 'Off' },
   remote_control: { off: 'Off', local: 'This computer' },
 };
 const SETTING_TITLES = { remote_control: 'Publish to' };
 const SETTING_HELP = {
+  file_links: 'File names in replies link to their files: a click opens them here, and in the terminal a Cmd or Ctrl click opens them. Shared with the terminal (/config). Reload to relink the open conversation.',
   web_collapse: 'Grouped folds thinking and tool calls under one "Worked" line per turn; Inline shows each one. Reload to regroup the open conversation.',
   remote_control: 'Off: each terminal serves its own Web UI. This computer: terminals publish their sessions to the daemon here, so one Web UI shows them all. Applies to terminals started after the change.',
 };
@@ -4377,7 +4379,7 @@ function renderSettings() {
   };
   if (!settingsData && settingsPage !== 'appearance') body += '<p class="set-sub">Could not load settings from the server.</p>';
   if (settingsPage === 'general') {
-    body += settingsGroup('Conversation display', row('web_collapse'));
+    body += settingsGroup('Conversation display', row('web_collapse') + (byKey.file_links ? row('file_links') : ''));
     const rc = byKey.remote_control;
     if (rc) {
       const cur = rc.value && rc.value !== 'off' && rc.value !== 'local' ? rc.value : '';
@@ -4388,7 +4390,7 @@ function renderSettings() {
         'Each terminal runs its own sessions; with Remote Control on it also shows them in a hub\'s Web UI.');
     }
     // Any other Web UI setting the server adds.
-    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'remote_control' && k !== 'web_palette');
+    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'remote_control' && k !== 'web_palette');
     if (rest.length) body += settingsGroup('Other', rest.map(row).join(''));
   } else if (settingsPage === 'appearance') {
     const pal = state.palette === 'light' ? 'light' : 'dark';
@@ -4459,7 +4461,10 @@ async function setPalette(p) {
 
 async function loadWebSettings() {
   const r = await api('/web/settings');
-  if (r.ok) state.collapse = !!r.data.collapse;
+  if (r.ok) {
+    state.collapse = !!r.data.collapse;
+    state.fileLinks = r.data.file_links !== false;
+  }
 }
 
 async function setWebSetting(key, value) {

@@ -491,3 +491,10 @@ test "a running Bash call shows its own time and timeout beside the turn's" {
   let line = tui.format_spinner_line(0, "Working", att_running_with_time("Bash(make)", 59, 600), 1302, 0, tui.CliPalette{ansi: false}, "total")
   expect(line.contains("(Bash(make) · 59s / 10m timeout · 21m 42s total)")) == true
 }
+
+test "file links only for a daemon on this machine" {
+  expect(att_daemon_is_local("http://127.0.0.1:7799")) == true
+  expect(att_daemon_is_local("https://localhost:443")) == true
+  expect(att_daemon_is_local("http://hxo:tok@127.0.0.1:7799")) == true
+  expect(att_daemon_is_local("https://relay.example.com")) == false
+}

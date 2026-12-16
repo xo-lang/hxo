@@ -736,6 +736,28 @@ pub fn format_user_prompt_line(pal: CliPalette, text: Str) -> Str {
 /// Wrap an ANSI-formatted line so visible columns never exceed `cols`, keeping
 /// the far-left icon gutter reserved: `first_prefix` goes on physical row 0,
 /// and `cont_prefix` goes on every wrapped continuation row.
+/// Whether an OSC 8 escape closes a link (an empty URI).
+fn is_link_close(esc: Str) -> Bool {
+  esc == "\x1b]8;;\x1b\\" || esc == "\x1b]8;;\x07"
+}
+
+/// The open link (OSC 8) in a wrap state, kept at its front; "" when none.
+fn sgr_link_part(sgr: Str) -> Str {
+  if !sgr.starts_with("\x1b]8;") { return "" }
+  let bs = sgr.bytes()
+  sgr[0..osc_end(bs, 0)]
+}
+
+fn sgr_without_link(sgr: Str) -> Str {
+  let l = sgr_link_part(sgr)
+  sgr[l.len()..sgr.len()]
+}
+
+/// What ends a wrapped row's styling: a reset, and the link's close when one is open.
+fn sgr_close(sgr: Str) -> Str {
+  if sgr_link_part(sgr) != "" { "\x1b[0m\x1b]8;;\x1b\\" } else { "\x1b[0m" }
+}
+
 pub fn wrap_gutter_line(
   first_prefix: Str,
   cont_prefix: Str,
@@ -777,18 +799,31 @@ pub fn wrap_gutter_line(
       let esc = styled_text[i..end_esc]
       word.write(esc)
       if esc == "\x1b[0m" || esc == "\x1b[m" {
-        word_sgr = ""
+        // A reset ends the colors, not an open link.
+        word_sgr = sgr_link_part(word_sgr)
       } else if esc.ends_with("m") {
         word_sgr = word_sgr + esc
       }
       i = end_esc
       continue
     }
+    // OSC escape: a link (OSC 8) opens or closes; it takes no columns.
+    if b == 27 && i + 1 < n && Int(bs[i + 1]) == 93 {
+      let end_o = osc_end(bs, i)
+      let esc = styled_text[i..end_o]
+      word.write(esc)
+      if esc.starts_with("\x1b]8;") {
+        let rest = sgr_without_link(word_sgr)
+        word_sgr = if is_link_close(esc) { rest } else { esc + rest }
+      }
+      i = end_o
+      continue
+    }
     if b == 32 {
       if word_cols > 0 {
         let sp_need = if row_cols > 0 { pending_spaces } else { 0 }
         if row_cols > 0 && row_cols + sp_need + word_cols > cur_limit {
-          if active_sgr != "" { row.write("\x1b[0m") }
+          if active_sgr != "" { row.write(sgr_close(active_sgr)) }
           out.push(cur_prefix + row.freeze())
           row = StrBuilder.new()
           if active_sgr != "" { row.write(active_sgr) }
@@ -836,7 +871,7 @@ pub fn wrap_gutter_line(
     let ch = styled_text[i..end_c]
     if word_cols >= cur_limit {
       if row_cols > 0 {
-        if active_sgr != "" { row.write("\x1b[0m") }
+        if active_sgr != "" { row.write(sgr_close(active_sgr)) }
         out.push(cur_prefix + row.freeze())
         row = StrBuilder.new()
         if active_sgr != "" { row.write(active_sgr) }
@@ -846,7 +881,7 @@ pub fn wrap_gutter_line(
         pending_spaces = 0
       }
       row.write(word.freeze())
-      if word_sgr != "" { row.write("\x1b[0m") }
+      if word_sgr != "" { row.write(sgr_close(word_sgr)) }
       out.push(cur_prefix + row.freeze())
       row = StrBuilder.new()
       if word_sgr != "" { row.write(word_sgr) }
@@ -865,7 +900,7 @@ pub fn wrap_gutter_line(
   if word_cols > 0 {
     let sp_need = if row_cols > 0 { pending_spaces } else { 0 }
     if row_cols > 0 && row_cols + sp_need + word_cols > cur_limit {
-      if active_sgr != "" { row.write("\x1b[0m") }
+      if active_sgr != "" { row.write(sgr_close(active_sgr)) }
       out.push(cur_prefix + row.freeze())
       row = StrBuilder.new()
       if active_sgr != "" { row.write(active_sgr) }

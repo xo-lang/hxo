@@ -28,6 +28,11 @@ struct AttShared {
   base_url: Str
   /// The server's bash_timeout_s (a Bash call's timeout when it sets none), from its telemetry.
   bash_timeout_s: Atomic[Int]
+  /// File names the agent wrote in code spans, resolved by the server to absolute
+  /// paths ("" when no such file): they render as terminal links.
+  file_links: Mutex[Map[Str, Str]]
+  /// The file_links setting (the server's, from its telemetry).
+  file_links_on: Atomic[Bool]
   state_dir: Str
   /// The local zone, read once at startup, for times /resume prints.
   zone: time.Zone
@@ -100,6 +105,54 @@ struct AttSpin {
   /// The running call: when it started (0: none) and its Bash timeout in seconds (0: none shown).
   tool_ms: Int = 0
   tool_timeout_s: Int = 0
+}
+
+/// Whether the daemon runs on this machine, so its absolute paths are ours to open.
+pub fn att_daemon_is_local(base_url: Str) -> Bool {
+  base_url.contains("://") && !is_remote_url(base_url)
+}
+
+/// `pal` with links for the file names in `text`'s code spans: each new name is
+/// resolved once by the session's server (as the Web UI does) and remembered.
+fn att_link_palette(os: Os, sh: AttShared, pal: tui.CliPalette, text: Str) -> tui.CliPalette uses (net.dial, sync) {
+  if !sh.file_links_on.get() { return pal }
+  att_link_palette_for(os, sh.base_url, att_sid(sh), sh.file_links, pal, text)
+}
+
+fn att_link_palette_for(os: Os, base_url: Str, sid: Str, cache: Mutex[Map[Str, Str]], pal: tui.CliPalette, text: Str) -> tui.CliPalette uses (net.dial, sync) {
+  if !pal.ansi || !att_daemon_is_local(base_url) { return pal }
+  let known = cache.with_read(fn(m: Map[Str, Str]) -> Map[Str, Str] { m })
+  var added: List[(Str, Str)] = []
+  var waiting = false
+  for line in text.split("\n") {
+    for ref in tui.code_span_file_refs(line) {
+      if waiting || known.contains(ref) { continue }
+      var dup = false
+      for (k, _) in added { if k == ref { dup = true } }
+      if dup { continue }
+      // A short wait: the reply keeps printing. A lookup that is not answered in
+      // time (a huge folder being listed) is not remembered, so a later line asks
+      // again once the server has its list.
+      match daemon_http_json(os.net, "GET", "${base_url}/sessions/${sid}/resolve?path=${url_encode_query(ref)}", "", 400) {
+        Ok((200, v)) => added.push((ref, ambient.get_str(v, "abs")))
+        Ok((404, _)) => added.push((ref, ""))
+        // Still listing (or slow): the rest of these names wait for a later line.
+        _ => waiting = true
+      }
+    }
+  }
+  // Names another render resolved meanwhile keep their first answer.
+  // xo:allow XO0804 resolving runs over the network outside the lock; the merge keeps any entry already there
+  let all = cache.with(fn(var m: Map[Str, Str]) -> Map[Str, Str] {
+    for (k, v) in added { if !m.contains(k) { m.put(k, v) } }
+    m
+  })
+  if all.is_empty() { return pal }
+  var links: Map[Str, Str] = {}
+  for (k, v) in all { if v != "" { links.put(k, v) } }
+  var out = pal
+  out.links = links
+  out
 }
 
 /// A Bash call's timeout as hxo applies it (its `timeout`, else the default);
@@ -259,6 +312,7 @@ fn att_sync_telemetry(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSh
   match att_get(os, sh, "/sessions/${att_sid(sh)}/telemetry", 3000) {
     Some(v) => {
       scr.set_status_hint(os.stdio, pal, ambient.get_str(v, "hint"))
+      sh.file_links_on.set(ambient.get_bool(v, "file_links", true))
       let bt = ambient.get_int(v, "bash_timeout_s", 0)
       if bt > 0 { sh.bash_timeout_s.set(bt) }
       scr.set_session_name(os.stdio, pal, ambient.get_str(v, "name"))
@@ -424,9 +478,12 @@ fn att_expand_thinking(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, sh: A
   scr.println(io, pal, "")
 }
 
-fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
+fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
   let io = os.stdio
   let kind = ambient.get_str(ev, "kind")
+  // File names in the agent's code spans link to their files.
+  // (Any event may print the last, unfinished line still held in md_buf.)
+  let pal = if kind == "text_delta" || kind == "text" || r.md_buf != "" { att_link_palette(os, sh, pal0, r.md_buf + ambient.get_str(ev, "message")) } else { pal0 }
   // New work (a turn that starts without a `user` event: a wake-up, a
   // continue) clears the mark, so its own summary still prints.
   if kind == "thinking" || kind == "text_delta" || kind == "tool_start" || kind == "tool_batch" || kind == "text" {
@@ -1154,7 +1211,9 @@ fn att_resume(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, ar
         scr.set_todos(os.stdio, pal, [])
       }
       if !loaded.messages.is_empty() {
-        replay_session_history_tui(os.stdio, scr, pal, loaded, sh.zone)
+        // Another session may live in another folder: its names resolve afresh.
+        let _ = sh.file_links.with(fn(var m: Map[Str, Str]) -> Int { m = {}; 0 })
+        replay_session_history_tui(os.stdio, scr, att_link_palette(os, sh, pal, session_replay_text(loaded)), loaded, sh.zone)
         if restored != "" {
           scr.print_gutter(os.stdio, pal, "${pal.accent}✳${pal.reset} ", "  ", 2, 2, "${pal.muted}Restored session model: ${restored}${pal.reset}")
           scr.println(os.stdio, pal, "")
@@ -1727,10 +1786,12 @@ fn run_attached_tui(
     hxo_version(),
   )
   scr.start(os.stdio, pal, banner)
+  // Files named in replies, resolved once: the replay below fills it first.
+  let file_links0: Mutex[Map[Str, Str]] = Mutex.new({})
   match resumed_sess_opt {
     Some(rs) => {
       if !rs.messages.is_empty() {
-        replay_session_history_tui(os.stdio, scr, pal, rs, time.local(os.env) ?? _ => time.utc())
+        replay_session_history_tui(os.stdio, scr, if cfg.file_links { att_link_palette_for(os, base_url, sid, file_links0, pal, session_replay_text(rs)) } else { pal }, rs, time.local(os.env) ?? _ => time.utc())
       }
     }
     None => {}
@@ -1751,6 +1812,8 @@ fn run_attached_tui(
     canceling: Atomic.new(false),
     tool_interrupted: Atomic.new(false),
     bash_timeout_s: Atomic.new(HxoConfig{}.bash_timeout_s),
+    file_links: file_links0,
+    file_links_on: Atomic.new(cfg.file_links),
     pending_ap: Mutex.new(None),
     perm_rows: Mutex.new([]),
     pending_ask: Mutex.new(None),
@@ -1797,6 +1860,12 @@ fn run_attached_tui(
   scope asc {
     asc.spawn(fn() { att_ticker(os, scr, pal, sh, tui_alive) })
     asc.spawn(fn() { att_event_loop(os, scr, pal, sh, tui_alive) })
+    // The server lists the folder's files now, so the first reply's file names link.
+    if pal.ansi && att_daemon_is_local(base_url) && cfg.file_links {
+      asc.spawn(fn() {
+        let _ = daemon_http_json(os.net, "GET", "${base_url}/sessions/${sid}/resolve?path=.hxo-file-index-warmup", "", 30000).ignore_err("warm the file index")
+      })
+    }
 
     // Main keyboard loop.
     var last_ctrlc_ms = 0

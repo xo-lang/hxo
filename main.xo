@@ -3111,6 +3111,29 @@ fn is_tool_result_only_msg(m: ChatMsg) -> Bool {
 
 /// Choose a clean starting message index for TUI history replay so we don't begin
 /// mid-pair on an orphaned `tool_result` message.
+/// The assistant text a replay of `s` prints (its last `max_msgs` messages),
+/// for looking up the files it names.
+pub fn session_replay_text(s: Session, max_msgs: Int = 30) -> Str {
+  var sb = StrBuilder.new()
+  var i = replay_history_start_index(s.messages, max_msgs)
+  while i < s.messages.len() {
+    let m = s.messages[i]
+    if m.role == "assistant" {
+      match m.content {
+        json.Value.Str(t) => { sb.write(t); sb.write("\n") }
+        json.Value.List(blocks) => {
+          for b in blocks {
+            if ambient.get_str(b, "type") == "text" { sb.write(ambient.get_str(b, "text")); sb.write("\n") }
+          }
+        }
+        _ => {}
+      }
+    }
+    i = i + 1
+  }
+  sb.freeze()
+}
+
 pub fn replay_history_start_index(msgs: List[ChatMsg], max_msgs: Int) -> Int {
   let n = msgs.len()
   if n <= max_msgs || max_msgs <= 0 { return 0 }

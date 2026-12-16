@@ -55,6 +55,8 @@ pub struct HxoProfileDoc {
   pub web_palette: Str = ""
   pub has_web_collapse: Bool = false
   pub web_collapse: Bool = true
+  pub has_file_links: Bool = false
+  pub file_links: Bool = true
   pub stream: Bool = true
   pub has_responses_stateful: Bool = false
   pub responses_stateful: Bool = false
@@ -226,6 +228,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   if wp == "dark" || wp == "light" { doc.web_palette = wp }
   match v.get("web_collapse") {
     Some(json.Value.Bool(b)) => { doc.has_web_collapse = true; doc.web_collapse = b }
+    _ => {}
+  }
+  match v.get("file_links") {
+    Some(json.Value.Bool(b)) => { doc.has_file_links = true; doc.file_links = b }
     _ => {}
   }
   match v.get("stream") {
@@ -499,6 +505,7 @@ pub fn apply_profile_doc_defaults(
   if doc.bash_cwd != "" { cfg.bash_cwd = doc.bash_cwd }
   if doc.has_stream { cfg.stream = doc.stream }
   if doc.has_web_collapse { cfg.web_collapse = doc.web_collapse }
+  if doc.has_file_links { cfg.file_links = doc.file_links }
   if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_request_compression { cfg.request_compression = doc.request_compression }

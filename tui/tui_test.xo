@@ -879,3 +879,34 @@ test "a failed call reads as one: a red dot and Error: Exit code N" {
   expect(format_tool_start_block("Bash {\"command\":\"ls\"}", pal, 120, "error").starts_with("<err>⏺")) == true
   expect(tool_call_summary("Bash {\"command\":\"make test\"}")) == ("Bash", "make test")
 }
+
+test "a file named in a code span links to the file, and the link survives wrapping" {
+  expect(looks_like_file_ref("test-policy.md")) == true
+  expect(looks_like_file_ref("knowledgebase/gotchas/README.md")) == true
+  expect(looks_like_file_ref("src/main.xo:42")) == true
+  expect(looks_like_file_ref("~/.hxo/HXO.md")) == true
+  expect(looks_like_file_ref("xo test")) == false
+  expect(looks_like_file_ref("e.g.")) == false
+  expect(looks_like_file_ref("1.5")) == false
+  expect(looks_like_file_ref("Map.put")) == true
+  expect(looks_like_file_ref("v1.2.3")) == false
+  expect(file_ref_path("src/main.xo:42-50")) == "src/main.xo"
+  expect(code_span_file_refs("Skipping `test-policy.md` and `agent-tools.md:3` is a gap, `xo test` too")) == ["test-policy.md", "agent-tools.md"]
+
+  var links: Map[Str, Str] = {}
+  links.put("test-policy.md", "/w/kb/test-policy.md")
+  let pal = CliPalette{ansi: true, links: links}
+  let out = render_cli_inline("read `test-policy.md` and `other.md`", pal)
+  expect(out.contains("\x1b]8;;file:///w/kb/test-policy.md\x1b\\")) == true
+  expect(out.contains("other.md")) == true
+  expect(out.split("\x1b]8;;file://").len()) == 2
+  // Escapes take no columns.
+  expect(ansi_vis_cols(out)) == ansi_vis_cols(render_cli_inline("read `test-policy.md` and `other.md`", CliPalette{ansi: true}))
+
+  // A wrapped row closes the open link at its end and reopens it on the next.
+  let long = "\x1b]8;;file:///a.md\x1b\\aaaa bbbb cccc dddd eeee ffff\x1b]8;;\x1b\\ tail"
+  let rows = wrap_gutter_line("", "", 0, 0, long, 20)
+  expect(rows.len() >= 2) == true
+  expect(rows[0].ends_with("\x1b]8;;\x1b\\")) == true
+  expect(rows[1].starts_with("\x1b]8;;file:///a.md\x1b\\")) == true
+}

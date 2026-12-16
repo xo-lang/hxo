@@ -21,6 +21,80 @@ pub struct CliPalette {
   pub warn: Str = ""
   pub err: Str = ""
   pub reset: Str = ""
+  /// Files named in code spans, by the name as written (no :line), to their
+  /// absolute paths: such a span renders as a terminal link (OSC 8) to the file.
+  pub links: Map[Str, Str] = {}
+}
+
+/// Whether a code span reads as a file name or path (`test-policy.md`,
+/// `src/main.xo:42`): no spaces, and its last part has a short extension.
+pub fn looks_like_file_ref(s0: Str) -> Bool {
+  let s = s0.trim()
+  if s.len() < 3 || s.len() > 300 { return false }
+  if s.starts_with("e.g") || s.starts_with("i.e") || s.starts_with("etc.") { return false }
+  let b0 = Int(s.bytes()[0])
+  if b0 >= 48 && b0 <= 57 { return false }
+  let p = file_ref_path(s)
+  for c in p.bytes() {
+    let b = Int(c)
+    let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46 || b == 47 || b == 64 || b == 43 || b == 126
+    if !ok { return false }
+  }
+  if p.starts_with("~") && !p.starts_with("~/") { return false }
+  let base = match p.rfind("/") {
+    Some(k) => p[k + 1..p.len()]
+    None => p
+  }
+  let dot = base.rfind(".") ?? return false
+  if dot == 0 { return false }
+  let ext = base[dot + 1..base.len()]
+  if ext.len() < 1 || ext.len() > 8 { return false }
+  let e0 = Int(ext.bytes()[0])
+  if !((e0 >= 65 && e0 <= 90) || (e0 >= 97 && e0 <= 122)) { return false }
+  for c in ext.bytes() {
+    let b = Int(c)
+    if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) { return false }
+  }
+  true
+}
+
+/// A file reference without its `:line` or `:start-end` suffix.
+pub fn file_ref_path(s0: Str) -> Str {
+  let s = s0.trim()
+  let k = s.rfind(":") ?? return s
+  let tail = s[k + 1..s.len()]
+  if tail == "" { return s }
+  for c in tail.bytes() {
+    let b = Int(c)
+    if !((b >= 48 && b <= 57) || b == 45) { return s }
+  }
+  s[0..k]
+}
+
+/// The file references in a line's code spans (single-backtick spans only).
+pub fn code_span_file_refs(line: Str) -> List[Str] {
+  var out: List[Str] = []
+  let parts = line.split("`")
+  var i = 1
+  while i < parts.len() - 1 {
+    let p = parts[i].trim()
+    if looks_like_file_ref(p) { out.push(file_ref_path(p)) }
+    i = i + 2
+  }
+  out
+}
+
+/// The end of an OSC escape (`\x1b]...`), terminated by BEL or ESC `\`.
+pub fn osc_end(bs: Bytes, i: Int) -> Int {
+  let n = bs.len()
+  var j = i + 2
+  while j < n {
+    let b = Int(bs[j])
+    if b == 7 { return j + 1 }
+    if b == 27 && j + 1 < n && Int(bs[j + 1]) == 92 { return j + 2 }
+    j = j + 1
+  }
+  n
 }
 
 /// One rendered output line from `CliMdStreamState`.
@@ -119,6 +193,10 @@ pub fn ansi_vis_cols(s: Str) -> Int {
       var j = i + 2
       while j < n && !(Int(bs[j]) >= 64 && Int(bs[j]) <= 126) { j = j + 1 }
       i = if j < n { j + 1 } else { n }
+      continue
+    }
+    if b == 27 && i + 1 < n && Int(bs[i + 1]) == 93 {
+      i = osc_end(bs, i)
       continue
     }
     let step = utf8_char_len(b)
@@ -247,9 +325,13 @@ pub fn render_cli_inline_styled(s: Str, pal: CliPalette, base_style: Str) -> Str
           if inner.len() >= 2 && inner.starts_with(" ") && inner.ends_with(" ") && inner.trim() != "" {
             inner = inner[1..inner.len() - 1]
           }
+          // A file name links to the file (OSC 8): a click opens it.
+          let target = if pal.links.is_empty() || ticks != 1 { "" } else { pal.links.get(file_ref_path(inner)) ?? "" }
+          if target != "" { sb.write("\x1b]8;;file://${target.replace(" ", "%20")}\x1b\\") }
           sb.write(code_fg)
           sb.write(inner)
           sb.write(restore)
+          if target != "" { sb.write("\x1b]8;;\x1b\\") }
           i = end_i + ticks
           continue
         }
@@ -565,6 +647,12 @@ fn clip_ansi_cell(styled: Str, max_w: Int, reset: Str) -> Str {
       sb.write(styled[i..end_e])
       saw_esc = true
       i = end_e
+      continue
+    }
+    if b == 27 && i + 1 < n && Int(bs[i + 1]) == 93 {
+      let end_o = osc_end(bs, i)
+      sb.write(styled[i..end_o])
+      i = end_o
       continue
     }
     let step = utf8_char_len(b)

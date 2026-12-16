@@ -210,3 +210,17 @@ test "each session on a shared server runs on its own model" uses (clock, env, f
   }, os)
   expect(rc) == 0
 }
+
+test "file_links: on by default, a /config and Web UI setting, saved as a bool" {
+  expect(HxoConfig{}.file_links) == true
+  match find_config_setting("file_links") {
+    Some(s) => expect(is_web_setting(s)) == true
+    None => expect("file_links setting") == "found"
+  }
+  expect(config_value(HxoConfig{}, "file_links")) == "true"
+  match config_with(HxoConfig{}, "file_links", "false") {
+    Ok(off) => expect(off.file_links) == false
+    Err(e) => expect(e) == ""
+  }
+  expect(config_json_value("file_links", "false").encode()) == "false"
+}
