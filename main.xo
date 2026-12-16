@@ -3323,11 +3323,16 @@ fn replay_session_history_tui(
                 Some(v) => v.encode()
                 None => "{}"
               }
-              scr.println(io, pal, tui.format_tool_start_block("${tname} ${truncate_head_tail(tinp, 4096)}", pal, scr.cols()))
+              let res_opt = if tuid != "" { next_results.get(tuid) } else { None }
+              let st_res = match res_opt {
+                Some(rt0) => tui.tool_done_status("${tname} -> ${rt0}")
+                None => ""
+              }
+              scr.println(io, pal, tui.format_tool_start_block("${tname} ${truncate_head_tail(tinp, 4096)}", pal, scr.cols(), st_res))
               if tuid != "" {
-                match next_results.get(tuid) {
+                match res_opt {
                   Some(rtxt) => {
-                    scr.println(io, pal, tui.format_tool_done_block(replay_done_text(rtxt), pal, scr.cols()))
+                    scr.println(io, pal, tui.format_tool_done_block("${tname} -> ${replay_done_text(rtxt)}", pal, scr.cols()))
                     paired_results.put(tuid, true)
                     after_tool = true
                   }

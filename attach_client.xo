@@ -95,6 +95,29 @@ struct AttSpin {
   base_tools: Int = 0
   base_turns: Int = 0
   tip: Str = ""
+  /// The running call: when it started (0: none) and its Bash timeout in seconds (0: none shown).
+  tool_ms: Int = 0
+  tool_timeout_s: Int = 0
+}
+
+/// A Bash call's timeout as hxo applies it (its `timeout`, else the default);
+/// 0 for any other call, or a background one.
+pub fn att_call_timeout_s(msg: Str) -> Int {
+  let sp = msg.find(" ") ?? msg.len()
+  if msg[0..sp] != "Bash" { return 0 }
+  let raw = if sp + 1 < msg.len() { msg[sp + 1..msg.len()] } else { "{}" }
+  let v = json.parse_value(raw) ?? _ => return HxoConfig{}.bash_timeout_s
+  if ambient.get_bool(v, "background", false) { return 0 }
+  let t = ambient.get_int(v, "timeout", HxoConfig{}.bash_timeout_s)
+  if t < 1 { 1 } else if t > 600 { 600 } else { t }
+}
+
+/// The spinner's detail for a running call: `Bash(make test) · 59s / 2m timeout`.
+pub fn att_running_with_time(detail: Str, tool_secs: Int, timeout_s: Int) -> Str {
+  let t = tui.format_elapsed_secs(tool_secs)
+  // A timeout reads as set: `10m`, `90s`, `2m 30s`.
+  let tout = if timeout_s >= 60 && timeout_s % 60 == 0 { "${timeout_s / 60}m" } else { tui.format_elapsed_secs(timeout_s) }
+  if timeout_s > 0 { "${detail} · ${t} / ${tout} timeout" } else { "${detail} · ${t}" }
 }
 
 /// Markdown and block-layout state of the event renderer.
@@ -107,6 +130,8 @@ struct EvRender {
   after_tool: Bool = false
   in_tool: Bool = false
   last_tool_start: Str = ""
+  /// The open call's line is not printed yet: its result prints it, with the dot showing how it went.
+  start_held: Bool = false
   saw_stream: Bool = false
   deferred_bg: List[Str] = []
   /// Calls of a parallel batch whose line waits until the call before it shows its result.
@@ -294,6 +319,23 @@ fn att_read_session_file(os: Os, state_dir: Str, sid: Str) -> Session? uses fs.r
 
 // ---- Event rendering (one renderer for every event kind) ----
 
+/// Prints a held call line (grey: still running) before other output takes
+/// the screen; its result then prints it again, colored, above itself.
+fn att_flush_held_start(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared) uses (stdio, sync) {
+  if r.start_held && r.last_tool_start != "" {
+    scr.println(io, pal, tui.format_tool_start_block(r.last_tool_start, pal, scr.cols(), "running"))
+    r.start_held = false
+    sh.tool_interrupted.set(true)
+  }
+}
+
+/// While a call runs, the spinner names it: `Bash(make test)`.
+fn att_running_detail(msg: Str) -> Str {
+  let (tname, arg) = tui.tool_call_summary(msg)
+  let one = arg.replace("\n", " ").trim()
+  if one == "" { "running ${tname}" } else { "${tname}(${tui.utf8_clip_cols(one, 60)})" }
+}
+
 fn att_close_block(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender) uses (stdio, sync) {
   if r.md_buf != "" {
     emit_assistant_md_line(io, scr, r.md_buf, pal, r.md_st, r.assistant_open)
@@ -388,6 +430,10 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
   }
   let turn = ambient.get_int(ev, "turn", 0)
   let msg = ambient.get_str(ev, "message")
+  // Anything else that prints while a call runs shows the call's line first.
+  if r.start_held && !(kind == "tool_done" || kind == "tool_progress" || kind == "policy_hint" || kind == "policy_denied" || kind == "mode_changed" || kind == "todo_update" || kind == "tool_start" || kind == "tool_batch" || kind == "tool_batch_done" || kind == "file_changes") {
+    att_flush_held_start(io, scr, pal, r, sh)
+  }
   if kind == "mode_changed" {
     if msg != "" {
       let _ = sh.cur_mode.with(fn(var m: Str) -> Int { m = msg; 0 })
@@ -478,7 +524,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     let aid = ambient.get_str(av, "id")
     let tool = ambient.get_str(av, "tool")
     let summary = ambient.get_str(av, "summary")
-    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "awaiting approval for ${tool}"; 0 })
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "awaiting approval for ${tool}"; sp.tool_ms = 0; 0 })
     let au = ApprovalUi{aid: aid, tool: tool, summary: summary}
     let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = Some(au); 0 })
     scr.set_picker(io, pal, Some(build_approval_picker(au, 0)))
@@ -512,7 +558,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     r.batch_total = n
     r.batch_left = n
     r.in_tool = true
-    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n} tools in parallel"; 0 })
+    let bt_ms = os.clock.now().unix_millis()
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n} tools in parallel"; sp.tool_ms = bt_ms; sp.tool_timeout_s = 0; 0 })
   } else if kind == "tool_batch_done" && r.batch_total > 0 {
     let parts = msg.trim().split(" ")
     let ms = if parts.len() > 1 { Int.parse(parts[1]) ?? 0 } else { 0 }
@@ -520,14 +567,14 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
   } else if kind == "tool_start" && r.batch_left > 0 {
     r.queued_starts.push(msg)
   } else if kind == "tool_done" && r.batch_left > 0 {
-    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; 0 })
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; sp.tool_ms = 0; 0 })
     let start = if r.queued_starts.is_empty() { "" } else { r.queued_starts[0] }
     if !r.queued_starts.is_empty() { r.queued_starts = r.queued_starts[1..r.queued_starts.len()] }
     r.batch_left = r.batch_left - 1
     let last = r.batch_left == 0
     let cols = scr.cols() - 4
     if start != "" {
-      scr.println(io, pal, tui.tree_branch_block(tui.format_tool_start_block(start, pal, cols), if last { "  └ " } else { "  ├ " }, if last { "    " } else { "  │ " }, true, pal))
+      scr.println(io, pal, tui.tree_branch_block(tui.format_tool_start_block(start, pal, cols, tui.tool_done_status(msg)), if last { "  └ " } else { "  ├ " }, if last { "    " } else { "  │ " }, true, pal))
     }
     let rest = if last { "    " } else { "  │ " }
     scr.println(io, pal, tui.tree_branch_block(tui.format_tool_done_block(msg, pal, cols), rest, rest, false, pal))
@@ -558,10 +605,12 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       r.assistant_open = false
       r.after_tool = false
       sh.tool_interrupted.set(false)
-      let sp_i = msg.find(" ") ?? msg.len()
-      let tname = msg[0..sp_i]
-      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${tname}"; 0 })
-      scr.println(io, pal, tui.format_tool_start_block(msg, pal, scr.cols()))
+      let det = att_running_detail(msg)
+      let t_ms = os.clock.now().unix_millis()
+      let t_out = att_call_timeout_s(msg)
+      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = det; sp.tool_ms = t_ms; sp.tool_timeout_s = t_out; 0 })
+      // Its line waits for the result, which colors its dot.
+      r.start_held = true
     } else {
       let n_par = r.queued_starts.len() + 1
       let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n_par} tools in parallel"; 0 })
@@ -571,10 +620,12 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
   } else if kind == "tool_progress" {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = msg; 0 })
   } else if kind == "tool_done" {
-    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; 0 })
-    if sh.tool_interrupted.swap(false) && r.last_tool_start != "" {
-      scr.println(io, pal, tui.format_tool_start_block(r.last_tool_start, pal, scr.cols()))
+    let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = ""; sp.tool_ms = 0; 0 })
+    let interrupted = sh.tool_interrupted.swap(false)
+    if (r.start_held || interrupted) && r.last_tool_start != "" {
+      scr.println(io, pal, tui.format_tool_start_block(r.last_tool_start, pal, scr.cols(), tui.tool_done_status(msg)))
     }
+    r.start_held = false
     scr.println(io, pal, tui.format_tool_done_block(msg, pal, scr.cols()))
     r.after_tool = true
     r.assistant_open = false
@@ -582,7 +633,11 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     let nxt = ev_next_tool_start(r)
     if nxt != "" {
       scr.println(io, pal, "")
-      scr.println(io, pal, tui.format_tool_start_block(nxt, pal, scr.cols()))
+      r.start_held = true
+      let det = att_running_detail(nxt)
+      let n_ms = os.clock.now().unix_millis()
+      let n_out = att_call_timeout_s(nxt)
+      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = det; sp.tool_ms = n_ms; sp.tool_timeout_s = n_out; 0 })
       r.after_tool = false
     }
     if !r.deferred_bg.is_empty() {
@@ -875,7 +930,13 @@ fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, al
         let elapsed = (now - sp.start_ms) / 1000
         // A long turn moves on to the next tip every 30 s, not one tip for minutes.
         let cur_tip = if sp.tip != "" && elapsed > 5 { tui.pick_cli_tip(sp.start_ms / 4000 + (elapsed - 5) / 30) } else { "" }
-        scr.set_activity(os.stdio, pal, tui.format_spinner_line(sp.frame, sp.word, sp.detail, elapsed, sp.live_tok, pal), cur_tip)
+        // A running call shows its own time (and Bash's timeout) beside the turn's total.
+        let line = if sp.tool_ms > 0 && sp.detail != "" {
+          tui.format_spinner_line(sp.frame, sp.word, att_running_with_time(sp.detail, (now - sp.tool_ms) / 1000, sp.tool_timeout_s), elapsed, sp.live_tok, pal, "total")
+        } else {
+          tui.format_spinner_line(sp.frame, sp.word, sp.detail, elapsed, sp.live_tok, pal)
+        }
+        scr.set_activity(os.stdio, pal, line, cur_tip)
       }
     }
   }
@@ -1982,7 +2043,7 @@ fn run_attached_tui(
                     match daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/messages", mb) {
                       Ok((202, v)) => {
                         if ambient.get_bool(v, "steered", false) {
-                          scr.set_status_line2(os.stdio, pal, "steering message queued")
+                          scr.set_status_line2(os.stdio, pal, tui.QUEUED_NOTE)
                           att_sync_telemetry(os, scr, pal, sh)
                         }
                       }

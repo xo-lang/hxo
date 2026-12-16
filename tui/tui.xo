@@ -950,7 +950,9 @@ pub fn format_user_prompt_block(pal: CliPalette, text0: Str, cols: Int) -> Str {
 }
 
 /// Format a Claude-style tool header line (`● Bash(git status)`) wrapped on the 2-col gutter.
-pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
+/// A call line's name and its one-line argument summary (the command, path,
+/// pattern, ...), from a `tool_start` message (`Name {json}`).
+pub fn tool_call_summary(msg: Str) -> (Str, Str) {
   let sp = msg.find(" ") ?? msg.len()
   let tname = msg[0..sp].trim()
   let raw_arg = if sp + 1 < msg.len() { msg[sp + 1..msg.len()].trim() } else { "" }
@@ -1027,14 +1029,36 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
       Err(_) => {}
     }
   }
+  (tname, arg_summary)
+}
+
+/// A call's line: `⏺ Name(args)`. The dot shows the call's state: "" or
+/// "ok" green, "running" grey (its result not in yet), "error" red, "hint" yellow.
+pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int, status: Str = "") -> Str {
+  let (tname, arg_summary) = tool_call_summary(msg)
   let clipped_arg = utf8_clip_cols(arg_summary.replace("\r\n", " ").replace("\r", " ").replace("\n", " "), 140)
   let body = if clipped_arg != "" {
     "${pal.bold}${tname}${pal.reset}${pal.muted}(${clipped_arg})${pal.reset}"
   } else {
     "${pal.bold}${tname}${pal.reset}"
   }
-  let dot = if pal.ansi { "${pal.ok}⏺${pal.reset} " } else { "⏺ " }
+  let dot_col = if status == "error" { pal.err } else if status == "running" { pal.muted } else if status == "hint" { "\x1b[38;2;242;204;96m" } else { pal.ok }
+  let dot = if pal.ansi { "${dot_col}⏺${pal.reset} " } else { "⏺ " }
   wrap_gutter_line(dot, "  ", 2, 2, body, cols).join("\n")
+}
+
+/// A `tool_done` message's state for its call's dot: "error" when the call
+/// failed (an `error:`, a Bash exit status, a denial), "hint" when a guard
+/// redirected it, else "ok".
+pub fn tool_done_status(msg: Str) -> Str {
+  let (tname, body) = match msg.find(" -> ") {
+    Some(i) => (msg[0..i].trim(), msg[i + 4..msg.len()].trim())
+    None => ("", msg.trim())
+  }
+  if body.starts_with("Tool hint:") { return "hint" }
+  if body.starts_with("error:") || body.starts_with("Policy denied:") || body.starts_with("Approval denied") || body.starts_with("mcp error") { return "error" }
+  if tname == "Bash" && body.starts_with("exit ") { return "error" }
+  "ok"
 }
 
 /// Collapse bare `\r` progress overwrites (e.g. `git` checkout progress) to the
@@ -1100,6 +1124,16 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int, max_show_req
   if lines.is_empty() || (lines.len() == 1 && (lines[0].trim() == "(ok, no output)" || lines[0].trim() == "(ok)" || lines[0].trim().to_lower() == "(no output)")) {
     lines = ["(No output)"]
   }
+  // A failed call reads as one: `Error: Exit code 1` or `Error: <message>`, in red.
+  let failed = tool_done_status(msg) == "error" && !lines[0].starts_with("Policy denied:")
+  if failed {
+    let l0 = lines[0]
+    if l0.starts_with("exit ") {
+      lines[0] = "Error: Exit code ${l0[5..l0.len()]}"
+    } else if l0.starts_with("error: ") {
+      lines[0] = "Error: ${l0[7..l0.len()]}"
+    }
+  }
   var is_diff = false
   for ln in lines {
     if ln.starts_with("--- a/") || ln.starts_with("+++ b/") || ln.starts_with("@@ ") || ln.starts_with("Applied patch (") || is_file_change_header(ln) {
@@ -1124,6 +1158,8 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int, max_show_req
     } else if i == 0 && ln.starts_with("Policy denied:") {
       let rest = ln[14..ln.len()].trim()
       "${pal.err}✕ ${pal.bold}Policy Denied:${pal.reset} ${pal.muted}${rest}${pal.reset}"
+    } else if failed && !is_diff {
+      "${pal.err}${ln}${pal.reset}"
     } else if is_file_change_header(ln) {
       // `Updated path +3 -1`: the path bold, the counts green and red.
       let parts = ln.split(" ")
@@ -1739,40 +1775,36 @@ fn render_todo_lines(
   lines
 }
 
-/// Waiting messages above the composer: peer-agent messages the agent has not
-/// read yet (`⇄ who: text`), then the user's own queued messages (`↳`).
+/// Waiting messages above the composer, in grey under a heading each:
+/// peer-agent messages the agent has not read yet (`Unread`, `⇄ who: text`),
+/// then the user's own queued messages and commands (`Queued · ↑ to edit`, `↳ text`).
 fn render_queued_lines(inbox: List[Str], items: List[Str], cols: Int, pal: CliPalette) -> List[Str] {
   var out: List[Str] = []
-  let in_start = if inbox.len() > 3 { inbox.len() - 3 } else { 0 }
-  if in_start > 0 {
-    out.push("  ${pal.muted}… (+${in_start} earlier unread)${pal.reset}")
-  }
-  var k = in_start
-  while k < inbox.len() {
-    let flat = inbox[k].replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
-    let budget = if cols > 16 { cols - 6 } else { 12 }
-    out.push("  ${pal.accent}⇄${pal.reset} ${pal.muted}${utf8_clip_cols(flat, budget)}${pal.reset}")
-    k = k + 1
+  let budget = if cols > 16 { cols - 6 } else { 12 }
+  if !inbox.is_empty() {
+    out.push("  ${pal.muted}Unread${pal.reset}")
+    let in_start = if inbox.len() > 3 { inbox.len() - 3 } else { 0 }
+    if in_start > 0 {
+      out.push("  ${pal.muted}… (+${in_start} earlier)${pal.reset}")
+    }
+    var k = in_start
+    while k < inbox.len() {
+      let flat = inbox[k].replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+      out.push("  ${pal.muted}⇄ ${utf8_clip_cols(flat, budget)}${pal.reset}")
+      k = k + 1
+    }
   }
   if items.is_empty() { return out }
+  out.push("  ${pal.muted}Queued · ↑ to edit${pal.reset}")
   let max_show = 3
   let start = if items.len() > max_show { items.len() - max_show } else { 0 }
   if start > 0 {
-    out.push("  ${pal.muted}… (+${start} earlier queued)${pal.reset}")
+    out.push("  ${pal.muted}… (+${start} earlier)${pal.reset}")
   }
-  let hint_plain = "  (↑ to edit)"
   var i = start
   while i < items.len() {
     let flat = items[i].replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
-    let is_last = i == items.len() - 1
-    let reserve = if is_last { 4 + utf8_col_len(hint_plain) + 1 } else { 5 }
-    let budget = if cols > reserve + 8 { cols - reserve } else { 12 }
-    let shown = utf8_clip_cols(flat, budget)
-    if is_last {
-      out.push("  ${pal.accent}↳${pal.reset} ${pal.muted}${shown}${hint_plain}${pal.reset}")
-    } else {
-      out.push("  ${pal.accent}↳${pal.reset} ${pal.muted}${shown}${pal.reset}")
-    }
+    out.push("  ${pal.muted}↳ ${utf8_clip_cols(flat, budget)}${pal.reset}")
     i = i + 1
   }
   out
@@ -3148,9 +3180,15 @@ pub fn (tui: TuiScreen) set_inbox(io: Stdio, pal: CliPalette, items: List[Str]) 
   })
 }
 
+/// The note under the status line while a typed message waits in the queue.
+pub const QUEUED_NOTE: Str = "steering message queued"
+
 pub fn (tui: TuiScreen) set_queued(io: Stdio, pal: CliPalette, items: List[Str]) uses (stdio, sync) {
   let w_now = io.width()
   let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    // The queue is empty: the agent read it, so the note goes too.
+    let clear_note = items.is_empty() && st.status_line2 == QUEUED_NOTE
+    if clear_note { st.status_line2 = "" }
     var same = st.queued.len() == items.len()
     if same {
       var i = 0
@@ -3162,7 +3200,7 @@ pub fn (tui: TuiScreen) set_queued(io: Stdio, pal: CliPalette, items: List[Str])
         i = i + 1
       }
     }
-    if same { return 0 }
+    if same && !clear_note { return 0 }
     let erase = sync_and_erase_locked(st, w_now)
     st.queued = items
     if !st.active { return 0 }

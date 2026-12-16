@@ -472,3 +472,19 @@ test "a parallel batch shows each call's line right above its own result" {
   expect(r.in_tool) == false
   expect(ev_take_tool_start(r, "Bash {}")) == true
 }
+
+test "a running call names itself in the spinner" {
+  expect(att_running_detail("Bash {\"command\":\"make test\"}")) == "Bash(make test)"
+  expect(att_running_detail("TodoWrite {}")) == "running TodoWrite"
+}
+
+test "a running Bash call shows its own time and timeout beside the turn's" {
+  expect(att_call_timeout_s("Bash {\"command\":\"make\"}")) == 120
+  expect(att_call_timeout_s("Bash {\"command\":\"make\",\"timeout\":600}")) == 600
+  expect(att_call_timeout_s("Bash {\"command\":\"make\",\"background\":true}")) == 0
+  expect(att_call_timeout_s("Read {\"file_path\":\"a\"}")) == 0
+  expect(att_running_with_time("Bash(make)", 59, 600)) == "Bash(make) · 59s / 10m timeout"
+  expect(att_running_with_time("running 3 tools in parallel", 4, 0)) == "running 3 tools in parallel · 4s"
+  let line = tui.format_spinner_line(0, "Working", att_running_with_time("Bash(make)", 59, 600), 1302, 0, tui.CliPalette{ansi: false}, "total")
+  expect(line.contains("(Bash(make) · 59s / 10m timeout · 21m 42s total)")) == true
+}

@@ -195,6 +195,7 @@ pub fn format_spinner_line(
   elapsed_secs: Int,
   tokens: Int,
   pal: CliPalette,
+  elapsed_label: Str = "",
 ) -> Str {
   let icon = THINK_ICONS[frame % THINK_ICONS.len()]
   let head = render_shimmer_text(frame, "${icon} ${word}...", pal.ansi)
@@ -203,7 +204,7 @@ pub fn format_spinner_line(
     parts.push(detail)
   }
   if elapsed_secs >= 1 {
-    parts.push(format_elapsed_secs(elapsed_secs))
+    parts.push(if elapsed_label != "" { "${format_elapsed_secs(elapsed_secs)} ${elapsed_label}" } else { format_elapsed_secs(elapsed_secs) })
   }
   if tokens > 0 {
     parts.push("↓ ${format_tok_short(tokens)} tokens")
