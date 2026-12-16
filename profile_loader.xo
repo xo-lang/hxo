@@ -624,6 +624,8 @@ pub struct RuntimeBridges {
   pub git_context: Str = ""
   pub memory_dir: Str = ""
   pub memory_index: Str = ""
+  /// The project's state dir (plans are saved under it).
+  pub state_dir: Str = ""
 }
 
 /// Default base plugin layer enabling all standard built-in hxo plugins.
@@ -660,6 +662,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "todo", enabled: true})
     rows.push(ambient.PluginRow{name: "goal", enabled: true})
     rows.push(ambient.PluginRow{name: "ask_user", enabled: true})
+    rows.push(ambient.PluginRow{name: "plan", enabled: true})
     rows.push(ambient.PluginRow{name: "lsp", enabled: true})
     rows.push(ambient.PluginRow{name: "schedule", enabled: true})
     rows.push(ambient.PluginRow{name: "auto_title", enabled: true})
@@ -841,6 +844,11 @@ pub fn builtin_plugin_factories(
   facs.put("ask_user", ambient.PluginFactory{
     name: "ask_user",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { ask_user_plugin(st) },
+  })
+  let plan_state_dir = bridges.state_dir
+  facs.put("plan", ambient.PluginFactory{
+    name: "plan",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { plan_plugin(st, plan_state_dir) },
   })
   let git_txt = bridges.git_context
   facs.put("prompt.git_context", ambient.PluginFactory{

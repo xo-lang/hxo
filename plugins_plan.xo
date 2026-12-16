@@ -1,0 +1,172 @@
+// Plan mode tools (`plan` plugin): `PlanReady` presents a finished plan for
+// the user to approve (and switches the session out of plan mode), and
+// `SuggestPlan` asks to switch into plan mode before a large task. Both ask
+// through the AskUserQuestion picker and wait for the answer.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub const PLAN_APPROVE_EDIT: Str = "Yes, and make the changes (edit mode)"
+pub const PLAN_APPROVE_ASK: Str = "Yes, and ask before each change (ask mode)"
+pub const PLAN_KEEP: Str = "No, keep planning"
+pub const PLAN_SWITCH_YES: Str = "Yes, plan first (plan mode)"
+pub const PLAN_SWITCH_NO: Str = "No, go ahead"
+
+/// Where a session's latest plan is saved: <state dir>/plans/<session>.md.
+pub fn plan_file_path(state_dir: Str, sid: Str) -> Str {
+  path.join(path.join(state_dir, "plans"), "${sid}.md")
+}
+
+/// The question PlanReady asks.
+pub fn plan_ready_question() -> AskQuestion {
+  AskQuestion{
+    header: "Plan",
+    question: "Approve this plan?",
+    multi_select: false,
+    options: [
+      AskOption{label: PLAN_APPROVE_EDIT, description: "the agent starts now and edits without asking"},
+      AskOption{label: PLAN_APPROVE_ASK, description: "the agent starts now; each change asks first"},
+      AskOption{label: PLAN_KEEP, description: "stay in plan mode (or type what to change)"},
+    ],
+  }
+}
+
+/// The mode an answer to PlanReady switches to ("" stays) and the result
+/// the agent gets.
+pub fn plan_ready_outcome(ans: QuestionAnswer, plan_path: Str) -> (Str, Str) {
+  if ans.declined {
+    return ("", "The user closed the plan without approving it. Stay in plan mode; ask what to change or refine the plan.")
+  }
+  let chosen = (ans.answers.get("0") ?? "").trim()
+  let saved = if plan_path != "" { " The plan is saved at ${plan_path}." } else { "" }
+  if chosen == PLAN_APPROVE_EDIT {
+    return ("edit", "The user approved the plan and switched the session to edit mode.${saved} Carry out the plan now, step by step; keep a todo list with TodoWrite.")
+  }
+  if chosen == PLAN_APPROVE_ASK {
+    return ("ask", "The user approved the plan and switched the session to ask mode: each change asks the user first.${saved} Carry out the plan now, step by step; keep a todo list with TodoWrite.")
+  }
+  if chosen == PLAN_KEEP || chosen == "" {
+    return ("", "The user wants to keep planning. Stay in plan mode: ask what to change (AskUserQuestion) or refine the plan, then call PlanReady again.")
+  }
+  ("", "The user did not approve the plan yet and said: ${chosen}\nStay in plan mode, revise the plan for this, then call PlanReady again.")
+}
+
+/// The question SuggestPlan asks.
+pub fn suggest_plan_question(reason: Str) -> AskQuestion {
+  AskQuestion{
+    header: "Plan mode",
+    question: if reason != "" { "Plan first? ${reason}" } else { "Switch to plan mode and plan this first?" },
+    multi_select: false,
+    options: [
+      AskOption{label: PLAN_SWITCH_YES, description: "the agent explores read-only and comes back with a plan to approve"},
+      AskOption{label: PLAN_SWITCH_NO, description: "stay in this mode and start"},
+    ],
+  }
+}
+
+/// The mode an answer to SuggestPlan switches to and the agent's result.
+pub fn suggest_plan_outcome(ans: QuestionAnswer) -> (Str, Str) {
+  let chosen = (ans.answers.get("0") ?? "").trim()
+  if !ans.declined && chosen == PLAN_SWITCH_YES {
+    return ("plan", "The user switched the session to plan mode. Explore read-only (Read, Grep, Glob, Lsp, researcher agents), ask what is unclear with AskUserQuestion, then present the plan with PlanReady.")
+  }
+  if ans.declined || chosen == PLAN_SWITCH_NO || chosen == "" {
+    return ("", "The user chose not to plan first. Go ahead with the task in the current mode.")
+  }
+  ("", "The user did not switch to plan mode and said: ${chosen}")
+}
+
+/// Push an event onto `st` without a `Clock` effect (tools run `uses sync`).
+fn push_plan_event_sync(st: SessionStore, sid: Str, turn: Int, kind: Str, payload: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.events.push(TurnEvent{seq: s.events.len() + 1, kind: kind, turn: turn, message: payload, ts_ms: s.updated_ms})
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+/// Switch the session's mode and tell the clients.
+fn switch_mode_sync(st: SessionStore, sid: Str, turn: Int, mode: Str) {
+  if mode == "" { return }
+  if st.set_session_mode(sid, mode) {
+    push_plan_event_sync(st, sid, turn, "mode_changed", mode)
+  }
+}
+
+/// Ambient plugin (`plan`) providing `PlanReady` and `SuggestPlan`.
+pub fn plan_plugin(st: SessionStore, state_dir: Str) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "plan",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_tool(ctx, ToolDef{
+        name: "PlanReady",
+        description: "Present your finished plan to the user for approval. Use it in plan mode once you have explored enough to plan the change completely: the user approves (and the session switches to edit or ask mode so you can carry it out) or asks for changes. Write the plan in Markdown: the goal, the files and functions to change and how, the order of the steps, and how you will check the result. Do not use it to ask questions (use AskUserQuestion) or for a plan of research.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("plan", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("The plan in Markdown."))])),
+          ])),
+          ("required", ambient.jlist([ambient.jstr("plan")])),
+        ]),
+        destructive: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id")
+        let turn = ambient.get_int(inp, "turn", 0)
+        let args = inp.get("args") ?? inp
+        let plan = ambient.get_str(args, "plan").trim()
+        if plan == "" {
+          return Ok(ambient.jstr("error: PlanReady needs the plan, in Markdown, as `plan`."))
+        }
+        if sid == "" || !st.has_interactive_questions() {
+          return Ok(ambient.jstr("No interactive user is attached to approve the plan. Give the plan in your reply as text and stop."))
+        }
+        let ppath = if state_dir != "" { plan_file_path(state_dir, sid) } else { "" }
+        push_plan_event_sync(st, sid, turn, "plan_ready", plan)
+        // Always waits: an approval decides what the agent does next.
+        let qs = [plan_ready_question()]
+        let (req, ch) = st.request_question(sid, qs)
+        push_plan_event_sync(st, sid, turn, "question_required", json.encode_str(req))
+        let ans = st.wait_question(req.id, ch)
+        let (mode, out) = plan_ready_outcome(ans, ppath)
+        switch_mode_sync(st, sid, turn, mode)
+        Ok(ambient.jstr(out))
+      })
+
+      register_tool(ctx, ToolDef{
+        name: "SuggestPlan",
+        description: "Ask the user to switch to plan mode before a large or unclear task (many files, a design choice, a risky change), so you explore read-only and present a plan with PlanReady before changing anything. Not for small, clear tasks, and not while already in plan mode.",
+        input_schema: ambient.jobj([
+          ("type", ambient.jstr("object")),
+          ("properties", ambient.jobj([
+            ("reason", ambient.jobj([("type", ambient.jstr("string")), ("description", ambient.jstr("One sentence: why plan first."))])),
+          ])),
+        ]),
+        destructive: false,
+      }, fn(inp: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(inp, "session_id")
+        let turn = ambient.get_int(inp, "turn", 0)
+        let args = inp.get("args") ?? inp
+        if (st.session_mode(sid) ?? "") == "plan" {
+          return Ok(ambient.jstr("The session is already in plan mode: explore read-only and present the plan with PlanReady."))
+        }
+        if sid == "" || !st.has_interactive_questions() {
+          return Ok(ambient.jstr("No interactive user is attached to switch modes. Go ahead in the current mode."))
+        }
+        let qs = [suggest_plan_question(ambient.get_str(args, "reason").trim())]
+        let (req, ch) = st.request_question(sid, qs)
+        push_plan_event_sync(st, sid, turn, "question_required", json.encode_str(req))
+        let ans = st.wait_question(req.id, ch)
+        let (mode, out) = suggest_plan_outcome(ans)
+        switch_mode_sync(st, sid, turn, mode)
+        Ok(ambient.jstr(out))
+      })
+      Ok(())
+    },
+  }
+}

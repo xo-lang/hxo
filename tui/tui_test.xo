@@ -797,3 +797,10 @@ test "a wrapped picker's frame height counts every row it draws (no stray lines 
   // Wrapped: more rows than the unwrapped 1 + title + subtitle + blank + 2 items + blank + hint.
   expect(footer_visual_rows(st) > 9) == true
 }
+
+test "PlanReady's call line names the plan's first heading" {
+  let pal = CliPalette{}
+  let blk = format_tool_start_block("PlanReady {\"plan\":\"## Add caching\\n1. step\"}", pal, 100)
+  expect(blk.contains("Add caching")) == true
+  expect(blk.contains("1. step")) == false
+}

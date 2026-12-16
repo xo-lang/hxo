@@ -576,7 +576,12 @@ pub fn build_daemon_router(
       return Ok(json_err(400, "mode must be 'ask', 'edit', or 'plan'"))
     }
     rt.set_label("mode", mode)
+    // The session's own mode is what its turns use; a client names its
+    // session, an older one changes every session (as the label did).
+    let only = ambient.get_str(v, "session_id").trim()
     for s in st.list_sessions() {
+      if only != "" && s.id != only { continue }
+      let _ = st.set_session_mode(s.id, mode)
       st.push_event(os.clock, s.id, "mode_changed", s.turns, mode)
     }
     let tools = active_tool_defs(rt)

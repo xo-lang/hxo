@@ -144,16 +144,15 @@ pub fn run_cmd_bridge(
       Some(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch)) => {
         let pal = if ansi { active_cli_palette(rt) } else { tui.CliPalette{} }
         let cur_cfg = session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box))
-        let res = if name == "ask" || name == "edit" || name == "plan" {
-          rt.set_label("mode", name)
-          match st.get_session(sid) {
-            Some(s0) => {
-              var s = s0
-              s.mode = name
-              let _ = st.save_session_preserving_live(sid, s)
-            }
-            None => {}
+        let res = if name == "plan" && arg.trim() == "show" {
+          let ppath = plan_file_path(cur_cfg.state_dir, sid)
+          match os.fs.read_text(ppath) {
+            Ok(txt) => cmd_ok("Plan (${ppath}):\n\n${txt}")
+            Err(_) => cmd_err("[plan] no plan yet for this session (the agent saves one with PlanReady in plan mode)")
           }
+        } else if name == "ask" || name == "edit" || name == "plan" {
+          rt.set_label("mode", name)
+          let _ = st.set_session_mode(sid, name)
           cmd_ok(format_plugins_lines(rt), name)
         } else if name == "rename" {
           if arg == "" {

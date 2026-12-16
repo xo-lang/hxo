@@ -186,7 +186,7 @@ fn perms_copy(m: Map[Str, Str]) -> Map[Str, Str] {
 pub fn tool_call_class(td: ToolDef?, name: Str, input: json.Value) -> Str {
   // They change nothing outside the session (they stay out of parallel
   // batches, so their read_only flag is false): never an approval to ask.
-  if name == "AskUserQuestion" || name == "GoalUpdate" { return "read" }
+  if name == "AskUserQuestion" || name == "GoalUpdate" || name == "PlanReady" || name == "SuggestPlan" { return "read" }
   if name == "Agent" || name == "SubagentFork" {
     return if ambient.get_str(input, "role").trim().to_lower() == "worker" { "destructive" } else { "read" }
   }

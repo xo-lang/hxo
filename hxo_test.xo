@@ -5869,3 +5869,43 @@ test "ask mode: subagents only research; ParallelAgents is listed with the tools
   expect(rows[1].name) == PARALLEL_AGENTS
   expect(rows[1].level) == "approval"
 }
+
+test "PlanReady and SuggestPlan: answers map to a mode and a result for the agent" {
+  var ans = QuestionAnswer{}
+  ans.answers.put("0", PLAN_APPROVE_EDIT)
+  let (m1, o1) = plan_ready_outcome(ans, "/s/plans/x.md")
+  expect(m1) == "edit"
+  expect(o1.contains("Carry out the plan")) == true
+  expect(o1.contains("/s/plans/x.md")) == true
+  var ans2 = QuestionAnswer{}
+  ans2.answers.put("0", PLAN_APPROVE_ASK)
+  expect(plan_ready_outcome(ans2, "")) == ("ask", plan_ready_outcome(ans2, "").1)
+  var ans3 = QuestionAnswer{}
+  ans3.answers.put("0", "split step 2 in two")
+  let (m3, o3) = plan_ready_outcome(ans3, "")
+  expect(m3) == ""
+  expect(o3.contains("split step 2 in two")) == true
+  expect(plan_ready_outcome(QuestionAnswer{declined: true}, "").0) == ""
+  var ans4 = QuestionAnswer{}
+  ans4.answers.put("0", PLAN_SWITCH_YES)
+  expect(suggest_plan_outcome(ans4).0) == "plan"
+  expect(suggest_plan_outcome(QuestionAnswer{}).0) == ""
+  expect(plan_ready_question().options.len()) == 3
+  expect(plan_file_path("/st", "abc")) == "/st/plans/abc.md"
+  expect(plan_mode_note().contains("PlanReady")) == true
+  // Plan tools are never blocked by plan mode or asked about in ask mode.
+  expect(tool_call_class(None, "PlanReady", ambient.jobj([]))) == "read"
+  expect(tool_call_class(None, "SuggestPlan", ambient.jobj([]))) == "read"
+}
+
+test "a mode switch is kept: a turn's save of an older copy does not undo it" uses clock {
+  let st = new_session_store()
+  let s = st.create_session(os.clock, "/w", "ask")
+  // The running turn holds this copy (mode ask) while the user switches.
+  let held = st.get_session(s.id) ?? s
+  expect(st.set_session_mode(s.id, "plan")) == true
+  let _ = st.save_session_preserving_live(s.id, held)
+  expect(st.session_mode(s.id) ?? "") == "plan"
+  expect(st.set_session_mode(s.id, "bogus")) == false
+  expect(st.set_session_mode("nope", "edit")) == false
+}

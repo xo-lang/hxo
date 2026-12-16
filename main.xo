@@ -645,6 +645,7 @@ fn run_with_runtime(
     title: Some(title_bridge),
     cfg_box: Some(cfg_box),
     workspace: cfg.workspace,
+    state_dir: cfg.state_dir,
     agents_md: agents_md,
     git_context: git_ctx,
     memory_dir: mem_dir,

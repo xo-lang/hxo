@@ -104,6 +104,17 @@ fn ev_next_tool_start(var r: EvRender) -> Str {
   nxt
 }
 
+/// A plan under a "◆ TITLE" header, its Markdown rendered.
+fn att_print_plan(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, title: Str, md: Str) uses (stdio, sync) {
+  scr.print_gutter(io, pal, "${pal.accent}◆${pal.reset} ", "  ", 2, 2, "${pal.bold}${title}${pal.reset}")
+  var pmd = tui.CliMdStreamState{}
+  // Open: the plan's lines are indented under the header, with no reply bullet.
+  var popen = true
+  for pl in md.split("\n") { emit_assistant_md_line(io, scr, pl, pal, pmd, popen) }
+  flush_assistant_md(io, scr, pal, pmd, popen)
+  scr.println(io, pal, "")
+}
+
 fn att_sid(sh: AttShared) -> Str {
   read_active_sid(sh.active_sid)
 }
@@ -429,6 +440,11 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     let au = ApprovalUi{aid: aid, tool: tool, summary: summary}
     let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = Some(au); 0 })
     scr.set_picker(io, pal, Some(build_approval_picker(au, 0)))
+  } else if kind == "plan_ready" {
+    // The plan in full, rendered, above the approval question.
+    att_close_block(io, scr, pal, r)
+    scr.println(io, pal, "")
+    att_print_plan(io, scr, pal, "Plan", msg)
   } else if kind == "question_required" {
     att_close_block(io, scr, pal, r)
     match parse_question_request_json(msg) {
@@ -1012,7 +1028,7 @@ fn att_resume(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, ar
   if mode != "" {
     let _ = sh.cur_mode.with(fn(var m: Str) -> Int { m = mode; 0 })
     scr.set_mode(os.stdio, pal, mode)
-    let _ = att_post(os, sh, "/mode", ambient.jobj([("mode", ambient.jstr(mode))]))
+    let _ = att_post(os, sh, "/mode", ambient.jobj([("mode", ambient.jstr(mode)), ("session_id", ambient.jstr(new_sid))]))
   }
   let restored = ambient.get_str(v, "restored")
   match att_read_session_file(os, sh.state_dir, new_sid) {
@@ -1404,6 +1420,17 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
         tui.PickerItem{value: "cancel", label: "Cancel", description: "stay in this session", active: false},
       ]}))
     }
+  } else if cmd == "/plan" && arg == "show" {
+    let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/plan show")
+    if ok {
+      // "Plan (PATH):\n\nMARKDOWN"
+      let nl = out_s.find("\n\n") ?? out_s.len()
+      let head = out_s[0..nl].trim().trim_suffix(":")
+      let body = if nl < out_s.len() { out_s[nl + 2..out_s.len()] } else { "" }
+      att_print_plan(io, scr, pal, head, body)
+    } else {
+      emit_tui_cmd_output(io, scr, pal, out_s, false)
+    }
   } else if cmd == "/config" && arg == "" {
     let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/config get")
     let vals = if ok { config_vals_from_json(out_s) } else { {} }
@@ -1781,7 +1808,7 @@ fn run_attached_tui(
               nxt
             })
             scr.set_mode(os.stdio, pal, nm)
-            let mb = ambient.jobj([("mode", ambient.jstr(nm))]).encode()
+            let mb = ambient.jobj([("mode", ambient.jstr(nm)), ("session_id", ambient.jstr(att_sid(sh)))]).encode()
             let _ = daemon_http_json(os.net, "POST", "${base_url}/mode", mb).ignore_err("remote mode")
           }
           tui.KeyEvent.Esc => {

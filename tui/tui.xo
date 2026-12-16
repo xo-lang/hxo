@@ -959,6 +959,8 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
     match json.parse_value(raw_arg) {
       Ok(v) => {
         let cmd = json_str_field(v, "command")
+        let pln = json_str_field(v, "plan")
+        let rsn = json_str_field(v, "reason")
         let pth = json_str_field(v, "path")
         let fp = json_str_field(v, "file_path")
         let pat = json_str_field(v, "pattern")
@@ -967,7 +969,19 @@ pub fn format_tool_start_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
         let url = json_str_field(v, "url")
         let to_ref = json_str_field(v, "to")
         let tid = json_str_field(v, "task_id")
-        if cmd != "" {
+        if pln != "" {
+          // The plan itself prints in full below; the call line names it.
+          var head = "plan"
+          for pl in pln.split("\n") {
+            var t = pl.trim()
+            while t.starts_with("#") { t = t[1..t.len()] }
+            t = t.trim()
+            if t != "" { head = t; break }
+          }
+          arg_summary = head
+        } else if tname == "SuggestPlan" && rsn != "" {
+          arg_summary = rsn.replace("\n", " ")
+        } else if cmd != "" {
           arg_summary = cmd.replace("\n", " ")
         } else if tsk != "" {
           arg_summary = tsk.replace("\n", " ")
@@ -1302,7 +1316,7 @@ pub fn render_tui_banner(
   // Lines: name, version and model; session, tools, plugins; folder; Web link.
   let _ = api_format
   let logo1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Hxo CLI${pal.reset}${ver} ${pal.muted}· ${model}${pal.reset}"
-  let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${sid} · ${tools_count} tools · ${plugins_count} plugins${pal.reset}"
+  let logo2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}${tools_count} tools · ${plugins_count} plugins · ${sid}${pal.reset}"
   let ws_ln = "               ${pal.muted}${workspace}${pal.reset}"
   let web_ln = if web_url.trim() != "" { "\n               ${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
   let cmds = "  ${pal.muted}Type / for commands · Shift+Tab to cycle ask/edit/plan${pal.reset}"

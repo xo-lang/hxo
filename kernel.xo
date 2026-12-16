@@ -6,6 +6,7 @@
 use github.com/xo-lang/ambient
 use std/base64
 use std/json
+use std/path
 use github.com/xo-lang/hxo/tui
 
 pub const TOOL_SCHEMA_PREFIX: Str = "tool_schema:"
@@ -905,6 +906,17 @@ fn compact_with_llm_checkpoint(
 
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
 /// tool execution, compaction, policy, loop guards, auto-continue, and finish
+/// What plan mode asks of the agent (the first round of a turn in plan mode).
+pub fn plan_mode_note() -> Str {
+  [
+    "Plan mode is on: plan the change, do not make it.",
+    "1. Explore read-only: Read, Grep, Glob, Lsp, and researcher agents for wide searches. Tools that change files or run commands (Write, Edit, ApplyPatch, Bash) are blocked.",
+    "2. Ask what you cannot find out yourself (requirements, design choices) with AskUserQuestion.",
+    "3. When the plan is complete, call PlanReady with it in Markdown: the goal, the files and functions to change and how, the order of the steps, and how you will check the result.",
+    "The user approves it (the session switches to edit or ask mode and you carry it out) or tells you what to change.",
+  ].join("\n")
+}
+
 /// nudges to the live `ambient.Ambient` runtime!
 pub fn run_hxo_turn(
   os: Os,
@@ -1025,8 +1037,14 @@ pub fn run_hxo_turn(
     ])
     let bt_out = rt.run_pipeline("before_turn", bt_in) ?? _ => bt_in
     var reminder = ambient.get_str(bt_out, "reminder")
+    // The mode may have changed since the last round (Shift+Tab, PlanReady, SuggestPlan).
+    let live_mode = st.session_mode(sid) ?? s.mode
+    if live_mode != s.mode {
+      s.mode = live_mode
+      rt.set_label("mode", s.mode)
+    }
     if s.mode == "plan" {
-      let plan_note = "[PLAN MODE: Read-only planning active. The tool catalog stays unchanged for prompt-cache stability, while mutating tools (Write, Edit, ApplyPatch, Bash, TaskStop) are blocked by policy. Explore with Read/Grep/Glob and present a concise, decision-complete plan; do not attempt edits until switched out of plan mode.]"
+      let plan_note = if turn_i == 0 { plan_mode_note() } else { "Plan mode is still on: read-only; when the plan is complete, present it with PlanReady." }
       reminder = if reminder == "" { plan_note } else { "${plan_note}\n\n${reminder}" }
     }
     let hook_ctx = ambient.get_str(bt_out, "hook_context").trim()
@@ -1597,6 +1615,18 @@ pub fn run_hxo_turn(
         }
       }
       let tool_dur_ms = os.clock.now().unix_millis() - tool_t0
+      if permitted && c.name == "PlanReady" && cfg.state_dir != "" {
+        // The latest plan, for /plan show and for the agent to reread.
+        let ppath = plan_file_path(cfg.state_dir, sid)
+        let _ = os.fs.create_dir_all(path.dir(ppath)).ignore_err("mkdir plans")
+        let _ = os.fs.write(ppath, "${ambient.get_str(c.input, "plan").trim()}\n".bytes()).ignore_err("write plan")
+      }
+      // A tool may have switched the mode (PlanReady, SuggestPlan): the rest of the batch uses it.
+      let mode_after = st.session_mode(sid) ?? s.mode
+      if mode_after != s.mode {
+        s.mode = mode_after
+        rt.set_label("mode", s.mode)
+      }
 
       if (rebased_ids.get(c.id) ?? false) && rel_base != noted_rebase {
             out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root; this holds for the rest of this turn's calls]"
