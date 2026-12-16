@@ -918,7 +918,8 @@ fn att_open_task_detail(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: Att
 fn att_start_new_session(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, note: Str) uses (net.dial, stdio, sync) {
   let io = os.stdio
   let cm = sh.cur_mode.with(fn(m: Str) -> Str { m })
-  let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm)), ("from", ambient.jstr(att_sid(sh)))]))
+  let prev_sid = att_sid(sh)
+  let (code, v) = att_post(os, sh, "/sessions", ambient.jobj([("mode", ambient.jstr(cm)), ("from", ambient.jstr(prev_sid))]))
   let new_id = ambient.get_str(v, "id").trim()
   if code >= 200 && code < 300 && new_id != "" {
     att_switch_session(os, sh, new_id, 0)
@@ -927,7 +928,7 @@ fn att_start_new_session(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: At
     let (api_f, tools_n, plugins_n, web_b, hosted, ws_l) = sh.banner_ctx.with(fn(c: (Str, Int, Int, Str, Bool, Str)) -> (Str, Int, Int, Str, Bool, Str) { c })
     let web_l = if web_b == "" { "" } else if hosted { "${web_b}/s/${new_id}" } else { "${web_b}/s/${new_id} (attached)" }
     scr.fresh_view(io, pal, tui.render_tui_banner(pal, ambient.get_str(v, "model"), api_f, ws_l, new_id, tools_n, plugins_n, web_l, hxo_version()))
-    emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session stays in /resume)${note}${pal.reset}")
+    emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session: /resume ${prev_sid})${note}${pal.reset}")
   } else {
     emit_tui_cmd_output(io, scr, pal, "failed to create new session (HTTP ${code})", false)
   }
