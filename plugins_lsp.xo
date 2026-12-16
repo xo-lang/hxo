@@ -1400,6 +1400,17 @@ pub fn run_lsp_bridge(
           if line_1 <= fl.len() { fl[line_1 - 1] } else { "" }
         } else { "" }
         var col_1 = ambient.get_int(args, "character", 1)
+        // No column and no symbol: take the line's first name, not column 1.
+        var auto_note = ""
+        if sym_arg == "" && ambient.get_int(args, "character", 0) <= 0 && pos_line != "" && ident_at_column(pos_line, 1) == "" {
+          match first_name_column(pos_line) {
+            Some((c, nm)) => {
+              col_1 = c
+              auto_note = "(no character given: looked up \"${nm}\" at column ${c}; pass symbol=NAME for another name)\n"
+            }
+            None => {}
+          }
+        }
         if sym_arg != "" && fp != "" {
           match symbol_column(pos_line, sym_arg) {
             Some(c) => { col_1 = c }
@@ -1503,7 +1514,11 @@ pub fn run_lsp_bridge(
             insts[idx] = ins
             // Diagnostics name the checker, so a reader knows which version's rules they follow.
             let positional = op == "definition" || op == "type_definition" || op == "references" || op == "hover" || op == "implementation"
-            match r {
+            let r_noted = match r {
+              Ok(t0) => if positional { Ok("${auto_note}${t0}") } else { Ok(t0) }
+              Err(e) => Err(e)
+            }
+            match r_noted {
               Ok(txt) => if op == "diagnostics" && ins.server_info != "" {
                 Ok("(checked by ${ins.server_info})\n${txt}")
               } else if positional && (txt.trim() == "" || txt.starts_with("No locations found") || txt.starts_with("No hover")) && pos_line != "" {
@@ -1770,6 +1785,25 @@ pub fn column_hint(ln: Str, col: Int) -> Str {
   }
   let nm = if names.is_empty() { "" } else { "; names on the line: ${names.join(", ")}. Or pass symbol=NAME with the line." }
   "[${here}${nm}]"
+}
+
+/// The first name on a line that is not a keyword, with its 1-based column.
+pub fn first_name_column(ln: Str) -> (Int, Str)? {
+  let bs = ln.bytes()
+  var i = 0
+  while i < bs.len() {
+    if ident_byte_at(bs, i) && !ident_byte_at(bs, i - 1) {
+      var j = i
+      while ident_byte_at(bs, j) { j = j + 1 }
+      let w = ln[i..j]
+      let c0 = bs[i]
+      if !(c0 >= 48 && c0 <= 57) && !xo_keyword(w) { return Some((i + 1, w)) }
+      i = j
+    } else {
+      i = i + 1
+    }
+  }
+  None
 }
 
 fn xo_keyword(w: Str) -> Bool {

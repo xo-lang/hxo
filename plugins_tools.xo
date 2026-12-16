@@ -421,7 +421,7 @@ fn exec_read_file(
   let txt = match fs.read_text(abs_p) {
     Ok(t) => t
     Err(e) => {
-      if !fs_exists(fs, abs_p) { return "error: file not found: ${fp}${if abs_p != fp { " (resolved to ${abs_p})" } else { "" }}" }
+      if !fs_exists(fs, abs_p) { return "error: file not found: ${fp}${if abs_p != fp { " (resolved to ${abs_p})" } else { "" }}${scratch_slip_hint(fp)}" }
       if fs_is_dir(fs, abs_p) { return "error: ${fp} is a directory; list it with Glob (path=${fp}, pattern=*)" }
       return "error: read ${fp}: ${e}"
     }
@@ -432,7 +432,7 @@ fn exec_read_file(
   let end0 = ambient.get_int(args, "end_line", start + max_lines - 1)
   let end_l = if end0 > lines.len() { lines.len() } else { end0 }
   if start > lines.len() {
-    return "File: ${fp} (${lines.len()} lines; start_line ${start} past EOF)"
+    return "error: start_line ${start} is past the end of ${fp}, which has ${lines.len()} lines"
   }
   var sb = StrBuilder.new()
   sb.write("File: ${fp} (lines ${start}-${end_l} of ${lines.len()})\n")
@@ -655,6 +655,8 @@ fn exec_glob_files(
   fl: FileList? = None,
 ) -> Str uses (env, fs.read) {
   let pat = ambient.get_str(args, "pattern").trim()
+  let bad = glob_pattern_error(pat)
+  if bad != "" { return "error: Glob pattern ${pat}: ${bad}" }
   let sub = ambient.get_str(args, "path").trim()
   let mode = ambient.get_str(args, "output_mode").trim().to_lower()
   if mode != "" && mode != "files" && mode != "count" { return "error: Glob output_mode must be files or count" }
@@ -1058,6 +1060,26 @@ pub fn text_lines(txt: Str) -> List[Str] {
 /// A path as a diff header shows it after `a/` or `b/` (no doubled slash).
 /// `p` with the home directory written as ~ (tools accept ~/ paths), so
 /// long scratch paths take less room in results.
+/// Why a glob pattern cannot match as meant ("" when it is well formed).
+pub fn glob_pattern_error(pat: Str) -> Str {
+  var depth = 0
+  var braces = 0
+  for b in pat.bytes() {
+    if b == 91 { depth = depth + 1 }
+    if b == 93 && depth > 0 { depth = depth - 1 }
+    if b == 123 { braces = braces + 1 }
+    if b == 125 && braces > 0 { braces = braces - 1 }
+  }
+  if depth > 0 { return "a [ has no closing ]" }
+  if braces > 0 { return "a { has no closing }" }
+  ""
+}
+
+/// A relative `scratch/NAME` that does not exist was likely meant as `scratch:NAME`.
+pub fn scratch_slip_hint(fp: Str) -> Str {
+  if fp.starts_with("scratch/") { " (the scratch dir is written scratch:${fp["scratch/".len()..fp.len()]}, with a colon)" } else { "" }
+}
+
 /// File tool arguments may name the project scratch dir as `scratch:NAME`.
 pub fn expand_scratch_args(args: json.Value, scratch_dir: Str) -> json.Value {
   if scratch_dir == "" { return args }
@@ -1553,7 +1575,7 @@ fn exec_apply_patch(
       let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Delete File read ${op.rel_path}: ${e}"
       plan.push(PlannedPatchCommit{kind: "delete", rel_path: op.rel_path, abs_path: abs_p, old_text: old_t})
     } else {
-      let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Update File read ${op.rel_path}: ${e}"
+      let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Update File read ${op.rel_path}: ${e}${scratch_slip_hint(op.rel_path)}"
       let new_t = if op.hunks.is_empty() {
         old_t
       } else {

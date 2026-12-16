@@ -5445,3 +5445,13 @@ test "round 5: HTML comments removed, pre keeps indentation, tail_lines counts l
   expect(tail_lines_text("line 1\nline 2\nline 3\n", 3)) == "line 1\nline 2\nline 3\n"
   expect(tail_lines_text("a\nb\nc\nd\n", 2)) == "c\nd"
 }
+
+test "ds round 1: glob pattern errors, scratch slip hint, first name on a line" {
+  expect(glob_pattern_error("[unclosed")) == "a [ has no closing ]"
+  expect(glob_pattern_error("*.{xo,go")) == "a { has no closing }"
+  expect(glob_pattern_error("**/*.[ch]")) == ""
+  expect(scratch_slip_hint("scratch/a.txt")) == " (the scratch dir is written scratch:a.txt, with a colon)"
+  expect(scratch_slip_hint("src/a.txt")) == ""
+  expect(first_name_column("  let res = LexResult{tokens: l}")) == Some((7, "res"))
+  expect(first_name_column("  }")) == None
+}
