@@ -5694,3 +5694,8 @@ test "question screen: Other typed in place, review step, answers kept in the ch
   let dl = question_answer_lines([qa], QuestionAnswer{declined: true, answers: {}})
   expect(dl[0].1) == "(declined)"
 }
+
+test "stored reminders and hook context are left out of replayed user text" {
+  expect(strip_hook_context_blocks("<system-reminder>\n[TODO: 0/3 done]\n</system-reminder>")) == ""
+  expect(strip_hook_context_blocks("hello\n\n<system-reminder>\nx\n</system-reminder>\n\n<hook-context>\ny\n</hook-context>")) == "hello"
+}

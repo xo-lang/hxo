@@ -1029,7 +1029,8 @@ pub fn run_hxo_turn(
     // earlier message, which voids the thinking blocks after it (HTTP 400
     // "Invalid signature in thinking block ... Content that preceded this
     // block ... is missing").
-    let rem_ctx = reminder.trim()
+    // Tagged so the transcript and /resume can leave it out.
+    let rem_ctx = if reminder.trim() != "" { "<system-reminder>\n${reminder.trim()}\n</system-reminder>" } else { "" }
     reminder = ""
     let wrapped_ctx = if hook_ctx != "" && rem_ctx != "" { "${rem_ctx}\n\n<hook-context>\n${hook_ctx}\n</hook-context>" } else if hook_ctx != "" { "<hook-context>\n${hook_ctx}\n</hook-context>" } else { rem_ctx }
     if wrapped_ctx != "" {

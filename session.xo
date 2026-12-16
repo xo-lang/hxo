@@ -1193,10 +1193,16 @@ fn synth_tool_result_text(blk: json.Value) -> Str {
 /// Strip internal `<hook-context>...</hook-context>` blocks injected by
 /// `before_turn` / `user_prompt` hooks so they are not replayed as fake user
 /// prompts in CLI `--resume` or Web UI history.
+/// `raw` without the blocks hxo adds to a user message for the model only:
+/// <hook-context> and <system-reminder> (the stored per-turn reminder).
 pub fn strip_hook_context_blocks(raw: Str) -> Str {
+  strip_tag_blocks(strip_tag_blocks(raw, "hook-context"), "system-reminder")
+}
+
+fn strip_tag_blocks(raw: Str, tag: Str) -> Str {
   var s = raw
-  let open_tag = "<hook-context>"
-  let close_tag = "</hook-context>"
+  let open_tag = "<${tag}>"
+  let close_tag = "</${tag}>"
   while true {
     match s.find(open_tag) {
       Some(st_idx) => {

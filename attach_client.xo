@@ -1568,12 +1568,8 @@ fn run_attached_tui(
                   Some(ans) => {
                     let body = encode_question_answer_body(qs.qid, ans)
                     let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/answer", body).ignore_err("remote answer")
-                    // Each question and its answer stay in the chat for later reference.
-                    for (li, (q_ln, a_ln)) in question_answer_lines(qs.questions, ans).indexed() {
-                      let lead = if li == 0 { "  ⎿  " } else { "     " }
-                      scr.println(os.stdio, pal, "${lead}${pal.bold}${q_ln}${pal.reset}")
-                      scr.println(os.stdio, pal, "       ${if ans.declined { pal.muted } else { pal.ok }}→ ${a_ln}${pal.reset}")
-                    }
+                    // The tool's result prints each question with its answer
+                    // (stored, so /resume shows it too); nothing more here.
                   }
                   None => {}
                 }
