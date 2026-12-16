@@ -1526,6 +1526,8 @@ fn run_hxo_turn_held(
             noted_rebase = rel_base
           }
           out_txt = redact_secrets(out_txt, secret_vals)
+          let (model_txt, file_chg) = split_file_changes(out_txt)
+          out_txt = model_txt
           match tool_map.get(c.name) {
             Some(tdu) => { out_txt = "${out_txt}${unknown_args_note(tdu, c.input)}" }
             None => {}
@@ -1541,8 +1543,10 @@ fn run_hxo_turn_held(
           let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
           out_txt = ambient.get_str(at_out, "output")
           let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
-          let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 800 }
-          st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
+          let is_diff_tool = c.name == "Edit" || c.name == "Write" || c.name == "ApplyPatch"
+          let done_txt = if is_diff_tool { truncate_head_lines(out_txt, 1600) } else { truncate_head_tail(out_txt, 800) }
+          st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${done_txt}")
+          if file_chg != "" { st.push_event(os.clock, sid, "file_changes", s.turns, truncate_head_lines(file_chg, 8000)) }
           rt.emit("tool_call", ambient.jobj([
             ("kind", ambient.jstr("tool_call")),
             ("ts_ms", ambient.jint(os.clock.now().unix_millis())),
@@ -1669,6 +1673,8 @@ fn run_hxo_turn_held(
             noted_rebase = rel_base
           }
       out_txt = redact_secrets(out_txt, secret_vals)
+      let (model_txt, file_chg) = split_file_changes(out_txt)
+      out_txt = model_txt
       match tool_map.get(c.name) {
         Some(tdu) => { out_txt = "${out_txt}${unknown_args_note(tdu, c.input)}" }
         None => {}
@@ -1686,8 +1692,10 @@ fn run_hxo_turn_held(
       let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
       out_txt = ambient.get_str(at_out, "output")
       let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
-      let done_limit = if c.name == "Edit" || c.name == "Write" { 1600 } else { 800 }
-      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${truncate_head_tail(out_txt, done_limit)}")
+      let is_diff_tool = c.name == "Edit" || c.name == "Write" || c.name == "ApplyPatch"
+      let done_txt = if is_diff_tool { truncate_head_lines(out_txt, 1600) } else { truncate_head_tail(out_txt, 800) }
+      st.push_event(os.clock, sid, "tool_done", s.turns, "${c.name} -> ${done_txt}")
+      if file_chg != "" { st.push_event(os.clock, sid, "file_changes", s.turns, truncate_head_lines(file_chg, 8000)) }
       rt.emit("tool_call", ambient.jobj([
         ("kind", ambient.jstr("tool_call")),
         ("ts_ms", ambient.jint(os.clock.now().unix_millis())),

@@ -1272,3 +1272,44 @@ test "a turn starts from the session file when another hxo saved it since" uses 
   }, os)
   expect(rc) == 0
 }
+
+test "a Bash command's changes to files show as diffs (kept files and git's list)" uses (clock, env, fs, net.dial, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_fwatch_${o.clock.now().unix_millis()}"
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    o.fs.create_dir_all(base)?
+    let sh = fn(cmd: Str) -> Int uses proc {
+      match o.proc.cmd("bash", ["-c", cmd]).dir(base).output() {
+        Ok(r) => r.code
+        Err(_) => 1
+      }
+    }
+    expect(sh("git init -q . && git config user.email t@t && git config user.name t && printf 'a\\nb\\nc\\n' > kept.txt && printf 'one\\ntwo\\n' > tracked.txt && git add . && git commit -qm init")) == 0
+    let w = new_file_watch()
+    // The session read kept.txt; tracked.txt it never saw.
+    w.note(o.fs, "s1", "${base}/kept.txt")
+    expect(w.has("s1", "${base}/kept.txt")) == true
+    let before = git_dirty(o, base)
+    expect(before.is_some()) == true
+    expect(sh("sleep 0.01; printf 'a\\nB\\nc\\n' > kept.txt; printf 'one\\ntwo\\nthree\\n' > tracked.txt; printf 'new\\n' > fresh.md")) == 0
+    let out = bash_file_changes(o, w, "s1", base, base, before)
+    let (model, screen) = split_file_changes(out)
+    expect(model.starts_with("\n[files this command changed: kept.txt (+1 -1), ")) == true
+    expect(model.contains("tracked.txt (+1)")) == true
+    expect(model.contains("fresh.md (+1)")) == true
+    expect(screen.contains("Updated kept.txt +1 -1")) == true
+    expect(screen.contains("-b\n+B")) == true
+    expect(screen.contains("Updated tracked.txt +1")) == true
+    expect(screen.contains("+three")) == true
+    expect(screen.contains("Created fresh.md +1\n+++ b/fresh.md\n+new")) == true
+    // Seen now: the same state again shows nothing.
+    let again = bash_file_changes(o, w, "s1", base, base, git_dirty(o, base))
+    expect(again) == ""
+    // A kept file removed shows as deleted; another session saw none of this.
+    expect(sh("rm kept.txt")) == 0
+    expect(split_file_changes(bash_file_changes(o, w, "s1", base, base, None)).1.contains("Deleted kept.txt")) == true
+    expect(bash_file_changes(o, w, "s2", base, base, None)) == ""
+    expect(apply_patch_result_paths("Applied patch (3 file(s)):\nM a/b.md\n--- a/a/b.md\nA c.md (12 bytes)\n+x\nR d.md -> e.md")) == ["a/b.md", "c.md", "e.md"]
+  }, os)
+  expect(rc) == 0
+}

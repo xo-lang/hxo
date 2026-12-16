@@ -337,6 +337,24 @@ pub fn encode_tool_def(td: ToolDef) -> json.Value {
   ])
 }
 
+/// Keeps whole lines from the head up to `max_bytes`, then says how many lines
+/// were left out. For diffs: a cut mid-hunk would break its line numbers.
+pub fn truncate_head_lines(s: Str, max_bytes: Int) -> Str {
+  if s.len() <= max_bytes {
+    return s
+  }
+  let ls = s.split("\n")
+  var out: List[Str] = []
+  var used = 0
+  for ln in ls {
+    if used + ln.len() + 1 > max_bytes && !out.is_empty() { break }
+    out.push(ln)
+    used = used + ln.len() + 1
+  }
+  if out.len() < ls.len() { out.push("... (+${ls.len() - out.len()} more lines)") }
+  out.join("\n")
+}
+
 /// UTF-8 safe head+tail truncation (~40% head, ~60% tail).
 pub fn truncate_head_tail(s: Str, max_bytes: Int) -> Str {
   if s.len() <= max_bytes {

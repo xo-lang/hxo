@@ -804,3 +804,47 @@ test "PlanReady's call line names the plan's first heading" {
   expect(blk.contains("Add caching")) == true
   expect(blk.contains("1. step")) == false
 }
+
+test "a tool's diff shows each code line's number in the file" {
+  let lines = [
+    "Applied patch (2 file(s)):",
+    "M spec/core.md",
+    "--- a/spec/core.md",
+    "+++ b/spec/core.md",
+    "@@ -51,4 +51,5 @@",
+    " ## Consequences",
+    "",
+    "-old line",
+    "+new line one",
+    "+new line two",
+    "... (+3 more lines)",
+    "A notes/new.md (20 bytes)",
+    "+# Title",
+    "+",
+  ]
+  let nums = diff_line_numbers(lines)
+  expect(nums) == [0, 0, 0, 0, 0, 51, 52, 53, 53, 54, 0, 0, 1, 2]
+  // A new file written whole (`+++` with no `---`) counts from 1.
+  expect(diff_line_numbers(["Wrote x.md (9 bytes, 2 lines)", "+++ b/x.md", "+a", "+b"])) == [0, 0, 1, 2]
+
+  let pal = CliPalette{ansi: false}
+  let out = format_tool_done_block("ApplyPatch -> ${lines.join("\n")}", pal, 120)
+  expect(out.contains("51  ## Consequences")) == true
+  expect(out.contains("53 -old line")) == true
+  expect(out.contains("54 +new line two")) == true
+  expect(out.contains(" 1 +# Title")) == true
+  expect(out.contains("@@ -51,4 +51,5 @@")) == true
+}
+
+test "a Bash command's file changes render one numbered block per file" {
+  let pal = CliPalette{ansi: false}
+  let msg = "Updated a.ts +1 -1\n--- a/a.ts\n+++ b/a.ts\n@@ -6,3 +6,3 @@\n import {\n-  Old,\n+  New,\n } from 'x'\nCreated n.md +2\n+++ b/n.md\n+# T\n+body"
+  let out = format_file_changes_block(msg, pal, 120)
+  expect(out.contains("⎿  Updated a.ts +1 -1")) == true
+  expect(out.contains(" 6  import {")) == true
+  expect(out.contains(" 7 -  Old,")) == true
+  expect(out.contains(" 7 +  New,")) == true
+  expect(out.contains("⎿  Created n.md +2")) == true
+  expect(out.contains("1 +# T")) == true
+  expect(out.contains("2 +body")) == true
+}

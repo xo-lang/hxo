@@ -558,15 +558,76 @@ pub fn glob_literal_dir(pat_raw: Str) -> Str {
   var i = 0
   while i + 1 < segs.len() {
     let sg = segs[i]
-    if sg.contains("*") || sg.contains("?") || sg == ".." { break }
+    if sg.contains("*") || sg.contains("?") || sg.contains("{") || sg == ".." { break }
     lit.push(sg)
     i = i + 1
   }
   lit.join("/")
 }
 
+/// A glob's `{a,b}` alternatives spelled out: `*.{xo,go}` is `*.xo` and
+/// `*.go`; nested and repeated groups expand too. A group with no comma
+/// stays literal, as in bash. At most 64 patterns.
+pub fn expand_braces(p: Str) -> List[Str] {
+  let bs = p.bytes()
+  var open = -1
+  var close = -1
+  var depth = 0
+  var i = 0
+  while i < bs.len() {
+    let b = Int(bs[i])
+    if b == 123 {
+      if depth == 0 { open = i }
+      depth = depth + 1
+    } else if b == 125 && depth > 0 {
+      depth = depth - 1
+      if depth == 0 {
+        close = i
+        break
+      }
+    }
+    i = i + 1
+  }
+  if open < 0 || close < 0 { return [p] }
+  let prefix = p[0..open]
+  let inner = p[open + 1..close]
+  let suffix = p[close + 1..p.len()]
+  // The alternatives: commas outside any nested group.
+  var alts: List[Str] = []
+  var d2 = 0
+  var start = 0
+  let ib = inner.bytes()
+  var j = 0
+  while j < ib.len() {
+    let b = Int(ib[j])
+    if b == 123 { d2 = d2 + 1 } else if b == 125 && d2 > 0 { d2 = d2 - 1 } else if b == 44 && d2 == 0 {
+      alts.push(inner[start..j])
+      start = j + 1
+    }
+    j = j + 1
+  }
+  alts.push(inner[start..inner.len()])
+  var out: List[Str] = []
+  if alts.len() == 1 {
+    for t in expand_braces(suffix) { if out.len() < 64 { out.push("${prefix}{${inner}}${t}") } }
+    return out
+  }
+  for a in alts {
+    for e in expand_braces("${prefix}${a}${suffix}") { if out.len() < 64 { out.push(e) } }
+  }
+  out
+}
+
 pub fn matches_file_glob(rel: Str, pat_raw: Str) -> Bool {
   let p = pat_raw.trim()
+  if p.contains("{") {
+    for e in expand_braces(p) { if matches_file_glob_one(rel, e) { return true } }
+    return false
+  }
+  matches_file_glob_one(rel, p)
+}
+
+fn matches_file_glob_one(rel: Str, p: Str) -> Bool {
   if p == "" || p == "*" || p == "**" || p == "**/*" {
     return true
   }
@@ -851,8 +912,10 @@ fn exec_grep_files(
   var more = false
   var count_all = 0
   var total = 0
+  var glob_kept = 0
   for rel in files.sort() {
     if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
+    glob_kept = glob_kept + 1
     if is_likely_binary_ext(rel) { continue }
     let full = if path.is_abs(rel) { rel } else { path.join(walk_root, rel) }
     if !deny_dirs.is_empty() {
@@ -895,7 +958,9 @@ fn exec_grep_files(
   let cut_note = if walk_cut { "(stopped after scanning ${WALK_MAX_FILES} files, so results may be incomplete; narrow path or glob)" } else { "" }
   if hits.is_empty() {
     let re_hint = if compiled_re.is_none() && looks_like_regex(pat) { "; it looks like a regex, and the search was for the literal text: pass regex=true" } else { "" }
-    return if walk_cut { "(no matches for '${pat}'${re_hint}) ${cut_note}" } else { "(no matches for '${pat}'${re_hint})" }
+    // Say what the glob let through, so a filter that matched nothing is not read as an answer.
+    let glob_note = if glob_pat == "" { "" } else if glob_kept == 0 { "; the glob '${glob_pat}' matched none of the ${files.len()} files under the path, so nothing was searched: check the glob" } else { " in the ${glob_kept} files the glob '${glob_pat}' matched" }
+    return if walk_cut { "(no matches for '${pat}'${re_hint}${glob_note}) ${cut_note}" } else { "(no matches for '${pat}'${re_hint}${glob_note})" }
   }
   let page = if offset >= hits.len() { [] } else { hits[offset..hits.len()] }
   if page.is_empty() {
@@ -1152,6 +1217,35 @@ pub fn diff_header_path(fp: Str, side: Str) -> Str {
   if fp.starts_with("/") || fp.starts_with("~") || fp.starts_with("scratch:") { fp } else { "${side}/${fp}" }
 }
 
+/// The note where a diff is cut at `max_lines` changed lines (op `from` on):
+/// how many changed lines are left and the new-file lines of the hunks not shown.
+fn diff_cut_note(ops: List[(Str, Int, Int)], from: Int, max_lines: Int) -> Str {
+  var left = 0
+  var starts: List[Int] = []
+  var gap = 5
+  var q = from
+  while q < ops.len() {
+    let (k, _, n) = ops[q]
+    if k == " " {
+      gap = gap + 1
+    } else {
+      left = left + 1
+      // A change more than 4 unchanged lines after the last starts a hunk of its own.
+      if gap > 4 && q != from { starts.push(n + 1) }
+      gap = 0
+    }
+    q = q + 1
+  }
+  let where_s = if starts.is_empty() {
+    ""
+  } else if starts.len() <= 5 {
+    "; ${starts.len()} more hunk(s) at line${if starts.len() == 1 { "" } else { "s" }} ${starts.map(fn(x: Int) -> Str { "${x}" }).join(", ")}"
+  } else {
+    "; ${starts.len()} more hunks, from line ${starts[0]}"
+  }
+  "... (diff cut at ${max_lines} changed lines: ${left} more changed line(s)${where_s}; Read the file to see the rest)"
+}
+
 pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36) -> Str {
   let old_ls = text_lines(old_s.replace("\r\n", "\n"))
   let new_ls = text_lines(new_s.replace("\r\n", "\n"))
@@ -1207,7 +1301,7 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
     while q <= last {
       let (kq, oq, nq) = ops[q]
       if kq != " " && shown >= max_lines {
-        out.push("... (diff cut at ${max_lines} changed lines; Read the file to see the rest)")
+        out.push(diff_cut_note(ops, q, max_lines))
         return out.join("\n")
       }
       if kq == " " { out.push(" ${old_ls[oq]}") } else if kq == "-" { out.push("-${old_ls[oq]}"); shown = shown + 1 } else { out.push("+${new_ls[nq]}"); shown = shown + 1 }
@@ -1221,6 +1315,90 @@ pub fn format_unified_diff(fp: Str, old_s: Str, new_s: Str, max_lines: Int = 36)
 /// The edit ops between old[a0..a1] and new[b0..b1]: a longest-common-
 /// subsequence diff, or (past about a million cells) all removed then added.
 fn diff_middle(old_ls: List[Str], new_ls: List[Str], a0: Int, a1: Int, b0: Int, b1: Int) -> List[(Str, Int, Int)] {
+  // Myers' diff costs (lines + changes) x changes, so two small edits far
+  // apart in a big file stay two small hunks. Past its budget (thousands of
+  // changed lines) the table below, or one block, takes over.
+  match diff_middle_myers(old_ls, new_ls, a0, a1, b0, b1, 1000) {
+    Some(ops) => return ops
+    None => {}
+  }
+  diff_middle_table(old_ls, new_ls, a0, a1, b0, b1)
+}
+
+/// Myers' O((N+M)D) diff of old[a0..a1] against new[b0..b1]: ops as
+/// diff_middle gives them, or None when it needs more than `max_d` edits.
+fn diff_middle_myers(old_ls: List[Str], new_ls: List[Str], a0: Int, a1: Int, b0: Int, b1: Int, max_d: Int) -> List[(Str, Int, Int)]? {
+  let n = a1 - a0
+  let m = b1 - b0
+  let mx = n + m
+  let off = mx + 1
+  var v: List[Int] = []
+  var c = 0
+  while c < 2 * mx + 3 { v.push(0); c = c + 1 }
+  // rows[d][k + d]: the furthest x on diagonal k after d edits.
+  var rows: List[List[Int]] = []
+  var found = -1
+  var d = 0
+  while d <= mx && d <= max_d && found < 0 {
+    var k = -d
+    while k <= d {
+      var x = if k == -d || (k != d && v[k - 1 + off] < v[k + 1 + off]) { v[k + 1 + off] } else { v[k - 1 + off] + 1 }
+      var y = x - k
+      while x < n && y < m && old_ls[a0 + x] == new_ls[b0 + y] {
+        x = x + 1
+        y = y + 1
+      }
+      v[k + off] = x
+      if x >= n && y >= m { found = d }
+      k = k + 2
+    }
+    var row: List[Int] = []
+    var kk = -d
+    while kk <= d { row.push(v[kk + off]); kk = kk + 1 }
+    rows.push(row)
+    d = d + 1
+  }
+  if found < 0 { return None }
+  // Walk back from the end, emitting ops in reverse.
+  var rev: List[(Str, Int, Int)] = []
+  var x = n
+  var y = m
+  var dd = found
+  while dd > 0 {
+    let prev = rows[dd - 1]
+    let k = x - y
+    let down = k == -dd || (k != dd && prev[k - 1 + dd - 1] < prev[k + 1 + dd - 1])
+    let pk = if down { k + 1 } else { k - 1 }
+    let px = prev[pk + dd - 1]
+    let py = px - pk
+    // The edit lands at (ex, ey); a run of equal lines follows it to (x, y).
+    let ex = if down { px } else { px + 1 }
+    let ey = if down { py + 1 } else { py }
+    while x > ex && y > ey {
+      rev.push((" ", a0 + x - 1, b0 + y - 1))
+      x = x - 1
+      y = y - 1
+    }
+    if down { rev.push(("+", a0 + px, b0 + py)) } else { rev.push(("-", a0 + px, b0 + py)) }
+    x = px
+    y = py
+    dd = dd - 1
+  }
+  while x > 0 && y > 0 {
+    rev.push((" ", a0 + x - 1, b0 + y - 1))
+    x = x - 1
+    y = y - 1
+  }
+  var ops: List[(Str, Int, Int)] = []
+  var r = rev.len() - 1
+  while r >= 0 {
+    ops.push(rev[r])
+    r = r - 1
+  }
+  Some(ops)
+}
+
+fn diff_middle_table(old_ls: List[Str], new_ls: List[Str], a0: Int, a1: Int, b0: Int, b1: Int) -> List[(Str, Int, Int)] {
   let na = a1 - a0
   let nb = b1 - b0
   var ops: List[(Str, Int, Int)] = []
@@ -2342,6 +2520,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
   let fg_seq = Atomic.new(0)
   let spill_seq = Atomic.new(0)
   let session_cwds: Mutex[Map[Str, Str]] = Mutex.new({})
+  let fwatch = new_file_watch()
   let fg_children: Mutex[Map[Str, Child]] = Mutex.new({})
   let bg_children: Mutex[Map[Str, Child]] = Mutex.new({})
   let run_nonce = os.clock.now().unix_millis()
@@ -2638,6 +2817,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                       let fg_key = "fg-${fgn}"
                       let fg_cwd_p = "${tmp_root()}/hxo-fg-${run_nonce}-${fgn}.cwd"
                       let wrapped_fg = "trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s}"
+                      let git_before = if sid != "" { git_dirty(os, eff_cwd) } else { None }
                       let fg_cmd = with_session_env(os.env, os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd).merge_stderr().new_group(), st.session_env(sid), bash_env)
                       match fg_cmd.spawn() {
                         Err(e) => "error: bash failed: ${e}"
@@ -2756,7 +2936,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               } else {
                                 body
                               }
-                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}"
+                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before)}"
                               break
                             }
                             if cflag.get() {
@@ -2832,7 +3012,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                 } else {
                                   body2
                                 }
-                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}"
+                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before)}"
                                 break
                               }
                               let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
@@ -2873,6 +3053,22 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
           } else {
             "error: unknown tool '${kind}'"
           }
+          // Keep what the session read or wrote, so a later Bash command's change to it shows as a diff.
+          if sid != "" && !out_txt.starts_with("error") {
+            if kind == "Read" || kind == "Write" || kind == "Edit" {
+              match resolve_tool_path(os.fs, os.env, ws, ambient.get_str(args, "file_path"), eff_allowed, cfg.disallowed_dirs) {
+                Ok(abs_p) => fwatch.note(os.fs, sid, abs_p)
+                Err(_) => {}
+              }
+            } else if kind == "ApplyPatch" {
+              for rp in apply_patch_result_paths(out_txt) {
+                match resolve_tool_path(os.fs, os.env, ws, rebase_rel_path(rel_base, rp), eff_allowed, cfg.disallowed_dirs) {
+                  Ok(abs_p) => fwatch.note(os.fs, sid, abs_p)
+                  Err(_) => {}
+                }
+              }
+            }
+          }
           let out_short = if is_file_tool_kind(kind) { shorten_scratch_paths(out_txt, scratch_dir, (os.env.get("HOME") ?? "").trim()) } else { out_txt }
           let _ = rch.send(Ok(ambient.jstr(out_short)))
           })
@@ -2891,6 +3087,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                 } else {
                   let _ = os.fs.remove(abs_p).ignore_err("rewind remove created file")
                 }
+                fwatch.forget_path(abs_p)
                 restored = restored + 1
               }
               Err(_) => {}

@@ -1084,7 +1084,7 @@ fn sanitize_terminal_line(ln: Str) -> Str {
 
 /// Format Claude-style indented tool output lines (`  ⎿  <first>\n     <rest>`)
 /// so tool output never enters the 2-column icon gutter.
-pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
+pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int, max_show_req: Int = 0) -> Str {
   let body0 = match msg.find(" -> ") {
     Some(idx) => if idx + 4 < msg.len() { msg[idx + 4..msg.len()] } else { "" }
     None => msg
@@ -1102,12 +1102,15 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
   }
   var is_diff = false
   for ln in lines {
-    if ln.starts_with("--- a/") || ln.starts_with("+++ b/") || ln.starts_with("@@ ") {
+    if ln.starts_with("--- a/") || ln.starts_with("+++ b/") || ln.starts_with("@@ ") || ln.starts_with("Applied patch (") || is_file_change_header(ln) {
       is_diff = true
       break
     }
   }
-  let max_show = if is_diff { 18 } else { 5 }
+  let max_show = if max_show_req > 0 { max_show_req } else if is_diff { 18 } else { 5 }
+  let nums = if is_diff { diff_line_numbers(lines) } else { [] }
+  var num_w = 0
+  for n in nums { let w = "${n}".len(); if n > 0 && w > num_w { num_w = w } }
   let yel = if pal.ansi { "\x1b[38;2;242;204;96m" } else { "" }
   var out: List[Str] = []
   let show_n = if lines.len() < max_show { lines.len() } else { max_show }
@@ -1121,6 +1124,22 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
     } else if i == 0 && ln.starts_with("Policy denied:") {
       let rest = ln[14..ln.len()].trim()
       "${pal.err}✕ ${pal.bold}Policy Denied:${pal.reset} ${pal.muted}${rest}${pal.reset}"
+    } else if is_file_change_header(ln) {
+      // `Updated path +3 -1`: the path bold, the counts green and red.
+      let parts = ln.split(" ")
+      var cnt_from = parts.len()
+      while cnt_from > 1 && (parts[cnt_from - 1].starts_with("+") || parts[cnt_from - 1].starts_with("-")) { cnt_from = cnt_from - 1 }
+      var counts: List[Str] = []
+      for cp in parts[cnt_from..parts.len()] { counts.push(if cp.starts_with("+") { "${pal.ok}${cp}${pal.reset}" } else { "${pal.err}${cp}${pal.reset}" }) }
+      let p_txt = parts[1..cnt_from].join(" ")
+      "${parts[0]} ${pal.bold}${p_txt}${pal.reset}${if counts.is_empty() { "" } else { " ${counts.join(" ")}" }}"
+    } else if is_diff && i < nums.len() && nums[i] > 0 {
+      // A code line of a hunk: its line number in the file, right-aligned.
+      let ns = "${nums[i]}"
+      let gut = "${repeat_str(" ", num_w - ns.len())}${ns} "
+      let col = if !pal.ansi { "" } else if ln.starts_with("+") { pal.ok } else if ln.starts_with("-") { pal.err } else { pal.muted }
+      let rst = if pal.ansi { pal.reset } else { "" }
+      "${pal.muted}${gut}${rst}${col}${ln}${rst}"
     } else if is_diff && pal.ansi {
       if ln.starts_with("+++ ") || ln.starts_with("--- ") {
         "${pal.bold}${ln}${pal.reset}"
@@ -1145,6 +1164,85 @@ pub fn format_tool_done_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
     out.push("     ${pal.muted}… (+${lines.len() - max_show} more lines)${pal.reset}")
   }
   out.join("\n")
+}
+
+/// A file_changes block's first line: `Updated|Created|Deleted <path> ...`.
+pub fn is_file_change_header(ln: Str) -> Bool {
+  ln.starts_with("Updated ") || ln.starts_with("Created ") || ln.starts_with("Deleted ")
+}
+
+/// The files a Bash command changed (a `file_changes` event), one `⎿` block
+/// per file, each with its numbered diff.
+pub fn format_file_changes_block(msg: Str, pal: CliPalette, cols: Int) -> Str {
+  var blocks: List[List[Str]] = []
+  for ln in msg.split("\n") {
+    if is_file_change_header(ln) || blocks.is_empty() {
+      blocks.push([ln])
+    } else {
+      var last = blocks[blocks.len() - 1]
+      last.push(ln)
+      blocks[blocks.len() - 1] = last
+    }
+  }
+  var out: List[Str] = []
+  for b in blocks {
+    out.push(format_tool_done_block("Files -> ${b.join("\n")}", pal, cols, 40))
+  }
+  out.join("\n")
+}
+
+/// The file line number of each line of a tool's diff output, 0 for a line
+/// that is not code (headers, notes). A removed line shows its old number, an
+/// added or kept line its new one. `@@ -a,b +c,d @@` sets both counters; a
+/// new file (`+++` with no `---` before it, or ApplyPatch's `A path`) counts
+/// its added lines from 1. A `...` note ends the numbering until the next hunk.
+pub fn diff_line_numbers(lines: List[Str]) -> List[Int] {
+  var out: List[Int] = []
+  var old_n = 0
+  var new_n = 0
+  var on = false
+  var saw_minus = false
+  for ln in lines {
+    if ln.starts_with("@@ ") {
+      let parts = ln.split(" ")
+      if parts.len() >= 3 {
+        old_n = Int.parse(parts[1].trim_prefix("-").split(",")[0]) ?? 0
+        new_n = Int.parse(parts[2].trim_prefix("+").split(",")[0]) ?? 0
+        on = old_n > 0 || new_n > 0
+      }
+      out.push(0)
+    } else if ln.starts_with("--- ") {
+      saw_minus = true
+      on = false
+      out.push(0)
+    } else if ln.starts_with("+++ ") {
+      if !saw_minus { old_n = 1; new_n = 1; on = true } else { on = false }
+      saw_minus = false
+      out.push(0)
+    } else if ln.starts_with("A ") && ln.ends_with(" bytes)") {
+      old_n = 1
+      new_n = 1
+      on = true
+      out.push(0)
+    } else if ln.starts_with("...") || ln.starts_with("…") || ln.starts_with("M ") || ln.starts_with("D ") || ln.starts_with("R ") || ln.starts_with("Applied patch") || is_file_change_header(ln) {
+      on = false
+      saw_minus = false
+      out.push(0)
+    } else if !on {
+      out.push(0)
+    } else if ln.starts_with("+") {
+      out.push(new_n)
+      new_n = new_n + 1
+    } else if ln.starts_with("-") {
+      out.push(old_n)
+      old_n = old_n + 1
+    } else {
+      out.push(new_n)
+      old_n = old_n + 1
+      new_n = new_n + 1
+    }
+  }
+  out
 }
 
 /// Format indented slash-command output at one level below the command (`  ⎿  <line>`),

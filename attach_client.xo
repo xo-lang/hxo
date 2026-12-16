@@ -566,6 +566,8 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       let n_par = r.queued_starts.len() + 1
       let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "running ${n_par} tools in parallel"; 0 })
     }
+  } else if kind == "file_changes" {
+    scr.println(io, pal, tui.format_file_changes_block(msg, pal, scr.cols()))
   } else if kind == "tool_progress" {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = msg; 0 })
   } else if kind == "tool_done" {

@@ -3507,7 +3507,7 @@ test "unified /model lists all authenticated providers and resume restores per-s
   expect(cli_ovr.model) == "claude-opus-5-5"
 }
 
-test "todo plugin emits KV-cache-safe staleness reminder after 4 turns and supports /todo clear" uses (clock, sync) {
+test "todo plugin reminds after 4 working turns (edits and runs, not reads), at most twice, and supports /todo clear" uses (clock, sync) {
   let st = new_session_store("")
   let s = st.create_session(os.clock, ".", "edit")
   let rt = ambient.new_ambient({"mode": "edit"})
@@ -3550,21 +3550,62 @@ test "todo plugin emits KV-cache-safe staleness reminder after 4 turns and suppo
     ])),
   ])) ?? e => fault(e)
 
-  // Silent on turns 2, 3, 4 (stale_turns = 1, 2, 3 < 4)
-  expect(run_bt(2)) == ""
-  expect(run_bt(3)) == ""
-  expect(run_bt(4)) == ""
+  // A tool run through the after_tool pipeline, as the kernel does.
+  let run_tool = fn(name: Str) uses sync {
+    let _ = rt.run_pipeline("after_tool", ambient.jobj([
+      ("session_id", ambient.jstr(s.id)),
+      ("tool", ambient.jstr(name)),
+      ("output", ambient.jstr("ok")),
+      ("is_error", ambient.jbool(false)),
+    ])).ignore_err("test after_tool")
+  }
 
-  // Fires concise 1-line `[TODO: ...]` reminder at turn 5 (stale_turns = 4)
-  let rem5 = run_bt(5)
+  // Reading and searching never count: ten such turns stay quiet.
+  var t = 2
+  while t < 12 {
+    run_tool("Read")
+    run_tool("Grep")
+    expect(run_bt(t)) == ""
+    t = t + 1
+  }
+  // Turns that edit or run something count; the 4th such turn is reminded at the next turn's start.
+  run_tool("Edit")
+  expect(run_bt(12)) == ""
+  run_tool("Bash")
+  expect(run_bt(13)) == ""
+  run_tool("Read")
+  expect(run_bt(14)) == ""
+  run_tool("Bash")
+  run_tool("Edit")
+  expect(run_bt(15)) == ""
+  run_tool("ApplyPatch")
+  let rem5 = run_bt(16)
   expect(rem5.contains("[TODO: 1/3 done")) == true
   expect(rem5.contains("Run race suite")) == true
-  expect(rem5.contains("4 turns since last update")) == true
+  expect(rem5.contains("4 working turns since last update")) == true
+  // The reminder starts the count over; a second one comes four working turns later.
+  run_tool("Bash")
+  expect(run_bt(17)) == ""
+  var u = 18
+  while u < 20 {
+    run_tool("Bash")
+    expect(run_bt(u)) == ""
+    u = u + 1
+  }
+  run_tool("Bash")
+  expect(run_bt(20).contains("[TODO:")) == true
+  // Ignored twice: no more reminders until the next TodoWrite.
+  var w = 21
+  while w < 40 {
+    run_tool("Bash")
+    expect(run_bt(w)) == ""
+    w = w + 1
+  }
 
-  // Updating TodoWrite at turn 5 resets the staleness counter immediately
+  // A TodoWrite starts it all over.
   let _ = rt.call_service("tool:TodoWrite", ambient.jobj([
     ("session_id", ambient.jstr(s.id)),
-    ("turn", ambient.jint(5)),
+    ("turn", ambient.jint(40)),
     ("args", ambient.jobj([
       ("steps", ambient.jlist([
         ambient.jobj([("title", ambient.jstr("Inspect code")), ("status", ambient.jstr("done"))]),
@@ -3573,9 +3614,14 @@ test "todo plugin emits KV-cache-safe staleness reminder after 4 turns and suppo
       ])),
     ])),
   ])) ?? e => fault(e)
-  expect(run_bt(6)) == ""
-  expect(run_bt(8)) == ""
-  expect(run_bt(9).contains("Commit fix")) == true
+  var z = 41
+  while z < 44 {
+    run_tool("Edit")
+    expect(run_bt(z)) == ""
+    z = z + 1
+  }
+  run_tool("Edit")
+  expect(run_bt(44).contains("Commit fix")) == true
 
   // 3. `/todo` shows list and `/todo clear` clears it (and is an instant slash command)
   expect(is_instant_slash_command("/todo")) == true
@@ -5928,4 +5974,51 @@ test "replay leaves out untagged reminders of older sessions" {
   expect(strip_hook_context_blocks("Fix the bug\n\n[TODO: 0/3 done (5 turns since last update) — call TodoWrite]")) == "Fix the bug"
   expect(strip_hook_context_blocks("Plan mode is still on: read-only; when the plan is complete, present it with PlanReady.")) == ""
   expect(strip_hook_context_blocks("[TODO: write docs]")) == "[TODO: write docs]"
+}
+
+
+test "Grep and Glob globs expand {a,b}, and a glob that matched nothing says so" uses (clock, env, fs) {
+  expect(expand_braces("*.{xo,c,go}")) == ["*.xo", "*.c", "*.go"]
+  expect(expand_braces("src/{a,b}/*.{x,y}")) == ["src/a/*.x", "src/a/*.y", "src/b/*.x", "src/b/*.y"]
+  expect(expand_braces("{a,b{c,d}}.md")) == ["a.md", "bc.md", "bd.md"]
+  expect(expand_braces("lit{x}.md")) == ["lit{x}.md"]
+  expect(matches_file_glob("cmd/main.xo", "*.{xo,c,ll,s,go,js}")) == true
+  expect(matches_file_glob("rt/x.ll", "*.{xo,c,ll,s,go,js}")) == true
+  expect(matches_file_glob("README.md", "*.{xo,c,ll,s,go,js}")) == false
+  expect(matches_file_glob("compiler/ssa/a.xo", "compiler/{ssa,lexer}/*.xo")) == true
+  expect(matches_file_glob("compiler/parse/a.xo", "compiler/{ssa,lexer}/*.xo")) == false
+  let ws = canonicalize_path(os.fs, "/tmp") + "/hxo_brace_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup") }
+  os.fs.create_dir_all("${ws}/src")?
+  os.fs.write("${ws}/src/a.xo", "fn needle() {}\n".bytes())?
+  os.fs.write("${ws}/src/b.md", "needle\n".bytes())?
+  let hit = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("needle")), ("glob", ambient.jstr("*.{xo,c}"))]), 100000, Some(os.env), [], [], None)
+  expect(hit.contains("src/a.xo")) == true
+  expect(hit.contains("b.md")) == false
+  let none = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("needle")), ("glob", ambient.jstr("*.rs"))]), 100000, Some(os.env), [], [], None)
+  expect(none.contains("matched none of the 2 files")) == true
+  let miss = exec_grep_files(os.fs, ws, ambient.jobj([("pattern", ambient.jstr("absent")), ("glob", ambient.jstr("*.{xo,md}"))]), 100000, Some(os.env), [], [], None)
+  expect(miss.contains("in the 2 files the glob")) == true
+}
+
+test "a diff of small edits far apart in a big file is small hunks" {
+  var old_ls: List[Str] = []
+  var i = 0
+  while i < 4000 {
+    old_ls.push("line ${i}")
+    i = i + 1
+  }
+  var new_ls: List[Str] = []
+  for (j, ln) in old_ls.indexed() {
+    if j == 1880 { new_ls.push("inserted near the top") }
+    if j == 3950 || j == 3990 { new_ls.push("changed ${j}") } else { new_ls.push(ln) }
+  }
+  let d = format_unified_diff("spec/core.md", "${old_ls.join("\n")}\n", "${new_ls.join("\n")}\n", 24)
+  let hunks = d.split("\n").filter(fn(l: Str) -> Bool { l.starts_with("@@ ") })
+  expect(hunks) == ["@@ -1879,4 +1879,5 @@", "@@ -3949,5 +3950,5 @@", "@@ -3989,5 +3990,5 @@"]
+  expect(d.contains("+inserted near the top")) == true
+  expect(d.contains("-line 3950\n+changed 3950")) == true
+  // Cut short, the note names what it hid.
+  let cut = format_unified_diff("spec/core.md", "${old_ls.join("\n")}\n", "${new_ls.join("\n")}\n", 1)
+  expect(cut.contains("diff cut at 1 changed lines: 4 more changed line(s); 1 more hunk(s) at line 3992")) == true
 }

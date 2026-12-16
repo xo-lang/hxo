@@ -542,6 +542,10 @@ fn print_live_events(
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
       os.stdio.eprintln("${pal.ok}✓ [t${ev.turn}]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
+    } else if ev.kind == "file_changes" {
+      flush_cli_md(os, pal, md_buf, in_code)
+      streamed_turn = 0
+      os.stdio.eprintln(tui.format_file_changes_block(ev.message, pal, 100))
     } else if ev.kind == "error" || ev.kind == "policy_denied" {
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
@@ -3239,7 +3243,7 @@ fn replay_session_history_tui(
                 continue
               }
               let rtxt = extract_tool_result_text(blk)
-              scr.println(io, pal, tui.format_tool_done_block(truncate_head_tail(rtxt, 800), pal, scr.cols()))
+              scr.println(io, pal, tui.format_tool_done_block(replay_done_text(rtxt), pal, scr.cols()))
               after_tool = true
             } else if bt == "text" {
               if after_tool {
@@ -3323,7 +3327,7 @@ fn replay_session_history_tui(
               if tuid != "" {
                 match next_results.get(tuid) {
                   Some(rtxt) => {
-                    scr.println(io, pal, tui.format_tool_done_block(truncate_head_tail(rtxt, 800), pal, scr.cols()))
+                    scr.println(io, pal, tui.format_tool_done_block(replay_done_text(rtxt), pal, scr.cols()))
                     paired_results.put(tuid, true)
                     after_tool = true
                   }
@@ -3724,6 +3728,13 @@ fn loopback_base_url(addr: Str) -> Str {
     return "http://127.0.0.1:${port}"
   }
   "http://${a}"
+}
+
+/// A replayed tool result as the tool_done event shows it: a diff keeps whole
+/// lines from its head, so its line numbers stay right; anything else is cut
+/// head and tail.
+fn replay_done_text(rtxt: Str) -> Str {
+  if rtxt.contains("\n@@ ") || rtxt.contains("\n+++ ") { truncate_head_lines(rtxt, 1600) } else { truncate_head_tail(rtxt, 800) }
 }
 
 /// A second hxo in a folder another live hxo serves: each runs the sessions

@@ -1,0 +1,304 @@
+// Files a Bash command changed, shown as diffs the way Edit shows its own.
+//
+// The shell does not say what it wrote, so the OS bridge compares: it keeps
+// each file the session read or wrote (FileWatch), and around a command it
+// takes git's list of changed files. After the command, a kept file that
+// differs, or a file git newly lists, gets a diff block.
+use std/path
+
+/// A file as a session last saw it: what a later command's change is diffed against.
+struct WatchedFile {
+  mtime: Int
+  size: Int
+  text: Str
+  seq: Int
+}
+
+/// The files each session has read or written, keyed `sid\nabs_path`.
+pub struct FileWatch {
+  files: Mutex[Map[Str, WatchedFile]]
+  seq: Atomic[Int]
+}
+
+/// One file a command changed: its path as shown, and before and after.
+pub struct FileChange {
+  shown: Str
+  old_text: Str
+  new_text: Str
+  kind: Str
+}
+
+/// Git's changed files in a repository: path relative to `root` -> status code.
+pub struct GitDirty {
+  root: Str
+  entries: Map[Str, Str]
+}
+
+/// A file bigger than this is not kept (nor diffed).
+pub const FILE_WATCH_MAX_FILE: Int = 524288
+/// All sessions' kept files together; the least recently seen go first.
+pub const FILE_WATCH_MAX_TOTAL: Int = 16777216
+/// At most this many files a command changed are shown.
+pub const FILE_CHANGES_MAX_FILES: Int = 8
+/// Splits a Bash result: the model's text before it, the screen's diffs after.
+pub const FILE_CHANGES_MARK: Str = "\n\x1ehxo:file_changes\n"
+
+pub fn new_file_watch() -> FileWatch {
+  FileWatch{files: Mutex.new({}), seq: Atomic.new(0)}
+}
+
+fn watch_key(sid: Str, abs_p: Str) -> Str { "${sid}\n${abs_p}" }
+
+/// (modified ms, size) of a file, or (-1, -1) when it is gone or a folder.
+fn file_stat_pair(fs: Fs, p: Str) -> (Int, Int) uses fs.read {
+  match fs.stat(p) {
+    Ok(Some(info)) => if info.is_dir { (-1, -1) } else { (info.modified.unix_millis(), info.size) }
+    _ => (-1, -1)
+  }
+}
+
+/// A file's text, or None for one that is missing, too big or binary.
+fn watchable_text(fs: Fs, p: Str) -> Str? uses fs.read {
+  let bs = fs.read(p) ?? _ => return None
+  if bs.len() > FILE_WATCH_MAX_FILE || has_nul_prefix(bs) { return None }
+  Some(bs.to_str_lossy())
+}
+
+/// Keeps `abs_p` as it is now, the base a later command's change is diffed
+/// against. A file that cannot be kept is dropped.
+pub fn (w: FileWatch) note(fs: Fs, sid: Str, abs_p: Str) uses fs.read {
+  if sid == "" || abs_p == "" { return }
+  let (mt, sz) = file_stat_pair(fs, abs_p)
+  let txt_opt = if mt < 0 { None } else { watchable_text(fs, abs_p) }
+  let key = watch_key(sid, abs_p)
+  match txt_opt {
+    None => {
+      let _ = w.files.with(fn(var m: Map[Str, WatchedFile]) -> Int { let _ = m.remove(key); 0 })
+    }
+    Some(txt) => {
+      let sq = w.seq.add(1)
+      let _ = w.files.with(fn(var m: Map[Str, WatchedFile]) -> Int {
+        m.put(key, WatchedFile{mtime: mt, size: sz, text: txt, seq: sq})
+        var total = 0
+        for (_, f) in m { total = total + f.text.len() }
+        while total > FILE_WATCH_MAX_TOTAL && m.len() > 1 {
+          var old_k = ""
+          var old_s = -1
+          for (k, f) in m {
+            if old_s < 0 || f.seq < old_s {
+              old_k = k
+              old_s = f.seq
+            }
+          }
+          match m.remove(old_k) {
+            Some(f) => { total = total - f.text.len() }
+            None => break
+          }
+        }
+        0
+      })
+    }
+  }
+}
+
+/// Forgets `abs_p` for every session (after /rewind wrote it back).
+pub fn (w: FileWatch) forget_path(abs_p: Str) {
+  let tail = "\n${abs_p}"
+  let _ = w.files.with(fn(var m: Map[Str, WatchedFile]) -> Int {
+    var gone: List[Str] = []
+    for (k, _) in m { if k.ends_with(tail) { gone.push(k) } }
+    for k in gone { let _ = m.remove(k) }
+    0
+  })
+}
+
+/// Whether the session keeps `abs_p`.
+pub fn (w: FileWatch) has(sid: Str, abs_p: Str) -> Bool {
+  let key = watch_key(sid, abs_p)
+  w.files.with(fn(m: Map[Str, WatchedFile]) -> Bool { m.get(key).is_some() })
+}
+
+/// The session's kept files that changed on disk since it last saw them, each
+/// kept again as it is now. `shown` maps an absolute path to its display form.
+pub fn (w: FileWatch) changed(fs: Fs, sid: Str, shown: fn(Str) -> Str) -> List[(Str, FileChange)] uses fs.read {
+  let pre = "${sid}\n"
+  let mine = w.files.with(fn(m: Map[Str, WatchedFile]) -> List[(Str, WatchedFile)] {
+    var out: List[(Str, WatchedFile)] = []
+    for (k, f) in m { if k.starts_with(pre) { out.push((k[pre.len()..k.len()], f)) } }
+    out
+  })
+  var out: List[(Str, FileChange)] = []
+  for (abs_p, f) in mine {
+    let (mt, sz) = file_stat_pair(fs, abs_p)
+    if mt < 0 {
+      w.note(fs, sid, abs_p)
+      out.push((abs_p, FileChange{shown: shown(abs_p), old_text: f.text, new_text: "", kind: "deleted"}))
+      continue
+    }
+    if mt == f.mtime && sz == f.size { continue }
+    let now_txt = watchable_text(fs, abs_p)
+    w.note(fs, sid, abs_p)
+    match now_txt {
+      Some(t) => if t != f.text { out.push((abs_p, FileChange{shown: shown(abs_p), old_text: f.text, new_text: t, kind: "updated"})) }
+      None => {}
+    }
+  }
+  out
+}
+
+/// Git's changed and untracked files around `dir`, or None outside a
+/// repository (or when there are too many to be worth comparing).
+pub fn git_dirty(os: Os, dir: Str) -> GitDirty? uses proc {
+  if dir == "" { return None }
+  let top = os.proc.cmd("git", ["-C", dir, "rev-parse", "--show-toplevel"]).output() ?? _ => return None
+  if top.code != 0 { return None }
+  let root = top.stdout.to_str_lossy().trim()
+  if root == "" { return None }
+  let o = os.proc.cmd("git", ["-C", root, "-c", "core.quotePath=off", "status", "--porcelain=v1", "-z", "--untracked-files=all"]).output() ?? _ => return None
+  if o.code != 0 || o.stdout.len() > 2097152 { return None }
+  let toks = o.stdout.to_str_lossy().split("\x00")
+  var entries: Map[Str, Str] = {}
+  var i = 0
+  while i < toks.len() {
+    let t = toks[i]
+    i = i + 1
+    if t.len() < 4 { continue }
+    let code = t[0..2]
+    entries.put(t[3..t.len()], code)
+    // A rename or copy is followed by its old path.
+    if code.starts_with("R") || code.starts_with("C") { i = i + 1 }
+    if entries.len() > 5000 { return None }
+  }
+  Some(GitDirty{root: root, entries: entries})
+}
+
+/// The files git lists after a command that it did not list before: each with
+/// its committed text as the before. Paths in `skip` (already diffed) are left out.
+pub fn git_new_changes(os: Os, before: GitDirty, after: GitDirty, skip: Map[Str, Bool], shown: fn(Str) -> Str) -> List[(Str, FileChange)] uses (fs.read, proc) {
+  var out: List[(Str, FileChange)] = []
+  if before.root != after.root { return out }
+  for (rel, code) in after.entries {
+    if before.entries.get(rel).is_some() { continue }
+    let abs_p = path.join(after.root, rel)
+    if skip.get(abs_p) ?? false { continue }
+    if out.len() > FILE_CHANGES_MAX_FILES * 4 { break }
+    if code.contains("D") {
+      out.push((abs_p, FileChange{shown: shown(abs_p), old_text: "", new_text: "", kind: "deleted"}))
+      continue
+    }
+    let (mt_now, _) = file_stat_pair(os.fs, abs_p)
+    if mt_now < 0 { continue }
+    let now_txt = watchable_text(os.fs, abs_p) ?? continue
+    let old_txt = if code == "??" || code.starts_with("A") {
+      ""
+    } else {
+      match os.proc.cmd("git", ["-C", after.root, "show", "HEAD:${rel}"]).output() {
+        Ok(r) => if r.code == 0 && r.stdout.len() <= FILE_WATCH_MAX_FILE && !has_nul_prefix(r.stdout) { r.stdout.to_str_lossy() } else { "" }
+        Err(_) => ""
+      }
+    }
+    let kind = if old_txt == "" { "created" } else { "updated" }
+    if now_txt != old_txt { out.push((abs_p, FileChange{shown: shown(abs_p), old_text: old_txt, new_text: now_txt, kind: kind})) }
+  }
+  out
+}
+
+/// A file's change as a block: a header (`Updated path +3 -1`) and its diff,
+/// cut to `max_body` lines; and the short form for the model (`path (+3 -1)`).
+pub fn file_change_block(c: FileChange, max_body: Int = 30) -> (Str, Str) {
+  if c.kind == "deleted" {
+    return ("Deleted ${c.shown}", "${c.shown} (deleted)")
+  }
+  var diff_ls: List[Str] = []
+  if c.kind == "created" {
+    diff_ls.push("+++ ${diff_header_path(c.shown, "b")}")
+    for ln in text_lines(c.new_text) { diff_ls.push("+${ln}") }
+  } else {
+    diff_ls = format_unified_diff(c.shown, c.old_text, c.new_text, 100000).split("\n")
+  }
+  var adds = 0
+  var dels = 0
+  for ln in diff_ls {
+    if ln.starts_with("+++ ") || ln.starts_with("--- ") { continue }
+    if ln.starts_with("+") { adds = adds + 1 } else if ln.starts_with("-") { dels = dels + 1 }
+  }
+  let head = if c.kind == "created" { "Created" } else { "Updated" }
+  let counts = if dels > 0 { "+${adds} -${dels}" } else { "+${adds}" }
+  var body: List[Str] = []
+  for ln in diff_ls {
+    if body.len() >= max_body { break }
+    body.push(ln)
+  }
+  if diff_ls.len() > body.len() { body.push("... (+${diff_ls.len() - body.len()} more lines)") }
+  ("${head} ${c.shown} ${counts}\n${body.join("\n")}", "${c.shown} (${counts})")
+}
+
+/// What a finished Bash command changed, to append to its result: a one-line
+/// list for the model, then FILE_CHANGES_MARK and the diff blocks for the
+/// screen. Empty when it changed nothing hxo can see.
+pub fn bash_file_changes(os: Os, w: FileWatch, sid: Str, ws: Str, run_dir: Str, before: GitDirty?) -> Str uses (env, fs.read, proc) {
+  if sid == "" { return "" }
+  let ws_s = if ws.ends_with("/") { ws } else { "${ws}/" }
+  let home = (os.env.get("HOME") ?? "").trim()
+  let shown = fn(p: Str) -> Str {
+    if p.starts_with(ws_s) { p[ws_s.len()..p.len()] } else if home != "" && p.starts_with("${home}/") { "~${p[home.len()..p.len()]}" } else { p }
+  }
+  var all = w.changed(os.fs, sid, shown)
+  match before {
+    Some(b) => {
+      match git_dirty(os, run_dir) {
+        Some(a) => {
+          var skip: Map[Str, Bool] = {}
+          for (p, _) in all { skip.put(p, true) }
+          for (p, c) in git_new_changes(os, b, a, skip, shown) {
+            all.push((p, c))
+            // Diff its next change from here.
+            if c.kind != "deleted" { w.note(os.fs, sid, p) }
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  if all.is_empty() { return "" }
+  var blocks: List[Str] = []
+  var names: List[Str] = []
+  for (_, c) in all {
+    let (blk, nm) = file_change_block(c)
+    names.push(nm)
+    if blocks.len() < FILE_CHANGES_MAX_FILES { blocks.push(blk) }
+  }
+  if all.len() > blocks.len() { blocks.push("... and ${all.len() - blocks.len()} more files changed") }
+  let shown_names = if names.len() > 20 { "${names[0..20].join(", ")}, and ${names.len() - 20} more" } else { names.join(", ") }
+  "\n[files this command changed: ${shown_names}]${FILE_CHANGES_MARK}${blocks.join("\n")}"
+}
+
+/// A tool result split into the model's text and the screen's file diffs.
+pub fn split_file_changes(out: Str) -> (Str, Str) {
+  match out.find(FILE_CHANGES_MARK) {
+    Some(i) => (out[0..i], out[i + FILE_CHANGES_MARK.len()..out.len()])
+    None => (out, "")
+  }
+}
+
+/// The absolute paths an ApplyPatch result names (`M p`, `A p (N bytes)`, `R a -> b`).
+pub fn apply_patch_result_paths(out: Str) -> List[Str] {
+  var ps: List[Str] = []
+  for ln in out.split("\n") {
+    if ln.starts_with("M ") {
+      ps.push(ln[2..ln.len()])
+    } else if ln.starts_with("A ") && ln.ends_with(" bytes)") {
+      let body = ln[2..ln.len()]
+      let cut = body.rfind(" (") ?? body.len()
+      ps.push(body[0..cut])
+    } else if ln.starts_with("R ") {
+      let body = ln[2..ln.len()]
+      match body.find(" -> ") {
+        Some(i) => ps.push(body[i + 4..body.len()])
+        None => {}
+      }
+    }
+  }
+  ps
+}

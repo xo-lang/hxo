@@ -112,7 +112,7 @@ pub fn build_todo_stale_reminder(
     return ""
   }
   let cur_part = if cur_title != "" { ", in_progress=\"${cur_title}\"" } else { "" }
-  "[TODO: ${done_n}/${steps.len()} done${cur_part} (${stale_turns} turns since last update) — call TodoWrite in parallel with your next tool call to keep statuses current, or pass [] to clear]"
+  "[TODO: ${done_n}/${steps.len()} done${cur_part} (${stale_turns} working turns since last update): call TodoWrite in parallel with your next tool call to keep statuses current, or pass [] to clear]"
 }
 
 /// Format the session's current todo checklist for `/todo`.
@@ -142,27 +142,56 @@ pub fn format_todo_list_text(steps: List[TodoStep]) -> Str {
   lines.join("\n")
 }
 
-fn record_todo_turn(m: Mutex[Map[Str, Int]], sid: Str, turn: Int, clear: Bool) {
-  let _ = m.with(fn(var tbl: Map[Str, Int]) -> Int {
-    if clear {
-      let _ = tbl.remove(sid)
-    } else {
-      tbl.put(sid, turn)
-    }
+/// How long a session's checklist has gone without a TodoWrite: `work` counts
+/// the turns that changed something (an edit or a Bash run; reading and
+/// searching do not), `pending` marks the current turn as one, and `nags`
+/// counts the reminders since the last TodoWrite.
+struct TodoNag {
+  work: Int = 0
+  pending: Bool = false
+  nags: Int = 0
+}
+
+/// The tools whose use makes a turn a working one.
+pub fn is_todo_work_tool(name: Str) -> Bool {
+  name == "Edit" || name == "Write" || name == "ApplyPatch" || name == "Bash" || name == "MultiEdit"
+}
+
+/// At most this many reminders between two TodoWrite calls: past that the
+/// agent has chosen to leave the list, and more would be noise.
+pub const TODO_MAX_NAGS: Int = 2
+
+/// A TodoWrite (or /todo clear): the count starts over.
+fn record_todo_turn(m: Mutex[Map[Str, TodoNag]], sid: Str) {
+  let _ = m.with(fn(var tbl: Map[Str, TodoNag]) -> Int { let _ = tbl.remove(sid); 0 })
+}
+
+fn mark_todo_work(m: Mutex[Map[Str, TodoNag]], sid: Str) {
+  let _ = m.with(fn(var tbl: Map[Str, TodoNag]) -> Int {
+    var n = tbl.get(sid) ?? TodoNag{}
+    n.pending = true
+    tbl.put(sid, n)
     0
   })
 }
 
-fn compute_todo_stale_turns(m: Mutex[Map[Str, Int]], sid: Str, cur_turn: Int) -> Int {
-  m.with(fn(var tbl: Map[Str, Int]) -> Int {
-    match tbl.get(sid) {
-      Some(prev_t) => cur_turn - prev_t
-      None => {
-        // Resumed session with pre-existing todos: seed baseline so we stay quiet until threshold turns pass.
-        tbl.put(sid, cur_turn)
-        0
-      }
+/// At a turn's start: counts the last turn if it worked, and returns the
+/// working turns to remind about, or 0 for none. A reminder starts the count over.
+fn take_todo_stale_turns(m: Mutex[Map[Str, TodoNag]], sid: Str, threshold: Int) -> Int {
+  m.with(fn(var tbl: Map[Str, TodoNag]) -> Int {
+    var n = tbl.get(sid) ?? TodoNag{}
+    if n.pending {
+      n.work = n.work + 1
+      n.pending = false
     }
+    var due = 0
+    if n.work >= threshold && n.nags < TODO_MAX_NAGS {
+      due = n.work
+      n.work = 0
+      n.nags = n.nags + 1
+    }
+    tbl.put(sid, n)
+    due
   })
 }
 
@@ -186,13 +215,13 @@ pub fn apply_todo_updates(cur: List[TodoStep], ups: List[json.Value]) -> List[To
 
 /// Ambient plugin (`todo`) providing the `TodoWrite` live checklist tool,
 /// a KV-cache-safe `before_turn` staleness reminder, and the `/todo` command.
-pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.PluginSpec {
+pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 8) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "todo",
     config: ambient.jobj([("stale_threshold", ambient.jint(stale_threshold))]),
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
-      let threshold = ambient.get_int(ctx.config, "stale_threshold", 4)
-      let last_todo_turn: Mutex[Map[Str, Int]] = Mutex.new({})
+      let threshold = ambient.get_int(ctx.config, "stale_threshold", 8)
+      let todo_nags: Mutex[Map[Str, TodoNag]] = Mutex.new({})
 
       register_tool(ctx, ToolDef{
         name: "TodoWrite",
@@ -252,7 +281,7 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
         if sid != "" {
           st.set_todos(sid, steps)
           push_todo_event_sync(st, sid, turn, json.encode_str(steps))
-          record_todo_turn(last_todo_turn, sid, turn, steps.is_empty())
+          record_todo_turn(todo_nags, sid)
         }
         Ok(ambient.jstr(summarize_todo_steps(steps)))
       })
@@ -268,9 +297,8 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
         }
         let turn = ambient.get_int(v, "turn", 0)
         let sess_turn = ambient.get_int(v, "session_turn", 0)
-        let cur_turn = if sess_turn > 0 { sess_turn } else { turn }
-        let stale = compute_todo_stale_turns(last_todo_turn, sid, cur_turn)
-        let todo_rem = build_todo_stale_reminder(steps, stale, threshold)
+        let stale = take_todo_stale_turns(todo_nags, sid, threshold)
+        let todo_rem = if stale > 0 { build_todo_stale_reminder(steps, stale, threshold) } else { "" }
         if todo_rem == "" {
           return Ok(v)
         }
@@ -293,6 +321,15 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
         ]))
       })
 
+      // A turn that edits or runs something counts toward the reminder; reading and searching do not.
+      let _ = ctx.intercept("after_tool", 60, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let sid = ambient.get_str(v, "session_id")
+        if sid != "" && is_todo_work_tool(ambient.get_str(v, "tool")) && !st.get_todos(sid).is_empty() {
+          mark_todo_work(todo_nags, sid)
+        }
+        Ok(v)
+      })
+
       register_command(ctx, "todo", "Show or clear the active todo checklist (/todo [clear])", false, fn(inp: json.Value) -> json.Value ! Str uses sync {
         let sid = ambient.get_str(inp, "session_id")
         let arg = ambient.get_str(inp, "arg").trim().to_lower()
@@ -302,7 +339,7 @@ pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 4) -> ambient.Plugin
         if arg == "clear" || arg == "reset" || arg == "off" {
           st.set_todos(sid, [])
           push_todo_event_sync(st, sid, 0, "[]")
-          record_todo_turn(last_todo_turn, sid, 0, true)
+          record_todo_turn(todo_nags, sid)
           return Ok(cmd_ok("Cleared todo checklist."))
         }
         Ok(cmd_ok(format_todo_list_text(st.get_todos(sid))))

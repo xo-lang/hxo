@@ -3769,6 +3769,12 @@ function renderEvent(ev) {
     } else {
       addWork({ cls, open: false, summary, pre: rawMsg }, ev.ts_ms);
     }
+  } else if (ev.kind === 'file_changes') {
+    // The files a Bash command changed, each diffed like an Edit.
+    const msg = String(ev.message || '');
+    const heads = msg.split('\n').filter((l) => /^(Updated|Created|Deleted) /.test(l));
+    const summary = heads.length === 1 ? heads[0] : `Changed ${heads.length} files: ${heads.map((h) => h.split(' ')[1]).join(', ')}`;
+    addWork({ cls: 'tool-card tool-ok', open: true, summary: esc(summary), diff: doneDiffHtml(msg) }, ev.ts_ms);
   } else if (ev.kind === 'approval_required') {
     hideThinking();
     let ap = {};
