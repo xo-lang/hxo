@@ -855,7 +855,7 @@ pub fn build_daemon_router(
     if allow && always && tool != "" {
       st.approve_tool_for_session(sid, tool)
     }
-    let res = st.resolve_approval(sid, aid, allow)
+    let res = st.resolve_approval(sid, aid, allow, ambient.get_str(v, "note").trim())
     if res == "not_found" { return Ok(json_err(404, "approval not found: ${aid}")) }
     if res == "forbidden" { return Ok(json_err(403, "approval does not belong to session ${sid}")) }
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("allowed", ambient.jbool(allow))]).encode()))

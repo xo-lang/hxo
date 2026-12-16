@@ -942,7 +942,7 @@ pub fn (st: SessionStore) request_approval(sid: Str, tool: Str, summary: Str) ->
   req
 }
 
-pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool) -> Str {
+pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool, note: Str = "") -> Str {
   st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Str {
     match m.get(aid) {
       Some(r0) => {
@@ -952,12 +952,33 @@ pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool) -> S
         var r = r0
         r.decided = true
         r.allowed = allow
+        r.note = note
         m.put(aid, r)
         "ok"
       }
       None => "not_found"
     }
   })
+}
+
+/// Wait for the user's answer: (allowed, the note given with a denial).
+/// A canceled run (cancel set) counts as a denial.
+pub fn (st: SessionStore) wait_approval_note(clock: Clock, aid: Str, cancel: Atomic[Bool]) -> (Bool, Str) uses clock {
+  defer {
+    let _ = st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Int {
+      let _ = m.remove(aid)
+      0
+    })
+  }
+  while !cancel.get() {
+    let maybe = st.approvals.with(fn(m: Map[Str, ApprovalRequest]) -> ApprovalRequest? { m.get(aid) })
+    match maybe {
+      Some(r) => if r.decided { return (r.allowed, r.note) }
+      None => return (false, "")
+    }
+    clock.sleep(80ms)
+  }
+  (false, "")
 }
 
 pub fn (st: SessionStore) wait_approval(clock: Clock, aid: Str, max_wait_ms: Int) -> Bool uses clock {

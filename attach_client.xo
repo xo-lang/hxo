@@ -27,7 +27,7 @@ struct AttShared {
   busy: Atomic[Bool]
   canceling: Atomic[Bool]
   tool_interrupted: Atomic[Bool]
-  pending_ap: Mutex[(Str, Str)?]
+  pending_ap: Mutex[ApprovalUi?]
   pending_ask: Mutex[AskQuestionState?]
   overlay: Mutex[TuiOverlay?]
   last_local_echo: Mutex[Str]
@@ -424,9 +424,9 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
     let tool = ambient.get_str(av, "tool")
     let summary = ambient.get_str(av, "summary")
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "awaiting approval for ${tool}"; 0 })
-    scr.print_gutter(io, pal, "${pal.warn}▲${pal.reset} ", "  ", 2, 2, "${pal.warn}${pal.bold}[approval required]${pal.reset} ${summary}")
-    let _ = sh.pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = Some((aid, tool)); 0 })
-    scr.set_approval_prompt(io, pal, "Allow '${tool}'? [y]es / [n]o / [a]lways: ")
+    let au = ApprovalUi{aid: aid, tool: tool, summary: summary}
+    let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = Some(au); 0 })
+    scr.set_picker(io, pal, Some(build_approval_picker(au, 0)))
   } else if kind == "question_required" {
     att_close_block(io, scr, pal, r)
     match parse_question_request_json(msg) {
@@ -594,6 +594,9 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRe
       scr.set_picker(io, pal, None)
       scr.set_approval_prompt(io, pal, "")
     }
+    // A run that ended (canceled) while asking: drop the stale prompt.
+    let had_ap = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Bool { let was = ap.is_some(); ap = None; was })
+    if had_ap { scr.set_picker(io, pal, None) }
     scr.set_todos_idle(io, pal, true)
     let sp_now = sh.spin.with(fn(sp: AttSpin) -> AttSpin { sp })
     let sid = att_sid(sh)
@@ -1593,38 +1596,29 @@ fn run_attached_tui(
           }
           None => {}
         }
-        let ap_opt = sh.pending_ap.with(fn(ap: (Str, Str)?) -> (Str, Str)? { ap })
+        let ap_opt = sh.pending_ap.with(fn(ap: ApprovalUi?) -> ApprovalUi? { ap })
         match ap_opt {
-          Some((aid, tool)) => {
-            var handled = false
-            var allow = false
-            var always = false
-            match k {
-              tui.KeyEvent.Char(s: ch) => {
-                let lc = ch.to_lower()
-                if lc == "y" {
-                  handled = true; allow = true
-                } else if lc == "a" {
-                  handled = true; allow = true; always = true
-                } else if lc == "n" {
-                  handled = true; allow = false
-                }
+          Some(au) => {
+            let (next_au, decision) = step_approval_key(os, scr, pal, au, k)
+            let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = next_au; 0 })
+            match decision {
+              Some((allow, always, note)) => {
+                let kb_sid = att_sid(sh)
+                let ab = ambient.jobj([
+                  ("id", ambient.jstr(au.aid)),
+                  ("allow", ambient.jbool(allow)),
+                  ("always", ambient.jbool(always)),
+                  ("tool", ambient.jstr(au.tool)),
+                  ("note", ambient.jstr(note)),
+                ]).encode()
+                let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/approve", ab).ignore_err("remote approve")
+                scr.set_picker(os.stdio, pal, None)
+                // The call and the answer stay in the chat.
+                let verdict = if allow { if always { "allowed (no more asks for ${au.tool} this session)" } else { "allowed" } } else if note != "" { "denied: ${note}" } else { "denied" }
+                let col = if allow { pal.ok } else { pal.warn }
+                scr.print_gutter(os.stdio, pal, "${col}▲${pal.reset} ", "  ", 2, 2, "${pal.muted}${truncate_head_tail(au.summary, 400)}${pal.reset}\n${col}${verdict}${pal.reset}")
               }
-              tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => { handled = true; allow = false }
-              _ => {}
-            }
-            if handled {
-              let kb_sid = att_sid(sh)
-              let ab = ambient.jobj([
-                ("id", ambient.jstr(aid)),
-                ("allow", ambient.jbool(allow)),
-                ("always", ambient.jbool(always)),
-                ("tool", ambient.jstr(tool)),
-              ]).encode()
-              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/approve", ab).ignore_err("remote approve")
-              let _ = sh.pending_ap.with(fn(var ap: (Str, Str)?) -> Int { ap = None; 0 })
-              scr.set_approval_prompt(os.stdio, pal, "")
-              scr.println(os.stdio, pal, "${pal.muted}[approval] ${if allow { if always { "allowed for session" } else { "allowed" } } else { "denied" }}${pal.reset}")
+              None => {}
             }
             continue
           }

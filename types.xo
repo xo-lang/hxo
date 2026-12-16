@@ -197,6 +197,8 @@ pub struct ApprovalRequest {
   pub summary: Str
   pub decided: Bool = false
   pub allowed: Bool = false
+  /// With a denial: what the user wants done instead, for the agent.
+  pub note: Str = ""
 } derive Json
 
 pub struct AskOption {

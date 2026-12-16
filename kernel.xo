@@ -1524,10 +1524,11 @@ pub fn run_hxo_turn(
             batch_abort = "paused pending approval (${apr.id}) for ${c.name}"
             break
           }
-          let allowed = st.wait_approval(os.clock, apr.id, 60000)
+          // No time limit: the call waits for the user (or a cancel).
+          let (allowed, deny_note) = st.wait_approval_note(os.clock, apr.id, s.cancel_flag)
           if !allowed {
             permitted = false
-            out_txt = "Approval denied or timed out for ${c.name} (${apr.id})"
+            out_txt = if deny_note != "" { "The user denied ${c.name} and said: ${deny_note}" } else { "The user denied ${c.name} (${apr.id})." }
             st.push_event(os.clock, sid, "approval_denied", s.turns, "${c.name} (${apr.id})")
           }
         }

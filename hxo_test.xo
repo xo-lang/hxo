@@ -5719,3 +5719,28 @@ test "saved screen lines replay on /resume: thinking time, error, turn summary" 
   expect(back.display_events[0].kind) == "turn_done"
   expect(back.display_events[0].at) == 3
 }
+
+test "approval picker: Yes, Yes for the session, No, No with a note typed in place" {
+  let a = ApprovalUi{aid: "apr-1", tool: "Bash", summary: "Bash {\"command\":\"ls\"}"}
+  let pm = build_approval_picker(a, 0)
+  expect(pm.title) == "Allow Bash?"
+  expect(pm.items.len()) == 4
+  expect(pm.items[1].label) == "Yes, and don't ask again for Bash this session"
+  expect(pm.items[3].description) == "type what to do instead"
+  expect(build_approval_picker(ApprovalUi{aid: "a", tool: "Bash", summary: "", note: "use rg"}, 3).items[3].description) == "use rg▌"
+  expect(pm.wrap) == true
+}
+
+test "a denial carries the user's note to the waiting call; no time limit" uses (clock) {
+  let st = new_session_store()
+  let s = st.create_session(os.clock, "/w", "ask")
+  let apr = st.request_approval(s.id, "Bash", "Bash ls")
+  expect(st.resolve_approval(s.id, apr.id, false, "use Glob")) == "ok"
+  let (ok, note) = st.wait_approval_note(os.clock, apr.id, Atomic.new(false))
+  expect(ok) == false
+  expect(note) == "use Glob"
+  // A canceled run stops the wait.
+  let apr2 = st.request_approval(s.id, "Bash", "Bash ls")
+  let (ok2, _) = st.wait_approval_note(os.clock, apr2.id, Atomic.new(true))
+  expect(ok2) == false
+}
