@@ -158,7 +158,14 @@ Renders full CommonMark/GFM (box-drawing tables, GitHub callouts, colored diffs,
     "ask":   ["WebFetch(*)"]
   }
   ```
-  Supports wildcard `*` globs over tool arguments; in `ask` mode, mutating tools (`Bash`, `Write`, `Edit`, `ApplyPatch`, `TaskStop`, `Agent(worker)`, mutating MCP calls) prompt `[y]es / [n]o / [a]lways` unless matched by `allow`.
+  Supports wildcard `*` globs over tool arguments; a matching `allow` rule skips the ask.
+- **Tool Permissions** (`/config`, Permissions tab): every tool, built in or MCP, carries MCP-style hints: read-only (`readOnlyHint`), destructive (`destructiveHint`), or neither (adds without destroying). MCP tools take the hints their server publishes. Each tool has a level:
+  - `allow` (Always allow), the default for read-only tools
+  - `approval` (Needs approval: asks in `ask` mode, not in `edit` mode), the default for every other tool
+  - `ask` (Always ask, in every mode)
+  - `block` (Blocked)
+
+  `plan` mode runs only read-only tools. Levels are saved globally (`~/.hxo/config.json`) or for the project (`.hxo/config.json`, which wins), under `"tool_permissions": {"Bash": "allow"}`. In the TUI, Enter changes a level, `p` moves a tool between project and global, and `d` returns it to its default; elsewhere use `/config tools` and `/config tool NAME LEVEL [project]`. The ask itself is a picker: Yes; Yes for the session; Yes, and always allow in this project; No; or No with a note to the agent.
 - **Skills (`.hxo/skills/`, `.claude/skills/`, `.agents/skills/`)**: drop Markdown skills as `<name>.md` or `<name>/SKILL.md` (with optional YAML frontmatter `name:`, `description:`, `disable-model-invocation:`, `allowed-tools:`, and `$ARGUMENTS`). Auto-discovered across workspace and global directories as both `/<name> [args]` slash commands and model-triggered on-demand instructions via the `Skill` tool; inspect or hot-reload with `/skills [list|show <name>|reload]`.
 - **Scoped Rules & Nested `AGENTS.md`**: place unconditional or glob-scoped Markdown rules (`paths: ["visor/**", "*.xo"]`) in `.hxo/rules/`, `.claude/rules/`, or `~/.hxo/rules/`, plus subdirectory `AGENTS.md`/`CLAUDE.md` files anywhere in the repo. Unconditional rules load into the static prompt; path-scoped rules and nested `AGENTS.md` files load lazily once per session on the first tool call touching a matching path (KV-cache-safe); inspect or reload with `/rules [list|reload]`.
 - **Git Worktree Isolation (`--worktree` & `Agent(isolation="worktree")`)**: launch an isolated session with `hxo --worktree[=NAME]` / `hxo run --worktree`, delegate parallel subagents into temporary git worktrees via `Agent(isolation="worktree")` or `SubagentFork(isolation="worktree")` (auto-cleaned when unchanged, preserved with path + branch when modified), or manage worktrees live via `/worktree [list|create|remove]`.

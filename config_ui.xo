@@ -17,7 +17,108 @@ pub struct ConfigSetting {
   pub applies: Str = "now"
 }
 
-pub fn config_tabs() -> List[Str] { ["Display", "Tools", "Model"] }
+pub fn config_tabs() -> List[Str] { ["Display", "Tools", "Model", "Permissions"] }
+
+/// The tab whose rows are the tools and their permission levels.
+pub const PERMISSIONS_TAB: Str = "Permissions"
+
+/// One tool on the Permissions tab.
+pub struct ToolPermRow {
+  pub name: Str
+  /// read, write or destructive (from the tool's hints).
+  pub class: Str
+  /// allow, approval, ask or block.
+  pub level: Str
+  /// project, global or default.
+  pub source: Str
+}
+
+/// The words a level is shown as.
+pub fn tool_level_label(level: Str) -> Str {
+  if level == "allow" { return "Always allow" }
+  if level == "approval" { return "Needs approval" }
+  if level == "ask" { return "Always ask" }
+  if level == "block" { return "Blocked" }
+  level
+}
+
+/// The tools' rows as `/config tools` returns them (a JSON list).
+pub fn tool_perm_rows_json(tools: List[ToolDef], cfg: HxoConfig) -> json.Value {
+  var out: List[json.Value] = []
+  var names: List[Str] = []
+  for td in tools { names.push(td.name) }
+  names = names.sort()
+  for n in names {
+    var td_o: ToolDef? = None
+    for td in tools { if td.name == n { td_o = Some(td) } }
+    let cls = tool_call_class(td_o, n, ambient.jobj([]))
+    let (lvl, src) = effective_tool_permission(cfg, n, cls)
+    out.push(ambient.jobj([
+      ("name", ambient.jstr(n)),
+      ("class", ambient.jstr(cls)),
+      ("level", ambient.jstr(lvl)),
+      ("source", ambient.jstr(src)),
+    ]))
+  }
+  ambient.jlist(out)
+}
+
+pub fn tool_perm_rows_from_json(raw: Str) -> List[ToolPermRow] {
+  var out: List[ToolPermRow] = []
+  match json.parse_value(raw.trim()) {
+    Ok(json.Value.List(items)) => {
+      for it in items {
+        out.push(ToolPermRow{
+          name: ambient.get_str(it, "name"),
+          class: ambient.get_str(it, "class"),
+          level: ambient.get_str(it, "level"),
+          source: ambient.get_str(it, "source"),
+        })
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// `cfg` with one tool's level set in a scope ("project" or "global");
+/// level "default" removes the setting there.
+pub fn config_with_tool_perm(cfg: HxoConfig, tool: Str, level: Str, scope: Str) -> HxoConfig ! Str {
+  if tool.trim() == "" { return Err("name a tool") }
+  var ok = level == "default"
+  for l in tool_permission_levels() { if l == level { ok = true } }
+  if !ok { return Err("a tool's level is ${tool_permission_levels().join(", ")} or default, not '${level}'") }
+  if scope != "project" && scope != "global" { return Err("scope is project or global, not '${scope}'") }
+  var c2 = cfg.clone_config()
+  var m: Map[Str, Str] = {}
+  let src = if scope == "project" { c2.tool_perms_project } else { c2.tool_perms_global }
+  for (k, v) in src { if k != tool { m.put(k, v) } }
+  if level != "default" { m.put(tool, level) }
+  if scope == "project" { c2.tool_perms_project = m } else { c2.tool_perms_global = m }
+  Ok(c2)
+}
+
+/// The next level after `cur`, wrapping.
+pub fn next_tool_level(cur: Str) -> Str { next_choice(tool_permission_levels(), cur) }
+
+/// The Permissions tab: one row per tool with its level and where it is set.
+pub fn build_perm_picker(rows: List[ToolPermRow], selected: Int) -> tui.PickerMenu {
+  var bar: List[Str] = []
+  for t in config_tabs() { bar.push(if t == PERMISSIONS_TAB { "[${t}]" } else { " ${t} " }) }
+  var items: List[tui.PickerItem] = []
+  for r in rows {
+    let where = if r.source == "project" { " (project)" } else if r.source == "global" { "" } else { " (default)" }
+    items.push(tui.PickerItem{value: r.name, label: "${r.name}: ${tool_level_label(r.level)}${where}", description: if r.name == "Agent" || r.name == "SubagentFork" { "read (a worker: destructive)" } else { r.class }, active: false})
+  }
+  let sel = if selected < 0 { 0 } else if selected >= items.len() { if items.is_empty() { 0 } else { items.len() - 1 } } else { selected }
+  tui.PickerMenu{
+    title: "Config",
+    subtitle: "${bar.join("  ")}   (project) wins over global",
+    items: items,
+    selected: sel,
+    footer_hint: "Enter/Space: next level · p: set for this project / back to global · d: default · ←/→: tab · Esc: close",
+  }
+}
 
 pub fn config_settings() -> List[ConfigSetting] {
   [
@@ -125,6 +226,7 @@ pub fn format_config_list(cfg: HxoConfig) -> Str {
     }
   }
   out.push("Change one with /config set KEY VALUE (saved to ~/.hxo/config.json).")
+  out.push("Tool permissions: /config tools lists them; /config tool NAME allow|approval|ask|block|default [project] sets one (global unless project).")
   out.join("\n")
 }
 

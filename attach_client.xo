@@ -28,6 +28,8 @@ struct AttShared {
   canceling: Atomic[Bool]
   tool_interrupted: Atomic[Bool]
   pending_ap: Mutex[ApprovalUi?]
+  // The Permissions tab's rows while /config is open.
+  perm_rows: Mutex[List[ToolPermRow]]
   pending_ask: Mutex[AskQuestionState?]
   overlay: Mutex[TuiOverlay?]
   last_local_echo: Mutex[Str]
@@ -1256,9 +1258,65 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
     TuiOverlay.Config(tab: tab, changed: changed) => {
       let vals = sh.config_vals.with(fn(m: Map[Str, Str]) -> Map[Str, Str] { m })
       let n_tabs = config_tabs().len()
-      let show_tab = fn(t: Int, sel: Int) uses (stdio, sync) {
+      let is_perm = config_tabs()[tab] == PERMISSIONS_TAB
+      // Reload the tools' rows from the server and show them, `sel` selected.
+      let show_perms = fn(t: Int, sel: Int, ch: List[Str]) -> Bool uses (net.dial, stdio, sync) {
+        let (pok, pout, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/config tools")
+        let rows = if pok { tool_perm_rows_from_json(pout) } else { [] }
+        if rows.is_empty() {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, "[config] the server did not list its tools (restart it to run this version)", false)
+          return false
+        }
+        let _ = sh.perm_rows.with(fn(var m: List[ToolPermRow]) -> Int { m = rows; 0 })
+        att_set_overlay(sh, Some(TuiOverlay.Config(tab: t, changed: ch)))
+        scr.set_picker(io, pal, Some(build_perm_picker(rows, sel)))
+        true
+      }
+      let show_tab = fn(t: Int, sel: Int) uses (net.dial, stdio, sync) {
+        if config_tabs()[t] == PERMISSIONS_TAB {
+          let _ = show_perms(t, sel, changed)
+          return
+        }
         att_set_overlay(sh, Some(TuiOverlay.Config(tab: t, changed: changed)))
         scr.set_picker(io, pal, Some(build_config_picker(vals, t, sel)))
+      }
+      // One change on the Permissions tab: the level, the scope, or back to default.
+      let perm_change = fn(op: Str) uses (net.dial, stdio, sync) {
+        let tname = scr.picker_selected_value() ?? ""
+        if tname == "" { return }
+        let rows = sh.perm_rows.with(fn(m: List[ToolPermRow]) -> List[ToolPermRow] { m })
+        var idx = 0
+        var row = ToolPermRow{name: tname, class: "", level: "", source: "default"}
+        for (i, r) in rows.indexed() { if r.name == tname { row = r; idx = i } }
+        let scope = if row.source == "project" { "project" } else { "global" }
+        let cmd_s = if op == "next" {
+          "/config tool ${tname} ${next_tool_level(row.level)} ${scope}"
+        } else if op == "project" {
+          if row.source == "project" { "/config tool ${tname} default project" } else { "/config tool ${tname} ${row.level} project" }
+        } else {
+          if row.source == "default" { "" } else { "/config tool ${tname} default ${scope}" }
+        }
+        if cmd_s == "" { return }
+        let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), cmd_s)
+        if !ok {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, out_s, false)
+          return
+        }
+        var ch2: List[Str] = []
+        for c in changed { if !c.starts_with("${tname}=") { ch2.push(c) } }
+        let _ = show_perms(tab, idx, ch2)
+        let now_rows = sh.perm_rows.with(fn(m: List[ToolPermRow]) -> List[ToolPermRow] { m })
+        for r in now_rows {
+          if r.name == tname {
+            let w = if r.source == "default" { "default" } else { r.source }
+            ch2.push("${tname}=${tool_level_label(r.level)} (${w})")
+          }
+        }
+        att_set_overlay(sh, Some(TuiOverlay.Config(tab: tab, changed: ch2)))
       }
       match k {
         tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
@@ -1269,6 +1327,9 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
         }
         tui.KeyEvent.Left | tui.KeyEvent.ShiftTab => show_tab((tab + n_tabs - 1) % n_tabs, 0)
         tui.KeyEvent.Right | tui.KeyEvent.Tab => show_tab((tab + 1) % n_tabs, 0)
+        tui.KeyEvent.Enter | tui.KeyEvent.Char(s: " ") if is_perm => perm_change("next")
+        tui.KeyEvent.Char(s: "p") if is_perm => perm_change("project")
+        tui.KeyEvent.Char(s: "d") if is_perm => perm_change("default")
         tui.KeyEvent.Enter | tui.KeyEvent.Char(s: " ") => {
           let key = scr.picker_selected_value() ?? ""
           match find_config_setting(key) {
@@ -1515,6 +1576,7 @@ fn run_attached_tui(
     canceling: Atomic.new(false),
     tool_interrupted: Atomic.new(false),
     pending_ap: Mutex.new(None),
+    perm_rows: Mutex.new([]),
     pending_ask: Mutex.new(None),
     overlay: Mutex.new(None),
     last_local_echo: Mutex.new(""),
@@ -1602,8 +1664,14 @@ fn run_attached_tui(
             let (next_au, decision) = step_approval_key(os, scr, pal, au, k)
             let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = next_au; 0 })
             match decision {
-              Some((allow, always, note)) => {
+              Some((allow, remember, note)) => {
                 let kb_sid = att_sid(sh)
+                let always = remember != ""
+                var proj_note = ""
+                if remember == "project" {
+                  let (pok, pout, _) = attached_slash_command(os.net, base_url, kb_sid, "/config tool ${au.tool} allow project")
+                  proj_note = if pok { " (always allowed in this project)" } else { " for this session (saving to the project failed: ${pout})" }
+                }
                 let ab = ambient.jobj([
                   ("id", ambient.jstr(au.aid)),
                   ("allow", ambient.jbool(allow)),
@@ -1614,7 +1682,7 @@ fn run_attached_tui(
                 let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/approve", ab).ignore_err("remote approve")
                 scr.set_picker(os.stdio, pal, None)
                 // The call and the answer stay in the chat.
-                let verdict = if allow { if always { "allowed (no more asks for ${au.tool} this session)" } else { "allowed" } } else if note != "" { "denied: ${note}" } else { "denied" }
+                let verdict = if allow { if proj_note != "" { "allowed${proj_note}" } else if always { "allowed (no more asks for ${au.tool} this session)" } else { "allowed" } } else if note != "" { "denied: ${note}" } else { "denied" }
                 let col = if allow { pal.ok } else { pal.warn }
                 scr.print_gutter(os.stdio, pal, "${col}▲${pal.reset} ", "  ", 2, 2, "${pal.muted}${truncate_head_tail(au.summary, 400)}${pal.reset}\n${col}${verdict}${pal.reset}")
               }

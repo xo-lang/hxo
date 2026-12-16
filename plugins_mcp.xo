@@ -37,6 +37,10 @@ pub struct McpDiscoveredTool {
   pub description: Str
   pub input_schema: json.Value
   pub server_instructions: Str = ""
+  /// The server's annotations.readOnlyHint and destructiveHint (MCP's
+  /// defaults: false and true).
+  pub read_only: Bool = false
+  pub destructive: Bool = true
 }
 
 pub struct McpServerStatus {
@@ -453,7 +457,10 @@ fn parse_mcp_tools(server: Str, result: json.Value, instructions: Str = "") -> L
         if raw == "" { continue }
         let desc = ambient.get_str(it, "description")
         let schema = it.get("inputSchema") ?? ambient.jobj([("type", ambient.jstr("object")), ("properties", ambient.jobj([]))])
+        let ann = it.get("annotations") ?? ambient.jobj([])
         out.push(McpDiscoveredTool{
+          read_only: ambient.get_bool(ann, "readOnlyHint", false),
+          destructive: ambient.get_bool(ann, "destructiveHint", true),
           server: server,
           raw_name: raw,
           full_name: "mcp__${server}__${raw}",
@@ -730,7 +737,8 @@ pub fn mount_mcp_bridge(
           name: t.full_name,
           description: t.description,
           input_schema: t.input_schema,
-          read_only: false,
+          read_only: t.read_only,
+          destructive: t.destructive,
         }
         let exec_fn = fn(payload: json.Value) -> json.Value ! Str uses sync {
           let rch: Chan[Result[Str, Str]] = Chan.new(1)

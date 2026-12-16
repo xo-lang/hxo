@@ -555,6 +555,7 @@ pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "ScheduleCreate",
+        destructive: false,
         description: "Schedule a one-shot timer (`in_seconds`), fixed-interval job (`every_seconds`), or 5-field cron job (`cron`, e.g. '*/5 * * * *' or '@hourly') that delivers `prompt` back into this session when due.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),
@@ -617,6 +618,7 @@ pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
 
       register_tool(ctx, ToolDef{
         name: "ScheduleCancel",
+        destructive: false,
         description: "Cancel a scheduled task by ID (e.g. 'sch-1') or 'all' to clear all schedules for this session.",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),

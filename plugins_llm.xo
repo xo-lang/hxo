@@ -444,6 +444,7 @@ fn decode_tool_def_val(v: json.Value) -> ToolDef {
     description: ambient.get_str(v, "description"),
     input_schema: v.get("input_schema") ?? ambient.jobj([]),
     read_only: ambient.get_bool(v, "read_only", false),
+    destructive: ambient.get_bool(v, "destructive", true),
   }
 }
 

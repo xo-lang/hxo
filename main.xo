@@ -2336,7 +2336,7 @@ pub struct ApprovalUi {
 /// The approval picker: Yes, Yes for the session, No, and No with a note
 /// for the agent (typed in place, like a question's Other).
 pub fn build_approval_picker(a: ApprovalUi, selected: Int = 0) -> tui.PickerMenu {
-  let on_note = selected == 3
+  let on_note = selected == 4
   let note_desc = if a.note != "" {
     if on_note { "${a.note}▌" } else { a.note }
   } else if on_note {
@@ -2350,18 +2350,19 @@ pub fn build_approval_picker(a: ApprovalUi, selected: Int = 0) -> tui.PickerMenu
     items: [
       tui.PickerItem{value: "yes", label: "Yes", description: "", active: false},
       tui.PickerItem{value: "always", label: "Yes, and don't ask again for ${a.tool} this session", description: "", active: false},
+      tui.PickerItem{value: "project", label: "Yes, and always allow ${a.tool} in this project", description: "saved to .hxo/config.json; /config, Permissions changes it", active: false},
       tui.PickerItem{value: "no", label: "No", description: "", active: false},
       tui.PickerItem{value: "note", label: "No, and tell the agent", description: note_desc, active: false},
     ],
-    selected: if selected < 0 { 0 } else if selected > 3 { 3 } else { selected },
-    footer_hint: "↑/↓ navigate · Enter select · y yes · a always · n no · on the last row, type · Esc deny",
+    selected: if selected < 0 { 0 } else if selected > 4 { 4 } else { selected },
+    footer_hint: "↑/↓ navigate · Enter select · y yes · a session · p project · n no · on the last row, type · Esc deny",
     wrap: true,
   }
 }
 
 /// One key on the approval picker: the picker state still open, or the
-/// answer (allow, always, note).
-fn step_approval_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, a0: ApprovalUi, k: tui.KeyEvent) -> (ApprovalUi?, (Bool, Bool, Str)?) uses (stdio, sync) {
+/// answer (allow; remember: "", "session" or "project"; note).
+fn step_approval_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, a0: ApprovalUi, k: tui.KeyEvent) -> (ApprovalUi?, (Bool, Str, Str)?) uses (stdio, sync) {
   var a = a0
   let cur = scr.picker_selected_value() ?? "yes"
   if cur == "note" {
@@ -2371,11 +2372,11 @@ fn step_approval_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, a0: Approv
       tui.KeyEvent.Paste(text: t) => a.note = a.note + strip_newlines_single(t)
       tui.KeyEvent.Backspace => a.note = pop_last_ascii_or_utf8(a.note)
       tui.KeyEvent.CtrlU => a.note = ""
-      tui.KeyEvent.Enter => return (None, Some((false, false, a.note.trim())))
+      tui.KeyEvent.Enter => return (None, Some((false, "", a.note.trim())))
       _ => edited = false
     }
     if edited {
-      scr.set_picker(os.stdio, pal, Some(build_approval_picker(a, 3)))
+      scr.set_picker(os.stdio, pal, Some(build_approval_picker(a, 4)))
       return (Some(a), None)
     }
   }
@@ -2387,22 +2388,24 @@ fn step_approval_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, a0: Approv
       }
       let _ = scr.move_picker(os.stdio, pal, delta)
       let now = scr.picker_selected_value() ?? "yes"
-      let ni = if now == "yes" { 0 } else if now == "always" { 1 } else if now == "no" { 2 } else { 3 }
+      let ni = if now == "yes" { 0 } else if now == "always" { 1 } else if now == "project" { 2 } else if now == "no" { 3 } else { 4 }
       scr.set_picker(os.stdio, pal, Some(build_approval_picker(a, ni)))
     }
-    tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => return (None, Some((false, false, "")))
+    tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => return (None, Some((false, "", "")))
     tui.KeyEvent.Enter => {
-      if cur == "yes" { return (None, Some((true, false, ""))) }
-      if cur == "always" { return (None, Some((true, true, ""))) }
-      return (None, Some((false, false, "")))
+      if cur == "yes" { return (None, Some((true, "", ""))) }
+      if cur == "always" { return (None, Some((true, "session", ""))) }
+      if cur == "project" { return (None, Some((true, "project", ""))) }
+      return (None, Some((false, "", "")))
     }
     tui.KeyEvent.Char(s: ch) => {
       let lc = ch.to_lower()
-      if lc == "y" { return (None, Some((true, false, ""))) }
-      if lc == "a" { return (None, Some((true, true, ""))) }
-      if lc == "n" { return (None, Some((false, false, ""))) }
+      if lc == "y" { return (None, Some((true, "", ""))) }
+      if lc == "a" { return (None, Some((true, "session", ""))) }
+      if lc == "p" { return (None, Some((true, "project", ""))) }
+      if lc == "n" { return (None, Some((false, "", ""))) }
       match Int.parse(ch) {
-        Some(d) => if d >= 1 && d <= 4 {
+        Some(d) => if d >= 1 && d <= 5 {
           let _ = scr.set_picker_index(os.stdio, pal, d - 1)
           scr.set_picker(os.stdio, pal, Some(build_approval_picker(a, d - 1)))
         }

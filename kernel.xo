@@ -1381,10 +1381,14 @@ pub fn run_hxo_turn(
       // Pre-check `before_tool` for every call; if any denies/asks, fall back to sequential loop.
       var all_allowed = true
       for c in calls {
+        let chk_cls = tool_call_class(tool_map.get(c.name), c.name, c.input)
+        let (chk_perm, _) = effective_tool_permission(cfg, c.name, chk_cls)
         let chk_in = ambient.jobj([
           ("session_id", ambient.jstr(sid)),
           ("mode", ambient.jstr(s.mode)),
           ("tool", ambient.jstr(c.name)),
+          ("tool_class", ambient.jstr(chk_cls)),
+          ("permission", ambient.jstr(chk_perm)),
           ("input", c.input),
           ("decision", ambient.jstr("allow")),
           ("reason", ambient.jstr("")),
@@ -1488,11 +1492,15 @@ pub fn run_hxo_turn(
       s.tool_calls = s.tool_calls + 1
       st.push_event(os.clock, sid, "tool_start", s.turns, "${c.name} ${truncate_head_tail(c.input.encode(), 4096)}")
 
+      let call_cls = tool_call_class(tool_map.get(c.name), c.name, c.input)
+      let (call_perm, _) = effective_tool_permission(cfg, c.name, call_cls)
       let bt_tool_in = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
         ("workspace", ambient.jstr(s.workspace)),
         ("mode", ambient.jstr(s.mode)),
         ("tool", ambient.jstr(c.name)),
+        ("tool_class", ambient.jstr(call_cls)),
+        ("permission", ambient.jstr(call_perm)),
         ("input", c.input),
         ("decision", ambient.jstr("allow")),
         ("reason", ambient.jstr("")),

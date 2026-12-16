@@ -5724,10 +5724,11 @@ test "approval picker: Yes, Yes for the session, No, No with a note typed in pla
   let a = ApprovalUi{aid: "apr-1", tool: "Bash", summary: "Bash {\"command\":\"ls\"}"}
   let pm = build_approval_picker(a, 0)
   expect(pm.title) == "Allow Bash?"
-  expect(pm.items.len()) == 4
+  expect(pm.items.len()) == 5
   expect(pm.items[1].label) == "Yes, and don't ask again for Bash this session"
-  expect(pm.items[3].description) == "type what to do instead"
-  expect(build_approval_picker(ApprovalUi{aid: "a", tool: "Bash", summary: "", note: "use rg"}, 3).items[3].description) == "use rg▌"
+  expect(pm.items[2].label) == "Yes, and always allow Bash in this project"
+  expect(pm.items[4].description) == "type what to do instead"
+  expect(build_approval_picker(ApprovalUi{aid: "a", tool: "Bash", summary: "", note: "use rg"}, 4).items[4].description) == "use rg▌"
   expect(pm.wrap) == true
 }
 
@@ -5743,4 +5744,97 @@ test "a denial carries the user's note to the waiting call; no time limit" uses 
   let apr2 = st.request_approval(s.id, "Bash", "Bash ls")
   let (ok2, _) = st.wait_approval_note(os.clock, apr2.id, Atomic.new(true))
   expect(ok2) == false
+}
+
+test "tool classes come from MCP-style hints; MCP annotations are read" {
+  let ro = ToolDef{name: "Read", description: "", input_schema: ambient.jobj([]), read_only: true}
+  let add = ToolDef{name: "mcp__x__create", description: "", input_schema: ambient.jobj([]), destructive: false}
+  let del = ToolDef{name: "Bash", description: "", input_schema: ambient.jobj([])}
+  expect(tool_call_class(Some(ro), "Read", ambient.jobj([]))) == "read"
+  expect(tool_call_class(Some(add), "mcp__x__create", ambient.jobj([]))) == "write"
+  expect(tool_call_class(Some(del), "Bash", ambient.jobj([]))) == "destructive"
+  expect(tool_call_class(None, "Unknown", ambient.jobj([]))) == "destructive"
+  expect(tool_call_class(None, "Agent", ambient.jobj([("role", ambient.jstr("worker"))]))) == "destructive"
+  expect(tool_call_class(None, "Agent", ambient.jobj([]))) == "read"
+  expect(tool_call_class(None, "AskUserQuestion", ambient.jobj([]))) == "read"
+  // The hints survive the JSON round trip tool definitions make.
+  let back = parse_tool_def(encode_tool_def(add)) ?? del
+  expect(back.destructive) == false
+  expect((parse_tool_def(encode_tool_def(del)) ?? add).destructive) == true
+
+  let tl = json.parse_value("{\"tools\":[{\"name\":\"list\",\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"add\",\"annotations\":{\"destructiveHint\":false}},{\"name\":\"drop\"}]}") ?? _ => ambient.jobj([])
+  let mt = parse_mcp_tools("s", tl)
+  expect(mt.len()) == 3
+  expect(mt[0].read_only) == true
+  expect(mt[1].read_only) == false
+  expect(mt[1].destructive) == false
+  expect(mt[2].destructive) == true
+}
+
+test "tool permissions: defaults from the class, project over global, and the guard" uses sync {
+  var cfg = HxoConfig{}
+  expect(effective_tool_permission(cfg, "Read", "read")) == ("allow", "default")
+  expect(effective_tool_permission(cfg, "TodoWrite", "write")) == ("approval", "default")
+  cfg = config_with_tool_perm(cfg, "Bash", "allow", "global") ?? _ => cfg
+  expect(effective_tool_permission(cfg, "Bash", "destructive")) == ("allow", "global")
+  cfg = config_with_tool_perm(cfg, "Bash", "ask", "project") ?? _ => cfg
+  expect(effective_tool_permission(cfg, "Bash", "destructive")) == ("ask", "project")
+  cfg = config_with_tool_perm(cfg, "Bash", "default", "project") ?? _ => cfg
+  expect(effective_tool_permission(cfg, "Bash", "destructive")) == ("allow", "global")
+  expect(config_with_tool_perm(cfg, "Bash", "maybe", "global").is_err()) == true
+
+  let rt = ambient.new_ambient({})
+  let _ = rt.mount(policy_plugin()).ignore_err("mount policy")
+  let decide = fn(mode: Str, tool: Str, cls: Str, perm: Str) -> Str uses sync {
+    let out = rt.run_pipeline("before_tool", ambient.jobj([
+      ("session_id", ambient.jstr("s1")),
+      ("mode", ambient.jstr(mode)),
+      ("tool", ambient.jstr(tool)),
+      ("tool_class", ambient.jstr(cls)),
+      ("permission", ambient.jstr(perm)),
+      ("input", ambient.jobj([])),
+      ("decision", ambient.jstr("allow")),
+    ])) ?? _ => ambient.jobj([])
+    ambient.get_str(out, "decision")
+  }
+  // Ask mode: read-only runs; a write (not destructive) still asks (owner's choice b).
+  expect(decide("ask", "mcp__s__list", "read", "allow")) == "allow"
+  expect(decide("ask", "mcp__s__add", "write", "approval")) == "ask"
+  expect(decide("ask", "mcp__s__drop", "destructive", "approval")) == "ask"
+  // Edit mode: Needs approval runs; Always ask asks; Blocked denies in any mode.
+  expect(decide("edit", "mcp__s__drop", "destructive", "approval")) == "allow"
+  expect(decide("edit", "mcp__s__drop", "destructive", "ask")) == "ask"
+  expect(decide("edit", "mcp__s__list", "read", "block")) == "deny"
+  // Always allow skips the ask in ask mode.
+  expect(decide("ask", "Bash", "destructive", "allow")) == "allow"
+  // Plan mode: only read-only tools.
+  expect(decide("plan", "mcp__s__add", "write", "approval")) == "deny"
+  expect(decide("plan", "mcp__s__list", "read", "allow")) == "allow"
+}
+
+test "tool permissions load per file: the project's win over the global ones, and save in place" uses (clock, fs, proc) {
+  let root = "/tmp/xo_hxo_perm_${os.clock.now().unix_millis()}"
+  let home = "${root}/home"
+  let ws = "${root}/ws"
+  os.fs.create_dir_all("${home}/.hxo")?
+  os.fs.create_dir_all("${ws}/.hxo")?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup perm root") }
+  os.fs.write("${home}/.hxo/config.json", "{\"model\":\"m\",\"tool_permissions\":{\"Bash\":\"allow\",\"Write\":\"nonsense\"}}\n".bytes())?
+  save_tool_permission(os.fs, os.proc, project_config_path(ws), "Bash", "block")?
+  save_tool_permission(os.fs, os.proc, project_config_path(ws), "Edit", "ask")?
+  save_tool_permission(os.fs, os.proc, project_config_path(ws), "Edit", "")?
+  let docs = load_profile_docs(os.fs, ws, [], home)?
+  var cfg = HxoConfig{workspace: ws}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sps: List[ambient.StdioPluginConfig] = []
+  for d in docs { apply_profile_doc_defaults(d, cfg, mode, mcps, sps) }
+  expect(cfg.tool_perms_global.get("Bash") ?? "") == "allow"
+  expect(cfg.tool_perms_global.get("Write").is_none()) == true
+  expect(cfg.tool_perms_project.get("Bash") ?? "") == "block"
+  expect(cfg.tool_perms_project.get("Edit").is_none()) == true
+  expect(effective_tool_permission(cfg, "Bash", "destructive")) == ("block", "project")
+  // The global file keeps its other keys.
+  let g = os.fs.read_text("${home}/.hxo/config.json")?
+  expect(g.contains("\"model\"")) == true
 }

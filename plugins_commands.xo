@@ -1031,6 +1031,32 @@ pub fn run_cmd_bridge(
             cmd_ok(format_config_list(read_cfg_box(cfg_box)))
           } else if toks[0] == "get" {
             cmd_ok(config_values_json(read_cfg_box(cfg_box)).encode())
+          } else if toks[0] == "tools" {
+            cmd_ok(tool_perm_rows_json(active_tool_defs(rt), read_cfg_box(cfg_box)).encode())
+          } else if toks[0] == "tool" && (toks.len() == 3 || toks.len() == 4) {
+            let tname = toks[1]
+            let lvl = toks[2]
+            let scope = if toks.len() == 4 { toks[3] } else { "global" }
+            let cur_c = read_cfg_box(cfg_box)
+            match config_with_tool_perm(cur_c, tname, lvl, scope) {
+              Err(e) => cmd_err("[config] ${e}")
+              Ok(next_cfg) => {
+                write_cfg_box(cfg_box, next_cfg)
+                let home_t = os.env.get("HOME") ?? ""
+                let cpath = if scope == "project" { Ok(project_config_path(cur_c.workspace)) } else { global_config_path(home_t) }
+                let saved = match cpath {
+                  Ok(cp) => match save_tool_permission(os.fs, os.proc, cp, tname, if lvl == "default" { "" } else { lvl }) {
+                    Ok(_) => Ok(cp)
+                    Err(e) => Err(e)
+                  }
+                  Err(e) => Err(e)
+                }
+                match saved {
+                  Ok(cp) => cmd_ok("${tname} = ${if lvl == "default" { "default" } else { tool_level_label(lvl) }} (${scope}) · saved to ${cp}")
+                  Err(e) => cmd_err("[config] ${tname} = ${lvl} applied, but saving failed: ${e}")
+                }
+              }
+            }
           } else if toks[0] == "set" && toks.len() == 3 {
             let key = toks[1]
             let val = toks[2]
@@ -1053,7 +1079,7 @@ pub fn run_cmd_bridge(
               }
             }
           } else {
-            cmd_err("[config] usage: /config, /config get, or /config set KEY VALUE")
+            cmd_err("[config] usage: /config, /config get, /config set KEY VALUE, /config tools, or /config tool NAME LEVEL [project]")
           }
         } else if name == "help" {
           cmd_ok(format_help_lines(collect_slash_commands(rt), pal))

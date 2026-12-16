@@ -491,6 +491,7 @@ pub fn agent_bus_plugin(bus: AgentBus) -> ambient.PluginSpec {
 
       register_tool(ctx, ToolDef{
         name: "SendMessage",
+        destructive: false,
         description: "Send a message to another agent session by session name, session ID, or '*' to broadcast to all peer sessions (works across non-subagent sessions and separate CLI/daemon terminals).",
         input_schema: ambient.jobj([
           ("type", ambient.jstr("object")),

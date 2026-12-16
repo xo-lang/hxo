@@ -46,6 +46,8 @@ pub struct HxoProfileDoc {
   pub context_limit_tokens: Int = 0
   pub has_warn_limit_tokens: Bool = false
   pub parallel_display: Str = ""
+  /// "tool_permissions": {TOOL: allow|approval|ask|block}.
+  pub tool_permissions: Map[Str, Str] = {}
   pub ask_user_mode: Str = ""
   pub bash_cwd: Str = ""
   pub warn_limit_tokens: Int = 0
@@ -190,6 +192,20 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("ask_user_mode") {
     Some(json.Value.Str(s)) => if s.trim() == "block" || s.trim() == "async" { doc.ask_user_mode = s.trim() }
+    _ => {}
+  }
+  match v.get("tool_permissions") {
+    Some(json.Value.Object(es)) => {
+      for (tk, tv) in es {
+        let lv = match tv {
+          json.Value.Str(x) => x.trim()
+          _ => ""
+        }
+        var ok = false
+        for l in tool_permission_levels() { if l == lv { ok = true } }
+        if ok && tk.trim() != "" { doc.tool_permissions.put(tk.trim(), lv) }
+      }
+    }
     _ => {}
   }
   match v.get("parallel_display") {
@@ -457,6 +473,11 @@ pub fn apply_profile_doc_defaults(
   if doc.has_context_limit_tokens { cfg.context_limit_tokens = doc.context_limit_tokens }
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
   if doc.parallel_display != "" { cfg.parallel_display = doc.parallel_display }
+  // A project file's tool permissions override the global file's.
+  let proj_doc = cfg.workspace != "" && doc.label.starts_with("${cfg.workspace.trim_suffix("/")}/")
+  for (tk, tv) in doc.tool_permissions {
+    if proj_doc { cfg.tool_perms_project.put(tk, tv) } else { cfg.tool_perms_global.put(tk, tv) }
+  }
   if doc.ask_user_mode != "" { cfg.ask_user_mode = doc.ask_user_mode }
   if doc.bash_cwd != "" { cfg.bash_cwd = doc.bash_cwd }
   if doc.has_stream { cfg.stream = doc.stream }
@@ -1298,6 +1319,26 @@ pub fn save_global_config_value(fs: Fs, proc: Proc, home_dir: Str, key: Str, val
   write_global_config_obj(fs, proc, cfg_path, root)?
   Ok(cfg_path)
 }
+
+/// Save one tool's permission level ("" removes it) under "tool_permissions"
+/// in the config file at `cfg_path` (global ~/.hxo/config.json or the
+/// project's .hxo/config.json).
+pub fn save_tool_permission(fs: Fs, proc: Proc, cfg_path: Str, tool: Str, level: Str) -> () ! Str uses (fs, proc) {
+  var root = read_or_empty_config_obj(fs, cfg_path)
+  var perms: List[(Str, json.Value)] = []
+  match root.get("tool_permissions") {
+    Some(json.Value.Object(es)) => {
+      for (k, ev) in es { if k != tool { perms.push((k, ev)) } }
+    }
+    _ => {}
+  }
+  if level != "" { perms.push((tool, ambient.jstr(level))) }
+  root = json_obj_set(root, "tool_permissions", ambient.jobj(perms))
+  write_global_config_obj(fs, proc, cfg_path, root)
+}
+
+/// The project config file tool permissions are saved to.
+pub fn project_config_path(workspace: Str) -> Str { path.join(path.join(workspace, ".hxo"), "config.json") }
 
 pub fn save_global_effort_config(
   fs: Fs,

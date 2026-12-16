@@ -629,8 +629,26 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         let mode = ambient.get_str(v, "mode")
         let inp = v.get("input") ?? ambient.jobj([])
 
-        // 0.5. Plan mode: keep tool schemas stable for KV cache, deny mutating calls at policy time.
-        if mode == "plan" && is_mutating_tool_call(tool, inp) {
+        // The call's class (read, write, destructive) and its permission level
+        // (allow, approval, ask, block) come from the kernel; a caller that
+        // sends none gets the old name-based rule.
+        let cls0 = ambient.get_str(v, "tool_class")
+        let cls = if cls0 != "" { cls0 } else if is_mutating_tool_call(tool, inp) { "destructive" } else { "read" }
+        let perm0 = ambient.get_str(v, "permission")
+        let perm = if perm0 != "" { perm0 } else { default_tool_permission(cls) }
+        if perm == "block" {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("deny")),
+            ("policy_class", ambient.jstr("tool_permission")),
+            ("reason", ambient.jstr("${tool} is blocked by your tool permissions (/config, Permissions)")),
+          ]))
+        }
+
+        // 0.5. Plan mode: keep tool schemas stable for KV cache, deny any call that is not read-only.
+        if mode == "plan" && cls != "read" {
           return Ok(ambient.jobj([
             ("session_id", ambient.jstr(sid)),
             ("tool", ambient.jstr(tool)),
@@ -756,14 +774,15 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
           }
         }
 
-        // 5. In `ask` permission mode, prompt before any mutating tool call.
-        if mode == "ask" && is_mutating_tool_call(tool, inp) {
+        // 5. The tool's permission: "ask" asks in every mode; "approval" (the
+        // default for any tool that is not read-only) asks in ask mode.
+        if perm == "ask" || (perm == "approval" && mode == "ask") {
           return Ok(ambient.jobj([
             ("session_id", ambient.jstr(sid)),
             ("tool", ambient.jstr(tool)),
             ("input", inp),
             ("decision", ambient.jstr("ask")),
-            ("reason", ambient.jstr("ask mode requires approval before running '${tool}'")),
+            ("reason", ambient.jstr(if perm == "ask" { "${tool} is set to always ask" } else { "ask mode: ${tool} is not read-only" })),
           ]))
         }
         Ok(v)
