@@ -48,6 +48,7 @@ Windows is not built yet.
 
 ```sh
 ./scripts/install.sh            # builds and installs to ~/.local/bin/hxo (same PATH handling)
+./scripts/install.sh ~/bin      # or to a folder you choose (put it in PATH yourself)
 ```
 
 Without the setup questions:
