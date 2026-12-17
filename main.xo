@@ -15,11 +15,12 @@ use std/time
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness (${hxo_version_line()})")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--remote-control local|NAME|URL|off] [--solo] [--trust] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--solo] [--trust] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
   os.stdio.println("  hxo daemon [--hub URL] [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo daemon --hub URL         also publish this computer's sessions to a hub (first time: approve it in a browser)")
   os.stdio.println("  hxo daemon status | stop [--force]")
+  os.stdio.println("  hxo daemon install [--hub URL] | uninstall   start the daemon at login (macOS LaunchAgent)")
   os.stdio.println("  hxo daemon token [--rotate]")
   os.stdio.println("  hxo remote [list | add NAME URL --token T [--pin SHA256] | rm NAME]")
   os.stdio.println("  hxo init [--provider NAME] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
@@ -96,9 +97,6 @@ struct CliParsed {
   /// Extra names for the self-signed certificate (--host NAME).
   public_hosts: List[Str] = []
   attach_url: Str = ""
-  /// --remote-control local|NAME|URL (or --no-remote-control: "off"): this run's
-  /// Remote Control, over the global `remote_control` setting.
-  remote_control: Str = ""
   /// --solo: this run never connects to a daemon or a hub.
   solo: Bool = false
   /// --trust: trust the folder without asking (scripts, CI).
@@ -168,12 +166,6 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
     } else if a == "--host" {
       p.public_hosts.push(flag_val(args, i))
       i = i + 2
-    } else if a == "--remote-control" || a == "--rc" {
-      p.remote_control = normalize_remote_control(flag_val(args, i))
-      i = i + 2
-    } else if a == "--no-remote-control" {
-      p.remote_control = "off"
-      i = i + 1
     } else if a == "--attach" {
       p.attach_url = flag_val(args, i).trim()
       i = i + 2
@@ -467,7 +459,6 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[amb
   if cli.set_repeat { cfg.repeat_breaker = cli.cfg.repeat_breaker }
   if cli.set_web { cfg.web_enabled = cli.cfg.web_enabled }
   if cli.set_addr { cfg.web_addr = cli.cfg.web_addr }
-  if cli.remote_control != "" { cfg.remote_control = cli.remote_control }
   for ad in cli.cfg.allowed_dirs {
     var seen_d = false
     for ex in cfg.allowed_dirs {
@@ -3580,8 +3571,8 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
     }
   }
 
-  // Remote Control (off unless the global `remote_control` setting or
-  // --remote-control turns it on): this terminal runs its sessions itself and
+  // Remote Control (on with `connection: connected`, the global setting;
+  // --solo turns it off for one run): this terminal runs its sessions itself and
   // publishes them to a hub over a connection it opens: "local" is the user's
   // daemon on this machine (started when it is not running), anything else a
   // saved remote's name or URL. Off, or with no hub, it works on its own, with
@@ -4001,6 +3992,19 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
     }
     None => {}
   }
+  // A LaunchAgent (hxo daemon install) starts it again by itself: wait for it.
+  if launchd_installed(os) {
+    var lw = 0
+    while lw < 15000 {
+      match discover_live_daemon(os.net, os.fs, bus_dir) {
+        Some(found) => return Some(found)
+        None => {}
+      }
+      os.clock.sleep(250ms)
+      lw = lw + 250
+    }
+    return None
+  }
   let prog = os.env.program()
   // This binary: argv[0], else (started by a name not on PATH) the shell
   // asks the system for its parent's executable.
@@ -4070,6 +4074,7 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
     os.stdio.println("  relay:    ${ambient.get_int(rl, "relayed", 0)} requests forwarded, ${ambient.get_int(rl, "merged_lists", 0)} session lists merged from other hxo servers")
     os.stdio.println("  Web UI:   ${web_link(url, "/")}")
     os.stdio.println("  log:      ${path.join(bus, "daemon.log")}")
+    os.stdio.println("  login:    ${if launchd_installed(os) { "starts at login (hxo daemon uninstall to remove)" } else { "started by terminals (hxo daemon install: start at login)" }}")
     return 0
   }
   let force = args.contains("--force")
@@ -4079,7 +4084,7 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
     return 1
   }
   if stop_user_daemon(os, bus, url, force) {
-    os.stdio.println("hxo daemon: stopped")
+    os.stdio.println(if launchd_installed(os) { "hxo daemon: stopped; launchd starts it again (hxo daemon uninstall to stop it for good)" } else { "hxo daemon: stopped" })
     0
   } else {
     os.stdio.eprintln("hxo daemon: did not stop (an older build has no /shutdown: pkill -f \"hxo daemon\")")
@@ -4099,6 +4104,12 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   }
   if args.len() > 0 && (args[0] == "status" || args[0] == "stop") {
     return cmd_daemon_control(os, args[0], args[1..args.len()])
+  }
+  if args.len() > 0 && args[0] == "install" {
+    return cmd_daemon_install(os, args[1..args.len()])
+  }
+  if args.len() > 0 && args[0] == "uninstall" {
+    return cmd_daemon_uninstall(os)
   }
   let cli = parse_cli(os.fs, args)
   let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
@@ -4190,12 +4201,10 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
     let info_dir = if st.bus_dir != "" { st.bus_dir } else { cfg.state_dir }
     write_daemon_info(os.fs, info_dir, base_url, "", cfg.workspace, token, dtls.pin, os.proc.pid())
     defer { remove_daemon_info_if_owner(os.fs, info_dir, base_url, os.proc.pid()) }
-    os.stdio.println("hxo daemon listening on ${scheme}://${ln.addr()} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
+    os.stdio.println("hxo daemon ${hxo_version()} (build ${if own_build_id() == "" { "unstamped" } else { own_build_id() }}, ${update_platform()}) listening on ${scheme}://${ln.addr()} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
     if use_tls { os.stdio.println("TLS: ${dtls.label}${if dtls.pin != "" { ", pin sha256 ${dtls.pin}" } else { "" }}") }
-    os.stdio.println("Web UI: ${web_link(url_with_token(base_url, token), "/")}")
-    if public {
-      let pin_arg = if dtls.pin != "" { " --pin ${dtls.pin}" } else { "" }
-      os.stdio.println("From another machine: hxo remote add NAME ${scheme}://<this host>:${host_port(ln.addr())} --token ${token}${pin_arg}")
+    for ln_out in daemon_access_lines(base_url, "${scheme}://<this host>:${host_port(ln.addr())}", token, dtls.pin, public, os.stdio.stdout_is_tty()) {
+      os.stdio.println(ln_out)
     }
     scope wsc {
       for _ in 0..2 {
@@ -4224,7 +4233,9 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       // Updates: checks, installs in auto mode, restarts on a new build when
       // idle; as a hub it tells its computers when to follow, as a computer
       // it waits for its hub (hubs update first).
-      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { stopper.stop() }, Some(thub), Some(hub_rel)) })
+      // A restart ends the open streams too (server_alive), so the process
+      // exits at once rather than refusing connections until they time out.
+      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { waker_alive.set(false); stopper.stop() }, Some(thub), Some(hub_rel)) })
       if hub_remote != "" {
         os.stdio.println("Hub: publishing this computer's sessions to ${hub_base(hub_url)} (remote \"${hub_remote}\")")
       }
@@ -4984,6 +4995,13 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
     os.stdio.println(hxo_version_line())
     return 0
   }
+  // Removed flags: an error, not words of a first prompt.
+  for a in args {
+    if a == "--remote-control" || a == "--rc" || a == "--no-remote-control" {
+      os.stdio.eprintln("hxo: ${a} was removed. Terminals publish to this computer's daemon with \"connection\": \"connected\" (hxo setup or /config); --solo runs one alone; hxo daemon --hub URL publishes to a hub.")
+      return 2
+    }
+  }
   if sub.starts_with("-") {
     return cmd_chat(os, args)
   }
@@ -5027,4 +5045,19 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
     usage(os)
     2
   }
+}
+
+/// How to reach a starting daemon. The access token is printed only to a
+/// terminal: a log (a hub's on Fly.io, ~/.hxo/daemon.log) names the command
+/// that prints it instead.
+fn daemon_access_lines(base_url: Str, public_url: Str, token: Str, pin: Str, public: Bool, tty: Bool) -> List[Str] {
+  let pin_arg = if pin != "" { " --pin ${pin}" } else { "" }
+  if tty {
+    var out = ["Web UI: ${web_link(url_with_token(base_url, token), "/")}"]
+    if public { out.push("From another machine: hxo remote add NAME ${public_url} --token ${token}${pin_arg}") }
+    return out
+  }
+  var out = ["Web UI: ${web_link(base_url, "/")} (sign in with the access token: hxo daemon token)"]
+  if public { out.push("From another machine: hxo remote add NAME ${public_url} --token TOKEN${pin_arg}") }
+  out
 }

@@ -55,7 +55,7 @@ Common flags:
 | `--watch` | Reply to peer agent messages autonomously |
 | `--no-web`, `--addr HOST:PORT` | Disable or move the embedded Web UI |
 | `--attach URL\|NAME` | Open a session on another hxo server |
-| `--remote-control local\|NAME\|URL`, `--no-remote-control` | Override Remote Control for this run |
+| `--solo` | Run alone for this run: no daemon, no hub |
 
 ## Web UI and Remote Control
 
@@ -69,7 +69,7 @@ Every `hxo` terminal runs its sessions in its own process and needs nothing else
 | `"local"` | Publish to the daemon on this machine; `hxo` starts it if needed and reconnects if it restarts |
 | Remote name or URL | Publish to a saved remote, such as a cloud hub; works behind NAT |
 
-`hxo setup` sets it through `"connection"`: `"connected"` is `"local"`, `"solo"` is `"off"` (`--solo` for one run). Change it with `/config` or `hxo setup`; `--remote-control` overrides it for one run. Project configuration cannot change it.
+`hxo setup` sets it through `"connection"`: `"connected"` is `"local"`, `"solo"` is `"off"` (`--solo` for one run). Change it with `/config` or `hxo setup`; `--solo` turns it off for one run. Project configuration cannot change it.
 
 ### First run and trusted folders
 
@@ -88,10 +88,11 @@ hxo daemon                              # this computer's server: one per machin
 hxo daemon --hub https://APP.fly.dev    # also show its sessions on a hub (first time: approve in a browser)
 hxo daemon status                       # address, build, sessions, connected terminals
 hxo daemon stop [--force]               # --force cancels running turns
+hxo daemon install [--hub URL]          # macOS: start at login and keep running (a LaunchAgent)
+hxo daemon uninstall                    # remove it (and stop the daemon)
 hxo daemon token [--rotate]             # print or rotate the access token
 hxo daemon --tls --addr 0.0.0.0:7781    # hub reachable from other machines (self-signed, pinned)
 hxo remote add cloud https://host:7781 --token T [--pin SHA256]
-hxo --remote-control cloud
 ```
 
 After an upgrade, the next `hxo` restarts an idle daemon of an older build.

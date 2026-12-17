@@ -195,3 +195,9 @@ test "a hub tells computers its build, its mode, and when they may follow" uses 
   note_hub_release(Some(hr), json.parse_value("{\"t\":\"hello\",\"tid\":\"t1\"}") ?? _ => fault("j"), false, 3)
   expect(hr.with(fn(r: HubRelease) -> Bool { r.known })) == false
 }
+
+test "the hub logs a computer by its approved name, address and version" {
+  expect(tunnel_who("Joseph's Mac", "hxo daemon (mac.local)", "203.0.113.9", "v0.3.0")) == "Joseph's Mac (hxo daemon (mac.local)) from 203.0.113.9, hxo v0.3.0"
+  expect(tunnel_who("", "laptop", "", "")) == "laptop from unknown address"
+  expect(tunnel_client_ip(http.new_request("GET", "http://h/tunnel/connect", {"Fly-Client-IP": "198.51.100.7"}, b""))) == "198.51.100.7"
+}

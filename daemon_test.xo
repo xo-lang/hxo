@@ -230,3 +230,30 @@ test "file_links: on by default, a /config and Web UI setting, saved as a bool" 
   }
   expect(config_json_value("file_links", "false").encode()) == "false"
 }
+
+test "a starting daemon prints its access token only to a terminal" {
+  let tty = daemon_access_lines("http://127.0.0.1:7781", "http://<this host>:7781", "sekret-tok", "", true, true)
+  expect(tty.join("\n").contains("sekret-tok")) == true
+  let log = daemon_access_lines("http://127.0.0.1:7781", "http://<this host>:7781", "sekret-tok", "", true, false)
+  expect(log.len()) == 2
+  expect(log.join("\n").contains("sekret-tok")) == false
+  expect(log[0].contains("hxo daemon token")) == true
+}
+
+test "the LaunchAgent runs hxo daemon at login, kept alive, with this PATH, under HXO_LAUNCHD" uses (clock, fs, proc) {
+  let p = launchd_plist("/Users/me/xo/bin/hxo", ["--hub", "https://a&b.fly.dev"], "/Users/me", "/Users/me/.hxo/daemon.log", "/opt/homebrew/bin:/usr/bin")
+  expect(p.contains("<string>dev.xolang.hxo.daemon</string>")) == true
+  expect(p.contains("<string>/Users/me/xo/bin/hxo</string>\n    <string>daemon</string>\n    <string>--hub</string>\n    <string>https://a&amp;b.fly.dev</string>")) == true
+  expect(p.contains("<key>KeepAlive</key>\n  <true/>")) == true
+  expect(p.contains("<key>HXO_LAUNCHD</key>")) == true
+  expect(p.contains("/opt/homebrew/bin:/usr/bin")) == true
+  expect(launchd_plist_path("/Users/me")) == "/Users/me/Library/LaunchAgents/dev.xolang.hxo.daemon.plist"
+  // A valid property list, as launchd reads it.
+  if target.os == TargetOs.Darwin {
+    let f = "/tmp/hxo_plist_${os.clock.now().unix_millis()}.plist"
+    os.fs.write(f, p.bytes())?
+    defer { let _ = os.fs.remove(f).ignore_err("cleanup") }
+    let r = os.proc.cmd("plutil", ["-lint", f]).output()?
+    expect(r.code) == 0
+  }
+}

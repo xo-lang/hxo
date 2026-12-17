@@ -11,9 +11,9 @@ scripts/deploy_fly.sh        # first run creates the app, volume and token; late
 Name your app in `deploy/fly/.app` (one line; it is not committed), or with `FLY_APP=name`.
 `primary_region` in `fly.toml` picks the region of a new app's volume.
 The access token is the `HXO_TOKEN` secret, kept locally in `~/.hxo/fly-hub-token`.
-Open `https://APP.fly.dev` and sign in with it, or publish a terminal:
+Open `https://APP.fly.dev` and sign in with it, and connect a computer (approve
+it in the browser that opens):
 
 ```sh
-hxo remote add fly https://APP.fly.dev --token "$(cat ~/.hxo/fly-hub-token)"
-hxo --remote-control fly
+hxo daemon --hub https://APP.fly.dev
 ```

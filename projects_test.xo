@@ -777,7 +777,7 @@ test "daemon.json: a server leaving removes only its own file, not a successor's
   expect(os.fs.read_text("${dir}/daemon.json").is_ok()) == false
 }
 
-test "remote_control: off by default, set only by the global config, overridden by the command line" uses (clock, fs, proc) {
+test "remote_control: off by default, set only by the global config" uses (clock, fs, proc) {
   let root = "/tmp/hxo_rcfg_${os.clock.now().unix_millis()}"
   let home = "${root}/home"
   let ws = "${root}/ws"
@@ -821,9 +821,8 @@ test "remote_control: off by default, set only by the global config, overridden 
   expect(config_value(HxoConfig{remote_control: "local"}, "connection")) == "connected"
   expect(config_value(HxoConfig{remote_control: "off"}, "connection")) == "solo"
 
-  // Command line: --no-remote-control and --remote-control win for the run.
-  expect(parse_cli_flags(["--no-remote-control"]).remote_control) == "off"
-  expect(parse_cli_flags(["--remote-control", "on"]).remote_control) == "local"
+  // Command line: only --solo (the --remote-control flags are gone).
+  expect(parse_cli_flags(["--solo"]).solo) == true
 }
 
 test "remote control: a terminal opening a session asks the hub to let go, refused while a turn runs there" uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {

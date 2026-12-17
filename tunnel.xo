@@ -276,17 +276,24 @@ pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Respon
 /// The hub's routes: `GET /tunnel/connect` (a CLI dials in) and `POST /tunnel/{tid}/reply/{rid}`.
 /// `devices`: a connection opened with a computer's credential ends as soon
 /// as that computer is removed (device.xo).
-pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomic[Bool]?, devices: DeviceState? = None) uses (clock, sync) {
+pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_alive: Atomic[Bool]?, devices: DeviceState? = None) uses (clock, fs, stdio, sync) {
   r.handle("GET /tunnel/connect", fn(req: http.Request) -> http.Response ! Str {
     let name = req.query("name") ?? "terminal"
     let computer = req.header(DEVICE_HEADER) ?? ""
-    match devices {
-      Some(d) => d.note_version(computer, req.query("version") ?? "")
-      None => {}
+    let version = req.query("version") ?? ""
+    // A computer (not this machine's own terminals) is logged as it comes and goes.
+    let who = match devices {
+      Some(d) => {
+        d.note_version(computer, version)
+        if computer != "" { tunnel_who(d.name_of(os.fs, computer), name, tunnel_client_ip(req), version) } else { "" }
+      }
+      None => ""
     }
+    if who != "" { os.stdio.println("hub: computer connected: ${who}") }
     let t = h.add(name)
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
+        if who != "" { os.stdio.println("hub: computer disconnected: ${who}") }
         t.alive.set(false)
         h.remove(t.id)
         // Requests still waiting get their end.
@@ -469,6 +476,22 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
     sc.cancel()
   }
   tid != ""
+}
+
+/// A computer for the hub's log: its approved name, the name it connects
+/// under, its address, and its hxo version.
+fn tunnel_who(approved: Str, name: Str, ip: Str, version: Str) -> Str {
+  let label = if approved != "" && approved != name { "${approved} (${name})" } else if approved != "" { approved } else { name }
+  "${label} from ${if ip == "" { "unknown address" } else { ip }}${if version != "" { ", hxo ${version}" } else { "" }}"
+}
+
+/// The address a request came from: behind Fly.io's proxy, the one it reports.
+fn tunnel_client_ip(req: http.Request) -> Str {
+  match req.header("Fly-Client-IP") {
+    Some(ip) => if ip.trim() != "" { return ip.trim() }
+    None => {}
+  }
+  req.remote_ip
 }
 
 /// Keeps what the hub said of its updates: in its hello (a hub that says

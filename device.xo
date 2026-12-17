@@ -261,6 +261,13 @@ pub fn (s: DeviceState) check(fs: Fs, token: Str, now_ms: Int) -> Device? uses (
   Some(d)
 }
 
+/// The name computer `id` was approved under ("" if unknown).
+pub fn (s: DeviceState) name_of(fs: Fs, id: Str) -> Str uses fs {
+  if id == "" { return "" }
+  for d in load_devices(fs, s.file) { if d.id == id { return d.name } }
+  ""
+}
+
 /// Notes the hxo version computer `id` runs (it dialed in saying so).
 pub fn (s: DeviceState) note_version(id: Str, version: Str) uses sync {
   if id == "" || version == "" { return }

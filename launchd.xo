@@ -1,0 +1,133 @@
+// `hxo daemon install` and `hxo daemon uninstall` (macOS): the user's daemon
+// as a launchd LaunchAgent, so it starts at login and is started again when it
+// exits. Under launchd (HXO_LAUNCHD set in the agent's environment) a daemon
+// restarting on an update only exits, and launchd starts the new binary; a
+// terminal replacing an older daemon stops it and waits for launchd likewise.
+
+use github.com/xo-lang/ambient
+use std/path
+
+pub const LAUNCHD_LABEL: Str = "dev.xolang.hxo.daemon"
+
+pub fn launchd_plist_path(home: Str) -> Str {
+  path.join(path.join(path.join(home, "Library"), "LaunchAgents"), "${LAUNCHD_LABEL}.plist")
+}
+
+/// This daemon runs under the LaunchAgent.
+pub fn under_launchd(os: Os) -> Bool uses env {
+  (os.env.get("HXO_LAUNCHD") ?? "") != ""
+}
+
+/// The LaunchAgent is installed for this user.
+pub fn launchd_installed(os: Os) -> Bool uses (env, fs.read) {
+  target.os == TargetOs.Darwin && (os.fs.exists(launchd_plist_path(os.env.get("HOME") ?? "")) ?? _ => false)
+}
+
+fn xml_esc(s: Str) -> Str {
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// The agent: `exe daemon ARGS...` at login, kept running, logging to `log`,
+/// with this shell's PATH (launchd's own finds no git, xo, or node).
+pub fn launchd_plist(exe: Str, args: List[Str], home: Str, log: Str, path_env: Str) -> Str {
+  var argv = "    <string>${xml_esc(exe)}</string>\n    <string>daemon</string>\n"
+  for a in args { argv = argv + "    <string>${xml_esc(a)}</string>\n" }
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+  "<plist version=\"1.0\">\n<dict>\n" +
+  "  <key>Label</key>\n  <string>${LAUNCHD_LABEL}</string>\n" +
+  "  <key>ProgramArguments</key>\n  <array>\n${argv}  </array>\n" +
+  "  <key>RunAtLoad</key>\n  <true/>\n" +
+  "  <key>KeepAlive</key>\n  <true/>\n" +
+  "  <key>ThrottleInterval</key>\n  <integer>5</integer>\n" +
+  "  <key>WorkingDirectory</key>\n  <string>${xml_esc(home)}</string>\n" +
+  "  <key>StandardOutPath</key>\n  <string>${xml_esc(log)}</string>\n" +
+  "  <key>StandardErrorPath</key>\n  <string>${xml_esc(log)}</string>\n" +
+  "  <key>EnvironmentVariables</key>\n  <dict>\n" +
+  "    <key>HXO_LAUNCHD</key>\n    <string>1</string>\n" +
+  "    <key>PATH</key>\n    <string>${xml_esc(path_env)}</string>\n" +
+  "  </dict>\n</dict>\n</plist>\n"
+}
+
+fn launchd_domain(os: Os) -> Str ! Str uses proc {
+  let out = os.proc.cmd("id", ["-u"]).output() ?? e => return Err("id -u: ${e}")
+  let uid = out.stdout.to_str_lossy().trim()
+  if uid == "" { return Err("id -u printed nothing") }
+  Ok("gui/${uid}")
+}
+
+/// `hxo daemon install [--hub URL] [daemon flags]`.
+pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  if target.os != TargetOs.Darwin {
+    os.stdio.eprintln("hxo daemon install: macOS only (on Linux, run hxo daemon from a systemd --user unit)")
+    return 2
+  }
+  let home = os.env.get("HOME") ?? ""
+  let exe = own_executable(os)
+  if home == "" || exe == "" {
+    os.stdio.eprintln("hxo daemon install: cannot tell HOME or this hxo's path")
+    return 1
+  }
+  let domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon install: ${e}"); return 1 }
+  let hxo_dir = path.join(home, ".hxo")
+  let _ = os.fs.create_dir_all(hxo_dir).ignore_err("mkdir hxo dir")
+  let plist = launchd_plist_path(home)
+  let _ = os.fs.create_dir_all(path.dir(plist)).ignore_err("mkdir LaunchAgents")
+  // An earlier agent: unloaded first, so the new one is read.
+  let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout old agent")
+  // A daemon started by a terminal: stopped, so launchd's is the only one.
+  match discover_live_daemon(os.net, os.fs, hxo_dir) {
+    Some((url, hv)) => {
+      if ambient.get_int(hv, "busy", 0) > 0 {
+        os.stdio.eprintln("hxo daemon install: the running daemon has turns in progress; try again when they end (or hxo daemon stop --force)")
+        return 1
+      }
+      if !stop_user_daemon(os, hxo_dir, url, false) {
+        os.stdio.eprintln("hxo daemon install: the running daemon did not stop")
+        return 1
+      }
+    }
+    None => {}
+  }
+  let body = launchd_plist(exe, args, home, path.join(hxo_dir, "daemon.log"), os.env.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+  os.fs.write(plist, body.bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
+  let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => { os.stdio.eprintln("hxo daemon install: launchctl: ${e}"); return 1 }
+  if res.code != 0 {
+    os.stdio.eprintln("hxo daemon install: launchctl bootstrap failed: ${res.stderr.to_str_lossy().trim()}")
+    return 1
+  }
+  // Up within 10 s.
+  var waited = 0
+  while waited < 10000 {
+    match discover_live_daemon(os.net, os.fs, hxo_dir) {
+      Some((url, _)) => {
+        os.stdio.println("Installed: the daemon starts at login and restarts if it stops (${plist}).")
+        os.stdio.println("Running at ${plain_url(url)}; log ${path.join(hxo_dir, "daemon.log")}. Remove it with: hxo daemon uninstall")
+        return 0
+      }
+      None => {}
+    }
+    os.clock.sleep(250ms)
+    waited = waited + 250
+  }
+  os.stdio.eprintln("Installed ${plist}, but the daemon did not answer within 10 s: see ${path.join(hxo_dir, "daemon.log")}")
+  1
+}
+
+/// `hxo daemon uninstall`: unloads the agent (stopping its daemon) and removes it.
+pub fn cmd_daemon_uninstall(os: Os) -> Int uses (env, fs, proc, stdio) {
+  if target.os != TargetOs.Darwin {
+    os.stdio.eprintln("hxo daemon uninstall: macOS only")
+    return 2
+  }
+  let plist = launchd_plist_path(os.env.get("HOME") ?? "")
+  if !(os.fs.exists(plist) ?? _ => false) {
+    os.stdio.println("hxo daemon: not installed")
+    return 0
+  }
+  let domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon uninstall: ${e}"); return 1 }
+  let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout agent")
+  os.fs.remove(plist) ?? e => { os.stdio.eprintln("hxo daemon uninstall: remove ${plist}: ${e}"); return 1 }
+  os.stdio.println("Uninstalled: the daemon no longer starts at login, and it was stopped. A terminal starts one again when it needs it.")
+  0
+}
