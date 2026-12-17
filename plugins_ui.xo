@@ -6,6 +6,7 @@
 // embedded at compile time via Xo's `embed("...")`, while `index.html` is
 // rendered with `std/template.parse_html` contextual autoescaping.
 use github.com/xo-lang/ambient
+use std/crypto
 use std/json
 use std/template
 
@@ -15,6 +16,13 @@ pub const WEB_APP_JS: Str = embed("web/app.js")
 pub const WEB_VENDOR_JS: Str = embed("web/vendor.js")
 const DEFAULT_THEME_CSS: Str = embed("web/theme_default.css")
 const DESERT_THEME_CSS: Str = embed("web/theme_desert.css")
+
+/// A Web UI file's version: the start of its content hash, so its URL
+/// (`/assets/app.js?v=...`) changes exactly when the file does and a browser
+/// may keep each version for good.
+pub fn asset_version(body: Str) -> Str {
+  crypto.sha256(body.bytes()).to_hex()[0..12]
+}
 
 fn desert_theme_css(palette: Str) -> Str {
   if palette == "light" {
@@ -189,6 +197,9 @@ pub fn render_web_ui_html(rt: ambient.Ambient, cfg: HxoConfig, initial_sid: Str 
     ("api_format", ambient.jstr(cfg.api_format)),
     ("mode", ambient.jstr(rt.get_label("mode") ?? "edit")),
     ("initial_sid", ambient.jstr(initial_sid)),
+    ("css_v", ambient.jstr(asset_version(WEB_APP_CSS))),
+    ("js_v", ambient.jstr(asset_version(WEB_APP_JS))),
+    ("vendor_v", ambient.jstr(asset_version(WEB_VENDOR_JS))),
   ])
   let tmpl = match template.parse_html("index", WEB_INDEX_HTML) {
     Ok(t) => t

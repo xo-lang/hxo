@@ -1895,3 +1895,449 @@ html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grays
 [data-palette='light'] .vw-btn { background: var(--surface); border-color: var(--border); color: var(--text); }
 .vw { background: #070708; }
 [data-palette='light'] .vw { background: #fafafa; }
+
+/* ---- Phones and tablets ----------------------------------------------- */
+
+/* The page fills the visible screen (a phone's address bar and keyboard come and go). */
+.app { height: 100dvh; }
+/* Table cells break between words, not inside them; a wide table scrolls. */
+.msg-prose th, .msg-prose td { word-break: normal; overflow-wrap: break-word; }
+.md-table { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+/* The overview card makes room beside the chat only when there is room. */
+@container (max-width: 700px) {
+  .app.overview-open .chat { padding-right: 14px; }
+}
+
+/* Touch screens: no hover, bigger targets, actions always visible. */
+@media (pointer: coarse) {
+  .icon-btn { width: 40px; height: 40px; }
+  .user-actions, .ptab-x, .cc-acts, .bx-copy, .md-expand { opacity: 1 !important; }
+  .ov-item { padding-top: 12px; padding-bottom: 12px; }
+  .sess-list > * { min-height: 44px; }
+  .settings-nav button { padding: 10px 12px; }
+  /* 16px or more: iOS does not zoom the page when the box is focused. */
+  .composer-box textarea, .nt-input, .fv-find-in, .pane-ask input, input, select, textarea { font-size: 16px; }
+}
+
+@media (max-width: 860px) {
+  /* The sidebar is a drawer over a dimmed page; a tap outside closes it. */
+  .app.show-left .left {
+    width: min(85vw, 320px);
+    box-shadow: 0 0 40px rgba(0, 0, 0, .5);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  /* (On the grid, not in .main: a container there would clip a fixed layer.) */
+  .app-grid { position: relative; }
+  .app.show-left .app-grid::after {
+    content: ""; position: absolute; inset: 0; z-index: 35;
+    background: rgba(0, 0, 0, .45);
+  }
+  /* The overview card drops down from its button, over the chat. */
+  .app.overview-open .overview-card { z-index: 30; }
+  .overview-card { top: 8px; right: 8px; width: min(300px, calc(100vw - 16px)); }
+  /* The composer clears the iPhone home bar. */
+  .composer-wrap { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+  .app.pane-open .right { padding-bottom: env(safe-area-inset-bottom); }
+  .sess-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+}
+
+@media (max-width: 720px) {
+  /* Settings take the whole screen; the pages are a scrolling row of tabs. */
+  .settings-card { width: 100vw; height: 100dvh; border-radius: 0; border: 0; }
+  .settings-nav { gap: 4px; padding: 8px 10px; flex-wrap: nowrap; scrollbar-width: none; }
+  .settings-nav button { white-space: nowrap; flex: none; }
+  .settings-main { padding: 22px 16px max(28px, env(safe-area-inset-bottom)); }
+  .settings-x { top: 12px; right: 10px; }
+  /* A setting's control goes under its text. */
+  .set-row { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px; }
+  .set-row > :last-child { align-self: flex-start; max-width: 100%; }
+}
+
+@media (max-width: 480px) {
+  .chat { padding: 12px 10px; }
+  .composer-wrap { padding-left: 8px; padding-right: 8px; }
+  .msg-prose pre { font-size: 12px; }
+}
+
+/* Phones: the side pane is a bottom sheet under the app bar, with a grip to swipe it away. */
+.sheet-grip { display: none; }
+@media (max-width: 860px) {
+  .app.pane-open .right {
+    inset: 48px 0 0 0;
+    border: 1px solid var(--border); border-bottom: 0;
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -10px 40px rgba(0, 0, 0, .5);
+    transition: transform .2s ease;
+  }
+  .app.pane-open .right.dragging { transition: none; }
+  .app.pane-open .app-grid::after {
+    content: ""; position: absolute; inset: 0; z-index: 35; background: rgba(0, 0, 0, .45);
+  }
+  .sheet-grip {
+    display: block; flex: none; height: 22px; cursor: grab; touch-action: none; position: relative;
+  }
+  .sheet-grip::after {
+    content: ""; position: absolute; left: 50%; top: 8px; width: 40px; height: 5px;
+    margin-left: -20px; border-radius: 3px; background: var(--border);
+  }
+  .resizer-right, #pane-max-btn { display: none; }
+}
+
+.icon-btn[hidden] { display: none; }
+
+/* Phones: the page itself never scrolls (only the chat and lists inside it do),
+   so the composer stays put; --vvh is the visible height above the keyboard. */
+@media (max-width: 860px) {
+  html, body { overflow: hidden; overscroll-behavior: none; }
+  .app { position: fixed; inset: 0 0 auto 0; height: var(--vvh, 100dvh); }
+  .chat, .sess-list, .left, .pane-body, .settings-main { overscroll-behavior: contain; }
+}
+
+/* Touch: the sidebar's sessions and projects are bigger to read and tap,
+   and their rename/delete/more buttons are always there (no hover). */
+@media (pointer: coarse) {
+  .left { font-size: 16px; }
+  .sess-item { min-height: 50px; font-size: 16px; padding: 6px 6px 6px 14px; }
+  .sess-age { font-size: 13px; }
+  .sess-item.active .sess-actions { display: flex; }
+  .sess-item.active .sess-age { display: none; }
+  .sess-actions { gap: 2px; }
+  .sess-del, .proj-actions .sess-del {
+    width: 40px; height: 40px; font-size: 18px; border-radius: 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .proj-btn { min-height: 50px; font-size: 16px; padding: 10px 14px; }
+  .proj-row { height: auto; min-height: 50px; font-size: 16px; padding: 4px 6px 4px 14px; }
+  .proj-row.selected .proj-actions { display: flex; }
+  .proj-row.selected .proj-count { display: none; }
+  .proj-count, .proj-parent { font-size: 13px; }
+  .proj-more > * { min-height: 46px; font-size: 16px; }
+  .left .proj-menu > * { font-size: 16px; }
+  .nav-new-btn { min-height: 50px; font-size: 16px; }
+}
+
+/* Row icons (edit, more, delete, check): one size, one box, evenly spaced. */
+.sess-del { display: inline-flex; align-items: center; justify-content: center; }
+.sess-del svg, .row-ic svg { width: 14px; height: 14px; }
+.row-ic { display: inline-flex; align-items: center; justify-content: center; }
+.proj-meta, .proj-actions, .sess-actions { gap: 0; }
+
+/* Folder picker: the listed folder as path segments, plus Home and Root. */
+.fp-path { display: flex; align-items: center; gap: 2px; overflow-x: auto; white-space: nowrap; padding: 6px 10px 0; scrollbar-width: none; }
+.fp-path::-webkit-scrollbar { display: none; }
+.fp-path button, .fp-jump button {
+  flex: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12.5px;
+  padding: 4px 6px; border-radius: 6px; cursor: pointer;
+}
+.fp-path button:last-of-type { color: var(--text); font-weight: 600; }
+.fp-path button:hover, .fp-jump button:hover { background: var(--surface-2); color: var(--text); }
+.fp-sep { color: var(--muted); opacity: .6; }
+.fp-jump { display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.fp-jump button { border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; }
+
+@media (pointer: coarse) {
+  .sess-section-label { font-size: 14px; }
+  .sess-item, .sess-title-cell { font-size: 17px; }
+  .sess-del, .row-ic { width: 44px; height: 44px; }
+  .sess-del svg, .row-ic svg { width: 20px; height: 20px; }
+  .proj-row { padding-right: 4px; }
+  .proj-count { min-width: 44px; text-align: center; }
+  .fp-path button { font-size: 15px; padding: 8px 8px; }
+  .fp-jump button { font-size: 15px; padding: 8px 16px; }
+  .fp-row { height: 48px; font-size: 16px; }
+  .fp-ok { padding: 10px 18px; font-size: 15px; }
+}
+
+/* Phones: dialogs sit at the top of the visible area, so the keyboard never
+   covers their buttons; the folder picker fills what is left above it. */
+@media (max-width: 860px) {
+  .ui-dialog-wrap, .fp-wrap {
+    position: fixed; inset: 0 0 auto 0; height: var(--vvh, 100dvh);
+    align-items: flex-start; padding: max(12px, env(safe-area-inset-top)) 10px 10px;
+  }
+  .ui-dialog { width: 100%; }
+  .fp { width: 100%; max-height: 100%; display: flex; flex-direction: column; }
+  .fp-list { flex: 1; min-height: 0; }
+}
+
+/* Small phones: the drawer takes the full width (no dark strip of chat beside
+   it); the sidebar button in the app bar closes it. */
+@media (max-width: 600px) {
+  .app.show-left .left { width: 100vw; border-right: 0; box-shadow: none; }
+}
+
+/* Phones: the composer runs edge to edge as one sheet at the bottom (no outer
+   ring, no side margins), and its text box starts as one line. */
+@media (max-width: 860px) {
+  .composer-wrap, .main.is-new-chat .composer-wrap {
+    max-width: none; padding: 0 !important;
+  }
+  .composer-shell, .main.is-new-chat .composer-shell {
+    border: 0; border-radius: 0; padding: 0; background: transparent;
+  }
+  .composer-box {
+    border-radius: 18px 18px 0 0; border-left: 0; border-right: 0; border-bottom: 0;
+    padding: 8px 10px max(8px, env(safe-area-inset-bottom)) 14px;
+  }
+  .composer-box textarea { min-height: 0; }
+  .composer-box textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+@media (max-width: 860px) {
+  :root .main, :root:not([data-palette='light']) .main { border: 0; border-radius: 0; }
+}
+
+/* Phones, round 3: the app follows the visible area's top as well as its
+   height (iOS shifts it when the keyboard opens), and the composer is a
+   rounded card again with a small margin so its edge and shadow show. */
+@media (max-width: 860px) {
+  .app { top: var(--vvt, 0px); }
+  .composer-wrap, .main.is-new-chat .composer-wrap {
+    padding: 0 8px max(8px, env(safe-area-inset-bottom)) !important;
+  }
+  .composer-box {
+    border: 1px solid var(--border); border-radius: 20px;
+    padding: 8px 10px 8px 14px;
+  }
+}
+/* Touch: popup menus (the project chip's, the model picker's) match the sidebar's sizes. */
+@media (pointer: coarse) {
+  .composer-chip { min-height: 40px; font-size: 15px; }
+  .proj-chip .composer-chip { padding: 6px 12px; }
+  .proj-chip .opt-icon svg { width: 18px; height: 18px; }
+  .pop-item { min-height: 50px; font-size: 16px; }
+  .pop-head { font-size: 14px; }
+  .pop-item .row-ic { width: 32px; height: 32px; }
+}
+@media (max-width: 860px) {
+  .proj-chip .pop-menu { left: -8px; width: calc(100vw - 22px); max-width: none; }
+}
+/* The composer's ring (an 8px box-shadow) needs a margin a little wider than itself. */
+@media (max-width: 860px) {
+  .composer-wrap, .main.is-new-chat .composer-wrap {
+    padding: 2px 11px max(11px, env(safe-area-inset-bottom)) !important;
+  }
+  .new-session-opts { padding-left: 4px; }
+}
+@media (pointer: coarse) {
+  .new-session-opts .proj-chip .composer-chip { font-size: 16px; min-height: 44px; }
+}
+
+/* Touch: text fields at 16px or more, or iOS zooms the page in on focus;
+   no grey tap flash. */
+@media (pointer: coarse) {
+  .composer-box textarea, .main.is-new-chat .composer-box textarea,
+  input, select, textarea { font-size: 16px !important; }
+  * { -webkit-tap-highlight-color: transparent; }
+}
+
+/* The path segments read as text: no box, no focus ring, no highlight on press. */
+.fp-path button, .fp-path button:hover, .fp-path button:active, .fp-path button:focus {
+  background: transparent; outline: none; box-shadow: none; border-radius: 0;
+}
+.fp-path button:active { color: var(--text); }
+.fp-jump button:focus { outline: none; }
+/* Phones: the picker's top rows never shrink (the list scrolls instead), and
+   the box never grows past the screen. */
+.fp-head, .fp-path, .fp-jump, .fp-err { flex: none; }
+@media (max-width: 860px) {
+  .fp { width: 100%; max-width: calc(100vw - 20px); }
+  .fp-head { padding-right: 8px; }
+}
+@media (max-width: 860px) {
+  /* Chrome on iOS lays its compact address bar over the page's bottom edge
+     above the keyboard (about 12px the visible area does not count), so leave room. */
+  .kb-open .composer-wrap, .kb-open .main.is-new-chat .composer-wrap { padding-bottom: 24px !important; }
+}
+
+/* Phones, round 4. */
+@media (max-width: 860px) {
+  /* App bar: the sidebar button right by the name, the title right after it. */
+  .appbar { gap: 4px; }
+  .appbar-left { gap: 2px; padding-left: 14px; padding-right: 0; }
+  .sess-title { flex: 1; text-align: left; font-size: 15px; }
+  .appbar-right { padding-right: 6px; }
+  /* Chat text a size up. */
+  .msg-prose, .msg-user { font-size: 16px; line-height: 1.6; }
+  .msg-prose pre, .msg-prose code { font-size: 13.5px; }
+  /* One finger moves the chat up and down only; wide code and tables still
+     scroll sideways inside themselves. */
+  .chat { overflow-x: hidden; touch-action: pan-y; }
+  .chat pre, .chat .md-table, .chat .bx-out, .chat .diff-box { touch-action: pan-x pan-y; }
+  /* The composer's model name shortens with an ellipsis, right after the +. */
+  .composer-foot { gap: 6px; min-width: 0; }
+  .composer-foot-left { gap: 0; min-width: 0; flex: 1; }
+  .composer-meta { min-width: 0; flex: 1; gap: 2px; }
+  #model-picker { min-width: 0; flex: 0 1 auto; }
+  #model-picker .composer-chip { min-width: 0; max-width: 100%; padding-left: 4px; }
+  #model-picker .composer-chip > span:not(.dd-chev) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  #mode-btn { flex: none; }
+  .composer-icon-btn { width: 36px; height: 36px; font-size: 22px; flex: none; }
+  /* The "Composing..." line without its shape-changing icon. */
+  .pending-think .think-ic { display: none; }
+}
+@media (max-width: 860px) {
+  #model-picker .model-picker { min-width: 0; max-width: 100%; }
+  #model-picker .composer-chip .chip-sub, #model-picker .composer-chip .dd-chev { flex: none; }
+  .composer-chip { overflow: hidden; }
+}
+@media (max-width: 860px) {
+  /* Replies and your messages at one size (a desktop rule pinned replies to 14px). */
+  .chat .msg-assistant .msg-prose, .chat .msg-user, .chat .msg-user .msg-prose { font-size: 16px; line-height: 1.6; }
+}
+
+/* Long conversations: the browser skips layout and paint for messages that
+   are off screen (each keeps its last measured height once it has been seen). */
+/* (Off. On iPhone browsers, which have no scroll anchoring, it made scrolling jump.)
+   #chat > * { content-visibility: auto; contain-intrinsic-size: auto 120px; } */
+
+/* Phones: a file (or task output) fills the sheet; the workspace tree is a
+   drawer from the right, opened with the list button in the pane header. */
+.tree-btn { display: none; }
+@media (max-width: 860px) {
+  .right:has(.pane-body.pane-split) .tree-btn { display: inline-flex; }
+  .right:has(.pane-split.tree-open) .tree-btn { background: var(--surface-2); color: var(--text); }
+  .pane-body.pane-split { position: relative; grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  .pane-split .fv { border: 0; }
+  .pane-split .resizer-tree { display: none; }
+  .pane-split .ft {
+    position: absolute; top: 0; right: 0; bottom: 0; width: min(85%, 340px); z-index: 6;
+    background: var(--surface); border-left: 1px solid var(--border);
+    box-shadow: -12px 0 40px rgba(0, 0, 0, .45);
+    transform: translateX(105%); transition: transform .2s ease;
+  }
+  .pane-split.tree-open .ft { transform: none; }
+  .pane-split.tree-open .fv { opacity: .35; transition: opacity .2s ease; }
+}
+@media (pointer: coarse) {
+  .ft-row { min-height: 44px; font-size: 16px; }
+  .ft-head { height: 48px; font-size: 15px; }
+}
+
+/* Jump-to-top and jump-to-end arrows over the chat. */
+.jump-btn {
+  position: absolute; left: 50%; z-index: 12; width: 40px; height: 40px; margin-left: -20px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .4); cursor: pointer;
+  opacity: 0; pointer-events: none; transform: scale(.9); transition: opacity .18s ease, transform .18s ease;
+}
+.jump-btn.on { opacity: .92; pointer-events: auto; transform: none; }
+.jump-top { top: 12px; }
+.jump-bottom { bottom: calc(var(--composer-h, 120px) + 12px); }
+.main.is-new-chat .jump-btn { display: none; }
+@media (pointer: coarse) { .jump-btn { width: 46px; height: 46px; margin-left: -23px; } }
+.chat { transition: opacity .12s ease; }
+.chat.beam { opacity: 0; transition: none; }
+/* Smaller jump arrows (all screens). */
+.jump-btn, .jump-btn:is(*) { width: 32px; height: 32px; margin-left: -16px; }
+.jump-btn svg { width: 15px; height: 15px; }
+@media (pointer: coarse) { .jump-btn { width: 34px; height: 34px; margin-left: -17px; } }
+
+/* A file link that turned out to name no file: back to plain code text. */
+.file-ref-missing { color: inherit; cursor: text; }
+.tap-note {
+  position: fixed; z-index: 400; max-width: min(320px, calc(100vw - 16px));
+  padding: 8px 12px; border-radius: 10px; font-size: 13.5px; line-height: 1.35;
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  opacity: 0; transform: translateY(4px); transition: opacity .2s ease, transform .2s ease; pointer-events: none;
+}
+.tap-note.on { opacity: 1; transform: none; }
+@media (pointer: coarse) { .tap-note { font-size: 15px; } }
+@media (max-width: 860px) {
+  /* Closed means gone, not only slid aside: hidden once its slide-out ends
+     (iOS has been seen leaving it on screen when only moved). */
+  .pane-split .ft { visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
+  .pane-split.tree-open .ft { visibility: visible; transition: transform .2s ease, visibility 0s; }
+}
+
+/* Line numbers stay solid over code scrolled sideways beneath them (the
+   column used to be 60% see-through, background and all). */
+.fv-nums { opacity: 1; z-index: 1; color: color-mix(in srgb, var(--muted) 60%, transparent); }
+
+@media (max-width: 860px) {
+  /* The sheet sits on the same visible box as the app, so the app bar above
+     it can never slide out from under it. */
+  .app.pane-open .right { top: calc(var(--vvt, 0px) + 48px); bottom: auto; height: calc(var(--vvh, 100dvh) - 48px); }
+  /* Scrolling past the end of the file (or a list) does not hand the drag on
+     to the page. */
+  .fv-main, .ft-tree, .fp-list, .nt-results, .pop-list, #task-main { overscroll-behavior: contain; }
+}
+@media (max-width: 860px) {
+  /* The file view always has the sheet's whole width; the tree only ever floats. */
+  .right .pane-body.pane-split { grid-template-columns: minmax(0, 1fr) !important; }
+  .right .pane-split > .ft { position: absolute !important; }
+}
+@media (max-width: 860px) {
+  /* Holders never scroll, not even from script (clip, unlike hidden, makes
+     no scroll box); only the lists and the file text inside them do. */
+  .app, .app-grid, .main, .right, .pane-body, .fv, .appbar { overflow: clip !important; }
+}
+
+/* A phone turned sideways while a file is open: the code takes the whole
+   screen, nothing else around it. Turning back restores the sheet. */
+@media (orientation: landscape) and (max-height: 500px) and (pointer: coarse) {
+  .app.pane-open .right:has(#fv-main) {
+    position: fixed !important; inset: 0 !important; top: var(--vvt, 0px) !important;
+    width: auto !important; height: var(--vvh, 100dvh) !important; max-width: none !important;
+    border: 0 !important; border-radius: 0 !important; transform: none !important; z-index: 1000;
+  }
+  .app.pane-open .right:has(#fv-main) > :not(.pane-body),
+  .app.pane-open .right:has(#fv-main) .ft,
+  .app.pane-open .right:has(#fv-main) .fv-bar,
+  .app.pane-open .right:has(#fv-main) .fv-find,
+  .app.pane-open:has(.right #fv-main) .jump-btn { display: none !important; }
+  .app.pane-open .right:has(#fv-main) .pane-body,
+  .app.pane-open .right:has(#fv-main) .fv { position: absolute; inset: 0; border: 0; }
+  /* The notch margin goes on the frame, not on the scrolling text: a
+     scroller shows its text in its own padding, which is how code slid out
+     to the left of the line numbers. */
+  .app.pane-open .right:has(#fv-main) .fv {
+    padding: 4px env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    background: var(--bg);
+  }
+  .app.pane-open .right:has(#fv-main) .fv-main { padding: 0; }
+}
+
+/* Home Screen app (iOS standalone, black-translucent status bar): the page
+   runs under the clock and battery, so the app bar starts below them, and
+   the app reaches the screen's bottom edge (iOS reports a visible height
+   short by the status bar there, which left a band under the composer). */
+@media (max-width: 860px) {
+  .app { padding-top: env(safe-area-inset-top); background: var(--surface); }
+  :root:not([data-palette='light']) .app { background: #111114; }
+  /* iOS tints its status bar haze from the page colour: match the app bar. */
+  html, body { background: var(--surface); }
+  :root:not([data-palette='light']), :root:not([data-palette='light']) body { background: #111114; }
+  .app.pane-open .right { top: calc(var(--vvt, 0px) + 48px + env(safe-area-inset-top)); height: calc(var(--vvh, 100dvh) - 48px - env(safe-area-inset-top)); }
+}
+/* (The Home Screen app's full height comes from --vvh, set from the screen
+   size in fitVV: bottom: 0 stopped at the same short edge.) */
+
+@media (orientation: landscape) and (max-height: 500px) and (pointer: coarse) {
+  /* Edge to edge: no frame. The notch room goes inside the line-number
+     column (solid, so code still slides under it), the home bar's room
+     below the last line, and the far side's room after the longest line;
+     all of it in the code's own colour, so nothing shows as a border. */
+  .app.pane-open .right:has(#fv-main) .fv { padding: 0 !important; }
+  .app.pane-open .right:has(#fv-main),
+  .app.pane-open .right:has(#fv-main) .pane-body,
+  .app.pane-open .right:has(#fv-main) .fv,
+  .app.pane-open .right:has(#fv-main) .fv-main,
+  .app.pane-open .right:has(#fv-main) .fv-nums { background: var(--fv-bg, #070708) !important; }
+  :root[data-palette='light'] .app.pane-open .right:has(#fv-main) { --fv-bg: var(--bg); }
+  .app.pane-open .right:has(#fv-main) .fv-main { padding: 0 !important; }
+  .app.pane-open .right:has(#fv-main) .fv-code { padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); }
+  .app.pane-open .right:has(#fv-main) .fv-nums { padding-left: calc(12px + env(safe-area-inset-left)) !important; }
+  .app.pane-open .right:has(#fv-main) .fv-text { padding-right: calc(24px + env(safe-area-inset-right)); }
+}
+/* Home Screen app: iOS sizes the page (and body) to the screen minus the
+   status bar, 793 of 852 on an iPhone 15 Pro, and the body cut the app off
+   there, leaving a band at the bottom. Both take the full screen height. */
+html.standalone, html.standalone body { height: var(--vvh, 100vh) !important; min-height: var(--vvh, 100vh); }
+
+/* Sign out sits to the right of Settings. */
+.left-foot { display: flex; align-items: center; gap: 6px; }
+.left-foot .nav-new-btn { flex: 1 1 auto; min-width: 0; }
+.left-foot .foot-signout { flex: 0 0 auto; width: auto; justify-content: center; color: var(--muted); }
+.left-foot .foot-signout:hover { color: var(--text); }

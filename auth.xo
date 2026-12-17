@@ -11,6 +11,7 @@ use github.com/xo-lang/ambient
 use std/base64
 use std/crypto
 use std/http
+use std/json
 
 /// A new random server token (24 bytes, URL safe).
 pub fn new_server_token(os: Os) -> Str uses rand {
@@ -166,10 +167,19 @@ fn query_without_token(req: http.Request) -> Str {
 /// The access check of a server with `token` ("" turns it off).
 /// `public`: the server listens beyond this machine, so any Host name is
 /// served (DNS rebinding finds no token there: the cookie is the real name's).
-pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None) -> fn(http.Request, http.Next) -> http.Response uses (clock, sync) {
+/// `passkeys`: the file of the server's passkeys (passkey.xo), "" for none.
+pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkeys: Str = "") -> fn(http.Request, http.Next) -> http.Response uses (clock, fs, sync) {
   let limiter = new_signin_limiter()
+  let pk = new_passkey_state(match os { Some(_) => passkeys
+    None => "" })
   fn(req: http.Request, next: http.Next) -> http.Response {
     if token == "" { return next(req) }
+    let pk_on = fn() -> Bool {
+      match os {
+        Some(o) => !load_passkeys(o.fs, pk.file).is_empty()
+        None => false
+      }
+    }
     let host = request_host(req)
     if !public && host != "" && !is_local_host(host) {
       return http.text(403, "hxo: this server answers only on this machine (127.0.0.1 or localhost)")
@@ -192,8 +202,44 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None) -> fn(h
     if req.method == "POST" && req.path == "/signout" {
       return http.empty(303).with_header("Location", "/signin").with_cookie(token_cookie(req, host, "", -1))
     }
+    // Passkey sign-in: no token needed, a registered key's signature instead.
+    match os {
+      Some(o) => if req.method == "POST" && req.path.starts_with("/passkey/signin") {
+        let now = o.clock.now().unix_millis()
+        let who = signin_client_key(req, public)
+        if limiter.blocked(who, now) { return passkey_err(429, "Too many failed sign-ins. Wait a minute, then try again.") }
+        let (origin, rp_id) = passkey_site(req, host)
+        let keys = load_passkeys(o.fs, pk.file)
+        if keys.is_empty() { return passkey_err(404, "No passkeys are set up on this server.") }
+        if req.path == "/passkey/signin/options" {
+          var ids: List[json.Value] = []
+          for k in keys { ids.push(ambient.jstr(k.id)) }
+          return passkey_json(200, ambient.jobj([
+            ("challenge", ambient.jstr(pk.new_challenge(token, "get", now))),
+            ("rpId", ambient.jstr(rp_id)),
+            ("allow", ambient.jlist(ids)),
+          ]))
+        }
+        if req.path == "/passkey/signin" {
+          let body = json.parse_value(req.body.to_str_lossy()) ?? _ => return passkey_err(400, "The request is not JSON.")
+          match verify_assertion(pk, keys, body, origin, rp_id, now) {
+            Ok(at) => {
+              touch_passkey(o.fs, pk, keys[at].id, now)
+              let next_path = safe_next_path(ambient.get_str(body, "next"))
+              return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("next", ambient.jstr(next_path))]))
+                .with_cookie(token_cookie(req, host, token, SIGNIN_COOKIE_DAYS * 86400))
+            }
+            Err(e) => {
+              limiter.failed(who, now)
+              return passkey_err(401, "Passkey sign-in failed: ${e}")
+            }
+          }
+        }
+      }
+      None => {}
+    }
     if req.method == "POST" && req.path == "/signin" {
-      let form = req.form() ?? _ => return signin_page(401, "/", "The form could not be read. Try again.")
+      let form = req.form() ?? _ => return signin_page(401, "/", "The form could not be read. Try again.", pk_on())
       let next_path = safe_next_path(form.get("next") ?? "/")
       let now = match os {
         Some(o) => o.clock.now().unix_millis()
@@ -201,19 +247,19 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None) -> fn(h
       }
       let who = signin_client_key(req, public)
       if now > 0 && limiter.blocked(who, now) {
-        return signin_page(429, next_path, "Too many wrong tries. Wait a minute, then try again. (Terminals that have the token, such as hxo --attach, still get in.)").with_header("Retry-After", "60")
+        return signin_page(429, next_path, "Too many wrong tries. Wait a minute, then try again. (Terminals that have the token, such as hxo --attach, still get in.)", pk_on()).with_header("Retry-After", "60")
       }
       let given = (form.get("token") ?? "").trim()
       if !same_token(given, token) {
         if now > 0 { limiter.failed(who, now) }
-        return signin_page(401, next_path, "That token is not right. Check it and try again.")
+        return signin_page(401, next_path, "That token is not right. Check it and try again.", pk_on())
       }
       return http.empty(303).with_header("Location", next_path).with_cookie(token_cookie(req, host, token, SIGNIN_COOKIE_DAYS * 86400))
     }
     if !request_has_token(req, token) {
       if req.method == "GET" && (req.path == "/" || req.path.starts_with("/s/") || req.path == "/signin") {
         let next_path = if req.path == "/signin" { safe_next_path(req.query("next") ?? "/") } else { req.path }
-        return signin_page(401, next_path, "")
+        return signin_page(401, next_path, "", pk_on())
       }
       return http.text(401, ambient.jobj([("error", ambient.jstr("missing or wrong access token"))]).encode())
         .with_header("Content-Type", "application/json")
@@ -221,6 +267,13 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None) -> fn(h
     // Already signed in: the sign-in page has nothing to ask.
     if req.method == "GET" && req.path == "/signin" {
       return http.empty(303).with_header("Location", safe_next_path(req.query("next") ?? "/"))
+    }
+    // Setting up and managing passkeys: signed-in browsers only.
+    match os {
+      Some(o) => if req.path.starts_with("/passkey/") {
+        return passkey_manage(o, pk, req, host, token)
+      }
+      None => {}
     }
     // A browser that came with ?token=: keep it as a cookie, and drop it from the address.
     match req.query("token") {
@@ -262,9 +315,10 @@ fn html_esc(s: Str) -> Str {
 }
 
 /// The sign-in page: one field for the server's access token.
-pub fn signin_page(status: Int, next_path: Str, error: Str) -> http.Response {
+pub fn signin_page(status: Int, next_path: Str, error: Str, passkeys: Bool = false) -> http.Response {
   let err_html = if error == "" { "" } else { "<p class=\"err\" role=\"alert\">${html_esc(error)}</p>" }
   let page = SIGNIN_HTML.replace("{{next}}", html_esc(next_path)).replace("{{error}}", err_html)
+    .replace("{{passkey}}", if passkeys { PASSKEY_SIGNIN_HTML } else { "" })
   http.text(status, page)
     .with_header("Content-Type", "text/html; charset=utf-8")
     .with_header("Cache-Control", "no-store")
@@ -272,13 +326,13 @@ pub fn signin_page(status: Int, next_path: Str, error: Str) -> http.Response {
 }
 
 const SIGNIN_HTML: Str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>Sign in to Hxo</title>
 <style>
   :root { color-scheme: dark light; --bg:#191817; --card:#22201e; --border:#3a3633; --text:#ece8e1; --muted:#a39d94; --accent:#d97757; --err:#e5695a; }
   @media (prefers-color-scheme: light) { :root { --bg:#f7f4ee; --card:#fff; --border:#e3dacb; --text:#1f1c18; --muted:#756e63; --accent:#c15f3c; --err:#c0392b; } }
   * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--text);
+  body { margin:0; min-height:100vh; min-height:100dvh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--text);
          font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; padding: 20px; }
   .card { width:min(420px, 100%); background:var(--card); border:1px solid var(--border); border-radius:16px; padding:30px 30px 26px; }
   h1 { margin:0 0 6px; font-size:22px; font-weight:600; }
@@ -286,12 +340,16 @@ const SIGNIN_HTML: Str = r#"<!doctype html>
   code { font-family: ui-monospace, Menlo, monospace; font-size:12.5px; color:var(--text); }
   label { display:block; font-size:13px; font-weight:500; margin-bottom:6px; }
   input { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:transparent; color:var(--text);
-          font: 14px ui-monospace, Menlo, monospace; outline:none; }
+          font: 16px ui-monospace, Menlo, monospace; outline:none; } /* 16px: iOS does not zoom in on focus */
   input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
   button { margin-top:16px; width:100%; padding:10px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
   button:hover { opacity:.92; }
   .err { color:var(--err); margin:0 0 14px; }
   .hint { margin:18px 0 0; font-size:12.5px; }
+  .or { display:flex; align-items:center; gap:10px; margin:18px 0 0; color:var(--muted); font-size:12.5px; }
+  .or::before, .or::after { content:""; flex:1; border-top:1px solid var(--border); }
+  .pk-btn { margin-top:14px; background:transparent; color:var(--text); border:1px solid var(--border); }
+  .pk .err { margin:12px 0 0; }
 </style></head>
 <body><main class="card">
   <h1>Sign in to Hxo</h1>
@@ -303,9 +361,54 @@ const SIGNIN_HTML: Str = r#"<!doctype html>
     <input id="token" name="token" type="password" autocomplete="current-password" autofocus required spellcheck="false">
     <button type="submit">Sign in</button>
   </form>
+  {{passkey}}
   <p class="hint">Find it on the machine running the server with <code>hxo daemon token</code>. This browser stays signed in for 30 days.</p>
 </main></body></html>
 "#
+
+/// The sign-in page's passkey button and its script (shown when the server
+/// has passkeys): asks the browser for one (Face ID on an iPhone), posts the
+/// signed answer, and goes on to the page asked for.
+const PASSKEY_SIGNIN_HTML: Str = r#"<div class="pk">
+    <div class="or"><span>or</span></div>
+    <button type="button" id="pk-btn" class="pk-btn">Sign in with a passkey</button>
+    <p class="err" id="pk-err" hidden></p>
+  </div>
+  <script>
+  (() => {
+    const btn = document.getElementById('pk-btn'), errEl = document.getElementById('pk-err');
+    if (!window.PublicKeyCredential || !window.isSecureContext) { btn.closest('.pk').hidden = true; return; }
+    if (/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent)) btn.textContent = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'Sign in with Face ID' : 'Sign in with Touch ID';
+    const b64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+    const u64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const fail = (m) => { errEl.textContent = m; errEl.hidden = false; btn.disabled = false; opts = null; fetchOpts(); };
+    // The challenge is fetched ahead: Safari starts Face ID only straight from a tap.
+    let opts = null, optsAt = 0;
+    const fetchOpts = () => fetch('/passkey/signin/options', { method: 'POST' }).then((r) => r.json()).then((o) => { opts = o; optsAt = Date.now(); }).catch(() => {});
+    fetchOpts();
+    btn.addEventListener('click', async () => {
+      btn.disabled = true; errEl.hidden = true;
+      try {
+        if (!opts || Date.now() - optsAt > 240000) await fetchOpts();
+        const o = opts; opts = null;
+        if (!o) return fail('The server could not be reached.');
+        if (o.error) return fail(o.error);
+        const cred = await navigator.credentials.get({ publicKey: {
+          challenge: b64(o.challenge), rpId: o.rpId, userVerification: 'required', timeout: 60000,
+          allowCredentials: o.allow.map((id) => ({ type: 'public-key', id: b64(id) })) } });
+        const next = document.querySelector('input[name=next]').value || '/';
+        const r = await fetch('/passkey/signin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+          id: u64(cred.rawId), clientDataJSON: u64(cred.response.clientDataJSON),
+          authenticatorData: u64(cred.response.authenticatorData), signature: u64(cred.response.signature), next }) });
+        const j = await r.json();
+        if (!r.ok || !j.ok) return fail(j.error || 'Sign-in failed.');
+        location.replace(j.next || '/');
+      } catch (e) {
+        fail(e && e.name === 'NotAllowedError' ? 'Cancelled, or no passkey for this server on this device.' : 'Passkey sign-in failed: ' + (e && e.message || e));
+      }
+    });
+  })();
+  </script>"#
 
 /// Wrong sign-in tries allowed per client in a minute, and for all clients together.
 pub const SIGNIN_TRIES_PER_CLIENT: Int = 5

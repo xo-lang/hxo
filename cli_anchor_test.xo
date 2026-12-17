@@ -1,0 +1,38 @@
+use std/path
+
+test "cd DIR && hxo daemon and hxo daemon --workspace DIR anchor every path the same" uses (clock, fs) {
+  let root = "/tmp/xo_hxo_anchor_${os.clock.now().unix_millis()}"
+  let ws = "${root}/proj"
+  os.fs.create_dir_all("${ws}/sub")?
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup anchor test") }
+  let real_ws = canonicalize_path(os.fs, ws)
+
+  let flags = ["--add-dir", "shared", "--deny-dir", "secrets", "--profile", "p.json", "--state", "st",
+    "--tls-cert", "c.pem", "--tls-key", "k.pem", "--plugin", "a=./bin/a --x", "--mcp", "m=./bin/m"]
+  // From elsewhere, naming the folder (before or after the other flags).
+  let a = anchor_cli_paths(os.fs, parse_cli_flags(List.concat([["--workspace", ws], flags])))
+  let b = anchor_cli_paths(os.fs, parse_cli_flags(List.concat([flags, ["--workspace", "${ws}/sub/.."]])))
+  for c in [a, b] {
+    expect(c.cfg.workspace) == real_ws
+    expect(c.cfg.allowed_dirs) == ["${real_ws}/shared"]
+    expect(c.cfg.disallowed_dirs) == ["${real_ws}/secrets"]
+    expect(c.profile_paths) == ["${real_ws}/p.json"]
+    expect(c.cfg.state_dir) == "${real_ws}/st"
+    expect(c.tls_cert) == "${real_ws}/c.pem"
+    expect(c.tls_key) == "${real_ws}/k.pem"
+    expect(c.plugins[0].workdir) == real_ws
+    expect(c.plugins[0].command) == "./bin/a"
+    expect(c.mcps[0].workdir) == real_ws
+  }
+  // Absolute and home paths stay as given.
+  let d = anchor_cli_paths(os.fs, parse_cli_flags(["--workspace", ws, "--add-dir", "/etc", "--deny-dir", "~/.ssh"]))
+  expect(d.cfg.allowed_dirs) == ["/etc"]
+  expect(d.cfg.disallowed_dirs) == ["~/.ssh"]
+  // No --workspace: the folder hxo started in, the same way.
+  let e = anchor_cli_paths(os.fs, parse_cli_flags(["--add-dir", "shared"]))
+  let here = canonicalize_path(os.fs, ".")
+  expect(e.cfg.workspace) == here
+  expect(e.cfg.allowed_dirs) == [path.clean(path.join(here, "shared"))]
+  expect(anchor_path(real_ws, "")) == ""
+  expect(anchor_path(real_ws, "../x")) == path.clean(path.join(real_ws, "../x"))
+}

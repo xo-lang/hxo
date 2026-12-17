@@ -2,12 +2,15 @@
 <html lang="en" data-palette="{{.palette}}">
 <head>
   <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover,interactive-widget=resizes-content"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black"/>
   <title>{{.brand_title}}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com"/>
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@100..1000&family=Google+Sans:wght@400..700&display=swap"/>
-  <link rel="stylesheet" href="/assets/app.css"/>
+  <link rel="stylesheet" href="/assets/app.css?v={{.css_v}}"/>
   <style id="theme-style">{{.theme_css}}</style>
 </head>
 <body data-initial-sid="{{.initial_sid}}" data-palette="{{.palette}}" data-model="{{.model}}">
@@ -19,6 +22,7 @@
       </div>
       <span id="sess-pill" class="sess-title"></span>
       <div class="appbar-right">
+        <button id="install-btn" class="icon-btn" hidden onclick="showInstallHelp()" title="Add to Home Screen" aria-label="Add to Home Screen"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.25" y="2.25" width="9.5" height="15.5" rx="2"/><path d="M10 6.5v6M7 9.5h6"/></svg></button>
         <button id="overview-btn" class="icon-btn" onclick="toggleOverview()" title="Toggle overview panel (⌥⌘O)" aria-label="Toggle overview panel"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="3.75" y="2.75" width="12.5" height="14.5" rx="2"/><path d="M7 7h6M7 10h6M7 13h4"/></svg></button>
       </div>
     </header>
@@ -39,12 +43,15 @@
           <span class="nav-new-plus">⚙</span>
           <span>Settings</span>
         </button>
+        <button class="nav-new-btn foot-signout" onclick="signOut()" title="Sign out" aria-label="Sign out"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.75H5.25a1.5 1.5 0 0 0-1.5 1.5v9.5a1.5 1.5 0 0 0 1.5 1.5H8M12.5 6.5 16 10l-3.5 3.5M16 10H7.5"/></svg></button>
       </div>
     </aside>
 
     <main id="main-pane" class="main is-new-chat">
       <div id="overview-card" class="overview-card"></div>
       <section id="chat" class="chat"></section>
+      <button id="jump-top" class="jump-btn jump-top" onclick="jumpChat(-1)" title="Top of the conversation" aria-label="Top of the conversation"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+      <button id="jump-bottom" class="jump-btn jump-bottom" onclick="jumpChat(1)" title="End of the conversation" aria-label="End of the conversation"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>
 
       <footer class="composer-wrap">
         <div id="landing-hero" class="landing-hero">
@@ -80,8 +87,10 @@
 
     <aside class="right">
       <div class="resizer resizer-right" data-resize="right" title="Drag to resize, double-click to reset"></div>
+      <div id="sheet-grip" class="sheet-grip" aria-hidden="true"></div>
       <div class="pane-head">
         <div id="pane-title" class="pane-title"></div>
+        <button id="tree-btn" class="icon-btn tree-btn" onclick="togglePaneTree()" title="Workspace files" aria-label="Workspace files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M4 12h10M4 18h10"/><circle cx="19" cy="6" r="1.1" fill="currentColor"/><circle cx="19" cy="12" r="1.1" fill="currentColor"/><circle cx="19" cy="18" r="1.1" fill="currentColor"/></svg></button>
         <button id="pane-max-btn" class="icon-btn" onclick="toggleMaxPane()" data-tip="Maximize Pane" aria-label="Maximize pane"></button>
         <button class="icon-btn" onclick="closePane()" title="Close (Esc)" aria-label="Close"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button>
       </div>
@@ -101,7 +110,7 @@
     </div>
   </div>
 
-  <script src="/assets/vendor.js"></script>
-  <script src="/assets/app.js"></script>
+  <script src="/assets/vendor.js?v={{.vendor_v}}"></script>
+  <script src="/assets/app.js?v={{.js_v}}"></script>
 </body>
 </html>

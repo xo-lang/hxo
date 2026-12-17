@@ -45,15 +45,39 @@ function esc(s) {
     .replace(/"/g, '&quot;');
 }
 
+// Copies text. The Clipboard API exists only on secure pages (https or
+// localhost); a phone on the LAN opens plain http, so fall back to a hidden
+// field and the copy command. Resolves true when the text was copied.
+function clip(text) {
+  const s = String(text == null ? '' : text);
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(s).then(() => true, () => clipFallback(s));
+  return Promise.resolve(clipFallback(s));
+}
+function clipFallback(s) {
+  const ta = document.createElement('textarea');
+  ta.value = s;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;';
+  document.body.appendChild(ta);
+  const prev = document.activeElement;
+  ta.focus();
+  ta.select();
+  ta.setSelectionRange(0, s.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+  ta.remove();
+  if (prev && prev.focus && prev !== document.body) prev.focus({ preventScroll: true });
+  return ok;
+}
+
 function copyCode(btn) {
   const pre = btn.closest('.md-code').querySelector('pre');
   if (!pre) return;
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(pre.textContent || '');
-  }
-  const old = btn.textContent;
-  btn.textContent = 'Copied';
-  setTimeout(() => { btn.textContent = old; }, 1200);
+  clip(pre.textContent || '').then((ok) => {
+    const old = btn.textContent;
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  });
 }
 
 function renderInline(txt) {
@@ -339,7 +363,7 @@ async function vwExport(kind, btn) {
   const flash = (t) => { if (!btn) return; const o = btn.textContent; btn.textContent = t; setTimeout(() => { btn.textContent = o; }, 1200); };
   try {
     if (kind === 'mmd') saveBlob(new Blob([vw.src], { type: 'text/plain' }), 'diagram.mmd');
-    else if (kind === 'copy-src') { await navigator.clipboard.writeText(vw.src); flash('Copied'); }
+    else if (kind === 'copy-src') { await clip(vw.src); flash('Copied'); }
     else if (kind === 'svg') { const s = await mermaidExportSvg(); saveBlob(new Blob([s.text], { type: 'image/svg+xml' }), 'diagram.svg'); }
     else if (kind === 'png') {
       const s = await mermaidExportSvg();
@@ -354,8 +378,8 @@ async function vwExport(kind, btn) {
       saveBlob(b, 'diagram.png');
     }
     else if (kind === 'csv') saveBlob(new Blob([csvOf(tableRows(vw.table))], { type: 'text/csv' }), 'table.csv');
-    else if (kind === 'copy-csv') { await navigator.clipboard.writeText(csvOf(tableRows(vw.table))); flash('Copied'); }
-    else if (kind === 'copy-md') { await navigator.clipboard.writeText(mdOf(tableRows(vw.table))); flash('Copied'); }
+    else if (kind === 'copy-csv') { await clip(csvOf(tableRows(vw.table))); flash('Copied'); }
+    else if (kind === 'copy-md') { await clip(mdOf(tableRows(vw.table))); flash('Copied'); }
   } catch (_) {
     flash('Failed');
   }
@@ -404,10 +428,11 @@ function copyMermaid(btn) {
   const card = btn.closest('.md-mermaid');
   const pre = card && card.querySelector('.mermaid-src code');
   if (!pre) return;
-  if (navigator.clipboard) navigator.clipboard.writeText(pre.textContent || '');
-  const old = btn.textContent;
-  btn.textContent = 'Copied';
-  setTimeout(() => { btn.textContent = old; }, 1200);
+  clip(pre.textContent || '').then((ok) => {
+    const old = btn.textContent;
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  });
 }
 
 async function renderMermaidBlocks(root) {
@@ -844,6 +869,11 @@ async function sendTeamPanelMsg() {
 const OV_KEY = 'hxo.overview';
 const svg = (w, body, extra = '') => `<svg width="${w}" height="${w}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${body}</svg>`;
 const ICONS = {
+  check: '<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>',
+  rowEdit: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>',
+  rowMore: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>',
+  rowDel: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  rowCheck: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
   file: svg(16, '<path d="M5 2.75h6.5L15.25 6.5v10.75H5z"/><path d="M11.5 2.75V6.5h3.75"/>'),
   folder: svg(16, '<path d="M2.75 5.25a1.5 1.5 0 0 1 1.5-1.5h3.5l1.75 2h6.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H4.25a1.5 1.5 0 0 1-1.5-1.5z"/>'),
   team: svg(16, '<circle cx="7.5" cy="7" r="2.75"/><path d="M2.75 16c.5-2.75 2.4-4.25 4.75-4.25S11.75 13.25 12.25 16"/><circle cx="13.75" cy="7.75" r="2.25"/><path d="M13 11.9c2.1-.2 3.7 1.1 4.25 3.6"/>'),
@@ -875,8 +905,22 @@ function fileGlyph(name) {
   return b ? `<span class="fbadge" style="color:${b[1]}">${b[0]}</span>` : ICONS.file;
 }
 
+// Phones and tablets (the layout's narrow breakpoint): the overview card sits
+// over the chat, so it starts closed and its state is not saved for desktop.
+const narrowMQ = window.matchMedia('(max-width: 860px)');
+let narrowOvOpen = false;
+function isNarrow() { return narrowMQ.matches; }
+
 function overviewShown() {
+  if (isNarrow()) return narrowOvOpen;
   try { return localStorage.getItem(OV_KEY) !== '0'; } catch (_) { return true; }
+}
+
+// Closes the sidebar drawer and the overview card on a narrow screen.
+function closeNarrowOverlays() {
+  if (!isNarrow()) return;
+  el('app-root').classList.remove('show-left');
+  if (narrowOvOpen) { narrowOvOpen = false; syncOverview(); }
 }
 
 const paneData = { tasks: [], subagents: [] };
@@ -961,11 +1005,22 @@ function runIcon(status, code) {
 function syncOverview() {
   const app = el('app-root');
   app.classList.toggle('overview-open', overviewShown() && !state.pane);
+  app.classList.toggle('narrow-ov', isNarrow());
   const b = el('overview-btn');
   if (b) b.classList.toggle('on', overviewShown() || !!state.pane);
 }
 
 function toggleOverview() {
+  if (isNarrow()) {
+    el('app-root').classList.remove('show-left');
+    // A phone has no room for the card: the button opens the bottom sheet, at the
+    // last tab or at the launcher (files, panels, subagents, tasks).
+    narrowOvOpen = false;
+    if (state.pane) { closePane(); return; }
+    if (state.tabs.length) { showPane(); renderPane(); } else { openNewTab(); }
+    syncOverview();
+    return;
+  }
   if (state.pane) {
     closePane();
     try { localStorage.setItem(OV_KEY, '1'); } catch (_) {}
@@ -1119,6 +1174,8 @@ function renderTabBody(t, fresh) {
         `<div class="ft-head"><span>Workspace</span><button class="icon-btn" onclick="refreshTree()" title="Refresh" aria-label="Refresh">${ICONS.refresh}</button></div>` +
         `<div id="ft-tree" class="ft-tree"></div></div>`;
       if (files.forSid !== state.sid || !files.dirs.has('')) { treeReset(); loadTreeRoot(); } else renderTree();
+      // Phone: no file yet, so start with the tree open to pick one.
+      body.classList.toggle('tree-open', isNarrow() && !t.path);
     }
     renderFileView(t);
   } else if (t.kind === 'task') {
@@ -1140,7 +1197,8 @@ function renderTabBody(t, fresh) {
       inp.value = t.q || '';
       inp.addEventListener('input', () => { t.q = inp.value; t.sel = 0; ntSearch(t); });
       inp.addEventListener('keydown', (e) => ntKey(e, t));
-      setTimeout(() => inp.focus(), 30);
+      // (Not on a touch screen, where focus would raise the keyboard over the list.)
+      if (!matchMedia('(pointer: coarse)').matches) setTimeout(() => inp.focus(), 30);
     }
     ntSearch(t);
   } else if (t.kind === 'image') {
@@ -1263,13 +1321,17 @@ async function loadTaskOutput(t) {
   if (k.status === 'running') taskPoll = setTimeout(() => { if (activeTab() === t) { loadTaskOutput(t); loadTasks(false); } }, 1500);
 }
 
+// Copies, then shows a check mark in the button for a moment.
 function copyText(s, btn) {
-  navigator.clipboard.writeText(String(s)).then(() => {
-    if (!btn) return;
+  clip(s).then((ok) => {
+    if (!btn || !ok || btn.dataset.copying) return;
+    btn.dataset.copying = '1';
     const old = btn.getAttribute('data-tip');
+    const icon = btn.innerHTML;
     btn.setAttribute('data-tip', 'Copied');
-    setTimeout(() => btn.setAttribute('data-tip', old || 'Copy'), 1200);
-  }, () => {});
+    if (btn.querySelector('svg')) btn.innerHTML = ICONS.check;
+    setTimeout(() => { btn.setAttribute('data-tip', old || 'Copy'); btn.innerHTML = icon; delete btn.dataset.copying; }, 1200);
+  });
 }
 
 // Subagents: the session keeps a record of each (and its transcript).
@@ -1556,7 +1618,15 @@ async function revealInTree(p) {
   }
   renderTree();
   const row = document.querySelector('.ft-row.current');
-  if (row) row.scrollIntoView({ block: 'nearest' });
+  // Scroll only the tree's own list: scrollIntoView also moves every box
+  // around it, and on a phone that slid the whole pane sideways toward the
+  // hidden tree drawer.
+  const list = row && row.closest('.ft-tree');
+  if (list) {
+    const r = row.getBoundingClientRect(), l = list.getBoundingClientRect();
+    if (r.top < l.top) list.scrollTop += r.top - l.top;
+    else if (r.bottom > l.bottom) list.scrollTop += r.bottom - l.bottom;
+  }
 }
 
 async function toggleDir(enc) {
@@ -1607,6 +1677,7 @@ function renderTree() {
 // Open `rel` in a file tab: the tab already showing it, else the active file
 // tab (or `replaceId`), else a new one. `line`/`lineEnd` mark a range.
 async function openFileTab(rel, line, lineEnd, replaceId, quiet) {
+  setPaneTree(false);
   let t = state.tabs.find((x) => x.kind === 'file' && x.path === rel);
   if (!t) {
     const cur = replaceId ? state.tabs.find((x) => x.id === replaceId) : activeTab();
@@ -1773,9 +1844,9 @@ function fileMenu(btn) {
   const t = activeTab();
   if (!t) return;
   popMenu(btn, [
-    { icon: ICONS.copy, label: 'Copy Content', go: () => navigator.clipboard.writeText(t.content || '') },
+    { icon: ICONS.copy, label: 'Copy Content', go: () => clip(t.content || '') },
     { icon: ICONS.download, label: 'Download File', go: () => downloadText(t.path.split('/').pop(), t.content || '') },
-    { icon: ICONS.copy, label: 'Copy Path', go: () => navigator.clipboard.writeText(t.abs || t.path) },
+    { icon: ICONS.copy, label: 'Copy Path', go: () => clip(t.abs || t.path) },
     { icon: ICONS.search, label: 'Search', go: () => openFind() },
   ]);
 }
@@ -1935,11 +2006,43 @@ function resolveRef(p) {
   return job;
 }
 
-async function openFileRef(ref) {
+async function openFileRef(ref, node) {
   const { path: p, line, lineEnd } = splitFileRef(ref);
   const v = await resolveRef(p);
-  if (!v) return; // the link's tooltip already says it is not found
+  if (!v) {
+    // Not a file here (often code that only looks like a name, such as
+    // target.arch): say so where the tap was, and stop styling it as a link.
+    noteAt(node, `No file named ${p} in this workspace`);
+    if (node) unlinkFileRef(node);
+    return;
+  }
   openFileTab(v.path, line, lineEnd, null);
+}
+
+// Turns a file link that names no file back into the text it came from.
+function unlinkFileRef(node) {
+  const ic = node.querySelector('.fl-ic');
+  if (ic) ic.remove();
+  node.classList.remove('file-link');
+  node.classList.add('file-ref-missing');
+  node.removeAttribute('data-fileref');
+  node.removeAttribute('role');
+  node.removeAttribute('tabindex');
+}
+
+// A short note that floats by an element (or mid-screen) and fades.
+function noteAt(node, text) {
+  const n = document.createElement('div');
+  n.className = 'tap-note';
+  n.textContent = text;
+  document.body.appendChild(n);
+  const r = node && node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+  const w = n.offsetWidth, h = n.offsetHeight;
+  const x = r ? Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8) : (innerWidth - w) / 2;
+  const y = r ? (r.top - h - 8 > 8 ? r.top - h - 8 : r.bottom + 8) : innerHeight / 2;
+  n.style.left = `${x}px`; n.style.top = `${y}px`;
+  requestAnimationFrame(() => n.classList.add('on'));
+  setTimeout(() => { n.classList.remove('on'); setTimeout(() => n.remove(), 250); }, 2200);
 }
 
 document.addEventListener('click', (e) => {
@@ -1954,7 +2057,7 @@ document.addEventListener('click', (e) => {
   if (!r) return;
   e.preventDefault();
   e.stopPropagation();
-  openFileRef(r.dataset.fileref);
+  openFileRef(r.dataset.fileref, r);
 }, true);
 
 document.addEventListener('mouseover', async (e) => {
@@ -1962,8 +2065,8 @@ document.addEventListener('mouseover', async (e) => {
   if (!r || r.dataset.tip || r.dataset.checking) return;
   r.dataset.checking = '1';
   const v = await resolveRef(splitFileRef(r.dataset.fileref).path);
-  // Only the tooltip changes: the link keeps its look either way (a click on
-  // one that names no file of the workspace says so in the chat).
+  // Only the tooltip changes: the link keeps its look until a click on one
+  // that names no file of the workspace, which says so and unlinks it.
   r.dataset.tip = v ? v.abs : 'Not found in this workspace';
 });
 
@@ -2438,7 +2541,7 @@ function imageMenu(btn) {
   popMenu(btn, [
     { icon: ICONS.copy, label: 'Copy Image', go: () => { lb.srcs = [src]; lb.i = 0; lbCopy(); } },
     { icon: ICONS.download, label: 'Download File', go: () => downloadUrl(src, (t.path || t.title || '').split('/').pop()) },
-    { icon: ICONS.copy, label: t.kind === 'image' ? 'Copy URL' : 'Copy Path', go: () => navigator.clipboard.writeText(t.kind === 'image' ? new URL(src, location.href).href : (t.abs || t.path)) },
+    { icon: ICONS.copy, label: t.kind === 'image' ? 'Copy URL' : 'Copy Path', go: () => clip(t.kind === 'image' ? new URL(src, location.href).href : (t.abs || t.path)) },
     { icon: svg(15, '<path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4"/>'), label: 'Open Full Size', go: () => openLightbox([src], 0) },
   ]);
 }
@@ -2611,7 +2714,8 @@ renderUI(html`<${ModelPicker} />`, el('model-picker'));
 
 function toggleSidebar() {
   const app = el('app-root');
-  if (window.matchMedia('(max-width: 860px)').matches) {
+  if (isNarrow()) {
+    if (narrowOvOpen) { narrowOvOpen = false; syncOverview(); }
     app.classList.toggle('show-left');
     return;
   }
@@ -2722,8 +2826,8 @@ function SessionList() {
       <span class="sess-meta">
         <span class="sess-age">${fmtAge(s.updated_ms)}</span>
         <span class="sess-actions">
-          <button class="sess-del" title="Rename session" onClick=${(e) => renameSessionPrompt(s.id, s.name || '', e)}>✎</button>
-          <button class="sess-del" title="Delete session" onClick=${(e) => deleteSession(s.id, e)}>×</button>
+          <button class="sess-del" title="Rename session" aria-label="Rename session" onClick=${(e) => renameSessionPrompt(s.id, s.name || '', e)} dangerouslySetInnerHTML=${{ __html: ICONS.rowEdit }}></button>
+          <button class="sess-del" title="Delete session" aria-label="Delete session" onClick=${(e) => deleteSession(s.id, e)} dangerouslySetInnerHTML=${{ __html: ICONS.rowDel }}></button>
         </span>
       </span>
     </div>`);
@@ -2914,10 +3018,10 @@ function ProjectRow({ p, all, selected, onPick, actions }) {
   return html`<div class=${'proj-row' + (selected ? ' selected' : '')} title=${p.path + (p.repo_url ? '\n' + p.repo_url : '')} onClick=${() => onPick(p)}>
     <span class="proj-name">${projectLabel(p, all)}${p.missing ? html` <span class="proj-parent">(missing)</span>` : null}</span>
     <span class="proj-meta">
-      ${selected ? html`<span class="pop-check">✓</span>` : html`<span class="proj-count">${p.sessions || ''}</span>`}
+      ${selected ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : html`<span class="proj-count">${p.sessions || ''}</span>`}
       ${actions ? html`<span class="proj-actions">
-        <button class="sess-del" title="Rename project" onClick=${(e) => { e.stopPropagation(); renameProject(p); }}>✎</button>
-        <button class="sess-del" title="More" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }}>⋯</button>
+        <button class="sess-del" title="Rename project" aria-label="Rename project" onClick=${(e) => { e.stopPropagation(); renameProject(p); }} dangerouslySetInnerHTML=${{ __html: ICONS.rowEdit }}></button>
+        <button class="sess-del" title="More" aria-label="More" onClick=${(e) => { e.stopPropagation(); setMenu(!menu); }} dangerouslySetInnerHTML=${{ __html: ICONS.rowMore }}></button>
       </span>` : null}
     </span>
   </div>
@@ -2946,7 +3050,7 @@ function ProjectPicker() {
     ${open ? html`<div class="pop-menu proj-menu">
       <div class=${'proj-row' + (!cur ? ' selected' : '')} onClick=${() => pick(null)}>
         <span class="proj-name">All projects</span>
-        <span class="proj-meta">${!cur ? html`<span class="pop-check">✓</span>` : html`<span class="proj-count">${total}</span>`}</span>
+        <span class="proj-meta">${!cur ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : html`<span class="proj-count">${total}</span>`}</span>
       </div>
       <div class="pop-sep"></div>
       <div class="pop-list">
@@ -2970,7 +3074,7 @@ function ProjectChip() {
   const live = all.filter((p) => !p.archived && !p.missing);
   const cur = projectById(draftProjectSig.value);
   const label = cur ? projectLabel(cur, all) : workspaceDisplayLabel(serverWsSig.value);
-  return html`<span class="model-picker" ref=${ref}>
+  return html`<span class="model-picker proj-chip" ref=${ref}>
     <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? cur.path : serverWsSig.value}>
       <span class="opt-icon">${FOLDER_ICON}</span><span>${label}</span><span class="dd-chev">${CHEV_DOWN}</span>
     </button>
@@ -2978,10 +3082,10 @@ function ProjectChip() {
       <div class="pop-head"><span>Start in project</span></div>
       <div class="pop-list">
         <button class=${'pop-item'} onClick=${() => { draftProjectSig.value = ''; setOpen(false); }}>
-          <span>${workspaceDisplayLabel(serverWsSig.value)} <span class="proj-parent">· server folder</span></span>${!cur ? html`<span class="pop-check">✓</span>` : null}
+          <span>${workspaceDisplayLabel(serverWsSig.value)} <span class="proj-parent">· server folder</span></span>${!cur ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
         </button>
         ${live.map((p) => html`<button key=${p.id} class="pop-item" title=${p.path} onClick=${() => { draftProjectSig.value = p.id; setOpen(false); }}>
-          <span>${projectLabel(p, all)}</span>${cur && cur.id === p.id ? html`<span class="pop-check">✓</span>` : null}
+          <span>${projectLabel(p, all)}</span>${cur && cur.id === p.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
         </button>`)}
       </div>
       <div class="pop-sep"></div>
@@ -3002,7 +3106,10 @@ function pickFolder(start = '~/') {
     wrap.className = 'fp-wrap';
     wrap.innerHTML = '<div class="fp" role="dialog" aria-modal="true">' +
       '<div class="fp-head"><input class="fp-in" autocomplete="off" spellcheck="false" placeholder="Type a folder path"/>' +
-      '<button class="fp-ok" type="button">OK</button></div><div class="fp-list"></div><div class="fp-err" hidden></div></div>';
+      '<button class="fp-ok" type="button">OK</button></div>' +
+      '<div class="fp-path" aria-hidden="true"></div>' +
+      '<div class="fp-jump"><button type="button" data-go="/">Root</button><button type="button" data-go="~">Home</button></div>' +
+      '<div class="fp-list"></div><div class="fp-err" hidden></div></div>';
     document.body.appendChild(wrap);
     const input = wrap.querySelector('.fp-in');
     const list = wrap.querySelector('.fp-list');
@@ -3040,8 +3147,24 @@ function pickFolder(start = '~/') {
       const on = list.querySelector('.fp-row.on');
       if (on) on.scrollIntoView({ block: 'nearest' });
     }
+    // The end of a long path matters most: keep it in view, and show the
+    // folder being listed as tappable segments (each one jumps there).
+    const showEnd = () => {
+      input.scrollLeft = input.scrollWidth;
+      const pathEl = wrap.querySelector('.fp-path');
+      const { dir } = split(input.value);
+      const full = expand(dir);
+      const segs = full.split('/').filter(Boolean);
+      let acc = '';
+      pathEl.innerHTML = `<button type="button" data-go="/">/</button>` + segs.map((sg) => {
+        acc += '/' + sg;
+        return `<button type="button" data-go="${esc(acc)}">${esc(sg)}</button>`;
+      }).join('<span class="fp-sep">/</span>');
+      pathEl.scrollLeft = pathEl.scrollWidth;
+    };
     async function refresh() {
       const my = ++seq;
+      showEnd();
       const { dir, part } = split(input.value);
       const v = await browse(dir);
       if (my !== seq) return;
@@ -3090,12 +3213,15 @@ function pickFolder(start = '~/') {
     list.addEventListener('click', (e) => { const r = e.target.closest('.fp-row'); if (r) into(rows[+r.dataset.i].path); });
     list.addEventListener('dblclick', (e) => { const r = e.target.closest('.fp-row'); if (r) done(rows[+r.dataset.i].path); });
     wrap.querySelector('.fp-ok').addEventListener('click', take);
+    wrap.addEventListener('click', (e) => { const b = e.target.closest('[data-go]'); if (b) into(b.dataset.go === '~' && home ? home : b.dataset.go); });
     wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) done(null); });
     (async () => {
       await browse('~');
       input.value = start === '~/' && home ? home + '/' : start;
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
+      if (!matchMedia('(pointer: coarse)').matches) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
       refresh();
     })();
   });
@@ -3208,6 +3334,8 @@ async function ensureSession(pushUrl) {
 }
 
 async function newSession(pushUrl) {
+  closeNarrowOverlays();
+  chatPinned = true;
   if (state.es) {
     state.es.close();
     state.es = null;
@@ -3239,7 +3367,10 @@ async function newSession(pushUrl) {
   el('prompt-input').focus();
 }
 
-async function selectSession(sid, pushUrl, keepDraft) {
+async function selectSession(sid, pushUrl, keepDraft, resync) {
+  // A resync reloads the same conversation in place: open panels stay open.
+  if (!resync) closeNarrowOverlays();
+  chatPinned = true;
   if (state.es) {
     state.es.close();
     state.es = null;
@@ -3280,6 +3411,7 @@ async function selectSession(sid, pushUrl, keepDraft) {
     if (snap.data.status !== 'running') { hideThinking(); setTurnRunning(false); }
     loadTurnImages(sid);
     renderMermaidBlocks(el('chat'));
+    stickToBottom(sid);
   }
   connectStream(sid);
 }
@@ -3287,6 +3419,21 @@ async function selectSession(sid, pushUrl, keepDraft) {
 function connectStream(sid) {
   const es = new EventSource(`/sessions/${encodeURIComponent(sid)}/stream?after=${state.after}`);
   state.es = es;
+  // A dropped stream (the server restarted, a deploy, the phone slept) may
+  // have missed events, or the server's log may have started over: once it
+  // is back, load the conversation again from the server rather than trust
+  // this page's view (which showed a turn as running that no longer was).
+  let dropped = false;
+  es.onerror = () => {
+    if (state.es !== es) return;
+    dropped = true;
+    // A proxy's 502 while the server restarts ends an EventSource for good: retry ourselves.
+    if (es.readyState === EventSource.CLOSED) scheduleResync(sid);
+  };
+  es.onopen = () => {
+    if (state.es !== es || !dropped) return;
+    resyncSession(sid);
+  };
   es.onmessage = (ev) => {
     try {
       const item = JSON.parse(ev.data);
@@ -3303,6 +3450,31 @@ function connectStream(sid) {
     } catch (_) {}
   });
 }
+
+let resyncTimer = null;
+function scheduleResync(sid) {
+  clearTimeout(resyncTimer);
+  resyncTimer = setTimeout(() => resyncSession(sid), 2000);
+}
+async function resyncSession(sid) {
+  clearTimeout(resyncTimer);
+  if (state.sid !== sid) return;
+  // Not while a message is on its way: its own response sorts it out.
+  if (state.pendingUser) return scheduleResync(sid);
+  const r = await api(`/sessions/${encodeURIComponent(sid)}`).catch(() => null);
+  if (state.sid !== sid) return;
+  if (!r || !r.ok) {
+    // The server is still away (or the session is gone): try again shortly.
+    if (!r || r.status >= 500 || r.status === 0) return scheduleResync(sid);
+    return;
+  }
+  selectSession(sid, false, true, true);
+}
+// The phone woke up or the tab came back: a stream that ended while away is reopened.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !state.sid) return;
+  if (!state.es || state.es.readyState === EventSource.CLOSED) resyncSession(state.sid);
+});
 
 // ---- Chat transcript -------------------------------------------------------
 // The transcript is a signal of items rendered by <Chat>. Event handlers add
@@ -3344,7 +3516,7 @@ function Pending() {
   const parts = [];
   if (secs >= 1) parts.push(`${secs}s`);
   if (thinkLiveTok > 0) parts.push(`↓ ${fmtTokens(thinkLiveTok)} tokens`);
-  return html`<div class="pending-think"><span class="shimmer-text">${icon} ${thinkWordCur}...</span>${parts.length ? html` <span style="color:var(--muted)">(${parts.join(' · ')})</span>` : null}</div>`;
+  return html`<div class="pending-think"><span class="shimmer-text"><span class="think-ic">${icon} </span>${thinkWordCur}...</span>${parts.length ? html` <span style="color:var(--muted)">(${parts.join(' · ')})</span>` : null}</div>`;
 }
 
 function Braille() {
@@ -3530,7 +3702,7 @@ function UserActions({ item }) {
   const [copied, setCopied] = useState(false);
   const b = item.bar || {};
   const copy = () => {
-    navigator.clipboard.writeText(item.text || '').then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
+    clip(item.text || '').then((ok) => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1200); } });
   };
   return html`<div class="user-actions">
     ${item.ts ? html`<span class="ua-time" data-tip=${fullTime(item.ts)}>${agoText(item.ts)}</span>` : null}
@@ -3635,11 +3807,19 @@ function ChatItem({ item }) {
   }
 }
 
+// The chat follows new text only while you are at its end: scroll up and it
+// stays where you are; come back down (or send a message) and it follows again.
+let chatPinned = true;
+el('chat').addEventListener('scroll', () => {
+  const c = el('chat');
+  chatPinned = c.scrollHeight - c.clientHeight - c.scrollTop < 60;
+}, { passive: true });
+
 function Chat() {
   const items = chatSig.value;
   useEffect(() => {
     const c = el('chat');
-    c.scrollTop = c.scrollHeight;
+    if (chatPinned) c.scrollTop = c.scrollHeight;
     renderMermaidBlocks(c);
   });
   return items.map((item) => html`<${ChatItem} key=${item.id} item=${item} />`);
@@ -3890,6 +4070,13 @@ async function submitQuestionCard(itemId, qid, declined, btn) {
 
 async function rewindTurn(turn) {
   if (!state.sid) return;
+  const ok = await uiDialog({
+    title: 'Rewind to here?',
+    message: `The conversation goes back to before turn ${turn}, and files the agent changed since then are restored to how they were. This cannot be undone.`,
+    okLabel: 'Rewind',
+    danger: true,
+  });
+  if (!ok) return;
   const r = await api(`/sessions/${encodeURIComponent(state.sid)}/rewind`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -4229,6 +4416,7 @@ async function handleWebSlash(txt) {
 function scrollChatToBottom() {
   const chat = el('chat');
   if (!chat) return;
+  chatPinned = true;
   chat.scrollTop = chat.scrollHeight;
   requestAnimationFrame(() => {
     chat.scrollTop = chat.scrollHeight;
@@ -4285,9 +4473,20 @@ async function sendPrompt() {
 }
 
 async function cancelRun() {
-  if (state.sid) {
-    await api(`/sessions/${encodeURIComponent(state.sid)}/cancel`, { method: 'POST' });
-  }
+  const sid = state.sid;
+  if (!sid) return;
+  await api(`/sessions/${encodeURIComponent(sid)}/cancel`, { method: 'POST' });
+  // Stop always ends the spinner: if the server has no turn running (it
+  // restarted, or the turn already ended), this page was out of date.
+  setTimeout(async () => {
+    if (state.sid !== sid) return;
+    const r = await api(`/sessions/${encodeURIComponent(sid)}`);
+    if (state.sid === sid && r.ok && r.data.status !== 'running') {
+      hideThinking();
+      setTurnRunning(false);
+      resyncSession(sid);
+    }
+  }, 1500);
 }
 
 // Settings: a large dialog with a page list on the left and, on the right,
@@ -4402,6 +4601,8 @@ function renderSettings() {
     body += '<div id="set-plugins"><p class="set-sub">Loading…</p></div>';
     loadSettingsPlugins();
   } else if (settingsPage === 'access') {
+    body += '<div id="set-passkeys"></div>';
+    loadPasskeys();
     body += settingsGroup('This browser', settingsRow('Sign out', 'Forget the access token in this browser. To come back, sign in with the token again (hxo daemon token on the machine running the server).',
       '<button class="btn btn-sm btn-danger" onclick="signOut()">Sign out</button>'));
   } else if (settingsPage === 'conversation') {
@@ -4426,6 +4627,74 @@ async function loadSettingsPlugins() {
     mounted.map((p) => settingsRow(`#${p.id} ${esc(p.name)}`, '', `<span class="set-muted">${esc(p.state)} · ${p.active_effects} fx</span>`)).join('') +
     '</div></details>';
   host.innerHTML = html;
+}
+
+// Passkeys (passkey.xo): sign in with Face ID, Touch ID or a security key
+// instead of the token. Browsers offer them on HTTPS (a Fly.io hub) or localhost.
+const pkB64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+const pkU64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function passkeyWord() {
+  const ua = navigator.userAgent;
+  if (/iPhone|iPad|iPod/.test(ua)) return 'Face ID';
+  if (/Macintosh/.test(ua)) return 'Touch ID';
+  return 'a passkey';
+}
+async function loadPasskeys() {
+  const r = await api('/passkey/list');
+  const host = el('set-passkeys');
+  if (!host || settingsPage !== 'access') return;
+  if (!r.ok) { host.innerHTML = ''; return; }
+  const d = r.data;
+  const usable = d.available && window.PublicKeyCredential && window.isSecureContext;
+  const when = (ms) => ms ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'never';
+  let rows = (d.passkeys || []).map((k) => settingsRow(esc(k.name),
+    `Added ${esc(when(k.created_ms))} · last used ${esc(when(k.last_used_ms))}`,
+    `<button class="btn btn-sm btn-danger" onclick="deletePasskey('${esc(k.id)}','${esc(k.name)}')">Remove</button>`)).join('');
+  rows += usable
+    ? settingsRow(`Sign in with ${esc(passkeyWord())}`, `Save a passkey on this device for ${esc(d.site)}. The sign-in page then offers it instead of the token.`,
+      '<button class="btn btn-sm btn-accent" onclick="addPasskey()">Set up</button>')
+    : settingsRow('Not available here', 'Browsers offer passkeys only on a secure page: open this server over HTTPS on its domain name (a Fly.io hub at its .fly.dev address), or on localhost.', '');
+  host.innerHTML = settingsGroup('Passkeys', rows, 'The access token keeps working either way.');
+}
+async function addPasskey() {
+  // The challenge first: Safari starts Face ID only straight from a tap, so
+  // nothing slow may come between the dialog's button and create().
+  const o = await api('/passkey/register/options', { method: 'POST' });
+  if (!o.ok) return uiDialog({ title: 'Passkey not set up', message: (o.data && o.data.error) || 'The server refused.', okLabel: 'OK', cancelLabel: '' });
+  const name = await uiDialog({ title: 'Name this passkey', message: 'So you can tell it apart in this list later.', input: { value: /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad/.test(navigator.userAgent) ? 'iPad' : /Macintosh/.test(navigator.userAgent) ? 'Mac' : 'This device' }, okLabel: 'Continue' });
+  if (name == null) return;
+  let cred;
+  try {
+    cred = await navigator.credentials.create({ publicKey: {
+      challenge: pkB64(o.data.challenge),
+      rp: { id: o.data.rpId, name: o.data.rpName },
+      user: { id: pkB64(o.data.userId), name: o.data.userName, displayName: o.data.userDisplayName },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+      excludeCredentials: (o.data.exclude || []).map((id) => ({ type: 'public-key', id: pkB64(id) })),
+      attestation: 'none',
+      timeout: 60000,
+    } });
+  } catch (e) {
+    if (e && e.name === 'InvalidStateError') return uiDialog({ title: 'Already set up', message: 'This device already has a passkey for this server.', okLabel: 'OK', cancelLabel: '' });
+    if (e && e.name === 'NotAllowedError') return;
+    return uiDialog({ title: 'Passkey not set up', message: String((e && e.message) || e), okLabel: 'OK', cancelLabel: '' });
+  }
+  const resp = cred.response;
+  const pub = resp.getPublicKey && resp.getPublicKey();
+  if (!pub) return uiDialog({ title: 'Passkey not set up', message: 'This browser does not share the new key (it needs Safari 16, Chrome 85 or later).', okLabel: 'OK', cancelLabel: '' });
+  const r = await api('/passkey/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+    id: pkU64(cred.rawId), name: name.trim(),
+    clientDataJSON: pkU64(resp.clientDataJSON), authenticatorData: pkU64(resp.getAuthenticatorData()),
+    publicKey: pkU64(pub), publicKeyAlgorithm: resp.getPublicKeyAlgorithm(),
+  }) });
+  if (!r.ok) return uiDialog({ title: 'Passkey not set up', message: (r.data && r.data.error) || 'The server refused it.', okLabel: 'OK', cancelLabel: '' });
+  loadPasskeys();
+}
+async function deletePasskey(id, name) {
+  if (!(await uiConfirm(`Remove ${name}?`, 'That device can no longer sign in with it. Remove it from the device too (Settings › Passwords) to tidy up.', { okLabel: 'Remove', danger: true }))) return;
+  await api('/passkey/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+  loadPasskeys();
 }
 
 async function signOut() {
@@ -4636,3 +4905,295 @@ syncMaxBtn();
 document.addEventListener('keydown', (e) => {
   if (e.target && e.target.id === 'pane-ask-in' && e.key === 'Enter') { e.preventDefault(); paneAsk(); }
 });
+
+// Narrow screens: a tap on the dimmed chat closes the drawer or card over it;
+// crossing the breakpoint (a rotated tablet) re-lays them out.
+// (The dimmed layer is the grid's ::after, so taps on it reach the grid.)
+el('main-pane').parentElement.addEventListener('click', (e) => {
+  if (e.target.closest('.left')) return;
+  if (!isNarrow()) return;
+  const app = el('app-root');
+  if (state.pane && !e.target.closest('.right') && e.target.classList.contains('app-grid')) { e.preventDefault(); e.stopPropagation(); closePane(); return; }
+  const ovOpen = narrowOvOpen && app.classList.contains('overview-open');
+  if (!app.classList.contains('show-left') && !ovOpen) return;
+  if (ovOpen && e.target.closest('#overview-card')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeNarrowOverlays();
+}, true);
+narrowMQ.addEventListener('change', () => { el('app-root').classList.remove('show-left'); narrowOvOpen = false; syncOverview(); });
+
+// Bottom sheet (narrow screens): drag the grip or the tab row down to close it.
+(function sheetDrag() {
+  const pane = document.querySelector('.right');
+  if (!pane) return;
+  let y0 = null, dy = 0;
+  const start = (e) => {
+    if (!isNarrow() || !state.pane) return;
+    const grip = e.target.closest('#sheet-grip');
+    const head = e.target.closest('.pane-head');
+    if (!grip && !(head && !e.target.closest('button, input, .ptab'))) return;
+    y0 = e.touches ? e.touches[0].clientY : e.clientY; dy = 0;
+    pane.classList.add('dragging');
+  };
+  const move = (e) => {
+    if (y0 === null) return;
+    dy = Math.max(0, (e.touches ? e.touches[0].clientY : e.clientY) - y0);
+    pane.style.transform = dy ? `translateY(${dy}px)` : '';
+  };
+  const end = () => {
+    if (y0 === null) return;
+    y0 = null;
+    pane.classList.remove('dragging');
+    if (dy > Math.min(140, pane.clientHeight * 0.25)) {
+      pane.style.transform = 'translateY(100%)';
+      setTimeout(() => { pane.style.transform = ''; closePane(); }, 180);
+    } else {
+      pane.style.transform = '';
+    }
+  };
+  pane.addEventListener('touchstart', start, { passive: true });
+  pane.addEventListener('mousedown', start);
+  window.addEventListener('touchmove', move, { passive: true });
+  window.addEventListener('mousemove', move);
+  window.addEventListener('touchend', end);
+  window.addEventListener('mouseup', end);
+})();
+
+// Phones: the app is as tall as the visible area, so the composer sits on the
+// keyboard instead of being scrolled off with the page.
+if (window.visualViewport) {
+  const fitVV = () => {
+    const root = document.documentElement;
+    if (!isNarrow()) { root.style.removeProperty('--vvh'); return; }
+    // Keyboard up: it covers the home bar, so the composer drops that inset.
+    const kb = root.clientHeight - visualViewport.height > 120;
+    root.classList.toggle('kb-open', kb);
+    // A Home Screen app owns the whole screen, but iOS reports a visible
+    // height short by the status bar there (a band was left under the
+    // composer). With no keyboard up, use the screen's own height.
+    const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+    root.classList.toggle('standalone', standalone);
+    // (Only when the page runs under the status bar, i.e. a safe-area top;
+    // with an opaque status bar the page starts below it and its own height
+    // is right.)
+    const app = document.querySelector('.app');
+    const underBar = !!app && parseFloat(getComputedStyle(app).paddingTop) > 0;
+    if (standalone && underBar && !kb) {
+      const portrait = matchMedia('(orientation: portrait)').matches;
+      const sh = portrait ? Math.max(screen.width, screen.height) : Math.min(screen.width, screen.height);
+      root.style.setProperty('--vvh', `${Math.max(sh, Math.round(visualViewport.height))}px`);
+      root.style.setProperty('--vvt', '0px');
+      return;
+    }
+    root.style.setProperty('--vvh', `${Math.round(visualViewport.height)}px`);
+    root.style.setProperty('--vvt', `${Math.round(visualViewport.offsetTop)}px`);
+  };
+  visualViewport.addEventListener('resize', fitVV);
+  window.addEventListener('orientationchange', () => setTimeout(fitVV, 300));
+  visualViewport.addEventListener('scroll', fitVV);
+  // The keyboard slides in over ~half a second and iOS reports the visible
+  // area along the way (and moves it again to show the caret), so measure
+  // every frame for a moment after a field gains or loses focus.
+  let until = 0;
+  const follow = () => { fitVV(); if (performance.now() < until) requestAnimationFrame(follow); };
+  const settle = () => { const run = performance.now() >= until; until = performance.now() + 900; if (run) requestAnimationFrame(follow); };
+  document.addEventListener('focusin', settle);
+  document.addEventListener('focusout', settle);
+  narrowMQ.addEventListener('change', fitVV);
+  fitVV();
+  // The page itself never scrolls on a phone; iOS can still nudge it at the
+  // end of a drag, which moves the app bar out of view. Put it back (not while
+  // the keyboard is up, when iOS moves it on purpose to show the field).
+  // Boxes that only hold others never scroll on a phone, but scrollIntoView
+  // and iOS drags past a list's end can still shift them, which hid the app
+  // bar or slid the file view aside. Put any such shift back at once.
+  const FIXED_BOX = '.app, .app-grid, .main, .right, .pane-body, .fv, .ft, .appbar';
+  document.addEventListener('scroll', (e) => {
+    const t = e.target;
+    if (!isNarrow() || !(t instanceof Element) || !t.matches(FIXED_BOX)) return;
+    if (t.scrollTop) t.scrollTop = 0;
+    if (t.scrollLeft) t.scrollLeft = 0;
+  }, { capture: true, passive: true });
+  window.addEventListener('scroll', () => {
+    if (isNarrow() && !document.documentElement.classList.contains('kb-open') && (window.scrollY || window.scrollX)) window.scrollTo(0, 0);
+  }, { passive: true });
+}
+
+// Phones: a placeholder short enough for one line.
+(function phonePlaceholder() {
+  const ta = el('prompt-input');
+  if (!ta) return;
+  const long = ta.getAttribute('placeholder') || '';
+  const fit = () => { ta.setAttribute('placeholder', isNarrow() ? 'Ask anything, / for commands' : long); };
+  narrowMQ.addEventListener('change', fit);
+  fit();
+})();
+
+// Phones: the page never scrolls, only things inside it that can (the chat,
+// lists, code and tables); a tap outside a text field puts the keyboard away.
+(function phoneTouch() {
+  const canScroll = (n, dx, dy) => {
+    for (; n && n !== document.body && n.nodeType === 1; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      const y = /(auto|scroll)/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 1;
+      const x = /(auto|scroll)/.test(cs.overflowX) && n.scrollWidth > n.clientWidth + 1;
+      if ((Math.abs(dy) >= Math.abs(dx) && y) || (Math.abs(dx) > Math.abs(dy) && x)) return true;
+    }
+    return false;
+  };
+  let x0 = 0, y0 = 0;
+  document.addEventListener('touchstart', (e) => {
+    x0 = e.touches[0].clientX; y0 = e.touches[0].clientY;
+    if (!isNarrow()) return;
+    const a = document.activeElement;
+    const field = (n) => n && n.closest && n.closest('input, textarea, select, [contenteditable="true"]');
+    if (a && field(a) && !field(e.target) && !e.target.closest('.composer-box, .ui-dialog, .fp')) a.blur();
+  }, { passive: true });
+  // Decided once per gesture (on its first move), not on every move.
+  let verdict = null;
+  document.addEventListener('touchstart', () => { verdict = null; }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (!isNarrow() || e.touches.length > 1) return;
+    if (verdict === null) {
+      const dx = e.touches[0].clientX - x0, dy = e.touches[0].clientY - y0;
+      if (!dx && !dy) return;
+      verdict = canScroll(e.target, dx, dy);
+    }
+    if (!verdict) e.preventDefault();
+  }, { passive: false });
+})();
+
+// Touch screens have no hover, but a tapped element keeps :hover until the
+// next tap elsewhere, so it looks stuck highlighted. Drop the :hover rules.
+(function dropStickyHover() {
+  if (!matchMedia('(hover: none)').matches) return;
+  const strip = (rules) => {
+    for (let i = rules.length - 1; i >= 0; i--) {
+      const r = rules[i];
+      if (r.cssRules && !r.selectorText) { strip(r.cssRules); continue; }
+      if (!r.selectorText || !r.selectorText.includes(':hover')) continue;
+      const keep = r.selectorText.split(',').filter((sel) => !sel.includes(':hover'));
+      if (keep.length) r.selectorText = keep.join(','); else r.parentRule ? r.parentRule.deleteRule(i) : r.parentStyleSheet.deleteRule(i);
+    }
+  };
+  for (const sh of document.styleSheets) { try { strip(sh.cssRules); } catch (_) {} }
+})();
+
+// Off-screen messages are laid out at an estimated height (content-visibility),
+// so the last ones grow as they are first drawn: keep a just-opened
+// conversation pinned to its end for a moment, until a scroll of yours.
+function stickToBottom(sid) {
+  const c = el('chat');
+  if (!c) return;
+  let frames = 0, last = -1, quiet = 0, mine = false;
+  const stop = () => { mine = true; };
+  c.addEventListener('wheel', stop, { once: true, passive: true });
+  c.addEventListener('touchstart', stop, { once: true, passive: true });
+  const step = () => {
+    if (mine || state.sid !== sid || ++frames > 90) return;
+    c.scrollTop = c.scrollHeight;
+    quiet = c.scrollHeight === last ? quiet + 1 : 0;
+    last = c.scrollHeight;
+    if (quiet < 3) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// Phones: the files (or tasks) list is a drawer from the right over the file,
+// opened by the list button in the pane's header; picking a file closes it.
+function setPaneTree(on) {
+  const body = el('pane-body');
+  if (body) body.classList.toggle('tree-open', !!on);
+}
+function togglePaneTree() {
+  const body = el('pane-body');
+  if (body) setPaneTree(!body.classList.contains('tree-open'));
+}
+el('pane-body').addEventListener('click', (e) => {
+  const body = el('pane-body');
+  if (!isNarrow() || !body.classList.contains('tree-open')) return;
+  if (e.target.closest('.ft')) {
+    // A task picked in the list: show its output.
+    if (e.target.closest('#task-list [data-tid], #task-list .ft-row')) setTimeout(() => setPaneTree(false), 0);
+    return;
+  }
+  e.preventDefault(); e.stopPropagation();
+  setPaneTree(false);
+}, true);
+
+// Scrolling the chat shows an up arrow near the top and a down arrow above the
+// composer (each only when there is a way to go); they fade out 0.9 s after you stop.
+(function jumpArrows() {
+  const c = el('chat');
+  const up = el('jump-top'), down = el('jump-bottom');
+  if (!c || !up || !down) return;
+  let hideT = 0;
+  const hide = () => { up.classList.remove('on'); down.classList.remove('on'); };
+  c.addEventListener('scroll', () => {
+    const far = c.clientHeight * 0.75;
+    up.classList.toggle('on', c.scrollTop > far);
+    down.classList.toggle('on', c.scrollHeight - c.clientHeight - c.scrollTop > far);
+    clearTimeout(hideT);
+    hideT = setTimeout(hide, 900);
+  }, { passive: true });
+  // Hovering or pressing an arrow keeps it up.
+  for (const b of [up, down]) b.addEventListener('pointerenter', () => clearTimeout(hideT));
+  window.jumpChat = (dir) => {
+    clearTimeout(hideT);
+    hide();
+    // Straight there, no animated scroll: a brief fade hides the cut.
+    c.classList.add('beam');
+    requestAnimationFrame(() => {
+      c.scrollTop = dir < 0 ? 0 : c.scrollHeight;
+      requestAnimationFrame(() => c.classList.remove('beam'));
+    });
+  };
+})();
+// The down arrow sits just above the composer, however tall it grows.
+(function trackComposer() {
+  const w = document.querySelector('.composer-wrap');
+  if (!w || !window.ResizeObserver) return;
+  new ResizeObserver(() => el('main-pane').style.setProperty('--composer-h', `${w.offsetHeight}px`)).observe(w);
+})();
+
+
+// Add to Home Screen. iOS lets no page add itself, so the header button (shown
+// on an iPhone or iPad browser, never inside the Home Screen app itself)
+// explains the two taps for the browser in use; where the browser offers its
+// own install prompt (Android, desktop Chrome), the button opens that.
+let installPrompt = null;
+function isHomeScreenApp() {
+  return navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+}
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function updateInstallBtn() {
+  const b = el('install-btn');
+  if (b) b.hidden = isHomeScreenApp() || !(isIOS() || installPrompt);
+}
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; updateInstallBtn(); });
+window.addEventListener('appinstalled', () => { installPrompt = null; updateInstallBtn(); });
+updateInstallBtn();
+async function showInstallHelp() {
+  if (installPrompt) {
+    installPrompt.prompt();
+    await installPrompt.userChoice.catch(() => null);
+    installPrompt = null;
+    updateInstallBtn();
+    return;
+  }
+  const ua = navigator.userAgent;
+  const steps = /CriOS/.test(ua)
+    ? '1. Tap the Share button at the right end of the address bar (or ⋯, then Share).\n2. Choose Add to Home Screen.\n3. Tap Add.'
+    : /FxiOS|EdgiOS/.test(ua)
+      ? '1. Open the browser menu and tap Share.\n2. Choose Add to Home Screen.\n3. Tap Add.'
+      : '1. Tap the Share button (the square with an arrow) in the toolbar.\n2. Scroll down and choose Add to Home Screen.\n3. Tap Add.';
+  await uiDialog({
+    title: 'Add Hxo to your Home Screen',
+    message: steps + '\n\nIt then opens full screen like an app, without the browser bars. Sign in once there: it keeps its own sign-in.',
+    okLabel: 'Got it',
+    cancelLabel: '',
+  });
+}

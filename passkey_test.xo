@@ -1,0 +1,97 @@
+use std/base64
+use std/crypto
+use std/json
+
+fn pk_u64(b: Bytes) -> Str { base64.encode(b, base64.Base64.RawUrl) }
+
+fn pk_cat(xs: List[Bytes]) -> Bytes {
+  var bb = BytesBuilder.new()
+  for x in xs { bb.write(x) }
+  bb.freeze()
+}
+
+/// authenticatorData as a phone sends it: the site's hash, flags, a counter.
+fn pk_auth_data(rp_id: Str, flags: Int) -> Bytes {
+  var f = BytesBuilder.new()
+  f.write_byte(UInt8(flags))
+  pk_cat([crypto.sha256(rp_id.bytes()), f.freeze(), b"\x00\x00\x00\x01"])
+}
+
+fn pk_client_data(typ: Str, challenge: Str, origin: Str) -> Bytes {
+  "{\"type\":\"${typ}\",\"challenge\":\"${challenge}\",\"origin\":\"${origin}\",\"crossOrigin\":false}".bytes()
+}
+
+test "passkeys: a registered key signs in; a wrong site, origin, challenge, flag or signature is refused" uses (clock, fs, rand, sync) {
+  let dir = "/tmp/xo_hxo_passkey_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup passkey test") }
+  let file = "${dir}/.hxo/passkeys.json"
+  let st = new_passkey_state(file)
+  let rp = "hub.example"
+  let origin = "https://hub.example"
+  let secret = "server-token-for-test"
+  let now = 1000000
+
+  // The phone's key pair.
+  let priv = crypto.ecdsa_private_key(crypto.KeyAlg.EcdsaP256, crypto.sha256("phone".bytes()))?
+  let spki = crypto.marshal_public_key(priv.public_key())
+
+  // Registration.
+  let c1 = st.new_challenge(secret, "create", now)
+  let reg = fn(c: Str, o: Str, r: Str, flags: Int, alg: Int) -> json.Value {
+    json.parse_value("{\"id\":\"Y3JlZC0x\",\"name\":\"iPhone\",\"publicKeyAlgorithm\":${alg}," +
+      "\"clientDataJSON\":\"${pk_u64(pk_client_data("webauthn.create", c, o))}\"," +
+      "\"authenticatorData\":\"${pk_u64(pk_auth_data(r, flags))}\"," +
+      "\"publicKey\":\"${pk_u64(spki)}\"}") ?? _ => json.Value.Null
+  }
+  match verify_registration(st, reg(c1, origin, rp, 5, -7), origin, rp, now) {
+    Ok(k) => {
+      expect(k.name) == "iPhone"
+      expect(add_passkey(os.fs, st, k)) == true
+    }
+    Err(e) => expect(e) == ""
+  }
+  // The same challenge twice: used up.
+  expect(verify_registration(st, reg(c1, origin, rp, 5, -7), origin, rp, now).is_err()) == true
+  // Not user-verified (flags 1: present only), another site, another origin, another algorithm.
+  let c2 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, reg(c2, origin, rp, 1, -7), origin, rp, now).is_err()) == true
+  let c3 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, reg(c3, origin, "evil.example", 5, -7), origin, rp, now).is_err()) == true
+  let c4 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, reg(c4, "https://evil.example", rp, 5, -7), origin, rp, now).is_err()) == true
+  let c5 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, reg(c5, origin, rp, 5, -257), origin, rp, now).is_err()) == true
+  // A challenge past its five minutes.
+  let c6 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, reg(c6, origin, rp, 5, -7), origin, rp, now + PASSKEY_CHALLENGE_MS + 1).is_err()) == true
+
+  let keys = load_passkeys(os.fs, file)
+  expect(keys.len()) == 1
+  expect(keys[0].id) == "Y3JlZC0x"
+
+  // Sign-in: the phone signs authenticatorData || SHA-256(clientDataJSON).
+  let sign_in = fn(c: Str, typ: Str, r: Str, tamper: Bool) -> json.Value {
+    let cd = pk_client_data(typ, c, origin)
+    let ad = pk_auth_data(r, 5)
+    let sig = crypto.sign(os.rand, priv, crypto.Hash.Sha256, pk_cat([ad, crypto.sha256(cd)])) ?? _ => b""
+    let ad2 = if tamper { pk_auth_data(r, 7) } else { ad }
+    json.parse_value("{\"id\":\"Y3JlZC0x\",\"clientDataJSON\":\"${pk_u64(cd)}\",\"authenticatorData\":\"${pk_u64(ad2)}\",\"signature\":\"${pk_u64(sig)}\"}") ?? _ => json.Value.Null
+  }
+  let g1 = st.new_challenge(secret, "get", now)
+  match verify_assertion(st, keys, sign_in(g1, "webauthn.get", rp, false), origin, rp, now) {
+    Ok(i) => expect(i) == 0
+    Err(e) => expect(e) == ""
+  }
+  // A registration challenge cannot sign in; nor a changed authenticatorData; nor an unknown key.
+  let g2 = st.new_challenge(secret, "create", now)
+  expect(verify_assertion(st, keys, sign_in(g2, "webauthn.get", rp, false), origin, rp, now).is_err()) == true
+  let g3 = st.new_challenge(secret, "get", now)
+  expect(verify_assertion(st, keys, sign_in(g3, "webauthn.get", rp, true), origin, rp, now).is_err()) == true
+  let g4 = st.new_challenge(secret, "get", now)
+  expect(verify_assertion(st, [], sign_in(g4, "webauthn.get", rp, false), origin, rp, now).is_err()) == true
+
+  // Removing it.
+  expect(remove_passkey(os.fs, st, "Y3JlZC0x")) == true
+  expect(load_passkeys(os.fs, file).len()) == 0
+  expect(remove_passkey(os.fs, st, "Y3JlZC0x")) == false
+}

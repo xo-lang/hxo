@@ -8,6 +8,12 @@ use std/http
 use std/json
 use std/path
 
+/// Cache-Control for a Web UI file: kept for good when the URL names its
+/// version (`?v=`, a content hash), else checked again on each load.
+fn asset_cache(req: http.Request) -> Str {
+  if (req.query("v") ?? "") != "" { "public, max-age=31536000, immutable" } else { "no-cache" }
+}
+
 fn json_resp(status: Int, body: Str) -> http.Response {
   http.text(status, body).with_header("Content-Type", "application/json")
 }
@@ -363,7 +369,7 @@ pub fn build_daemon_router(
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
   let owners = new_owner_cache()
-  r.wrap(auth_middleware(auth_token, public_listen, Some(os)))
+  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(os.env.get("HOME") ?? "")))
   // Sessions someone is watching here (an open event stream): with the ones
   // running a turn, what this process claims when a hub asks (?live=1).
   let watched: Mutex[Map[Str, Int]] = Mutex.new({})
@@ -719,7 +725,7 @@ pub fn build_daemon_router(
       None => cfg
     }
     let html = render_web_ui_html(rt, live, "")
-    Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
+    Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-cache"))
   })
 
   r.handle("GET /s/{id}", fn(req: http.Request) -> http.Response ! Str {
@@ -730,19 +736,22 @@ pub fn build_daemon_router(
       None => cfg
     }
     let html = render_web_ui_html(rt, live, sid)
-    Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8"))
+    Ok(http.text(200, html).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-cache"))
   })
 
+  // The page links each Web UI file with its content hash (`?v=`): a URL that
+  // names a version is cached for good, since the next build links another;
+  // a bare URL is checked on each load (phones kept old copies otherwise).
   r.handle("GET /assets/app.css", fn(_req: http.Request) -> http.Response ! Str {
-    Ok(http.text(200, WEB_APP_CSS).with_header("Content-Type", "text/css; charset=utf-8"))
+    Ok(http.text(200, WEB_APP_CSS).with_header("Content-Type", "text/css; charset=utf-8").with_header("Cache-Control", asset_cache(_req)))
   })
 
   r.handle("GET /assets/vendor.js", fn(_req: http.Request) -> http.Response ! Str {
-    Ok(http.text(200, WEB_VENDOR_JS).with_header("Content-Type", "application/javascript; charset=utf-8"))
+    Ok(http.text(200, WEB_VENDOR_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", asset_cache(_req)))
   })
 
   r.handle("GET /assets/app.js", fn(_req: http.Request) -> http.Response ! Str {
-    Ok(http.text(200, WEB_APP_JS).with_header("Content-Type", "application/javascript; charset=utf-8"))
+    Ok(http.text(200, WEB_APP_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", asset_cache(_req)))
   })
 
   r.handle("GET /ui/manifest", fn(_req: http.Request) -> http.Response ! Str {
@@ -1080,6 +1089,7 @@ pub fn build_daemon_router(
     let home = os.env.get("HOME") ?? ""
     if (raw == "~" || raw.starts_with("~/")) && home != "" { raw = path.join(home, raw[1..raw.len()]) }
     if raw == "" { return Ok(json_err(400, "missing 'path'")) }
+    raw = anchor_path(cfg.workspace, raw)
     if os.fs.read_dir(raw).is_err() { return Ok(json_err(400, "not a folder: ${raw}")) }
     let p0 = ensure_project(os.fs, reg, raw, os.clock.now().unix_millis()) ?? e => return Ok(json_err(500, e))
     let name = ambient.get_str(v, "name").trim()
@@ -1335,7 +1345,8 @@ pub fn build_daemon_router(
     let raw = req.body.to_str_lossy().trim()
     let v = if raw == "" { ambient.jobj([]) } else { json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}")) }
     let ws0 = ambient.get_str(v, "workspace").trim()
-    let ws = if ws0 != "" { ws0 } else { cfg.workspace }
+    // A relative folder is inside the server's folder, not wherever the process started.
+    let ws = if ws0 != "" { anchor_path(cfg.workspace, ws0) } else { cfg.workspace }
     let m0 = ambient.get_str(v, "mode").trim()
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()

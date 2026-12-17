@@ -1,0 +1,335 @@
+// Passkeys: sign in to an hxo server with Face ID, Touch ID or a security key
+// (WebAuthn), instead of pasting its access token.
+//
+// A browser offers passkeys only on a secure page: HTTPS with a trusted
+// certificate on a domain name (a Fly.io hub at APP.fly.dev), or localhost.
+// The server keeps each passkey's public key in `~/.hxo/passkeys.json`; a
+// passkey sign-in gets the same cookie as the token, so everything else is
+// unchanged and the token keeps working.
+//
+// Setting one up needs a signed-in browser. Signing in needs no token: the
+// browser proves it holds a registered key by signing a one-time challenge,
+// checked here (ES256: ECDSA P-256 over authenticatorData || SHA-256 of the
+// client data). Attestation is not asked for ("none"): which authenticator
+// made the key does not matter, only that it is the one registered.
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+/// One registered passkey.
+pub struct Passkey {
+  /// The credential id, base64url without padding.
+  id: Str
+  /// The public key: SubjectPublicKeyInfo DER, standard base64.
+  key: Str
+  /// What the user called it ("iPhone"), shown in Settings.
+  name: Str
+  created_ms: Int
+  last_used_ms: Int = 0
+}
+
+/// How long a challenge may be answered.
+pub const PASSKEY_CHALLENGE_MS: Int = 5 * 60 * 1000
+
+/// COSE algorithm ES256, the only one accepted (every platform authenticator
+/// offers it).
+pub const COSE_ES256: Int = -7
+
+/// The server side of passkeys: the challenges handed out and not yet
+/// answered, and where the keys are kept.
+pub struct PasskeyState {
+  file: Str
+  /// challenge (base64url) -> (purpose "create" or "get", expiry ms).
+  challenges: Mutex[Map[Str, (Str, Int)]]
+  seq: Atomic[Int]
+  /// Held while the list is read, changed and written back.
+  store: Mutex[Int]
+}
+
+pub fn new_passkey_state(file: Str) -> PasskeyState {
+  PasskeyState{file: file, challenges: Mutex.new({}), seq: Atomic.new(0), store: Mutex.new(0)}
+}
+
+/// `<home>/.hxo/passkeys.json`, or "" with no home (passkeys then off).
+pub fn passkey_file(home: Str) -> Str {
+  if home == "" { "" } else { path.join(path.join(home, ".hxo"), "passkeys.json") }
+}
+
+pub fn load_passkeys(fs: Fs, file: Str) -> List[Passkey] uses fs {
+  if file == "" { return [] }
+  let raw = fs.read_text(file) ?? _ => return []
+  let v = json.parse_value(raw) ?? _ => return []
+  var out: List[Passkey] = []
+  match v.get("passkeys") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let id = ambient.get_str(it, "id")
+        let key = ambient.get_str(it, "key")
+        if id == "" || key == "" { continue }
+        out.push(Passkey{
+          id: id,
+          key: key,
+          name: ambient.get_str(it, "name"),
+          created_ms: ambient.get_int(it, "created_ms", 0),
+          last_used_ms: ambient.get_int(it, "last_used_ms", 0),
+        })
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+pub fn save_passkeys(fs: Fs, file: Str, keys: List[Passkey]) -> Bool uses fs {
+  if file == "" { return false }
+  var items: List[json.Value] = []
+  for k in keys {
+    items.push(ambient.jobj([
+      ("id", ambient.jstr(k.id)),
+      ("key", ambient.jstr(k.key)),
+      ("name", ambient.jstr(k.name)),
+      ("created_ms", ambient.jint(k.created_ms)),
+      ("last_used_ms", ambient.jint(k.last_used_ms)),
+    ]))
+  }
+  let body = ambient.jobj([("passkeys", ambient.jlist(items))]).encode()
+  let _ = fs.create_dir_all(path.dir(file)).ignore_err("mkdir hxo dir")
+  let tmp = file + ".tmp"
+  // Mode 600 before the keys go in: only this user reads the list.
+  let _ = fs.write(tmp, "".bytes()).ignore_err("create passkeys")
+  let _ = fs.set_mode(tmp, 384).ignore_err("chmod passkeys")
+  match fs.write(tmp, body.bytes()) {
+    Ok(_) => {}
+    Err(_) => return false
+  }
+  match fs.rename(tmp, file) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+/// A new challenge for `purpose`: 32 bytes no one can guess without the
+/// server's secret (an HMAC of a counter and the time under it), base64url.
+pub fn (s: PasskeyState) new_challenge(secret: Str, purpose: Str, now_ms: Int) -> Str uses sync {
+  let n = s.seq.add(1)
+  let c = base64.encode(crypto.hmac_sha256(secret.bytes(), "hxo-passkey|${purpose}|${n}|${now_ms}".bytes()), base64.Base64.RawUrl)
+  s.challenges.with(fn(var m: Map[Str, (Str, Int)]) {
+    var keep: Map[Str, (Str, Int)] = {}
+    for (k, (p, exp)) in m { if exp > now_ms { keep.put(k, (p, exp)) } }
+    // Anyone may ask for a sign-in challenge: past a bound, start over
+    // (a pending sign-in then asks again) rather than grow without end.
+    if keep.len() >= 1000 { keep = {} }
+    keep.put(c, (purpose, now_ms + PASSKEY_CHALLENGE_MS))
+    m = keep
+  })
+  c
+}
+
+/// Whether `c` was handed out for `purpose` and is still fresh; used up either way.
+pub fn (s: PasskeyState) take_challenge(c: Str, purpose: Str, now_ms: Int) -> Bool uses sync {
+  s.challenges.with(fn(var m: Map[Str, (Str, Int)]) -> Bool {
+    match m.get(c) {
+      Some((p, exp)) => {
+        m.remove(c)
+        p == purpose && exp > now_ms
+      }
+      None => false
+    }
+  })
+}
+
+fn b64url(s: Str) -> Bytes? {
+  // Browsers send base64url without padding; accept padding too.
+  var t = s.trim()
+  while t.ends_with("=") { t = t.trim_suffix("=") }
+  match base64.decode(t, base64.Base64.RawUrl) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+fn join_bytes(a: Bytes, b: Bytes) -> Bytes {
+  var bb = BytesBuilder.with_capacity(a.len() + b.len())
+  bb.write(a)
+  bb.write(b)
+  bb.freeze()
+}
+
+/// The checks both ceremonies share: the client data names this ceremony,
+/// one of our fresh challenges and this page's origin; the authenticator
+/// data names this site, and the user was present and verified (Face ID,
+/// Touch ID or a PIN, not just a tap). "" when all hold, else what failed.
+pub fn check_ceremony(
+  s: PasskeyState,
+  client_data: Bytes,
+  auth_data: Bytes,
+  want_type: Str,
+  origin: Str,
+  rp_id: Str,
+  now_ms: Int,
+) -> Str uses sync {
+  let cd = json.parse_value(client_data.to_str_lossy()) ?? _ => return "the client data is not JSON"
+  if ambient.get_str(cd, "type") != want_type { return "wrong ceremony type" }
+  let purpose = if want_type == "webauthn.create" { "create" } else { "get" }
+  if !s.take_challenge(ambient.get_str(cd, "challenge"), purpose, now_ms) { return "the challenge is unknown or expired: try again" }
+  if ambient.get_str(cd, "origin") != origin { return "the page's origin does not match this server" }
+  if auth_data.len() < 37 { return "the authenticator data is too short" }
+  if auth_data[0..32] != crypto.sha256(rp_id.bytes()) { return "the passkey is for another site" }
+  let flags = Int(auth_data[32])
+  if flags % 2 == 0 { return "no user presence" }
+  if (flags / 4) % 2 == 0 { return "the user was not verified (Face ID, Touch ID or a PIN)" }
+  ""
+}
+
+/// A new passkey from a registration response, or what was wrong with it.
+pub fn verify_registration(
+  s: PasskeyState,
+  body: json.Value,
+  origin: Str,
+  rp_id: Str,
+  now_ms: Int,
+) -> Passkey ! Str uses sync {
+  let id = ambient.get_str(body, "id")
+  let cd = b64url(ambient.get_str(body, "clientDataJSON")) ?? return Err("clientDataJSON is not base64url")
+  let ad = b64url(ambient.get_str(body, "authenticatorData")) ?? return Err("authenticatorData is not base64url")
+  let pk = b64url(ambient.get_str(body, "publicKey")) ?? return Err("publicKey is not base64url")
+  if id == "" || b64url(id) == None { return Err("the credential id is missing") }
+  if ambient.get_int(body, "publicKeyAlgorithm", 0) != COSE_ES256 { return Err("only ES256 passkeys are supported") }
+  let bad = check_ceremony(s, cd, ad, "webauthn.create", origin, rp_id, now_ms)
+  if bad != "" { return Err(bad) }
+  let key = crypto.parse_public_key(pk) ?? _ => return Err("the public key cannot be read")
+  if key.alg() != crypto.KeyAlg.EcdsaP256 { return Err("only P-256 keys are supported") }
+  var name = ambient.get_str(body, "name").trim()
+  if name == "" { name = "Passkey" }
+  if name.len() > 60 { name = name[0..60] }
+  Ok(Passkey{id: id, key: pk.to_base64(), name: name, created_ms: now_ms})
+}
+
+/// The passkey (by index in `keys`) a sign-in response proves, or what was wrong.
+pub fn verify_assertion(
+  s: PasskeyState,
+  keys: List[Passkey],
+  body: json.Value,
+  origin: Str,
+  rp_id: Str,
+  now_ms: Int,
+) -> Int ! Str uses sync {
+  let id = ambient.get_str(body, "id")
+  var at = -1
+  for (i, k) in keys.indexed() { if k.id == id { at = i } }
+  if at < 0 { return Err("this passkey is not registered here") }
+  let cd = b64url(ambient.get_str(body, "clientDataJSON")) ?? return Err("clientDataJSON is not base64url")
+  let ad = b64url(ambient.get_str(body, "authenticatorData")) ?? return Err("authenticatorData is not base64url")
+  let sig = b64url(ambient.get_str(body, "signature")) ?? return Err("signature is not base64url")
+  let bad = check_ceremony(s, cd, ad, "webauthn.get", origin, rp_id, now_ms)
+  if bad != "" { return Err(bad) }
+  let der = Bytes.from_base64(keys[at].key) ?? return Err("the stored key is damaged")
+  let key = crypto.parse_public_key(der) ?? _ => return Err("the stored key is damaged")
+  if !crypto.verify(key, crypto.Hash.Sha256, join_bytes(ad, crypto.sha256(cd)), sig) { return Err("the signature does not match") }
+  Ok(at)
+}
+
+/// The page's origin and the passkeys' site (relying party id) for a
+/// request: https behind TLS (or a TLS proxy such as Fly.io's), the Host's
+/// name without its port.
+pub fn passkey_site(req: http.Request, host: Str) -> (Str, Str) {
+  let secure = req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https"
+  let scheme = if secure { "https" } else { "http" }
+  ("${scheme}://${host}", host_name(host).to_lower())
+}
+
+pub fn passkey_json(status: Int, v: json.Value) -> http.Response {
+  http.text(status, v.encode()).with_header("Content-Type", "application/json").with_header("Cache-Control", "no-store")
+}
+
+pub fn passkey_err(status: Int, msg: Str) -> http.Response {
+  passkey_json(status, ambient.jobj([("error", ambient.jstr(msg))]))
+}
+
+/// The signed-in side: list, set up and remove passkeys.
+///   GET  /passkey/list               {available, passkeys: [{id, name, created_ms, last_used_ms}]}
+///   POST /passkey/register/options   a challenge and what navigator.credentials.create needs
+///   POST /passkey/register           the browser's answer: the new passkey is kept
+///   POST /passkey/delete             {id}
+pub fn passkey_manage(os: Os, s: PasskeyState, req: http.Request, host: Str, secret: Str) -> http.Response uses (clock, fs, sync) {
+  if s.file == "" { return passkey_err(503, "Passkeys need a home folder on the server.") }
+  let now = os.clock.now().unix_millis()
+  let (origin, rp_id) = passkey_site(req, host)
+  // A browser offers passkeys on HTTPS, or on localhost; never on a bare IP.
+  let available = origin.starts_with("https://") || rp_id == "localhost"
+  if req.method == "GET" && req.path == "/passkey/list" {
+    var items: List[json.Value] = []
+    for k in load_passkeys(os.fs, s.file) {
+      items.push(ambient.jobj([
+        ("id", ambient.jstr(k.id)),
+        ("name", ambient.jstr(k.name)),
+        ("created_ms", ambient.jint(k.created_ms)),
+        ("last_used_ms", ambient.jint(k.last_used_ms)),
+      ]))
+    }
+    return passkey_json(200, ambient.jobj([("available", ambient.jbool(available)), ("site", ambient.jstr(rp_id)), ("passkeys", ambient.jlist(items))]))
+  }
+  if req.method != "POST" { return passkey_err(405, "Use POST.") }
+  if req.path == "/passkey/register/options" {
+    if !available { return passkey_err(400, "Passkeys need this server on HTTPS (or localhost).") }
+    var exclude: List[json.Value] = []
+    for k in load_passkeys(os.fs, s.file) { exclude.push(ambient.jstr(k.id)) }
+    // One account per site: the server's owner. Its id is fixed per site, so
+    // a second passkey on the same device replaces the first there.
+    let user_id = base64.encode(crypto.sha256("hxo-owner|${rp_id}".bytes())[0..16], base64.Base64.RawUrl)
+    return passkey_json(200, ambient.jobj([
+      ("challenge", ambient.jstr(s.new_challenge(secret, "create", now))),
+      ("rpId", ambient.jstr(rp_id)),
+      ("rpName", ambient.jstr("Hxo")),
+      ("userId", ambient.jstr(user_id)),
+      ("userName", ambient.jstr("hxo@${rp_id}")),
+      ("userDisplayName", ambient.jstr("Hxo (${rp_id})")),
+      ("exclude", ambient.jlist(exclude)),
+    ]))
+  }
+  let body = json.parse_value(req.body.to_str_lossy()) ?? _ => return passkey_err(400, "The request is not JSON.")
+  if req.path == "/passkey/register" {
+    let k = verify_registration(s, body, origin, rp_id, now) ?? e => return passkey_err(400, "The passkey was not saved: ${e}")
+    if !add_passkey(os.fs, s, k) { return passkey_err(500, "The passkey could not be written to ${s.file}.") }
+    return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("id", ambient.jstr(k.id)), ("name", ambient.jstr(k.name))]))
+  }
+  if req.path == "/passkey/delete" {
+    let id = ambient.get_str(body, "id")
+    if !remove_passkey(os.fs, s, id) { return passkey_err(404, "No such passkey.") }
+    return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true))]))
+  }
+  passkey_err(404, "Unknown passkey request.")
+}
+
+/// Keeps `k` (in place of one with its id); false when the file cannot be written.
+pub fn add_passkey(fs: Fs, s: PasskeyState, k: Passkey) -> Bool uses (fs, sync) {
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur: List[Passkey] = []
+    for x in load_passkeys(fs, s.file) { if x.id != k.id { cur.push(x) } }
+    cur.push(k)
+    save_passkeys(fs, s.file, cur)
+  })
+}
+
+/// Forgets the passkey `id`; false when there is none.
+pub fn remove_passkey(fs: Fs, s: PasskeyState, id: Str) -> Bool uses (fs, sync) {
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur: List[Passkey] = []
+    var hit = false
+    for x in load_passkeys(fs, s.file) { if x.id == id { hit = true } else { cur.push(x) } }
+    if hit { let _ = save_passkeys(fs, s.file, cur) }
+    hit
+  })
+}
+
+/// Notes that the passkey `id` was just used to sign in.
+pub fn touch_passkey(fs: Fs, s: PasskeyState, id: Str, now_ms: Int) uses (fs, sync) {
+  s.store.with(fn(var _n: Int) {
+    var cur = load_passkeys(fs, s.file)
+    for (i, k) in cur.indexed() { if k.id == id { var u = k; u.last_used_ms = now_ms; cur[i] = u } }
+    let _ = save_passkeys(fs, s.file, cur)
+  })
+}

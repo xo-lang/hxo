@@ -266,13 +266,13 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       p.watch_inbox = false
       i = i + 1
     } else if a == "--plugin" {
-      match parse_cli_plugin_spec(flag_val(args, i), p.cfg.workspace) {
+      match parse_cli_plugin_spec(flag_val(args, i)) {
         Some(pc) => p.plugins.push(pc)
         None => {}
       }
       i = i + 2
     } else if a == "--mcp" {
-      match parse_cli_mcp_spec(flag_val(args, i), p.cfg.workspace) {
+      match parse_cli_mcp_spec(flag_val(args, i)) {
         Some(mc) => p.mcps.push(mc)
         None => {}
       }
@@ -283,6 +283,47 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
     }
   }
   p
+}
+
+/// The flags with every path anchored to the workspace: `--workspace` made
+/// absolute (relative to where hxo started), then each relative path of the
+/// other flags (--add-dir, --deny-dir, --profile, --state, --tls-cert,
+/// --tls-key) taken inside it, and --plugin and --mcp servers started in it.
+/// So `cd DIR && hxo daemon` and `hxo daemon --workspace DIR` act the same,
+/// whatever folder the second runs from.
+pub fn anchor_cli_paths(fs: Fs, cli: CliParsed) -> CliParsed uses fs.read {
+  var c = cli
+  let ws = canonicalize_path(fs, if c.cfg.workspace.trim() != "" { c.cfg.workspace.trim() } else { "." })
+  c.cfg.workspace = ws
+  c.cfg.allowed_dirs = c.cfg.allowed_dirs.map(fn(d: Str) -> Str { anchor_path(ws, d) })
+  c.cfg.disallowed_dirs = c.cfg.disallowed_dirs.map(fn(d: Str) -> Str { anchor_path(ws, d) })
+  c.profile_paths = c.profile_paths.map(fn(d: Str) -> Str { anchor_path(ws, d) })
+  c.cfg.state_dir = anchor_path(ws, c.cfg.state_dir)
+  c.tls_cert = anchor_path(ws, c.tls_cert)
+  c.tls_key = anchor_path(ws, c.tls_key)
+  c.plugins = c.plugins.map(fn(pc: ambient.StdioPluginConfig) -> ambient.StdioPluginConfig {
+    var q = pc
+    q.workdir = if q.workdir == "" { ws } else { anchor_path(ws, q.workdir) }
+    q
+  })
+  c.mcps = c.mcps.map(fn(m: McpSpec) -> McpSpec {
+    var q = m
+    if q.url == "" { q.workdir = if q.workdir == "" { ws } else { anchor_path(ws, q.workdir) } }
+    q
+  })
+  c
+}
+
+/// `p` inside `ws` when relative; absolute, `~` and empty paths as they are.
+pub fn anchor_path(ws: Str, p: Str) -> Str {
+  let t = p.trim()
+  if t == "" || path.is_abs(t) || t == "~" || t.starts_with("~/") { return t }
+  path.clean(path.join(ws, t))
+}
+
+/// parse_cli_flags, then anchor_cli_paths.
+fn parse_cli(fs: Fs, args: List[Str]) -> CliParsed uses fs.read {
+  anchor_cli_paths(fs, parse_cli_flags(args))
 }
 
 fn resolve_profile_hooks(fs: Fs, workspace: Str, explicit_paths: List[Str], home_dir: Str = "") -> List[HookRule] uses fs.read {
@@ -378,6 +419,18 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[amb
   }
   for m in cli.mcps { mcps.push(m) }
   for sp in cli.plugins { plugins.push(sp) }
+  // A server from a profile with no folder of its own starts in the
+  // workspace, not wherever hxo was started.
+  mcps = mcps.map(fn(m: McpSpec) -> McpSpec {
+    var q = m
+    if q.url == "" && q.workdir == "" { q.workdir = cfg.workspace }
+    q
+  })
+  plugins = plugins.map(fn(pc: ambient.StdioPluginConfig) -> ambient.StdioPluginConfig {
+    var q = pc
+    if q.workdir == "" { q.workdir = cfg.workspace }
+    q
+  })
   if cli.set_provider {
     match find_llm_preset(preset_rt, cli.cfg.provider) {
       Some(pr) => {
@@ -912,7 +965,7 @@ fn finish_session_worktree(os: Os, wt_opt: WorktreeHandle?) uses (proc, stdio) {
 }
 
 fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
-  let cli = parse_cli_flags(args)
+  let cli = parse_cli(os.fs, args)
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -3452,7 +3505,7 @@ fn cli_default_palette() -> tui.CliPalette {
 }
 
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
-  let cli = parse_cli_flags(args)
+  let cli = parse_cli(os.fs, args)
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -3966,7 +4019,7 @@ fn stop_user_daemon(os: Os, bus_dir: Str, url: Str, force: Bool) -> Bool uses (c
 
 /// `hxo daemon status` and `hxo daemon stop [--force]`: the user's daemon.
 fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
-  let cli = parse_cli_flags(args)
+  let cli = parse_cli(os.fs, args)
   let cfg = match resolve_cli_and_profiles(os, cli) {
     Ok((c, _, _, _, _)) => c
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -4010,7 +4063,7 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
 
 fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   if args.len() > 0 && args[0] == "token" {
-    let cli0 = parse_cli_flags(args[1..args.len()])
+    let cli0 = parse_cli(os.fs, args[1..args.len()])
     let dir = if cli0.cfg.bus_dir != "" { cli0.cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
     let rotate = args.contains("--rotate")
     let t = load_or_create_token(os, dir, rotate)
@@ -4021,7 +4074,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   if args.len() > 0 && (args[0] == "status" || args[0] == "stop") {
     return cmd_daemon_control(os, args[0], args[1..args.len()])
   }
-  let cli = parse_cli_flags(args)
+  let cli = parse_cli(os.fs, args)
   let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -4114,7 +4167,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
 }
 
 fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
-  let cli = parse_cli_flags(args)
+  let cli = parse_cli(os.fs, args)
   let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -4128,7 +4181,7 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
 }
 
 fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (env, fs.read, stdio) {
-  let cli = parse_cli_flags(args)
+  let cli = parse_cli(os.fs, args)
   let state_dir = if cli.cfg.state_dir != "" { cli.cfg.state_dir } else { default_project_state_dir(os.fs, os.env, cli.cfg.workspace) }
   let pal = tui.CliPalette{
     ansi: os.stdio.stdout_is_tty(),
