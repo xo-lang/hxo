@@ -1,0 +1,10 @@
+# Infrastructure
+
+How things run today: processes, files, commands and hosts. Facts that go
+stale carry `Last verified: YYYY-MM-DD` and the source they were checked
+against.
+
+- [mcp-servers-how-they-run.md](mcp-servers-how-they-run.md): where MCP servers are configured, which process starts them, one child per session environment, what is not implemented.
+- [session-runtimes-solo-connected-attach.md](session-runtimes-solo-connected-attach.md): which process runs a session in solo, connected, attach, daemon and hub modes.
+
+Elsewhere: deploying a hub to Fly.io is in [deploy/fly/README.md](../../deploy/fly/README.md), next to its files.

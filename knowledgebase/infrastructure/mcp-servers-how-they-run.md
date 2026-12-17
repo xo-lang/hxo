@@ -1,0 +1,59 @@
+# MCP servers: where they are configured and how they run
+
+Last verified: 2026-12-17 (plugins_mcp.xo, profile_loader.xo, main.xo)
+
+## Where they are configured
+
+Read when a process starts, from (the list `/mcp` prints when none is set, main.xo):
+
+- `~/.hxo/config.json`: the `mcps` list, or a Claude-style `mcpServers`
+  object (profile_loader.xo).
+- `~/.hxo/mcp.json` and the workspace's `.mcp.json`: the standard
+  `{"mcpServers": {...}}` file (`discover_mcp_json_specs`).
+- `.hxo.json` in the workspace.
+- `--mcp NAME=CMD` on the command line (`parse_cli_mcp_spec`).
+
+A server is either a command (stdio) or a `url` (Streamable HTTP). `${VAR}`
+and `${VAR:-default}` expand from the environment.
+
+## Which process runs them
+
+Every process that runs sessions has its own MCP manager (main.xo, the
+runtime builder calls `new_mcp_manager()`), so each starts its own copies:
+each terminal (solo or connected), the daemon, and a hub. See
+[session-runtimes-solo-connected-attach.md](session-runtimes-solo-connected-attach.md).
+
+A computer with a daemon and three connected terminals runs at least four
+copies of each stdio server.
+
+## How a stdio server runs
+
+- A child process of the Hxo process, one per distinct session environment
+  (`mcp_env_key`, a digest of the variables minus volatile ones such as
+  `TERM_SESSION_ID`), at most `MCP_MAX_ENV_CHILDREN` = 4 per server.
+- Sessions in one process share those children. Each tool call carries the
+  caller's environment (`McpReq.CallTool`).
+- One call at a time: `run_mcp_stdio_actor` takes the next request only
+  after the last one finished.
+- A child that dies (pipe EOF or crash) is started again once (`run_mcp_stdio_actor` with `restart_spec`).
+- Many tools from one server (more than `MCP_AUTO_DEFER_THRESHOLD` = 12, or
+  `defer_tools: true`) are hidden behind `ToolSearch`.
+
+An HTTP server is a connection with its own `Mcp-Session-Id`, no child.
+
+## Managing them
+
+`/mcp` lists servers and enables, disables, restarts, adds or removes one in
+a running process (`McpManager`). The change applies to that process only.
+
+## Not implemented
+
+- Versions, installs, checksums or rollback: the command is whatever is on
+  `PATH`. Compare Hxo's own updates (update.xo: signed manifests, channels,
+  the hub first, rollback).
+- Any hub-wide or per-computer management of which servers run.
+- The MCP features that tie a connection to one client: roots, sampling,
+  elicitation, and `notifications/tools/list_changed`. Only
+  `notifications/initialized` is sent.
+
+Proposal to change this: [../designs/mcp-daemon-broker.md](../designs/mcp-daemon-broker.md).

@@ -121,13 +121,13 @@ test "render_cli_markdown renders GFM tables with Claude-style Unicode box-drawi
   expect(hb_out.ends_with("\\")) == false
 }
 
-test "render_cli_markdown renders full docs/markdown-showcase.md cleanly in both batch and streaming modes" uses fs.read {
+test "render_cli_markdown renders full knowledgebase/designs/markdown-showcase.md cleanly in both batch and streaming modes" uses fs.read {
   let pal = claude_pal()
-  let raw = match os.fs.read("../../docs/markdown-showcase.md") {
+  let raw = match os.fs.read("../../knowledgebase/designs/markdown-showcase.md") {
     Ok(bs) => bs.to_str_lossy()
-    Err(_) => match os.fs.read("../docs/markdown-showcase.md") {
+    Err(_) => match os.fs.read("../knowledgebase/designs/markdown-showcase.md") {
       Ok(bs) => bs.to_str_lossy()
-      Err(e) => fault("could not read docs/markdown-showcase.md: ${e}")
+      Err(e) => fault("could not read knowledgebase/designs/markdown-showcase.md: ${e}")
     }
   }
   expect(raw.len() > 4000) == true

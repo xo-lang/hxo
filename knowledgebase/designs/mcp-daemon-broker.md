@@ -1,0 +1,85 @@
+# MCP broker in the daemon, and managed MCP servers
+
+Status: Proposed (2026-12-17)
+
+## Context
+
+Each Hxo process that runs sessions starts its own copies of every stdio MCP
+server ([../infrastructure/mcp-servers-how-they-run.md](../infrastructure/mcp-servers-how-they-run.md)).
+Nothing installs, versions or upgrades a server, and a change made with
+`/mcp` reaches one process only. Hxo's own updates, by contrast, roll out
+from the hub with signed manifests and rollback (update.xo).
+
+A stdio MCP server has exactly one client, the process that started it; its
+connection state (the `initialize` handshake, capabilities, subscriptions)
+belongs to that client. Nothing stops that client carrying calls for many
+sessions, and Hxo already does so inside one process. Streamable HTTP lets
+one server have many clients, each with its own `Mcp-Session-Id`.
+
+## Decision (proposed)
+
+### 1. The daemon brokers MCP for the computer
+
+1. The daemon holds one upstream connection per server per environment
+   (the existing `mcp_env_key`).
+2. It serves a local MCP endpoint (Streamable HTTP, this machine only).
+   Each connected terminal opens its own MCP session there instead of
+   starting children.
+3. The daemon maps between them: it renumbers JSON-RPC ids, forwards
+   cancellation and progress to the caller, and copies list-changed
+   notifications to every client.
+4. Requests from a server to its client (sampling, elicitation, roots) go to
+   the client whose call is in flight. Hxo implements none of them today, so
+   the daemon refuses them.
+5. Solo terminals keep their own children.
+
+Other harnesses use the same endpoint: their MCP config points at the daemon
+(over HTTP, or through an `hxo mcp` stdio shim), so every agent on a computer
+shares the daemon's servers.
+
+### 2. The hub manages which servers run, and their versions
+
+1. The hub keeps a catalog: per server, a name, a version, how to run it
+   (command or URL), and for a downloadable server one binary per platform
+   with its SHA-256, in a signed manifest like Hxo's releases.
+2. Each daemon installs into `~/.hxo/mcp/<name>/<version>/`, keeps the
+   previous version for rollback, and swaps once no call to that server has
+   run for 15 s (as `UPDATE_IDLE_SECS`), restarting its one upstream copy
+   (`McpManager.restart`).
+3. A per-computer setting `mcp_update: auto | notify | off`, like `update`.
+4. The daemon writes each harness's MCP config entries, as it would manage
+   their hooks.
+
+Order: the catalog of which servers run (2.1 without binaries) first, then
+the broker, then binary installs.
+
+## Consequences
+
+- One copy of each server per computer, and an upgrade is one swap in the
+  daemon; terminals do not restart.
+- Calls from all terminals queue on one connection. Fix by sending several
+  requests at once over it (JSON-RPC allows it) instead of
+  `run_mcp_stdio_actor`'s one at a time, or by a small pool of copies.
+- A daemon restart briefly cuts every terminal's MCP; terminals reconnect,
+  as stdio children are restarted today.
+- A server that depends on its working folder still needs one copy per
+  workspace; the environment key gives that.
+- The coordination tools served by a hub need none of this: they upgrade
+  with the hub, and an `hxo mcp` shim upgrades with Hxo.
+
+## Alternatives
+
+| Alternative | Why not |
+| --- | --- |
+| Keep a copy per process and broadcast restarts over each terminal's tunnel | Works for restarts, but keeps N copies per computer and leaves solo terminals and other harnesses out |
+| Every terminal attaches to the daemon (`--attach`) | Moves the whole session, not just MCP, into the daemon; a bigger change than needed |
+| Harnesses connect straight to remote HTTP servers | Fine for HTTP servers, which the catalog still lists; does nothing for stdio servers |
+
+## First experiment
+
+Add the local MCP endpoint to `hxo daemon` (daemon.xo, local requests only),
+exposing the daemon's existing servers, and an option for a connected
+terminal to use it instead of starting children. Test: two terminals plus the
+daemon leave exactly one child process for a server (by the daemon's PID),
+and restarting it through the daemon is seen by both terminals with neither
+restarting.
