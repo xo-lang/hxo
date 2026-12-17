@@ -15,6 +15,7 @@
 use github.com/xo-lang/ambient
 use std/json
 use std/path
+use github.com/xo-lang/hxo/tui
 
 /// Bump when setup gains a question: earlier setups are asked only the new ones.
 pub const SETUP_VERSION: Int = 1
@@ -94,35 +95,221 @@ pub fn untrust_folder(os: Os, dir: Str) -> Bool uses (env, fs, proc) {
   save_cfg_value(os, "trusted_folders", ambient.jlist(vals))
 }
 
-/// A numbered menu on the terminal: the index chosen, or None at end of
-/// input (Ctrl-D).
-fn ask_choice(os: Os, title: Str, options: List[Str], default_i: Int = 0) -> Int? uses stdio {
-  os.stdio.println("")
-  os.stdio.println(title)
-  for (i, o) in options.indexed() {
-    os.stdio.println("  ${i + 1}) ${o}${if i == default_i { "  (default)" } else { "" }}")
-  }
-  while true {
-    os.stdio.print("Choice [${default_i + 1}]: ")
-    let line = match os.stdio.read_line() {
-      Ok(Some(s)) => s.trim()
-      _ => return None
+// ---- The setup screen ----
+//
+// In a terminal, setup runs on hxo's own screen: the logo, then each
+// question as an arrow-key picker (Enter chooses, Esc cancels) and text on
+// the prompt line. Without one (--no-tui, a pipe) the same questions are
+// numbered lines.
+
+/// One option: its label, and a line under it.
+pub struct SetupOption {
+  pub label: Str
+  pub description: Str = ""
+}
+
+pub struct SetupScreen {
+  scr: tui.TuiScreen
+  pal: tui.CliPalette
+  parser: Mutex[tui.RawKeyParser]
+  queued: Mutex[List[tui.KeyEvent]]
+}
+
+/// Where setup asks: the TUI when `screen` is set, else plain lines.
+pub struct SetupUi {
+  screen: SetupScreen? = None
+}
+
+/// The splash at the top of the setup screen.
+fn setup_banner(pal: tui.CliPalette) -> Str {
+  let l1 = "${pal.accent}${pal.bold}  █░█ ▀▄▀ █▀█${pal.reset}  ${pal.bold}Welcome to hxo${pal.reset} ${pal.muted}${hxo_version()}${pal.reset}"
+  let l2 = "${pal.accent}${pal.bold}  █▀█ █░█ █▄█${pal.reset}  ${pal.muted}A few questions to set up this computer. Answers go to ~/.hxo/config.json.${pal.reset}"
+  "${l1}\n${l2}\n"
+}
+
+/// The setup screen, or the plain one when there is no terminal to draw on.
+pub fn open_setup_ui(os: Os, use_tui: Bool) -> SetupUi uses (proc, stdio, sync) {
+  if !use_tui || !os.stdio.stdin_is_tty() || !os.stdio.stdout_is_tty() { return SetupUi{} }
+  if !os.stdio.raw_input(true) { return SetupUi{} }
+  let (rows, cols) = tui.detect_term_size(os)
+  let scr = tui.new_tui_screen(rows, cols, "edit")
+  let pal = cli_default_palette()
+  scr.set_footer_note("hxo setup · Esc to cancel")
+  scr.start(os.stdio, pal, setup_banner(pal))
+  SetupUi{screen: Some(SetupScreen{scr: scr, pal: pal, parser: Mutex.new(tui.RawKeyParser{}), queued: Mutex.new([])})}
+}
+
+/// Gives the terminal back (the chat draws its own screen next).
+pub fn close_setup_ui(os: Os, ui: SetupUi) uses (stdio, sync) {
+  match ui.screen {
+    Some(s) => {
+      s.scr.set_picker(os.stdio, s.pal, None)
+      s.scr.set_approval_prompt(os.stdio, s.pal, "")
+      s.scr.println(os.stdio, s.pal, "")
+      s.scr.stop(os.stdio)
+      let _ = os.stdio.raw_input(false)
     }
-    if line == "" { return Some(default_i) }
-    match Int.parse(line) {
-      Some(n) => if n >= 1 && n <= options.len() { return Some(n - 1) }
+    None => {}
+  }
+}
+
+/// The next key, or None at end of input.
+fn setup_key(os: Os, s: SetupScreen) -> tui.KeyEvent? uses (stdio, sync) {
+  while true {
+    let next = s.queued.with(fn(var q: List[tui.KeyEvent]) -> tui.KeyEvent? {
+      if q.is_empty() { return None }
+      let k = q[0]
+      q = q[1..q.len()]
+      Some(k)
+    })
+    match next {
+      Some(k) => return Some(k)
       None => {}
     }
-    os.stdio.println("Type a number from 1 to ${options.len()}.")
+    let bs = match os.stdio.read_bytes(4096) {
+      Ok(Some(b)) => if b.is_empty() { return None } else { b }
+      _ => return None
+    }
+    let ks = s.parser.with(fn(var p: tui.RawKeyParser) -> List[tui.KeyEvent] { p.feed(bs) })
+    let _ = s.queued.with(fn(var q: List[tui.KeyEvent]) -> Int {
+      for k in ks { q.push(k) }
+      0
+    })
   }
   None
 }
 
-fn ask_line(os: Os, prompt: Str) -> Str? uses stdio {
-  os.stdio.print(prompt)
-  match os.stdio.read_line() {
-    Ok(Some(s)) => Some(s.trim())
-    _ => None
+/// A line of text above the question.
+pub fn ui_say(os: Os, ui: SetupUi, text: Str) uses (stdio, sync) {
+  match ui.screen {
+    Some(s) => s.scr.println(os.stdio, s.pal, text)
+    None => os.stdio.println(text)
+  }
+}
+
+/// One choice: its index, or None when cancelled (Esc, Ctrl-C, end of input).
+pub fn ui_choose(os: Os, ui: SetupUi, title: Str, subtitle: Str, options: List[SetupOption], default_i: Int = 0, current: Int = -1) -> Int? uses (stdio, sync) {
+  match ui.screen {
+    Some(s) => {
+      var items: List[tui.PickerItem] = []
+      for (i, o) in options.indexed() {
+        items.push(tui.PickerItem{value: "${i}", label: o.label, description: o.description, active: i == current})
+      }
+      s.scr.set_picker(os.stdio, s.pal, Some(tui.PickerMenu{
+        title: title,
+        subtitle: subtitle,
+        items: items,
+        selected: default_i,
+        wrap: true,
+        footer_hint: "↑/↓ to choose · Enter to select · Esc to cancel",
+      }))
+      while true {
+        let k = setup_key(os, s) ?? {
+          s.scr.set_picker(os.stdio, s.pal, None)
+          return None
+        }
+        match k {
+          tui.KeyEvent.Enter => {
+            let i = Int.parse(s.scr.picker_selected_value() ?? "") ?? default_i
+            s.scr.set_picker(os.stdio, s.pal, None)
+            s.scr.println(os.stdio, s.pal, "  ${s.pal.ok}✓${s.pal.reset} ${title} ${s.pal.bold}${options[i].label}${s.pal.reset}")
+            return Some(i)
+          }
+          tui.KeyEvent.Esc | tui.KeyEvent.CtrlC | tui.KeyEvent.CtrlD => {
+            s.scr.set_picker(os.stdio, s.pal, None)
+            return None
+          }
+          tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => { let _ = s.scr.move_picker(os.stdio, s.pal, -1) }
+          tui.KeyEvent.Down | tui.KeyEvent.Tab => { let _ = s.scr.move_picker(os.stdio, s.pal, 1) }
+          tui.KeyEvent.Char(s: ch) => {
+            match Int.parse(ch) {
+              Some(d) => if d >= 1 && d <= options.len() { let _ = s.scr.set_picker_index(os.stdio, s.pal, d - 1) }
+              None => {
+                if ch.to_lower() == "k" { let _ = s.scr.move_picker(os.stdio, s.pal, -1) }
+                if ch.to_lower() == "j" { let _ = s.scr.move_picker(os.stdio, s.pal, 1) }
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      None
+    }
+    None => {
+      os.stdio.println("")
+      os.stdio.println(title)
+      if subtitle != "" { os.stdio.println(subtitle) }
+      for (i, o) in options.indexed() {
+        let d = if o.description != "" { ": ${o.description}" } else { "" }
+        os.stdio.println("  ${i + 1}) ${o.label}${d}${if i == default_i { "  (default)" } else { "" }}")
+      }
+      while true {
+        os.stdio.print("Choice [${default_i + 1}]: ")
+        let line = match os.stdio.read_line() {
+          Ok(Some(l)) => l.trim()
+          _ => return None
+        }
+        if line == "" { return Some(default_i) }
+        match Int.parse(line) {
+          Some(n) => if n >= 1 && n <= options.len() { return Some(n - 1) }
+          None => {}
+        }
+        os.stdio.println("Type a number from 1 to ${options.len()}.")
+      }
+      None
+    }
+  }
+}
+
+/// A line of text (`secret` hides it): the text, or None when cancelled.
+pub fn ui_input(os: Os, ui: SetupUi, prompt: Str, secret: Bool = false) -> Str? uses (stdio, sync) {
+  match ui.screen {
+    Some(s) => {
+      var buf = ""
+      let show = fn(b: Str) -> Str {
+        let shown = if secret { mask_dots(b.len()) } else { b }
+        "${prompt} ${shown}"
+      }
+      s.scr.set_approval_prompt(os.stdio, s.pal, show(buf))
+      while true {
+        let k = setup_key(os, s) ?? {
+          s.scr.set_approval_prompt(os.stdio, s.pal, "")
+          return None
+        }
+        match k {
+          tui.KeyEvent.Enter => {
+            s.scr.set_approval_prompt(os.stdio, s.pal, "")
+            let shown = if secret { if buf.trim() == "" { "(none)" } else { "(hidden)" } } else if buf.trim() == "" { "(skipped)" } else { buf.trim() }
+            s.scr.println(os.stdio, s.pal, "  ${s.pal.ok}✓${s.pal.reset} ${prompt} ${s.pal.bold}${shown}${s.pal.reset}")
+            return Some(buf.trim())
+          }
+          tui.KeyEvent.Esc | tui.KeyEvent.CtrlC | tui.KeyEvent.CtrlD => {
+            s.scr.set_approval_prompt(os.stdio, s.pal, "")
+            return None
+          }
+          tui.KeyEvent.Backspace => { buf = pop_last_ascii_or_utf8(buf) }
+          tui.KeyEvent.CtrlU => { buf = "" }
+          tui.KeyEvent.Char(s: ch) => { buf = buf + strip_newlines_single(ch) }
+          tui.KeyEvent.Paste(text: t) => { buf = buf + strip_newlines_single(t) }
+          _ => {}
+        }
+        s.scr.set_approval_prompt(os.stdio, s.pal, show(buf))
+      }
+      None
+    }
+    None => {
+      if secret {
+        return match os.stdio.read_secret("${prompt} ") {
+          Ok(Some(v)) => Some(v.trim())
+          _ => None
+        }
+      }
+      os.stdio.print("${prompt} ")
+      match os.stdio.read_line() {
+        Ok(Some(v)) => Some(v.trim())
+        _ => None
+      }
+    }
   }
 }
 
@@ -133,21 +320,24 @@ pub fn setup_needed(os: Os) -> Bool uses (env, fs.read) {
 
 /// The walkthrough: connection (and a hub), default mode, providers. With
 /// `all` false only the questions this computer has no answer to yet.
-/// False when cancelled (Ctrl-D).
-pub fn run_setup(os: Os, all: Bool) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
+/// False when cancelled.
+pub fn run_setup(os: Os, ui: SetupUi, all: Bool) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let root = global_cfg_root(os)
   let hxo_dir = home_hxo_dir(os)
-  os.stdio.println("")
-  os.stdio.println("Setting up hxo on this computer. Answers go to ~/.hxo/config.json; run `hxo setup` to change them.")
+  if ui.screen.is_none() {
+    os.stdio.println("")
+    os.stdio.println("Setting up hxo on this computer. Answers go to ~/.hxo/config.json; run `hxo setup` to change them.")
+  }
 
   // 1. Solo or connected (and a hub).
   if all || ambient.get_str(root, "connection") == "" {
     let old_rc = ambient.get_str(root, "remote_control").trim()
-    let default_i = if old_rc == "off" { 1 } else { 0 }
-    let c = ask_choice(os, "How should hxo run on this computer?", [
-      "Connected: terminals share this computer's hxo daemon, so one Web UI (and your phone) sees every session. Optionally also a hub.",
-      "Solo: each terminal stands alone and never connects to a daemon or a hub.",
-    ], default_i) ?? return false
+    let cur = ambient.get_str(root, "connection")
+    let default_i = if cur == "solo" || old_rc == "off" { 1 } else { 0 }
+    let c = ui_choose(os, ui, "How should hxo run on this computer?", "", [
+      SetupOption{label: "Connected", description: "Terminals share this computer's hxo daemon, so one Web UI (and your phone) sees every session. Optionally also a hub."},
+      SetupOption{label: "Solo", description: "Each terminal stands alone and never connects to a daemon or a hub."},
+    ], default_i, if cur == "solo" { 1 } else if cur == "connected" { 0 } else { -1 }) ?? return false
     let conn = if c == 0 { "connected" } else { "solo" }
     let _ = save_cfg_value(os, "connection", ambient.jstr(conn))
     // `connection` replaces `remote_control`; a hub named there moves to `hub`.
@@ -162,44 +352,76 @@ pub fn run_setup(os: Os, all: Bool) -> Bool uses (clock, env, fs, net.dial, proc
         Err(_) => {}
       }
     }
+    // Connected terminals share the daemon's Web UI; a solo one may skip it.
+    if conn == "solo" {
+      let web_cur = match global_cfg_root(os).get("web") {
+        Some(json.Value.Bool(b)) => if b { 0 } else { 1 }
+        _ => -1
+      }
+      let w = ui_choose(os, ui, "Open sessions in a browser too?", "Each terminal can serve a Web UI on this computer only (127.0.0.1, behind a token).", [
+        SetupOption{label: "Web UI on", description: "Each session prints a link to follow it and type into it from a browser."},
+        SetupOption{label: "Terminal only", description: "No web server. Turn it on for one run with --web."},
+      ], if web_cur == 1 { 1 } else { 0 }, web_cur) ?? return false
+      let _ = save_cfg_value(os, "web", ambient.jbool(w == 0))
+    } else {
+      let _ = save_cfg_value(os, "web", ambient.jbool(true))
+    }
     if conn == "connected" {
       let cur_hub = ambient.get_str(global_cfg_root(os), "hub")
-      os.stdio.println("")
-      os.stdio.println("A hub shows this computer's sessions from anywhere (for example one you deployed to Fly.io).")
-      let hub_in = ask_line(os, "Hub URL${if cur_hub != "" { " [${cur_hub}]" } else { "" }} (Enter to skip${if cur_hub != "" { ", - to remove" } else { "" }}): ") ?? return false
-      let hub = if hub_in == "" { cur_hub } else if hub_in == "-" { "" } else { hub_base(hub_in) }
-      if hub == "" {
-        let _ = save_cfg_value(os, "hub", ambient.jstr(""))
-      } else if hub != cur_hub || hub_in != "" {
-        match hub_login(os, hxo_dir, hub, fn(line: Str) uses stdio { os.stdio.println(line) }) {
-          Ok(_) => { let _ = save_cfg_value(os, "hub", ambient.jstr(hub)) }
-          Err(e) => os.stdio.println("Hub not connected: ${e}. Try again later with `hxo setup` or `hxo daemon --hub URL`.")
+      var hub = cur_hub
+      var want_hub = true
+      if cur_hub != "" {
+        let h = ui_choose(os, ui, "Hub", "This computer's sessions also show on a hub you deployed (for example on Fly.io).", [
+          SetupOption{label: "Keep ${cur_hub}"},
+          SetupOption{label: "Use another hub"},
+          SetupOption{label: "No hub"},
+        ], 0) ?? return false
+        if h == 0 { want_hub = false }
+        if h == 2 { hub = ""; want_hub = false }
+      } else {
+        let h = ui_choose(os, ui, "Connect to a hub too?", "A hub shows this computer's sessions from anywhere (for example one you deployed to Fly.io).", [
+          SetupOption{label: "Not now", description: "Only this computer's Web UI. Add a hub later with hxo setup or hxo daemon --hub URL."},
+          SetupOption{label: "Connect to a hub", description: "Approve this computer in a browser signed in to the hub."},
+        ], 0) ?? return false
+        want_hub = h == 1
+      }
+      if want_hub {
+        let hub_in = ui_input(os, ui, "Hub URL:") ?? return false
+        hub = if hub_in == "" { "" } else { hub_base(hub_in) }
+        if hub != "" {
+          match hub_login(os, hxo_dir, hub, fn(line: Str) uses (stdio, sync) { ui_say(os, ui, line) }) {
+            Ok(_) => {}
+            Err(e) => {
+              ui_say(os, ui, "Hub not connected: ${e}. Try again later with hxo setup or hxo daemon --hub URL.")
+              hub = cur_hub
+            }
+          }
         }
       }
+      let _ = save_cfg_value(os, "hub", ambient.jstr(hub))
     }
   }
 
   // 2. The default mode.
   if all || ambient.get_str(global_cfg_root(os), "mode") == "" {
     let cur = ambient.get_str(global_cfg_root(os), "mode")
-    let m = ask_choice(os, "Default mode for new sessions?", [
-      "Edit: agents change files and run commands, asking only for risky ones.",
-      "Ask: agents ask before each change.",
-    ], if cur == "ask" { 1 } else { 0 }) ?? return false
+    let m = ui_choose(os, ui, "Default mode for new sessions?", "Shift+Tab switches it in a session.", [
+      SetupOption{label: "Edit", description: "Agents change files and run commands, asking only for risky ones."},
+      SetupOption{label: "Ask", description: "Agents ask before each change."},
+    ], if cur == "ask" { 1 } else { 0 }, if cur == "ask" { 1 } else if cur == "edit" { 0 } else { -1 }) ?? return false
     let _ = save_cfg_value(os, "mode", ambient.jstr(if m == 0 { "edit" } else { "ask" }))
   }
 
   // 3. Providers: one or more.
-  if !setup_providers(os, all) { return false }
+  if !setup_providers(os, ui, all) { return false }
 
   let _ = save_cfg_value(os, "setup_version", ambient.jint(SETUP_VERSION))
-  os.stdio.println("")
-  os.stdio.println("Setup saved.")
+  ui_say(os, ui, "  Setup saved. Run hxo setup to change it.")
   true
 }
 
 /// Asks for providers until the user is done. False when cancelled.
-fn setup_providers(os: Os, all: Bool) -> Bool uses (env, fs, proc, stdio, sync) {
+fn setup_providers(os: Os, ui: SetupUi, all: Bool) -> Bool uses (env, fs, proc, stdio, sync) {
   let rt = ambient.new_ambient({})
   mount_builtin_llm_presets(rt)
   defer { rt.shutdown() }
@@ -218,35 +440,37 @@ fn setup_providers(os: Os, all: Bool) -> Bool uses (env, fs, proc, stdio, sync) 
   if any && !all && ambient.get_str(global_cfg_root(os), "provider") != "" { return true }
   var chosen: List[Str] = []
   while true {
-    os.stdio.println("")
-    os.stdio.println(if chosen.is_empty() { "Sign in to one or more AI providers:" } else { "Add another provider, or press Enter when done:" })
-    for (i, pr) in presets.indexed() {
-      let mark = if have(pr) || chosen.contains(pr.name) { "  [set up]" } else { "" }
-      os.stdio.println("  ${i + 1}) ${pr.name}: ${pr.description}${mark}")
+    var opts: List[SetupOption] = []
+    let done_first = any || !chosen.is_empty()
+    if done_first { opts.push(SetupOption{label: "Done", description: if chosen.is_empty() { "Keep the providers already set up." } else { "Use ${chosen.join(", ")}." }}) }
+    for pr in presets {
+      let mark = if have(pr) || chosen.contains(pr.name) { " (set up)" } else { "" }
+      opts.push(SetupOption{label: "${pr.name}${mark}", description: pr.description})
     }
-    let line = ask_line(os, if chosen.is_empty() && !any { "Provider [1]: " } else { "Provider (Enter when done): " }) ?? return false
-    if line == "" && (any || !chosen.is_empty()) { break }
-    let n = if line == "" { 1 } else { Int.parse(line) ?? 0 }
-    if n < 1 || n > presets.len() {
-      os.stdio.println("Type a number from 1 to ${presets.len()}.")
-      continue
-    }
-    let pr = presets[n - 1]
+    let title = if chosen.is_empty() { "Sign in to an AI provider" } else { "Add another provider?" }
+    let sub = if chosen.is_empty() { "You can add more than one." } else { "" }
+    let pick = ui_choose(os, ui, title, sub, opts, 0) ?? return false
+    if done_first && pick == 0 { break }
+    let pr = presets[if done_first { pick - 1 } else { pick }]
     var key = ""
     if pr.api_key_env != "" {
       let in_env = os.env.get(pr.api_key_env) ?? ""
       var use_env = false
       if in_env != "" {
-        let yn = ask_line(os, "Use ${pr.api_key_env} from your shell? [Y/n]: ") ?? return false
-        use_env = yn == "" || yn.to_lower().starts_with("y")
+        let u = ui_choose(os, ui, "${pr.name}: ${pr.api_key_env} is set in your shell", "", [
+          SetupOption{label: "Use it", description: "hxo reads it from your shell each time."},
+          SetupOption{label: "Enter a key", description: "Saved in ~/.hxo/config.json, readable only by you."},
+        ], 0) ?? return false
+        use_env = u == 0
       }
       if !use_env {
-        key = match os.stdio.read_secret("API key for ${pr.name} (${pr.api_key_env}, hidden): ") {
-          Ok(Some(s)) => s.trim()
-          _ => return false
+        // Esc goes back to the list.
+        key = match ui_input(os, ui, "API key for ${pr.name} (${pr.api_key_env}):", true) {
+          Some(k) => k
+          None => continue
         }
         if key == "" {
-          os.stdio.println("No key entered; ${pr.name} skipped.")
+          ui_say(os, ui, "No key entered; ${pr.name} skipped.")
           continue
         }
       }
@@ -256,14 +480,15 @@ fn setup_providers(os: Os, all: Bool) -> Bool uses (env, fs, proc, stdio, sync) 
       Ok(_) => {
         chosen.push(pr.name)
         any = true
-        os.stdio.println("${pr.name} saved.")
       }
-      Err(e) => os.stdio.println("Could not save ${pr.name}: ${e}")
+      Err(e) => ui_say(os, ui, "Could not save ${pr.name}: ${e}")
     }
   }
   // Several: which one new sessions use.
   if chosen.len() > 1 {
-    let d = ask_choice(os, "Which provider should new sessions use?", chosen, 0) ?? return false
+    var opts: List[SetupOption] = []
+    for c in chosen { opts.push(SetupOption{label: c}) }
+    let d = ui_choose(os, ui, "Which provider should new sessions use?", "", opts, 0) ?? return false
     for pr in presets {
       if pr.name == chosen[d] { let _ = save_global_login_config(os.fs, os.proc, os.env.get("HOME") ?? "", pr, "", [], true).ignore_err("default provider") }
     }
@@ -271,9 +496,9 @@ fn setup_providers(os: Os, all: Bool) -> Bool uses (env, fs, proc, stdio, sync) 
   true
 }
 
-/// Asks before a terminal starts in a folder no trusted folder covers. True
-/// to go on; false to exit (declined, or nobody to ask).
-pub fn confirm_folder(os: Os, dir: Str) -> Bool uses (env, fs, proc, stdio) {
+/// Asks before starting in a folder no trusted folder covers. True to go
+/// on; false to exit (declined, or nobody to ask).
+pub fn confirm_folder(os: Os, ui: SetupUi, dir: Str) -> Bool uses (env, fs, proc, stdio, sync) {
   let d = canonicalize_path(os.fs, dir)
   if folder_is_trusted(trusted_folders(os), d) { return true }
   if !os.stdio.stdin_is_tty() {
@@ -284,16 +509,17 @@ pub fn confirm_folder(os: Os, dir: Str) -> Bool uses (env, fs, proc, stdio) {
   let home = os.env.get("HOME") ?? ""
   // The parent is offered unless it is the home folder or the root (too broad).
   let offer_parent = parent != "" && parent != "/" && parent != home && parent != d
-  var opts = ["Work here"]
-  if offer_parent { opts.push("Work here and in everything under ${parent}") }
-  opts.push("Cancel (exit)")
-  let c = ask_choice(os, "You're starting hxo in ${d}.", opts, 0) ?? return false
+  let short = fn(p: Str) -> Str { if home != "" && p.starts_with("${home}/") { "~/${p[home.len() + 1..p.len()]}" } else { p } }
+  var opts = [SetupOption{label: "Work here", description: "Trust ${short(d)}."}]
+  if offer_parent { opts.push(SetupOption{label: "Work here and next to it", description: "Trust ${short(parent)} and every folder in it."}) }
+  opts.push(SetupOption{label: "Cancel", description: "Exit without starting."})
+  let c = ui_choose(os, ui, "Start hxo in ${short(d)}?", "hxo keeps a list of the folders you work in. Sessions start only in those.", opts, 0) ?? return false
   let target = if c == 0 { d } else if offer_parent && c == 1 { parent } else { "" }
   if target == "" { return false }
   match trust_folder(os, target) {
     Ok(_) => true
     Err(e) => {
-      os.stdio.eprintln("hxo: ${e}")
+      ui_say(os, ui, "hxo: ${e}")
       false
     }
   }
@@ -301,26 +527,32 @@ pub fn confirm_folder(os: Os, dir: Str) -> Bool uses (env, fs, proc, stdio) {
 
 /// Before a terminal (`interactive`) or `hxo run` starts in `dir`: setup the
 /// first time, then the folder check. False to exit.
-pub fn start_gate(os: Os, dir: Str, trust: Bool, interactive: Bool) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn start_gate(os: Os, dir: Str, trust: Bool, interactive: Bool, use_tui: Bool = true) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let tty = os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty()
-  if interactive && tty && setup_needed(os) {
-    if !run_setup(os, false) {
-      os.stdio.eprintln("Setup cancelled. Run `hxo setup` to finish it.")
-      return false
-    }
-  }
+  let need_setup = interactive && tty && setup_needed(os)
   if trust {
     match trust_folder(os, dir) {
-      Ok(_) => return true
+      Ok(_) => {}
       Err(e) => {
         os.stdio.eprintln("hxo: ${e}")
         return false
       }
     }
   }
-  if !interactive && !folder_is_trusted(trusted_folders(os), canonicalize_path(os.fs, dir)) {
+  let trusted = folder_is_trusted(trusted_folders(os), canonicalize_path(os.fs, dir))
+  if !interactive && !trusted {
     os.stdio.eprintln("hxo: ${canonicalize_path(os.fs, dir)} is not a trusted folder. Run `hxo` there once to trust it, or pass --trust.")
     return false
   }
-  confirm_folder(os, dir)
+  if !need_setup && trusted { return true }
+  let ui = open_setup_ui(os, use_tui)
+  var ok = true
+  if need_setup && !run_setup(os, ui, false) {
+    ok = false
+  } else if !trusted {
+    ok = confirm_folder(os, ui, dir)
+  }
+  close_setup_ui(os, ui)
+  if !ok && need_setup && setup_needed(os) { os.stdio.eprintln("Setup cancelled. Run hxo setup to finish it.") }
+  ok
 }

@@ -431,7 +431,7 @@ pub fn hub_base(hub: Str) -> Str {
 /// The saved remote that connects this computer to `hub`: one that already
 /// works, else a new one approved in a browser (token or passkey) while this
 /// waits. Its name, or why it failed.
-pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses stdio) -> Str ! Str uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses (stdio, sync)) -> Str ! Str uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let base = hub_base(hub)
   if !base.starts_with("https://") && !base.starts_with("http://") { return Err("--hub needs a URL such as https://APP.fly.dev") }
   let rs = load_remotes(os.fs, hxo_dir)

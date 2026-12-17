@@ -72,7 +72,7 @@ Every `hxo` terminal runs its sessions in its own process and needs nothing else
 
 ### First run and trusted folders
 
-The first `hxo` on a computer asks three things and saves them in `~/.hxo/config.json`: solo or connected (and an optional hub, approved in a browser), the default mode (edit or ask), and one or more providers. `hxo setup` asks again.
+The first `hxo` on a computer opens a setup screen (arrow keys, Enter, Esc) and saves the answers in `~/.hxo/config.json`: solo or connected (connected terminals share the daemon's Web UI and can add a hub, approved in a browser; a solo terminal chooses whether to serve a Web UI), the default mode (edit or ask), and one or more providers. `hxo setup` asks again; `--no-tui` asks with numbered lines.
 
 Sessions start only in **trusted folders** (`"trusted_folders"`; a folder covers everything under it). The first `hxo` in a new folder asks whether to work there, or in its parent and everything under it; Cancel exits. `hxo run` in an untrusted folder exits unless given `--trust`. The daemon refuses new sessions and projects outside the list, and the Web UI offers to trust the folder. This is a record of where you work, not a sandbox: an agent's commands can still reach other folders.
 

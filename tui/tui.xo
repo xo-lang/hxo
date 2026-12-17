@@ -1690,6 +1690,8 @@ struct TuiState {
   cols: Int
   mode: Str
   status_hint: Str
+  /// Set (a setup screen): the footer's mode line shows this instead.
+  footer_note: Str = ""
   status_line2: Str
   activity_line: Str
   tip_line: Str
@@ -2440,7 +2442,9 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
       }
     }
     let left_cols = base_left_cols + hint_cols
-    if show_right {
+    if st.footer_note != "" {
+      sb.write("\r\x1b[2K ${pal.muted}${utf8_clip_cols(st.footer_note, if st.cols > 2 { st.cols - 2 } else { 0 })}${pal.reset}\r\n")
+    } else if show_right {
       let gap = if st.cols > left_cols + right_cols { st.cols - left_cols - right_cols } else { 1 }
       sb.write("\r\x1b[2K ${mode_color}▸▸ ${mode_label}${pal.reset}${hint_part}${repeat_str(" ", gap)}${pal.muted}${right_txt}${pal.reset}\r\n")
     } else {
@@ -2762,6 +2766,14 @@ pub fn (tui: TuiScreen) set_status_line2(io: Stdio, pal: CliPalette, line2: Str)
 }
 
 /// Update the live status hint beside the mode badge (`effort:high · cache 84% · $0.01 · Shift+Tab mode`).
+/// Replaces the footer's mode line with `note` ("" gives it back).
+pub fn (tui: TuiScreen) set_footer_note(note: Str) uses sync {
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int {
+    st.footer_note = note
+    0
+  })
+}
+
 pub fn (tui: TuiScreen) set_status_hint(io: Stdio, pal: CliPalette, hint: Str) uses (stdio, sync) {
   let w_now = io.width()
   let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
