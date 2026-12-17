@@ -694,6 +694,11 @@ fn run_with_runtime(
   ext_hooks: List[HookRule] = [],
   wake_jobs: Chan[WorkJob]? = None,
   ext_os_bridge: OsBridge? = None,
+  /// The MCP manager, made by the caller when its body needs it (the daemon's broker).
+  ext_mcp_mgr: McpManager? = None,
+  /// A connected terminal with `mcp_servers: daemon`: the daemon's URL (with
+  /// its token), whose copy of each matching stdio server it uses (mcp_broker.xo).
+  mcp_broker_base: Str = "",
 ) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
@@ -711,7 +716,7 @@ fn run_with_runtime(
   let llm_bridge = new_llm_bridge()
   let cmd_bridge = new_cmd_bridge()
   let lsp_bridge = new_lsp_bridge()
-  let mcp_mgr = new_mcp_manager()
+  let mcp_mgr = ext_mcp_mgr ?? new_mcp_manager()
   let skills_holder = new_skills_holder()
   let rules_holder = new_rules_holder()
   let sched_bridge = new_schedule_bridge()
@@ -765,6 +770,13 @@ fn run_with_runtime(
   var eff_mcps: List[McpSpec] = []
   for bm in bundle_mcps(installed_bundles) { eff_mcps.push(bm) }
   for mc in ext_mcps { eff_mcps.push(mc) }
+  if mcp_broker_base != "" {
+    let offered = fetch_broker_offer(os.net, mcp_broker_base)
+    eff_mcps = broker_mcp_specs(eff_mcps, offered, mcp_broker_base)
+    var shared: List[Str] = []
+    for m in eff_mcps { if m.via_daemon { shared.push(m.name) } }
+    if !shared.is_empty() { os.stdio.eprintln("[mcp] using the daemon's ${shared.join(", ")}") }
+  }
   var eff_hooks: List[HookRule] = []
   for bh in bundle_hooks(installed_bundles) { eff_hooks.push(bh) }
   for hk in ext_hooks { eff_hooks.push(hk) }
@@ -3772,7 +3784,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       os.stdio.eprintln("[hxo] could not open a local port for the terminal UI; using the plain REPL")
     }
     run_chat_plain(os, rt, st, sid, cfg_box, init_prompt, interactive_ap)
-  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir), Some(jobs), Some(chat_os_bridge))
+  }, resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir), Some(jobs), Some(chat_os_bridge), None, if rc_wanted && rc_target == "local" && cfg.mcp_servers == "daemon" { hub0 } else { "" })
 }
 
 fn run_chat_plain(
@@ -4295,12 +4307,13 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   let jobs: Chan[WorkJob] = Chan.new(64)
   let daemon_bridge = new_os_bridge()
   let watch_flag = Atomic.new(cli.watch_inbox)
+  let daemon_mcp = new_mcp_manager()
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
     let waker_alive = Atomic.new(true)
     // Computers dialing in (tunnel.xo), and what this daemon's own hub said of updates.
     let thub = new_tunnel_hub()
     let hub_rel: Mutex[HubRelease] = Mutex.new(HubRelease{})
-    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub)
+    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub, if is_hub { None } else { Some(daemon_mcp) })
     // The usual port when it is free; else any, on this machine (a port
     // asked for with --addr must be the one).
     let ln = match os.net.listen(addr) {
@@ -4377,7 +4390,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       jobs.close()
     }
     0
-  }, ext_hooks, Some(jobs), Some(daemon_bridge))
+  }, ext_hooks, Some(jobs), Some(daemon_bridge), Some(daemon_mcp))
 }
 
 fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {

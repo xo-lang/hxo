@@ -1,6 +1,6 @@
 # MCP broker in the daemon, and managed MCP servers
 
-Status: Proposed (2026-12-17)
+Status: Part 1 (the broker) built 2026-12-17, as an opt-in setting; part 2 (the catalog) Proposed
 
 ## Context
 
@@ -52,6 +52,41 @@ shares the daemon's servers.
 
 Order: the catalog of which servers run (2.1 without binaries) first, then
 the broker, then binary installs.
+
+## What was built (part 1)
+
+`mcp_broker.xo`. Simpler than 1.2 and 1.3 above: the daemon serves each of
+its stdio servers as a plain Streamable HTTP MCP server, one URL per server,
+so a terminal's existing HTTP client (`run_mcp_http_actor`) is the broker's
+client and no id mapping is needed.
+
+- `GET /mcp` lists the daemon's connected stdio servers with a fingerprint
+  of how each runs (command, args, folder, env: `mcp_spec_fingerprint`).
+  `POST /mcp/{name}` takes one JSON-RPC message: initialize, ping,
+  tools/list (the tools the daemon read at start), tools/call,
+  resources/list and read, prompts/list. Loopback addresses only, and the
+  daemon's token (Bearer). Never on a hub.
+- A connected terminal with `"mcp_servers": "daemon"` (default `own`) asks
+  `GET /mcp` at start and uses the daemon's URL for every server whose
+  fingerprint matches its own spec (`broker_mcp_specs`); any other server
+  it starts itself, so a workspace `.mcp.json` server or one set up another
+  way never runs as the wrong thing.
+- A call carries the session's environment in `_meta["hxo/env"]` (only to
+  the daemon: `McpSpec.via_daemon`), so the daemon picks the process for it
+  by `mcp_env_key` as for its own sessions. One copy per computer is one
+  copy per distinct session environment, at most `MCP_MAX_ENV_CHILDREN`.
+- `/mcp restart NAME` in the daemon reaches every terminal at its next call
+  (`McpManager.routes` gives the live channel; a call that meets the old,
+  closed one is sent again once). Terminals restart nothing.
+- A tool result is the text the daemon's own sessions would get
+  (`format_mcp_result`), sent as one text item.
+
+Not yet: an `https` daemon (its pinned certificate is not passed to the MCP
+client), the `hxo mcp` stdio shim for other harnesses, calls run at once
+over one connection, a terminal seeing a changed tool list after a restart
+(it keeps the list it read at start), a terminal falling back to its own
+copy when the daemon goes away mid-run, and a switch of the default to
+`daemon`. Test: mcp_broker_test.xo.
 
 ## Consequences
 

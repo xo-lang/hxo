@@ -29,6 +29,11 @@ pub struct McpSpec {
   pub disabled: Bool = false
   pub defer_tools: Bool = false
   pub scope: Str = ""
+  /// A server this terminal reaches through its daemon's copy (mcp_broker.xo):
+  /// its calls carry the session's environment, which picks the daemon's
+  /// process for it as a local call would. Never set for another server, so
+  /// no environment goes to a remote one.
+  pub via_daemon: Bool = false
 }
 
 pub struct McpDiscoveredTool {
@@ -132,6 +137,7 @@ pub fn resolve_mcp_spec_env(spec: McpSpec, env: Env, cfg_env: Map[Str, Str], ove
     disabled: spec.disabled,
     defer_tools: spec.defer_tools,
     scope: spec.scope,
+    via_daemon: spec.via_daemon,
   }
 }
 
@@ -750,14 +756,21 @@ pub fn run_mcp_http_actor(
   req_ch: Chan[McpReq],
   headers: List[(Str, Str)] = [],
   init_session_id: Str = "",
+  /// The server is this computer's daemon (McpSpec.via_daemon): each call
+  /// carries the calling session's environment in `_meta`.
+  send_env: Bool = false,
 ) uses net.dial {
   var rpc_id = 10
   var sess_id = init_session_id
   while true {
     match req_ch.recv() {
-      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: _)) => {
+      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv)) => {
         rpc_id = rpc_id + 1
-        let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
+        let params = if send_env && !cenv.is_empty() {
+          ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args), ("_meta", ambient.jobj([(MCP_ENV_META, encode_env_map(cenv))]))])
+        } else {
+          ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
+        }
         let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "tools/call", params) {
           Ok((v, nsid)) => {
             sess_id = nsid
@@ -794,6 +807,34 @@ pub fn run_mcp_http_actor(
       Some(McpReq.Shutdown) | None => break
     }
   }
+}
+
+/// The `_meta` key of a brokered `tools/call` that holds the calling
+/// session's environment (an object of strings).
+pub const MCP_ENV_META: Str = "hxo/env"
+
+pub fn encode_env_map(m: Map[Str, Str]) -> json.Value {
+  var keys: List[Str] = []
+  for (k, _) in m { keys.push(k) }
+  var pairs: List[(Str, json.Value)] = []
+  for k in keys.sort() { pairs.push((k, ambient.jstr(m.get(k) ?? ""))) }
+  ambient.jobj(pairs)
+}
+
+pub fn decode_env_map(v: json.Value) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  match v {
+    json.Value.Object(pairs) => {
+      for (k, x) in pairs {
+        match x {
+          json.Value.Str(sv) => if k != "" { out.put(k, sv) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
 }
 
 /// Mount all discovered MCP tools onto `rt` as an Ambient plugin (`mcp.<name>`).
@@ -1054,10 +1095,20 @@ struct McpLiveEntry {
   plugin_id: Int = 0
   deferred: Bool = false
   tools: List[McpDiscoveredTool] = []
+  req_ch: Chan[McpReq]? = None
+}
+
+/// A connected stdio server as the daemon offers it to terminals
+/// (mcp_broker.xo): how it runs, its tools, and where its calls go.
+pub struct McpRoute {
+  pub spec: McpSpec
+  pub tools: List[McpDiscoveredTool]
+  pub req_ch: Chan[McpReq]
 }
 
 pub enum McpMgrOp {
   List(reply: Chan[List[McpServerStatus]])
+  Routes(reply: Chan[List[McpRoute]])
   Enable(name: Str, reply: Chan[Result[Str, Str]])
   Disable(name: Str, reply: Chan[Result[Str, Str]])
   Restart(name: Str, reply: Chan[Result[Str, Str]])
@@ -1082,6 +1133,19 @@ pub fn (m: McpManager) list() -> List[McpServerStatus] uses sync {
   let rch: Chan[List[McpServerStatus]] = Chan.new(1)
   m.ch.send(McpMgrOp.List(reply: rch))
   rch.recv() ?? []
+}
+
+/// The connected stdio servers, for the daemon's broker.
+pub fn (m: McpManager) routes() -> List[McpRoute] uses sync {
+  let rch: Chan[List[McpRoute]] = Chan.new(1)
+  m.ch.send(McpMgrOp.Routes(reply: rch))
+  rch.recv() ?? []
+}
+
+/// The connected stdio server `name`, if any.
+pub fn (m: McpManager) route(name: Str) -> McpRoute? uses sync {
+  for r in m.routes() { if r.spec.name == name { return Some(r) } }
+  None
 }
 
 pub fn (m: McpManager) enable(name: Str) -> Str ! Str uses sync {
@@ -1191,15 +1255,17 @@ pub fn run_mcp_manager_actor(
           Ok((tools, req_ch, sess_id)) => {
             let murl = spec.url
             let mhdrs = spec.headers
-            mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id) })
+            let via = spec.via_daemon
+            mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id, via) })
             let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
-            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer) {
+            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, if via { env_of } else { None }) {
               Ok(pid) => {
                 if log_stderr {
                   let dtag = if use_defer { ", deferred" } else { "" }
-                  os.stdio.eprintln("[mcp] mounted '${spec.name}' (http, #${pid}, ${tools.len()} tools${dtag})")
+                  let how = if via { "the daemon's" } else { "http" }
+                  os.stdio.eprintln("[mcp] mounted '${spec.name}' (${how}, #${pid}, ${tools.len()} tools${dtag})")
                 }
-                McpLiveEntry{spec: spec0, status: "connected", plugin_id: pid, deferred: use_defer, tools: tools}
+                McpLiveEntry{spec: spec0, status: "connected", plugin_id: pid, deferred: use_defer, tools: tools, req_ch: Some(req_ch)}
               }
               Err(e) => {
                 let _ = req_ch.send(McpReq.Shutdown)
@@ -1228,7 +1294,7 @@ pub fn run_mcp_manager_actor(
                   let dtag = if use_defer { ", deferred" } else { "" }
                   os.stdio.eprintln("[mcp] mounted '${spec.name}' (stdio, #${pid}, ${tools.len()} tools${dtag})")
                 }
-                McpLiveEntry{spec: spec0, status: "connected", plugin_id: pid, deferred: use_defer, tools: tools}
+                McpLiveEntry{spec: spec0, status: "connected", plugin_id: pid, deferred: use_defer, tools: tools, req_ch: Some(req_ch)}
               }
               Err(e) => {
                 let _ = req_ch.send(McpReq.Shutdown)
@@ -1263,6 +1329,17 @@ pub fn run_mcp_manager_actor(
         Some(McpMgrOp.List(reply: rch)) => {
           var out: List[McpServerStatus] = []
           for e in entries { out.push(entry_to_status(e)) }
+          let _ = rch.send(out)
+        }
+        Some(McpMgrOp.Routes(reply: rch)) => {
+          var out: List[McpRoute] = []
+          for e in entries {
+            if e.status != "connected" || e.spec.url != "" { continue }
+            match e.req_ch {
+              Some(c) => out.push(McpRoute{spec: e.spec, tools: e.tools, req_ch: c})
+              None => {}
+            }
+          }
           let _ = rch.send(out)
         }
         Some(McpMgrOp.Disable(name: nm, reply: rch)) => {

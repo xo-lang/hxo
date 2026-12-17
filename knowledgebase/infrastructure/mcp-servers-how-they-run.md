@@ -1,6 +1,6 @@
 # MCP servers: where they are configured and how they run
 
-Last verified: 2026-12-17 (plugins_mcp.xo, profile_loader.xo, main.xo)
+Last verified: 2026-12-17 (plugins_mcp.xo, mcp_broker.xo, profile_loader.xo, main.xo)
 
 ## Where they are configured
 
@@ -24,7 +24,14 @@ each terminal (solo or connected), the daemon, and a hub. See
 [session-runtimes-solo-connected-attach.md](session-runtimes-solo-connected-attach.md).
 
 A computer with a daemon and three connected terminals runs at least four
-copies of each stdio server.
+copies of each stdio server, unless the terminals use the daemon's copies:
+with `"mcp_servers": "daemon"` in `~/.hxo/config.json` (or `/config`,
+Tools), a connected terminal uses the daemon's copy of every stdio server
+the daemon runs the same way (`GET /mcp`, `POST /mcp/{name}` on the
+daemon, mcp_broker.xo). Its log says `[mcp] using the daemon's NAME` and
+`/mcp` shows that server as `http` to the daemon's `/mcp/NAME`. Solo
+terminals, `--solo`, and servers the daemon does not run the same way keep
+their own copies.
 
 ## How a stdio server runs
 
@@ -44,7 +51,9 @@ An HTTP server is a connection with its own `Mcp-Session-Id`, no child.
 ## Managing them
 
 `/mcp` lists servers and enables, disables, restarts, adds or removes one in
-a running process (`McpManager`). The change applies to that process only.
+a running process (`McpManager`). The change applies to that process only;
+for a server terminals use through the daemon, a restart in the daemon
+reaches them all at their next call.
 
 ## Not implemented
 

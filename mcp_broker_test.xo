@@ -1,0 +1,139 @@
+// Tests for the daemon's MCP broker (mcp_broker.xo).
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+// A stdio MCP server that notes each start in the file named by its first
+// argument and answers its one tool with the variable A it runs with.
+const FAKE_BROKER_MCP_SH: Str = r#"#!/bin/sh
+echo start >> "$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"instructions":"demo rules"}}\n' "$id" ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"Ping tool","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+    *'"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong A=%s"}]}}\n' "$id" "$A" ;;
+  esac
+done
+"#
+
+fn count_starts(o: Os, log: Str) -> Int uses fs.read {
+  let txt = o.fs.read_text(log) ?? _ => return 0
+  var n = 0
+  for l in txt.split("\n") { if l.trim() == "start" { n = n + 1 } }
+  n
+}
+
+test "broker_mcp_specs uses the daemon's copy only of a stdio server that runs the same way" {
+  let a = McpSpec{name: "a", command: "/bin/srv", args: ["--x"], scope: "user", priority: 3, defer_tools: true}
+  let b = McpSpec{name: "b", command: "/bin/other"}
+  let c = McpSpec{name: "c", url: "https://example.test/mcp"}
+  let d = McpSpec{name: "d", command: "/bin/srv", disabled: true}
+  let changed = McpSpec{name: "e", command: "/bin/srv", args: ["--y"]}
+  let offered: Map[Str, Str] = {
+    "a": mcp_spec_fingerprint(a),
+    "c": "x",
+    "d": mcp_spec_fingerprint(d),
+    "e": mcp_spec_fingerprint(McpSpec{name: "e", command: "/bin/srv", args: ["--x"]}),
+  }
+  let out = broker_mcp_specs([a, b, c, d, changed], offered, url_with_token("http://127.0.0.1:7781/", "tok"))
+  expect(out.len()) == 5
+  expect(out[0].url) == "http://127.0.0.1:7781/mcp/a"
+  expect(out[0].via_daemon) == true
+  expect(out[0].command) == ""
+  expect(out[0].headers) == [("Authorization", "Bearer tok")]
+  expect((out[0].scope, out[0].priority, out[0].defer_tools)) == ("user", 3, true)
+  // not offered, an HTTP server, disabled, or run another way: its own
+  expect(out[1] == b && out[2] == c && out[3] == d && out[4] == changed) == true
+  // An https daemon (a pinned certificate) is not used.
+  expect(broker_mcp_specs([a], offered, url_with_token("https://127.0.0.1:7781", "tok"))[0] == a) == true
+  // The environment of a call goes only to the daemon.
+  expect(mcp_spec_fingerprint(McpSpec{name: "a", command: "/bin/srv", env: [("K", "1")]}) == mcp_spec_fingerprint(McpSpec{name: "a", command: "/bin/srv", env: [("K", "2")]})) == false
+}
+
+test "the daemon's MCP broker: two terminals share its one copy of a stdio server and see its restart without restarting" uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_broker_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup broker test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/fake-mcp.sh"
+    let log = "${tmp}/starts.log"
+    o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+    let spec = McpSpec{name: "demo", command: "/bin/sh", args: [script, log]}
+    let drt = ambient.new_ambient({"mode": "edit"})
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let cfg = HxoConfig{workspace: tmp}
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    // Every session of both terminals runs with A=one.
+    let env_of = fn(_sid: Str) -> Map[Str, Str] uses sync { {"A": "one", "PATH": "/usr/bin:/bin"} }
+    let call = fn(rt: ambient.Ambient) -> Result[json.Value, Str] uses sync {
+      rt.call_service("tool:mcp__demo__ping", ambient.jobj([("args", ambient.jobj([])), ("session_id", ambient.jstr("s1"))]))
+    }
+    scope sc {
+      sc.spawn(fn() { run_mcp_manager_actor(o, drt, {}, [spec], dmgr, dready, false) })
+      let _ = dready.recv()
+      expect(count_starts(o, log)) == 1
+      let r = build_daemon_router(o, drt, new_session_store(""), cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, None, None, None, None, false, Some(dmgr))
+      let ln = o.net.listen("127.0.0.1:0")?
+      let base = url_with_token("http://${ln.addr()}", "tok")
+      let stopper = http.stopper()
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("broker test stop") })
+
+      // The token guards it.
+      expect(fetch_broker_offer(o.net, "http://${ln.addr()}").is_empty()) == true
+      let offered = fetch_broker_offer(o.net, base)
+      expect(offered) == {"demo": mcp_spec_fingerprint(spec)}
+      let specs = broker_mcp_specs([spec], offered, base)
+      expect(specs[0].via_daemon) == true
+
+      // Two terminals, each with its own runtime and MCP manager.
+      let t1 = ambient.new_ambient({"mode": "edit"})
+      let t2 = ambient.new_ambient({"mode": "edit"})
+      let m1 = new_mcp_manager()
+      let m2 = new_mcp_manager()
+      let r1: Chan[Bool] = Chan.new(1)
+      let r2: Chan[Bool] = Chan.new(1)
+      sc.spawn(fn() { run_mcp_manager_actor(o, t1, {}, specs, m1, r1, false, Some(env_of)) })
+      sc.spawn(fn() { run_mcp_manager_actor(o, t2, {}, specs, m2, r2, false, Some(env_of)) })
+      let _ = r1.recv()
+      let _ = r2.recv()
+      expect(m1.list()[0].status) == "connected"
+      expect(m1.list()[0].tools) == ["mcp__demo__ping"]
+      // The server's instructions reach the terminal's prompt as they would locally.
+      expect(t1.get_service("mcp_instructions:demo")) == Some(ambient.jstr("demo rules"))
+
+      expect(call(t1)) == Ok(ambient.jstr("pong A=one"))
+      expect(call(t2)) == Ok(ambient.jstr("pong A=one"))
+      // The daemon's copy, and one more for the sessions' environment (as
+      // for the daemon's own sessions); neither terminal started one.
+      expect(count_starts(o, log)) == 2
+
+      // Restarted in the daemon: both terminals reach the new copy, and
+      // neither restarts anything.
+      let _ = dmgr.restart("demo") ?? e => fault(e)
+      expect(count_starts(o, log)) == 3
+      expect(call(t1)) == Ok(ambient.jstr("pong A=one"))
+      expect(call(t2)) == Ok(ambient.jstr("pong A=one"))
+      expect(count_starts(o, log)) == 4
+      expect(m1.list()[0].status) == "connected"
+
+      // A server the daemon does not run is an error, not a hang.
+      let (st404, body404) = mcp_broker_handle(dmgr, "nope", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+      expect(st404) == 404
+      expect(body404.contains("not running in the daemon")) == true
+
+      m1.stop()
+      m2.stop()
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

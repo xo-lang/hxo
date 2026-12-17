@@ -370,6 +370,9 @@ pub fn build_daemon_router(
   /// (device.xo: approval pages, signed requests). False for a daemon, which
   /// serves only this machine's own terminals and browsers.
   is_hub: Bool = true,
+  /// The daemon's MCP servers, offered to this machine's terminals
+  /// (mcp_broker.xo); never on a hub.
+  mcp_mgr: McpManager? = None,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -443,6 +446,12 @@ pub fn build_daemon_router(
   // Client API for terminal UIs (attached and self-attached), returning data
   // that each client renders itself: models, providers, slash commands,
   // background tasks, peer inbox watch, and session activation.
+  // The daemon's MCP servers for this machine's terminals (mcp_broker.xo).
+  match mcp_mgr {
+    Some(m) => if !is_hub { mount_mcp_broker(r, m) }
+    None => {}
+  }
+
   r.handle("GET /models", fn(req: http.Request) -> http.Response ! Str {
     let refresh = (req.query("refresh") ?? "") != ""
     var cur = match cfg_box {

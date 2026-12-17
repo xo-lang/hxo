@@ -17,4 +17,6 @@ which process runs the session:
 [../infrastructure/session-runtimes-solo-connected-attach.md](../infrastructure/session-runtimes-solo-connected-attach.md).
 To act on every copy, either reach each process (the daemon has a tunnel to
 each connected terminal) or move the servers into one process
-([../designs/mcp-daemon-broker.md](../designs/mcp-daemon-broker.md)).
+([../designs/mcp-daemon-broker.md](../designs/mcp-daemon-broker.md)). Since
+2026-12-17 a connected terminal with `"mcp_servers": "daemon"` uses the
+daemon's copies (mcp_broker.xo); without it (the default) this still holds.

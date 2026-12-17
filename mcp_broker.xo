@@ -1,0 +1,236 @@
+// The daemon's MCP broker: one copy of each stdio MCP server per computer.
+//
+// The daemon serves each stdio server it runs as a Streamable HTTP MCP
+// server at `POST /mcp/{name}`, behind its token, to this machine only, and
+// lists them at `GET /mcp` with a fingerprint of how each runs. A connected
+// terminal with `mcp: daemon` uses that URL in place of starting its own copy
+// of every server whose fingerprint matches (broker_mcp_specs); any other
+// server it starts itself. Calls carry the calling session's environment in
+// `_meta` (MCP_ENV_META), so the daemon picks the process for it as it would
+// for its own sessions (run_mcp_stdio_actor).
+//
+// Not brokered: requests from a server to its client (sampling, elicitation,
+// roots, which Hxo implements nowhere), list-changed notifications (a
+// terminal keeps the tool list it read at start), and HTTP servers (a
+// terminal reaches those itself). knowledgebase/designs/mcp-daemon-broker.md.
+use github.com/xo-lang/ambient
+use std/crypto
+use std/http
+use std/json
+
+/// How a server runs, as a digest: a terminal uses the daemon's copy only
+/// when its own spec would start the same process.
+pub fn mcp_spec_fingerprint(spec: McpSpec) -> Str {
+  var text = "cmd=${spec.command}\nurl=${spec.url}\ndir=${spec.workdir}\n"
+  for a in spec.args { text = text + "arg=${a}\n" }
+  var env_lines: List[Str] = []
+  for (k, v) in spec.env { env_lines.push("env=${k}=${v}") }
+  for l in env_lines.sort() { text = text + l + "\n" }
+  crypto.sha256(text.bytes()).to_hex()[0..16]
+}
+
+/// `GET /mcp`: the servers the daemon offers, `{"servers": [{name, fingerprint, tools}]}`.
+pub fn mcp_broker_list(routes: List[McpRoute]) -> json.Value {
+  var out: List[json.Value] = []
+  for r in routes {
+    out.push(ambient.jobj([
+      ("name", ambient.jstr(r.spec.name)),
+      ("fingerprint", ambient.jstr(mcp_spec_fingerprint(r.spec))),
+      ("tools", ambient.jint(r.tools.len())),
+    ]))
+  }
+  ambient.jobj([("servers", ambient.jlist(out))])
+}
+
+fn rpc_result(id: json.Value, result: json.Value) -> Str {
+  ambient.jobj([("jsonrpc", ambient.jstr("2.0")), ("id", id), ("result", result)]).encode()
+}
+
+fn rpc_error(id: json.Value, code: Int, msg: Str) -> Str {
+  ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("id", id),
+    ("error", ambient.jobj([("code", ambient.jint(code)), ("message", ambient.jstr(msg))])),
+  ]).encode()
+}
+
+fn tool_json(t: McpDiscoveredTool) -> json.Value {
+  ambient.jobj([
+    ("name", ambient.jstr(t.raw_name)),
+    ("description", ambient.jstr(t.description)),
+    ("inputSchema", t.input_schema),
+    ("annotations", ambient.jobj([("readOnlyHint", ambient.jbool(t.read_only)), ("destructiveHint", ambient.jbool(t.destructive))])),
+  ])
+}
+
+/// Sends one request to a server's actor and waits for its answer; one
+/// retry when the server was restarted in between (its old actor gone).
+fn routed_call[T](mgr: McpManager, name: Str, send: fn(Chan[McpReq]) -> Result[T, Str] uses sync) -> Result[T, Str] uses sync {
+  var tries = 0
+  while true {
+    let r = mgr.route(name) ?? return Err("MCP server '${name}' is not running in the daemon")
+    let res = send(r.req_ch)
+    match res {
+      Err(e) => if e == "mcp actor closed" && tries == 0 {
+        tries = tries + 1
+        continue
+      }
+      Ok(_) => {}
+    }
+    return res
+  }
+  Err("unreachable")
+}
+
+/// `POST /mcp/{name}`: one JSON-RPC message for the server `name`.
+/// Returns (HTTP status, body); a notification gets 202 and no body.
+pub fn mcp_broker_handle(mgr: McpManager, name: Str, body: Str) -> (Int, Str) uses sync {
+  let msg = json.parse_value(body) ?? _ => return (400, rpc_error(json.Value.Null, -32700, "parse error"))
+  let method = ambient.get_str(msg, "method")
+  let id = msg.get("id") ?? json.Value.Null
+  if id == json.Value.Null {
+    // A notification (initialized, cancelled): nothing to answer.
+    return (202, "")
+  }
+  let route = match mgr.route(name) {
+    Some(r) => r
+    None => return (404, rpc_error(id, -32001, "MCP server '${name}' is not running in the daemon"))
+  }
+  let params = msg.get("params") ?? ambient.jobj([])
+  if method == "initialize" {
+    let instr = if route.tools.is_empty() { "" } else { route.tools[0].server_instructions }
+    var res: List[(Str, json.Value)] = [
+      ("protocolVersion", ambient.jstr(MCP_PROTO_VERSION)),
+      ("capabilities", ambient.jobj([("tools", ambient.jobj([])), ("resources", ambient.jobj([])), ("prompts", ambient.jobj([]))])),
+      ("serverInfo", ambient.jobj([("name", ambient.jstr("hxo-daemon/${name}")), ("version", ambient.jstr(hxo_version()))])),
+    ]
+    if instr != "" { res.push(("instructions", ambient.jstr(instr))) }
+    return (200, rpc_result(id, ambient.jobj(res)))
+  }
+  if method == "ping" {
+    return (200, rpc_result(id, ambient.jobj([])))
+  }
+  if method == "tools/list" {
+    var ts: List[json.Value] = []
+    for t in route.tools { ts.push(tool_json(t)) }
+    return (200, rpc_result(id, ambient.jobj([("tools", ambient.jlist(ts))])))
+  }
+  if method == "tools/call" {
+    let tool = ambient.get_str(params, "name")
+    let args = params.get("arguments") ?? ambient.jobj([])
+    let cenv = match params.get("_meta") {
+      Some(m) => decode_env_map(m.get(MCP_ENV_META) ?? json.Value.Null)
+      None => {}
+    }
+    let res = routed_call(mgr, name, fn(ch: Chan[McpReq]) -> Result[Str, Str] uses sync {
+      let rch: Chan[Result[Str, Str]] = Chan.new(1)
+      let _ = ch.send(McpReq.CallTool(raw_name: tool, args: args, reply: rch, env: cenv))
+      rch.recv() ?? Err("mcp actor closed")
+    })
+    // The text the daemon's own sessions would see (format_mcp_result), as
+    // one text item: the terminal formats it to the same text again.
+    return match res {
+      Ok(txt) => (200, rpc_result(id, ambient.jobj([("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(txt))])]))])))
+      Err(e) => (200, rpc_error(id, -32000, e))
+    }
+  }
+  if method == "resources/list" || method == "prompts/list" {
+    let res = routed_call(mgr, name, fn(ch: Chan[McpReq]) -> Result[json.Value, Str] uses sync {
+      let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+      let _ = ch.send(if method == "resources/list" { McpReq.ListResources(reply: rch) } else { McpReq.ListPrompts(reply: rch) })
+      rch.recv() ?? Err("mcp actor closed")
+    })
+    return match res {
+      Ok(v) => (200, rpc_result(id, v))
+      Err(e) => (200, rpc_error(id, -32000, e))
+    }
+  }
+  if method == "resources/read" {
+    let uri = ambient.get_str(params, "uri")
+    let res = routed_call(mgr, name, fn(ch: Chan[McpReq]) -> Result[Str, Str] uses sync {
+      let rch: Chan[Result[Str, Str]] = Chan.new(1)
+      let _ = ch.send(McpReq.ReadResource(uri: uri, reply: rch))
+      rch.recv() ?? Err("mcp actor closed")
+    })
+    return match res {
+      Ok(txt) => (200, rpc_result(id, json.parse_value(txt) ?? _ => ambient.jobj([])))
+      Err(e) => (200, rpc_error(id, -32000, e))
+    }
+  }
+  (200, rpc_error(id, -32601, "method not found: ${method} (the daemon's broker serves tools, resources and prompts)"))
+}
+
+/// Mounts `GET /mcp` and `POST /mcp/{name}` on a daemon's router: this
+/// machine only (the token still applies to every request).
+pub fn mount_mcp_broker(var r: http.Router, mgr: McpManager) {
+  r.handle("GET /mcp", fn(req: http.Request) -> http.Response ! Str {
+    if !is_loopback_ip(req.remote_ip) { return Ok(http.text(403, "the MCP broker serves this machine only")) }
+    Ok(http.text(200, mcp_broker_list(mgr.routes()).encode()).with_header("Content-Type", "application/json"))
+  })
+  r.handle("POST /mcp/{name}", fn(req: http.Request) -> http.Response ! Str {
+    if !is_loopback_ip(req.remote_ip) { return Ok(http.text(403, "the MCP broker serves this machine only")) }
+    let name = req.param("name")
+    let (status, body) = mcp_broker_handle(mgr, name, req.body.to_str_lossy())
+    Ok(http.text(status, body).with_header("Content-Type", "application/json"))
+  })
+}
+
+pub fn is_loopback_ip(ip: Str) -> Bool {
+  ip == "::1" || ip.starts_with("127.") || ip.starts_with("::ffff:127.")
+}
+
+/// A terminal's MCP specs with every stdio server the daemon at `base`
+/// offers under the same fingerprint (`offered`: name to fingerprint) turned
+/// into that server's broker URL. `base` is the daemon's URL with its token
+/// (daemon.json); an https daemon is left alone (its pinned certificate is
+/// not passed to the MCP client), as is every other server.
+pub fn broker_mcp_specs(specs: List[McpSpec], offered: Map[Str, Str], base: Str) -> List[McpSpec] {
+  let plain = plain_url(base)
+  let token = url_token(base)
+  if !plain.starts_with("http://") { return specs }
+  let root = if plain.ends_with("/") { plain[0..plain.len() - 1] } else { plain }
+  var out: List[McpSpec] = []
+  for sp in specs {
+    let fp = offered.get(sp.name) ?? ""
+    if sp.url != "" || sp.disabled || fp == "" || fp != mcp_spec_fingerprint(sp) {
+      out.push(sp)
+      continue
+    }
+    var hdrs: List[(Str, Str)] = []
+    if token != "" { hdrs.push(("Authorization", "Bearer ${token}")) }
+    out.push(McpSpec{
+      name: sp.name,
+      url: "${root}/mcp/${sp.name}",
+      headers: hdrs,
+      priority: sp.priority,
+      defer_tools: sp.defer_tools,
+      scope: sp.scope,
+      via_daemon: true,
+    })
+  }
+  out
+}
+
+/// What the daemon at `base` offers (`GET /mcp`), name to fingerprint; empty
+/// when it cannot be asked (an older daemon, not running).
+pub fn fetch_broker_offer(net: Net, base: Str) -> Map[Str, Str] uses net.dial {
+  let plain = plain_url(base)
+  let root = if plain.ends_with("/") { plain[0..plain.len() - 1] } else { plain }
+  var hdrs: Map[Str, Str] = {"Accept": "application/json"}
+  let token = url_token(base)
+  if token != "" { hdrs.put("Authorization", "Bearer ${token}") }
+  let resp = http.client(net, 5s).send(http.new_request("GET", "${root}/mcp", hdrs, "".bytes())) ?? _ => return {}
+  if resp.status != 200 { return {} }
+  let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => return {}
+  var out: Map[Str, Str] = {}
+  match v.get("servers") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let n = ambient.get_str(it, "name")
+        if n != "" { out.put(n, ambient.get_str(it, "fingerprint")) }
+      }
+    }
+    _ => {}
+  }
+  out
+}
