@@ -962,3 +962,17 @@ test "a batch run one after another lists every call: done, running, waiting" {
     "  └ ○ Bash(sleep 20)  waiting",
   ]
 }
+
+test "an installed update shows a green note at the bottom right, under a transient hint" {
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  var st = TuiState{rows: 24, cols: 60, mode: "edit", status_hint: "", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", editor: LineEditor{}, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  expect(build_footer_ansi(st, pal).contains("Updated")) == false
+  st.update_note = "✔ Updated, restart"
+  let out = build_footer_ansi(st, pal)
+  // Flush right: 60 columns less the note and a 1-column margin.
+  expect(out.contains("\r\x1b[2K${repeat_str(" ", 60 - 18 - 1)}\x1b[32m✔ Updated, restart\x1b[0m")) == true
+  st.status_line2 = "ctrl+c again to exit"
+  let busy = build_footer_ansi(st, pal)
+  expect(busy.contains("ctrl+c again to exit")) == true
+  expect(busy.contains("Updated")) == false
+}

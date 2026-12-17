@@ -23,8 +23,11 @@ use std/json
 use std/path
 
 pub const UPDATE_BASE_URL: Str = "https://github.com/xo-lang/hxo/releases"
-/// The daemon checks this often (6 hours).
-pub const UPDATE_CHECK_EVERY_MS: Int = 21600000
+/// A daemon checks this often (10 minutes).
+pub const UPDATE_CHECK_EVERY_MS: Int = 600000
+/// A daemon restarts on a new build, and a hub tells its computers to update,
+/// once no turn has run for this long.
+pub const UPDATE_IDLE_SECS: Int = 15
 /// The CLI checks itself (no daemon) at most this often (24 hours).
 pub const UPDATE_CLI_CHECK_EVERY_MS: Int = 86400000
 
@@ -294,8 +297,13 @@ pub struct UpdateState {
   pub error: Str = ""
   /// An update installed here and not yet running (a restart applies it).
   pub installed_version: Str = ""
+  /// The build time of the update installed here ("" for none).
+  pub installed_build_id: Str = ""
   /// Restart the daemon once no turn runs (auto mode, POST /update/restart).
   pub restart_when_idle: Bool = false
+  /// A newer build is out but the hub this computer publishes to does not
+  /// run it yet: it installs once the hub does (hubs update first).
+  pub waiting_for_hub: Bool = false
 } derive Json
 
 pub fn update_state_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "update.json") }
@@ -331,6 +339,9 @@ pub struct UpdateTarget {
   pub state: Str = ""
   /// Install into this folder as a hub does ("" for HXO_UPDATE_STAGE).
   pub stage: Str = ""
+  /// Install no build newer than this one ("" for any): the build of the
+  /// hub this computer publishes to, so the hub updates first.
+  pub max_build: Str = ""
 }
 
 /// The update for this computer: checked, and installed when `install`
@@ -370,8 +381,10 @@ pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateT
   s.latest_version = m.version
   s.latest_build_id = m.build_id
   s.available = s.error == "" && build_is_newer(m.build_id, t.own) && m.files.contains(update_platform())
-  if s.installed_version == m.version { s.available = false }
-  if install && s.available {
+  // Installed already, waiting for a restart.
+  if s.installed_build_id != "" && !build_is_newer(m.build_id, s.installed_build_id) { s.available = false }
+  s.waiting_for_hub = s.available && t.max_build != "" && build_is_newer(m.build_id, t.max_build)
+  if install && s.available && !s.waiting_for_hub {
     match download_update(os, m, base) {
       Ok(bin) => {
         let stage = if t.stage != "" { t.stage } else { update_stage_dir(os) }
@@ -379,6 +392,7 @@ pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateT
         match res {
           Ok(_) => {
             s.installed_version = m.version
+            s.installed_build_id = m.build_id
             s.available = false
           }
           Err(e) => s.error = e
@@ -391,10 +405,16 @@ pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateT
   s
 }
 
+/// What a terminal shows at the bottom right once a newer build is installed
+/// than the one it runs: restarting it runs the new build. "" for none.
+pub fn update_restart_note(s: UpdateState, own: Str = own_build_id()) -> Str {
+  if build_is_newer(s.installed_build_id, own) { "✔ Updated, restart" } else { "" }
+}
+
 /// The one-line notice a terminal shows at start, "" for none.
 pub fn update_notice(s: UpdateState, mode: Str, own: Str = own_build_id()) -> Str {
   if mode == "off" { return "" }
-  if s.installed_version != "" && s.installed_version != hxo_version() {
+  if build_is_newer(s.installed_build_id, own) {
     return "hxo ${s.installed_version} is installed: restart hxo to use it"
   }
   if s.available && s.latest_version != "" && s.latest_build_id != "" && build_is_newer(s.latest_build_id, own) {
@@ -413,7 +433,8 @@ pub fn update_state_json(s: UpdateState, mode: Str) -> json.Value {
     ("checked_ms", ambient.jint(s.checked_ms)),
     ("latest_version", ambient.jstr(s.latest_version)),
     ("available", ambient.jbool(s.available)),
-    ("installed_version", ambient.jstr(s.installed_version)),
+    ("installed_version", ambient.jstr(if build_is_newer(s.installed_build_id, own_build_id()) { s.installed_version } else { "" })),
+    ("waiting_for_hub", ambient.jbool(s.waiting_for_hub)),
     ("error", ambient.jstr(s.error)),
   ])
 }

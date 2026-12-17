@@ -4163,7 +4163,10 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   let watch_flag = Atomic.new(cli.watch_inbox)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
     let waker_alive = Atomic.new(true)
-    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(new_tunnel_hub()), Some(rc_connected), Some(rc_target_box), Some(rc_kick))
+    // Computers dialing in (tunnel.xo), and what this daemon's own hub said of updates.
+    let thub = new_tunnel_hub()
+    let hub_rel: Mutex[HubRelease] = Mutex.new(HubRelease{})
+    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), Some(rc_target_box), Some(rc_kick))
     // The usual port when it is free; else any, on this machine (a port
     // asked for with --addr must be the one).
     let ln = match os.net.listen(addr) {
@@ -4217,9 +4220,11 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       // Publishing to a hub (--hub, /connect): reconnects on its own.
       let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
       let rc_name = computer_name(os)
-      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick)) })
-      // Updates: checks, installs in auto mode, restarts on a new build when idle.
-      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { stopper.stop() }) })
+      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel)) })
+      // Updates: checks, installs in auto mode, restarts on a new build when
+      // idle; as a hub it tells its computers when to follow, as a computer
+      // it waits for its hub (hubs update first).
+      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { stopper.stop() }, Some(thub), Some(hub_rel)) })
       if hub_remote != "" {
         os.stdio.println("Hub: publishing this computer's sessions to ${hub_base(hub_url)} (remote \"${hub_remote}\")")
       }

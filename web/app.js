@@ -4715,6 +4715,7 @@ async function loadUpdates(msg) {
   rows += settingsRow('Channel and mode', `${esc(u.channel || 'stable')} · ${esc(modeHelp[u.mode] || u.mode)} Set "update" and "update_channel" in ~/.hxo/config.json.`, '');
   let status = `Last checked ${esc(when(u.checked_ms))}.`;
   if (u.error) status += ` ${esc(u.error)}`;
+  else if (u.available && u.waiting_for_hub) status += ` ${esc(u.latest_version)} is available; it installs once the hub runs it (hubs update first).`;
   else if (u.available) status += ` ${esc(u.latest_version)} is available.`;
   else if (u.latest_version) status += ` The newest is ${esc(u.latest_version)}.`;
   rows += settingsRow('Latest', status, '<button class="btn btn-sm" onclick="updateAction(\'check\')">Check now</button>');

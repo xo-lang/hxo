@@ -1041,13 +1041,19 @@ fn att_event_loop(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared
 }
 
 /// Resize, todo animation, and the spinner (driven by the shared spin state).
-fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, alive: Atomic[Bool]) uses (clock, env, net.dial, proc, stdio, sync) {
+fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, alive: Atomic[Bool]) uses (clock, env, fs.read, net.dial, proc, stdio, sync) {
   var seen_w = scr.cols()
   var stable_w = 0
   var tick = 0
+  var upd_tick = 0
   while alive.get() {
     os.clock.sleep(40ms)
     if !alive.get() { break }
+    // Every 5 s: a newer build installed (update.xo) shows "✔ Updated, restart".
+    upd_tick = upd_tick + 1
+    if upd_tick % 125 == 1 {
+      scr.set_update_note(os.stdio, pal, update_restart_note(load_update_state(os)))
+    }
     match os.stdio.width() {
       Some(w) => {
         if w >= 20 {

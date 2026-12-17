@@ -3,7 +3,9 @@
 // against a mock release server.
 use std/base64
 use std/crypto
+use github.com/xo-lang/ambient
 use std/http
+use std/json
 use std/path
 use std/testing
 
@@ -133,6 +135,21 @@ test "check and install from a release server" uses (clock, fs, net.listen, net.
       // Already the newest: nothing to do.
       let s4 = run_update(o, "stable", false, UpdateTarget{exe: exe, own: "20261218000000", base: base, keys: [upub()], state: state})
       expect(s4.available) == false
+      // A computer behind a hub on an older build waits; at the hub's build it installs.
+      let exe2 = path.join(dir, "hxo2")
+      o.fs.write(exe2, "OLD".bytes())?
+      let s7 = run_update(o, "stable", true, UpdateTarget{exe: exe2, own: "20261217000000", base: base, keys: [upub()], state: path.join(dir, "u4.json"), max_build: "20261217000000"})
+      expect(s7.waiting_for_hub) == true
+      expect(o.fs.read_text(exe2)?) == "OLD"
+      let s8 = run_update(o, "stable", true, UpdateTarget{exe: exe2, own: "20261217000000", base: base, keys: [upub()], state: path.join(dir, "u4.json"), max_build: "20261218000000"})
+      expect(s8.waiting_for_hub) == false
+      expect(o.fs.read_text(exe2)?) == "NEWBUILD"
+      expect(s8.installed_build_id) == "20261218000000"
+      expect(update_restart_note(s8, "20261217000000")) == "✔ Updated, restart"
+      expect(update_restart_note(s8, "20261218000000")) == ""
+      // Installed already: not offered again.
+      let s9 = run_update(o, "stable", false, UpdateTarget{exe: exe2, own: "20261217000000", base: base, keys: [upub()], state: path.join(dir, "u4.json")})
+      expect(s9.available) == false
       // A hub installs into its stage folder, leaving the image alone.
       let stage = path.join(dir, "stage")
       let s5 = run_update(o, "stable", true, UpdateTarget{exe: "/nonexistent/hxo", own: "20261217000000", base: base, keys: [upub()], state: path.join(dir, "u2.json"), stage: stage})
@@ -146,4 +163,35 @@ test "check and install from a release server" uses (clock, fs, net.listen, net.
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "a hub tells computers its build, its mode, and when they may follow" uses sync {
+  let h = new_tunnel_hub()
+  let t = h.add("laptop")
+  // No update loop yet (an older hub says nothing): computers do not wait.
+  let v0 = json.parse_value(h.hello_event(t.id)) ?? _ => fault("hello")
+  expect(ambient.get_str(v0, "build_id")) == ""
+  h.set_update_mode("auto")
+  let v1 = json.parse_value(h.hello_event(t.id)) ?? _ => fault("hello")
+  expect(ambient.get_str(v1, "update_mode")) == "auto"
+  expect(ambient.get_bool(v1, "update_go", true)) == false
+  h.update_go()
+  let ev = t.outbox.try_recv() ?? fault("no update_go event")
+  expect(ev.contains("\"t\":\"update_go\"")) == true
+  let v2 = json.parse_value(h.hello_event(t.id)) ?? _ => fault("hello")
+  expect(ambient.get_bool(v2, "update_go", false)) == true
+  // Said once.
+  h.update_go()
+  expect(t.outbox.try_recv().is_some()) == false
+
+  // The computer's side.
+  let hr: Mutex[HubRelease] = Mutex.new(HubRelease{})
+  note_hub_release(Some(hr), json.parse_value("{\"t\":\"hello\",\"build_id\":\"20261218000000\",\"update_mode\":\"auto\",\"update_go\":false}") ?? _ => fault("j"), false, 1)
+  let r1 = hr.with(fn(r: HubRelease) -> HubRelease { r })
+  expect(r1.known) == true
+  expect(r1.go) == false
+  note_hub_release(Some(hr), json.parse_value("{\"t\":\"update_go\",\"build_id\":\"20261218000000\"}") ?? _ => fault("j"), true, 2)
+  expect(hr.with(fn(r: HubRelease) -> Bool { r.go })) == true
+  note_hub_release(Some(hr), json.parse_value("{\"t\":\"hello\",\"tid\":\"t1\"}") ?? _ => fault("j"), false, 3)
+  expect(hr.with(fn(r: HubRelease) -> Bool { r.known })) == false
 }

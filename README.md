@@ -266,11 +266,19 @@ Each computer chooses in `~/.hxo/config.json` (or `HXO_UPDATE`, `HXO_UPDATE_CHAN
 | `update` | `auto` (default): installs a newer build; the daemon restarts on it when no turn runs, and a terminal runs it from its next start. `notify`: the terminal's banner says when a newer build is out, and nothing is installed. `off`: never checks. |
 | `update_channel` | `stable` (default): tagged releases. `dev`: the build of the latest commit on main. |
 
-The daemon checks every 6 hours; a terminal with no daemon checks at most once
-a day. After an install the running daemon restarts on the new build once it is
-idle (attached terminals reconnect by themselves). Web UI, Settings, Updates
-shows the version, checks, installs, and restarts; on a hub, Settings, Access
-also shows each connected computer's version.
+A daemon checks every 10 minutes; a terminal with no daemon checks at most once
+a day. A daemon restarts on a new build once no turn has run for 15 seconds
+(attached terminals reconnect by themselves), and an open terminal shows a green
+"✔ Updated, restart" at the bottom right: restart it to run the new build.
+
+With a hub, the hub updates first. Once it runs the new build and no turn has
+run there for 15 seconds, it tells its computers to follow; each installs it
+at once and restarts after its own 15 idle seconds. Until then a computer
+installs no build newer than its hub's. A hub not in auto mode (or too old to
+say) does not hold its computers back.
+
+Web UI, Settings, Updates shows the version, checks, installs, and restarts;
+on a hub, Settings, Access also shows each connected computer's version.
 
 A Fly.io hub installs updates on its volume (`HXO_UPDATE_STAGE`); its entrypoint
 runs the newest verified build there (`hxo update pick`), else the image's, and a

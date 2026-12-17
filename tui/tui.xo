@@ -1696,6 +1696,8 @@ struct TuiState {
   /// Set (a setup screen): the footer's mode line shows this instead.
   footer_note: Str = ""
   status_line2: Str
+  /// Green, at the bottom right when line 2 is free ("✔ Updated, restart").
+  update_note: Str = ""
   activity_line: Str
   tip_line: Str
   approval_prompt: Str
@@ -2457,6 +2459,9 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
     let line2_vis = utf8_clip_cols(st.status_line2, if st.cols > 2 { st.cols - 2 } else { 0 })
     if line2_vis != "" {
       sb.write("\r\x1b[2K ${pal.muted}${line2_vis}${pal.reset}")
+    } else if st.update_note != "" && st.cols > utf8_col_len(st.update_note) + 2 {
+      let note_cols = utf8_col_len(st.update_note)
+      sb.write("\r\x1b[2K${repeat_str(" ", st.cols - note_cols - 1)}${pal.ok}${st.update_note}${pal.reset}")
     } else {
       sb.write("\r\x1b[2K")
     }
@@ -2749,6 +2754,22 @@ pub fn (tui: TuiScreen) set_mode(io: Stdio, pal: CliPalette, mode: Str) uses (st
     let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
     record_drawn_locked(st)
     write_tui_frame_locked(io, out, true, "tui mode")
+    0
+  })
+}
+
+/// The note at the bottom right ("" to clear it).
+pub fn (tui: TuiScreen) set_update_note(io: Stdio, pal: CliPalette, note: Str) uses (stdio, sync) {
+  let w_now = io.width()
+  let _ = tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    if st.update_note == note { return 0 }
+    let erase = sync_and_erase_locked(st, w_now)
+    st.update_note = note
+    if !st.active { return 0 }
+    let show_cur = if !has_overlay_open(st) { "\x1b[?25h" } else { "" }
+    let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal) + show_cur
+    record_drawn_locked(st)
+    write_tui_frame_locked(io, out, true, "tui update note")
     0
   })
 }

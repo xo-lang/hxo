@@ -44,10 +44,49 @@ pub struct TunnelHub {
   last_refresh: Atomic[Int]
   /// Sessions no terminal owned when last asked, and when (ms): asked again after 2 s.
   misses: Mutex[Map[Str, Int]]
+  /// Updates (update.xo): this hub's update mode ("" until its update loop
+  /// runs) and whether computers may update to its build (it has run 15 s
+  /// with no turn since it started). Hubs update first.
+  upd_mode: Mutex[Str]
+  upd_go: Atomic[Bool]
 }
 
 pub fn new_tunnel_hub() -> TunnelHub {
-  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({})}
+  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false)}
+}
+
+/// The hub's update state, sent to each computer as it connects.
+pub fn (h: TunnelHub) set_update_mode(mode: Str) uses sync {
+  let _ = h.upd_mode.with(fn(var m: Str) -> Int { m = mode; 0 })
+}
+
+/// This hub runs its build and is settled: computers may update to it now.
+pub fn (h: TunnelHub) update_go() uses sync {
+  if h.upd_go.swap(true) { return }
+  let ev = ambient.jobj([("t", ambient.jstr("update_go")), ("build_id", ambient.jstr(own_build_id()))]).encode()
+  for t in h.list() { let _ = t.outbox.try_send(ev) }
+}
+
+fn (h: TunnelHub) hello_event(tid: Str) -> Str uses sync {
+  let mode = h.upd_mode.with(fn(m: Str) -> Str { m })
+  var fields = [("t", ambient.jstr("hello")), ("tid", ambient.jstr(tid))]
+  if mode != "" {
+    fields.push(("build_id", ambient.jstr(own_build_id())))
+    fields.push(("update_mode", ambient.jstr(mode)))
+    fields.push(("update_go", ambient.jbool(h.upd_go.get())))
+  }
+  ambient.jobj(fields).encode()
+}
+
+/// What a computer knows of its hub's updates (update_cmd.xo waits for it).
+pub struct HubRelease {
+  /// The hub said (a hub too old to say leaves it false: no waiting).
+  pub known: Bool = false
+  pub build: Str = ""
+  pub mode: Str = ""
+  pub go: Bool = false
+  /// When the hub last said it (ms).
+  pub seen_ms: Int = 0
 }
 
 pub fn (h: TunnelHub) list() -> List[Tunnel] uses sync {
@@ -257,7 +296,7 @@ pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomi
       }
       w.set_header("Content-Type", "text/event-stream")
       w.set_header("Cache-Control", "no-cache")
-      w.write("data: ${ambient.jobj([("t", ambient.jstr("hello")), ("tid", ambient.jstr(t.id))]).encode()}\n\n".bytes())?
+      w.write("data: ${h.hello_event(t.id)}\n\n".bytes())?
       w.flush()?
       var idle = 0
       while true {
@@ -348,12 +387,12 @@ pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomi
 /// `hub_of()` before each attempt, so a restarted hub is found) and answers
 /// what comes down it from its own server at `local_url`. Returns when
 /// `alive` goes false. `connected` holds the hub's URL while connected.
-pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var backoff = 1000
   while alive.get() {
     let hub = hub_of()
     if hub != "" {
-      let ok = tunnel_session(os, hub, local_url, name, alive, connected)
+      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel)
       connected.with(fn(var s: (Str, Str)) { s = ("", "") })
       if ok { backoff = 1000 }
     }
@@ -375,7 +414,7 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
 }
 
 /// One connection to the hub, until it drops; true when it was made.
-fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)]) -> Bool uses (clock, net.dial, rand, sync) {
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None) -> Bool uses (clock, net.dial, rand, sync) {
   let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
   // One client for every reply of this connection: its pool keeps the TLS
   // connections to the hub open between replies (a new one per reply costs
@@ -410,6 +449,9 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                   tid = ambient.get_str(v, "tid")
                   let my_tid = tid
                   connected.with(fn(var s: (Str, Str)) { s = (hub, my_tid) })
+                  note_hub_release(hub_rel, v, false, os.clock.now().unix_millis())
+                } else if kind == "update_go" {
+                  note_hub_release(hub_rel, v, true, os.clock.now().unix_millis())
                 } else if kind == "req" && tid != "" {
                   let my_tid = tid
                   sc.spawn(fn() { tunnel_answer(os, reply_c, hub, my_tid, local_url, v, alive) })
@@ -427,6 +469,24 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
     sc.cancel()
   }
   tid != ""
+}
+
+/// Keeps what the hub said of its updates: in its hello (a hub that says
+/// nothing is too old to ask computers to wait) or its later update_go.
+fn note_hub_release(hub_rel: Mutex[HubRelease]?, v: json.Value, go: Bool, now: Int) uses sync {
+  let hr = hub_rel ?? return
+  let build = ambient.get_str(v, "build_id")
+  let _ = hr.with(fn(var r: HubRelease) -> Int {
+    if go {
+      if build != "" { r.build = build }
+      r.go = true
+    } else {
+      let mode = ambient.get_str(v, "update_mode")
+      r = HubRelease{known: build != "" && mode != "", build: build, mode: mode, go: ambient.get_bool(v, "update_go", false)}
+    }
+    r.seen_ms = now
+    0
+  })
 }
 
 fn url_escape_q(s: Str) -> Str {
