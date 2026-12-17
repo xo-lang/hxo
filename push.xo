@@ -372,12 +372,12 @@ pub fn send_push(os: Os, c: http.Client, k: crypto.PrivateKey, sub: PushSub, pay
 
 /// Sends one note to every subscription here; drops those the push service
 /// says are gone (404, 410). The number sent, and the errors.
-pub fn deliver_push(os: Os, h: PushHub, dir: Str, note: PushNote, only: Str = "") -> (Int, List[Str]) uses (clock, fs, net.dial, rand, sync) {
+pub fn deliver_push(os: Os, h: PushHub, dir: Str, note: PushNote, only: Str = "", badge: Int = -1) -> (Int, List[Str]) uses (clock, fs, net.dial, rand, sync) {
   let subs = load_push_subs(os, dir)
   if subs.is_empty() { return (0, []) }
   let k = load_or_create_vapid(os, h, dir) ?? e => return (0, [e])
   let c = http.client(os.net, 15s)
-  let payload = push_payload(note, h.badge())
+  let payload = push_payload(note, if badge >= 0 { badge } else { h.badge() })
   let urgent = note.kind == "approval" || note.kind == "question" || note.kind == "test"
   let now = os.clock.now().unix_millis()
   var sent = 0
@@ -514,8 +514,13 @@ pub fn mount_push_routes(os: Os, var r: http.Router, h: PushHub, title: Str) use
     let dir = h.delivers_dir()
     if dir == "" { return Ok(json_err(404, "This server sends no notifications.")) }
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
-    let note = PushNote{kind: "test", title: "Hxo", body: "Notifications work on this device."}
-    let (sent, errs) = deliver_push(os, h, dir, note, ambient.get_str(v, "endpoint"))
+    // A test may wait (up to 60 s: time to leave the app for the Home
+    // Screen) and set the icon's number (badge; -1 = the real count).
+    let delay = ambient.get_int(v, "delay_s", 0)
+    if delay > 0 { os.clock.sleep(Duration.from_secs_int(if delay > 60 { 60 } else { delay })) }
+    let body = ambient.get_str(v, "body")
+    let note = PushNote{kind: "test", title: "Hxo", body: if body != "" { push_clip(body, 180) } else { "Notifications work on this device." }}
+    let (sent, errs) = deliver_push(os, h, dir, note, ambient.get_str(v, "endpoint"), ambient.get_int(v, "badge", -1))
     if sent == 0 {
       return Ok(json_err(502, if errs.is_empty() { "No subscription of this device is on the server; turn notifications on again." } else { errs.join("; ") }))
     }

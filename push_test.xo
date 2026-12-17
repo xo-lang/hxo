@@ -135,6 +135,11 @@ test "delivery: encrypted, VAPID signed; a gone subscription is dropped" uses (c
       expect(crypto.verify_raw_ecdsa(k.public_key(), crypto.Hash.Sha256, tok[0..dot].bytes(), sig)) == true
       let claims = base64.decode(tok[tok.find(".").or_fault("test") + 1..dot], base64.Base64.RawUrl) ?? _ => b""
       expect(claims.to_str_lossy().contains("\"aud\":\"http://${ln.addr()}\"")) == true
+      // A test sets the icon's number it is given.
+      let (sent2, _) = deliver_push(o, h, dir, PushNote{kind: "test", title: "Hxo", body: "t"}, "", 3)
+      expect(sent2) == 1
+      let l2 = got.with(fn(l: List[(Str, Str)]) -> List[(Str, Str)] { l })
+      expect(ambient.get_int(json.parse_value(l2[1].0) ?? _ => ambient.jobj([]), "badge", 0)) == 3
       // The key is kept: the same one next time.
       expect(vapid_public_b64(load_or_create_vapid(o, h, dir) ?? e => fault(e))) == vapid_public_b64(k)
       stopper.stop()

@@ -4788,7 +4788,7 @@ async function loadPushSettings(msg) {
       rows = settingsRow('Blocked', isIOS() ? 'Turn them on in the Settings app: Notifications, then Hxo.' : 'This browser blocks notifications for this site; allow them in its site settings.', '');
     } else if (mine) {
       rows = settingsRow('On for this device', 'Alerts when a conversation finishes a turn of 15 seconds or more, stops on an error, or waits for your approval or answer; none for a conversation you have open.',
-        '<button class="btn btn-sm" onclick="pushTest()">Send a test</button> <button class="btn btn-sm btn-danger" onclick="pushOff()">Turn off</button>');
+        '<button class="btn btn-sm" onclick="pushTest()">Send a test</button> <button class="btn btn-sm" onclick="pushTest(10)">Test in 10 s</button> <button class="btn btn-sm btn-danger" onclick="pushOff()">Turn off</button>');
     } else {
       rows = settingsRow('Off for this device', 'Alerts when a conversation finishes, stops on an error, or waits for your approval or answer, and the number of those on the app icon.',
         '<button class="btn btn-sm btn-accent" onclick="pushOn()">Turn on</button>');
@@ -4833,10 +4833,13 @@ async function pushOff() {
   }
   loadPushSettings('Notifications are off for this device.');
 }
-async function pushTest() {
+// With a delay: time to go to the Home Screen and see the banner and the
+// icon's badge (3 for the test; opening the app sets the real count).
+async function pushTest(delay) {
   const sub = await currentPushSub();
   if (!sub) return loadPushSettings('This device has no subscription; turn notifications on.');
-  const r = await api('/push/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+  if (delay) loadPushSettings(`Sending in ${delay} seconds: go to the Home Screen now.`);
+  const r = await api('/push/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(delay ? { endpoint: sub.endpoint, delay_s: delay, badge: 3 } : { endpoint: sub.endpoint }) });
   loadPushSettings(r.ok ? 'Sent. It shows when this app is in the background or closed, as well.' : ((r.data && r.data.error) || 'The test was not sent.'));
 }
 async function pushRemove(i) {
