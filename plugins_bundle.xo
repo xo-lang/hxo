@@ -290,7 +290,7 @@ pub fn discover_plugin_bundles(
   for ep in extra_paths {
     let clean = ep.trim()
     if clean == "" { continue }
-    let full = if path.is_abs(clean) { clean } else { path.join(ws, clean) }
+    let full = if is_abs_path(clean) { clean } else { path.join(ws, clean) }
     match load_plugin_bundle(fs, full, ws, "path") {
       Ok(b) => {
         if b.name != "" && !(seen.get(b.name) ?? false) {

@@ -1,0 +1,23 @@
+test "a systemd unit names its binary, quoted or not" {
+  let u = systemd_unit("/home/a b/.local/bin/hxo", ["--workspace", "/home/a b/code"], "/home/a b/code", "/home/a b/.hxo/daemon.log", "/usr/bin:/bin")
+  expect(u.contains("ExecStart=\"/home/a b/.local/bin/hxo\" daemon \"--workspace\" \"/home/a b/code\"")) == true
+  expect(u.contains("Environment=HXO_LAUNCHD=1")) == true
+  expect(u.contains("Restart=always")) == true
+  expect(systemd_unit_program(u)) == "/home/a b/.local/bin/hxo"
+  expect(systemd_unit_program("[Service]\nExecStart=/usr/bin/hxo daemon\n")) == "/usr/bin/hxo"
+}
+
+test "the Windows Run key command starts hxo hidden" {
+  let c = windows_run_command("C:/Users/x/AppData/Local/Programs/hxo/hxo.exe", ["--workspace", "C:/code"], "C:/code", "C:/Users/x/.hxo/daemon.log")
+  expect(c.starts_with("powershell.exe -NoProfile")) == true
+  expect(c.contains("-FilePath 'C:/Users/x/AppData/Local/Programs/hxo/hxo.exe'")) == true
+  expect(c.contains("-WindowStyle Hidden -RedirectStandardOutput 'C:/Users/x/.hxo/daemon.log'")) == true
+  expect(ps_quote("it's")) == "'it''s'"
+}
+
+test "absolute paths: / everywhere, drive letters only on Windows" {
+  expect(is_abs_path("/usr/bin")) == true
+  expect(is_abs_path("src/main.xo")) == false
+  expect(is_abs_path("C:/code")) == is_windows()
+  expect(is_abs_path("C:code")) == false
+}

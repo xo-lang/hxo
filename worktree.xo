@@ -63,7 +63,7 @@ fn ensure_worktree_git_exclude(os: Os, repo_root: Str) uses (fs, proc) {
   if o.code != 0 { return }
   let gdir0 = o.stdout.to_str_lossy().trim()
   if gdir0 == "" { return }
-  let gdir = if path.is_abs(gdir0) { gdir0 } else { path.join(repo_root, gdir0) }
+  let gdir = if is_abs_path(gdir0) { gdir0 } else { path.join(repo_root, gdir0) }
   let info_dir = path.join(gdir, "info")
   let excl = path.join(info_dir, "exclude")
   let cur = os.fs.read_text(excl) ?? _ => ""

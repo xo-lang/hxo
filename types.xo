@@ -24,6 +24,8 @@ pub struct HxoConfig {
   pub temp: Float = 0.0
   pub seed: Int = 42
   pub stream: Bool = true
+  /// Windows: the shell the Bash tool runs (shell_kind), named in the prompt.
+  pub win_shell: Str = ""
   pub prompt_caching: Bool = true
   /// Web UI: fold thinking and tool calls under one "Worked" group.
   pub web_collapse: Bool = true
@@ -123,6 +125,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     temp: c.temp,
     seed: c.seed,
     stream: c.stream,
+    win_shell: c.win_shell,
     prompt_caching: c.prompt_caching,
     web_collapse: c.web_collapse,
     file_links: c.file_links,

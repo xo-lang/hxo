@@ -269,7 +269,7 @@ pub fn bash_file_changes(os: Os, w: FileWatch, sid: Str, ws: Str, run_dir: Str, 
   }
   if sid == "" { return "" }
   let ws_s = if ws.ends_with("/") { ws } else { "${ws}/" }
-  let home = (os.env.get("HOME") ?? "").trim()
+  let home = (env_home(os.env) ?? "").trim()
   let shown = fn(p: Str) -> Str {
     if p.starts_with(ws_s) { p[ws_s.len()..p.len()] } else if home != "" && p.starts_with("${home}/") { "~${p[home.len()..p.len()]}" } else { p }
   }

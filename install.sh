@@ -42,7 +42,8 @@ esac
 case "$(uname -s)" in
   Darwin) OS=darwin ;;
   Linux) OS=linux ;;
-  *) fail "no hxo build for $(uname -s) yet (macOS and Linux)" ;;
+  MINGW*|MSYS*|CYGWIN*) fail "on Windows, install from PowerShell: irm https://github.com/$REPO/releases/latest/download/install.ps1 | iex" ;;
+  *) fail "no hxo build for $(uname -s) yet (macOS, Linux and Windows)" ;;
 esac
 case "$(uname -m)" in
   arm64|aarch64) ARCH=arm64 ;;

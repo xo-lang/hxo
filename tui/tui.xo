@@ -682,6 +682,11 @@ pub fn detect_term_size(os: Os) -> (Int, Int) uses (proc, stdio) {
   let w0 = os.stdio.width() ?? 80
   var rows = 24
   var cols = if w0 > 20 { w0 } else { 80 }
+  match os.stdio.size() {
+    Some(ts) => if ts.rows >= 10 && ts.cols >= 20 { return (ts.rows, ts.cols) }
+    None => {}
+  }
+  if target.os == TargetOs.Windows { return (rows, cols) }
   match os.proc.cmd("sh", ["-c", "stty size </dev/tty 2>/dev/null || true"]).output() {
     Ok(res) => {
       let parts = res.stdout.to_str_lossy().trim().split(" ")

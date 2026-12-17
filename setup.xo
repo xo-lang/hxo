@@ -20,17 +20,17 @@ use github.com/xo-lang/hxo/tui
 /// Bump when setup gains a question: earlier setups are asked only the new ones.
 pub const SETUP_VERSION: Int = 1
 
-fn home_hxo_dir(os: Os) -> Str uses env { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+fn home_hxo_dir(os: Os) -> Str uses env { path.join(env_home(os.env) ?? ".", ".hxo") }
 
 fn global_cfg_root(os: Os) -> json.Value uses (env, fs.read) {
-  match global_config_path(os.env.get("HOME") ?? "") {
+  match global_config_path(env_home(os.env) ?? "") {
     Ok(p) => read_or_empty_config_obj(os.fs, p)
     Err(_) => ambient.jobj([])
   }
 }
 
 fn save_cfg_value(os: Os, key: Str, val: json.Value) -> Bool uses (env, fs, proc) {
-  match save_global_config_value(os.fs, os.proc, os.env.get("HOME") ?? "", key, val) {
+  match save_global_config_value(os.fs, os.proc, env_home(os.env) ?? "", key, val) {
     Ok(_) => true
     Err(_) => false
   }
@@ -347,7 +347,7 @@ pub fn run_setup(os: Os, ui: SetupUi, all: Bool) -> Bool uses (clock, env, fs, n
       }
     }
     if old_rc != "" {
-      match global_config_path(os.env.get("HOME") ?? "") {
+      match global_config_path(env_home(os.env) ?? "") {
         Ok(p) => { let _ = write_global_config_obj(os.fs, os.proc, p, json_obj_remove(read_or_empty_config_obj(os.fs, p), "remote_control")).ignore_err("drop remote_control") }
         Err(_) => {}
       }
@@ -476,7 +476,7 @@ fn setup_providers(os: Os, ui: SetupUi, all: Bool) -> Bool uses (env, fs, proc, 
       }
     }
     let first = chosen.is_empty() && !any
-    match save_global_login_config(os.fs, os.proc, os.env.get("HOME") ?? "", pr, key, [], first) {
+    match save_global_login_config(os.fs, os.proc, env_home(os.env) ?? "", pr, key, [], first) {
       Ok(_) => {
         chosen.push(pr.name)
         any = true
@@ -490,7 +490,7 @@ fn setup_providers(os: Os, ui: SetupUi, all: Bool) -> Bool uses (env, fs, proc, 
     for c in chosen { opts.push(SetupOption{label: c}) }
     let d = ui_choose(os, ui, "Which provider should new sessions use?", "", opts, 0) ?? return false
     for pr in presets {
-      if pr.name == chosen[d] { let _ = save_global_login_config(os.fs, os.proc, os.env.get("HOME") ?? "", pr, "", [], true).ignore_err("default provider") }
+      if pr.name == chosen[d] { let _ = save_global_login_config(os.fs, os.proc, env_home(os.env) ?? "", pr, "", [], true).ignore_err("default provider") }
     }
   }
   true
@@ -506,7 +506,7 @@ pub fn confirm_folder(os: Os, ui: SetupUi, dir: Str) -> Bool uses (env, fs, proc
     return false
   }
   let parent = path.dir(d)
-  let home = os.env.get("HOME") ?? ""
+  let home = env_home(os.env) ?? ""
   // The parent is offered unless it is the home folder or the root (too broad).
   let offer_parent = parent != "" && parent != "/" && parent != home && parent != d
   let short = fn(p: Str) -> Str { if home != "" && p.starts_with("${home}/") { "~/${p[home.len() + 1..p.len()]}" } else { p } }

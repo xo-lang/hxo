@@ -21,7 +21,7 @@ fn usage(os: Os) uses stdio {
   os.stdio.println("  hxo daemon --hub URL         also publish this computer's sessions to a hub (first time: approve it in a browser)")
   os.stdio.println("  hxo daemon start [--workspace DIR] | status | stop [--force]   start runs it in the background (the login agent when installed); the folder is saved for later starts")
   os.stdio.println("  hxo hub [--addr HOST:PORT] [--tls|--no-tls]   a hub: computers connect with hxo daemon --hub URL")
-  os.stdio.println("  hxo daemon install --workspace DIR [--hub URL] | uninstall   start the daemon at login (macOS LaunchAgent)")
+  os.stdio.println("  hxo daemon install --workspace DIR [--hub URL] | uninstall   start the daemon at login (macOS LaunchAgent, Linux systemd user unit, Windows Run key)")
   os.stdio.println("  hxo daemon token [--rotate]")
   os.stdio.println("  hxo remote [list | add NAME URL --token T [--pin SHA256] | rm NAME]")
   os.stdio.println("  hxo init [--provider NAME] [--global|--project] [--model MODEL] [--llm URL] [--api-key KEY] [--mode ask|edit|plan] [--force]")
@@ -317,7 +317,7 @@ pub fn anchor_cli_paths(fs: Fs, cli: CliParsed) -> CliParsed uses fs.read {
 /// `p` inside `ws` when relative; absolute, `~` and empty paths as they are.
 pub fn anchor_path(ws: Str, p: Str) -> Str {
   let t = p.trim()
-  if t == "" || path.is_abs(t) || t == "~" || t.starts_with("~/") { return t }
+  if t == "" || is_abs_path(t) || t == "~" || t.starts_with("~/") { return t }
   path.clean(path.join(ws, t))
 }
 
@@ -369,7 +369,7 @@ fn resolve_profile_bundle_paths(fs: Fs, workspace: Str, explicit_paths: List[Str
 /// beneath CLI flags (explicit CLI flags always win over profile defaults).
 /// Vendor presets are discovered from mounted `llm:preset:*` Ambient plugins.
 fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[ambient.ProfileLayer], List[ambient.StdioPluginConfig], List[McpSpec]) ! Str uses (env, fs.read, sync) {
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   let docs = load_profile_docs(os.fs, cli.cfg.workspace, cli.profile_paths, home_dir)?
   let preset_rt = ambient.new_ambient({})
   mount_builtin_llm_presets(preset_rt)
@@ -698,7 +698,10 @@ fn run_with_runtime(
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
   st.set_host_tag("${os.proc.pid()}")
-  let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg.clone_config())
+  // Windows: the shell the Bash tool runs, named in every prompt.
+  var cfg_run = cfg.clone_config()
+  cfg_run.win_shell = windows_prompt_shell(os.fs, os.env)
+  let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg_run)
   let bridge = ext_os_bridge ?? new_os_bridge()
   let sub_bridge = new_subagent_bridge()
   let ext_bridge = new_ext_bridge()
@@ -713,7 +716,7 @@ fn run_with_runtime(
   let rules_holder = new_rules_holder()
   let sched_bridge = new_schedule_bridge()
   let title_bridge = new_title_bridge()
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   let extra_bundle_paths = resolve_profile_bundle_paths(os.fs, cfg.workspace, [], home_dir)
   let installed_bundles = discover_plugin_bundles(os.fs, cfg.workspace, home_dir, extra_bundle_paths)
   // A tool that writes in a skills folder reloads the skills (skill_change_note).
@@ -840,7 +843,7 @@ fn run_with_runtime(
         }
         for ep0 in eff_ext_plugins {
           var ep = ep0
-          if ep.command.contains("/") && !ep.command.starts_with("/") {
+          if ep.command.contains("/") && !is_abs_path(ep.command) {
             ep.command = canonicalize_path(os.fs, ep.command)
           }
           match ambient.start_stdio_plugin(os.proc, os.clock, ep) {
@@ -990,7 +993,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
     return 2
   }
   let json_mode = cli.json_out
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
     var run_cfg = read_cfg_box(cfg_box)
@@ -2021,7 +2024,7 @@ pub fn apply_live_model_switch(
     }
   }
   if lo == "save" {
-    let home = (env.get("HOME") ?? "").trim()
+    let home = (env_home(env) ?? "").trim()
     let all_m = merged_available_models(cur, rt)
     match save_global_models_config(fs, proc, home, cur, all_m) {
       Ok(p) => {
@@ -2208,7 +2211,7 @@ pub fn apply_login_command(
   st.set_session_model(sid, cur.provider, cur.model)
   let _ = st.persist_session_file(fs, sid).ignore_err("persist login model")
   reset_session_responses_cursor(st, sid)
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   let save_note = if home != "" {
     match save_global_login_config(fs, proc, home, pr, raw_key) {
       Ok(p) => "saved to ${p} [chmod 600]"
@@ -2286,7 +2289,7 @@ pub fn apply_logout_command(
     reset_session_responses_cursor(st, sid)
   }
   write_cfg_box(cfg_box, cur)
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   let file_note = if home != "" {
     match save_global_logout_config(fs, proc, home, target_env, clear_active) {
       Ok((p, removed)) => if removed { "removed from ${p}" } else { "no saved key in ${p}" }
@@ -3024,6 +3027,12 @@ pub fn resolve_session_web_url(web_url: Str, sid: Str) -> Str {
 
 fn open_url_in_browser(proc: Proc, url: Str) -> Bool uses proc {
   if url.trim() == "" { return false }
+  if is_windows() {
+    return match proc.cmd("rundll32", ["url.dll,FileProtocolHandler", url]).output() {
+      Ok(o) => o.code == 0
+      Err(_) => false
+    }
+  }
   match proc.cmd("sh", ["-c", "(open \"$1\" || xdg-open \"$1\") >/dev/null 2>&1 &", "_", url]).output() {
     Ok(o) => o.code == 0
     Err(_) => false
@@ -3552,14 +3561,14 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
     cfg.approval_mode = "interactive"
   }
   let interactive_ap = cfg.approval_mode == "interactive"
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   let init_prompt = rest.join(" ").trim()
   let tty_ok = !cli.no_tui && os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty()
 
   // Auto-attach to an explicit `--attach URL` or a live workspace daemon (`daemon.json`) unless `--solo`.
   if cli.attach_url != "" {
     // A saved remote by name (hxo remote add), or a URL; its token and pin come along.
-    let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+    let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(env_home(os.env) ?? ".", ".hxo") }
     let target = resolve_attach_target(os.fs, os.env, hxo_dir, cli.attach_url)
     match probe_daemon_health(os.net, target) {
       Some(hv) => {
@@ -3590,7 +3599,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
     let rc_target = rc_target_box.with(fn(t: Str) -> Str { t })
     if force_standalone || rc_target == "off" || rc_target == "" || (rc_target == "local" && rc_dir == "") { return "" }
     if rc_target != "local" {
-      let home_hxo = if rc_dir != "" { rc_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+      let home_hxo = if rc_dir != "" { rc_dir } else { path.join(env_home(os.env) ?? ".", ".hxo") }
       return resolve_attach_target(os.fs, os.env, home_hxo, rc_target)
     }
     match ensure_user_daemon(os, rc_dir) {
@@ -4034,7 +4043,21 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
   let bin = if prog.contains("/") { canonicalize_path(os.fs, prog) } else { look_path(os.env, os.fs, prog) ?? _ => "" }
   let _ = os.fs.create_dir_all(bus_dir).ignore_err("mkdir hxo dir")
   let log = path.join(bus_dir, "daemon.log")
-  let home = os.env.get("HOME") ?? bus_dir
+  let home = env_home(os.env) ?? bus_dir
+  if is_windows() {
+    let exe = own_executable(os)
+    if exe == "" || !windows_start_detached(os, exe, ["daemon"], home, log) { return None }
+    var wwait = 0
+    while wwait < 10000 {
+      os.clock.sleep(200ms)
+      wwait = wwait + 200
+      match discover_live_daemon(os.net, os.fs, bus_dir) {
+        Some(found) => return Some(found)
+        None => {}
+      }
+    }
+    return None
+  }
   // Detached: nohup, its own process group, stdin closed; it outlives this terminal.
   let script = "b=\"$0\"; [ -n \"$b\" ] || b=$(readlink /proc/$PPID/exe 2>/dev/null) || true; [ -n \"$b\" ] || b=$(lsof -a -p $PPID -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1); [ -x \"$b\" ] || exit 1; nohup \"$b\" daemon </dev/null >>\"$1\" 2>&1 &"
   let started = os.proc.cmd("sh", ["-c", script, bin, log]).dir(home).new_group().output()
@@ -4138,7 +4161,7 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
     return 1
   }
   if stop_user_daemon(os, bus, url, force) {
-    os.stdio.println(if launchd_installed(os) { "hxo daemon: stopped; launchd starts it again (hxo daemon uninstall to stop it for good)" } else { "hxo daemon: stopped" })
+    os.stdio.println(if launchd_installed(os) && !is_windows() { "hxo daemon: stopped; the login agent starts it again (hxo daemon uninstall to stop it for good)" } else { "hxo daemon: stopped" })
     0
   } else {
     os.stdio.eprintln("hxo daemon: did not stop (an older build has no /shutdown: pkill -f \"hxo daemon\")")
@@ -4157,7 +4180,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   }
   if args.len() > 0 && args[0] == "token" {
     let cli0 = parse_cli(os.fs, args[1..args.len()])
-    let dir = if cli0.cfg.bus_dir != "" { cli0.cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+    let dir = if cli0.cfg.bus_dir != "" { cli0.cfg.bus_dir } else { path.join(env_home(os.env) ?? ".", ".hxo") }
     let rotate = args.contains("--rotate")
     let t = load_or_create_token(os, dir, rotate)
     os.stdio.println(t)
@@ -4205,7 +4228,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   }
   let addr = cli.addr
   let public = is_public_addr(addr)
-  let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+  let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(env_home(os.env) ?? ".", ".hxo") }
   // One daemon per computer (and one hub per Fly.io app) until there is a
   // plan for several: a second refuses to start.
   match second_daemon_reason(os, hxo_dir) {
@@ -4267,7 +4290,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     os.stdio.eprintln("[hxo] listening on ${addr} without TLS (--no-tls): put a TLS proxy in front of it; the token travels in every request.")
   }
   let stopper = http.stopper()
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
   let jobs: Chan[WorkJob] = Chan.new(64)
   let daemon_bridge = new_os_bridge()
@@ -4363,7 +4386,7 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, _st: SessionStore, _ctrl: ProfileController, _cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     print_plugins_table(os, rt)
@@ -4593,7 +4616,7 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio, sync) {
   let target_path = if is_project {
     path.join(path.join(workspace, ".hxo"), "config.json")
   } else {
-    let home = (os.env.get("HOME") ?? "").trim()
+    let home = (env_home(os.env) ?? "").trim()
     if home == "" {
       os.stdio.eprintln("error: HOME is not set; pass --project to write ./.hxo/config.json")
       return 1
@@ -4710,7 +4733,7 @@ fn cmd_trace(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
 }
 
 fn cmd_mcp(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
     os.stdio.println("Usage:")
     os.stdio.println("  hxo mcp list [--workspace DIR] [--json]")
@@ -4909,7 +4932,7 @@ fn cmd_mcp(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
 }
 
 fn cmd_plugin(os: Os, args: List[Str]) -> Int uses (clock, env, fs, proc, stdio) {
-  let home_dir = os.env.get("HOME") ?? ""
+  let home_dir = env_home(os.env) ?? ""
   if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
     os.stdio.println("Usage:")
     os.stdio.println("  hxo plugin list [--workspace DIR] [--json]")
@@ -5120,7 +5143,7 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
   } else if sub == "hub" {
     cmd_daemon(os, rest, true)
   } else if sub == "remote" {
-    cmd_remote(os, path.join(os.env.get("HOME") ?? ".", ".hxo"), rest)
+    cmd_remote(os, path.join(env_home(os.env) ?? ".", ".hxo"), rest)
   } else if sub == "update" {
     return cmd_update(os, args[1..])
   } else if sub == "uninstall" {

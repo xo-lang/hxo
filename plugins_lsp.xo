@@ -298,7 +298,7 @@ fn lsp_rel_path(abs_or_uri: Str, workspace: Str) -> Str {
 fn lsp_resolve_abs(fs: Fs, workspace: Str, file_path: Str) -> Str uses fs.read {
   let fp = file_path.trim()
   if fp == "" { return "" }
-  let raw = if path.is_abs(fp) { fp } else { path.join(workspace, fp) }
+  let raw = if is_abs_path(fp) { fp } else { path.join(workspace, fp) }
   canonicalize_path(fs, raw)
 }
 
@@ -684,7 +684,7 @@ pub fn cap_lsp_output(out: Str, limit0: Int, op: Str = "") -> Str {
 /// Reads the .xo files git lists (or every .xo file outside a repository).
 pub fn xo_workspace_symbols(os: Os, ws: Str, query: Str, sub: Str, testdata: Bool = false, fic: FileIndexCache? = None) -> Str uses (clock, env, fs, proc, sync) {
   if query == "" { return "workspace_symbols needs `query`: part of a name, or a pattern like lex*" }
-  let root = if sub != "" { if path.is_abs(sub) { sub } else { path.join(ws, sub) } } else { ws }
+  let root = if sub != "" { if is_abs_path(sub) { sub } else { path.join(ws, sub) } } else { ws }
   var files: List[Str] = []
   let listed = match fic {
     Some(c) => tool_file_list(os, c, ws, root)
@@ -2039,7 +2039,7 @@ pub fn xo_incoming_calls(os: Os, insts: List[LspInstance], ws: Str, name: Str, a
     let file = parts[0]
     let lno = Int.parse(parts[1]) ?? continue
     if !cache.contains(file) {
-      let p = if file.starts_with("/") { file } else { path.join(ws, file) }
+      let p = if is_abs_path(file) { file } else { path.join(ws, file) }
       cache.put(file, (os.fs.read_text(p) ?? _ => "").split("\n"))
     }
     let fl = cache.get(file) ?? []

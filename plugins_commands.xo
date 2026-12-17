@@ -261,7 +261,7 @@ fn run_cmd_bridge_loop(
         } else if name == "context" {
           match st.get_session(sid) {
             Some(s) => {
-              let home_d = os.env.get("HOME") ?? ""
+              let home_d = env_home(os.env) ?? ""
               let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg, home_d)
               cmd_ok(format_context_report(bd, cur_cfg.model, pal))
             }
@@ -433,7 +433,7 @@ fn run_cmd_bridge_loop(
         } else if name == "mcp" {
           let sub = arg.trim()
           let sub_lo = sub.to_lower()
-          let home_d = os.env.get("HOME") ?? ""
+          let home_d = env_home(os.env) ?? ""
           if sub == "" || sub_lo == "list" {
             match mcp_mgr {
               None => cmd_ok("No MCP manager active in this runtime.")
@@ -595,7 +595,7 @@ fn run_cmd_bridge_loop(
         } else if name == "skills" {
           let sub = arg.trim()
           let sub_lo = sub.to_lower()
-          let home_d = os.env.get("HOME") ?? ""
+          let home_d = env_home(os.env) ?? ""
           if sub_lo == "reload" {
             match skills_holder {
               None => cmd_err("[skills] reload unavailable in this runtime")
@@ -690,7 +690,7 @@ fn run_cmd_bridge_loop(
         } else if name == "rules" {
           let sub = arg.trim()
           let sub_lo = sub.to_lower()
-          let home_d = os.env.get("HOME") ?? ""
+          let home_d = env_home(os.env) ?? ""
           if sub_lo == "reload" {
             match rules_holder {
               None => cmd_err("[rules] reload unavailable in this runtime")
@@ -774,7 +774,7 @@ fn run_cmd_bridge_loop(
             } else {
               match git_repo_root(os, cur_cfg.workspace) {
                 Ok(root) => {
-                  let wt_path = if path.is_abs(tgt) || tgt.contains("/") {
+                  let wt_path = if is_abs_path(tgt) || tgt.contains("/") {
                     tgt
                   } else {
                     path.join(path.join(path.join(root, ".hxo"), "worktrees"), tgt)
@@ -794,7 +794,7 @@ fn run_cmd_bridge_loop(
         } else if name == "plugin" {
           let sub = arg.trim()
           let sub_lo = sub.to_lower()
-          let home_d = os.env.get("HOME") ?? ""
+          let home_d = env_home(os.env) ?? ""
           if sub == "" || sub_lo == "list" || sub_lo == "ls" {
             let bs = discover_plugin_bundles(os.fs, cur_cfg.workspace, home_d)
             if bs.is_empty() {
@@ -933,7 +933,7 @@ fn run_cmd_bridge_loop(
           }
         } else if name == "effort" {
           let sub = arg.trim()
-          let home_d = os.env.get("HOME") ?? ""
+          let home_d = env_home(os.env) ?? ""
           if sub == "" {
             let eff_lbl = effort_label(cur_cfg.model, cur_cfg.effort)
             cmd_ok("${pal.bold}Reasoning effort:${pal.reset} ${pal.accent}${eff_lbl}${pal.reset}\n  ${pal.muted}Wire mapping:${pal.reset} ${effort_wire_summary(cur_cfg)}\n  ${pal.muted}Usage: /effort <auto|off|minimal|low|medium|high|xhigh|max> [save]${pal.reset}")
@@ -1139,7 +1139,7 @@ fn run_cmd_bridge_loop(
               Err(e) => cmd_err("[config] ${e}")
               Ok(next_cfg) => {
                 write_cfg_box(cfg_box, next_cfg)
-                let home_t = os.env.get("HOME") ?? ""
+                let home_t = env_home(os.env) ?? ""
                 let cpath = if scope == "project" { Ok(project_config_path(cur_c.workspace)) } else { global_config_path(home_t) }
                 let saved = match cpath {
                   Ok(cp) => match save_tool_permission(os.fs, os.proc, cp, tname, if lvl == "default" { "" } else { lvl }) {
@@ -1162,7 +1162,7 @@ fn run_cmd_bridge_loop(
               Ok(next_cfg) => {
                 write_cfg_box(cfg_box, next_cfg)
                 if key == "ask_user_mode" { st.set_ask_async(val == "async") }
-                let home_c = os.env.get("HOME") ?? ""
+                let home_c = env_home(os.env) ?? ""
                 match save_global_config_value(os.fs, os.proc, home_c, key, config_json_value(key, val)) {
                   Ok(p) => {
                     let when = match find_config_setting(key) {

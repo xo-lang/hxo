@@ -40,7 +40,16 @@ curl -fsSL .../install.sh | bash -s -- --version v0.4.0    # one release
 curl -fsSL .../install.sh | bash -s -- --no-setup          # skip the setup questions
 ```
 
-Windows is not built yet.
+**Windows** (PowerShell; amd64 and arm64):
+
+```powershell
+irm https://github.com/xo-lang/hxo/releases/latest/download/install.ps1 | iex
+```
+
+It installs `hxo.exe` in `%LOCALAPPDATA%\Programs\hxo` and adds that folder to
+your user PATH. With [Git for Windows](https://git-scm.com/download/win)
+installed, the Bash tool runs commands in Git Bash, as on macOS and Linux;
+without it, in PowerShell.
 
 **From source** (needs the `xo` compiler on PATH, or `XO_BIN=/path/to/xo`):
 
@@ -58,12 +67,18 @@ hxo init --provider anthropic --api-key sk-...    # stores the key under "env" (
 
 Providers: `anthropic`, `openai`, `subconscious`, `local`.
 
-### Start the daemon at login (macOS)
+### Start the daemon at login
 
 ```sh
 hxo daemon install --workspace ~/code [--hub https://APP.fly.dev]
-hxo daemon uninstall            # stops it and removes the LaunchAgent
+hxo daemon uninstall            # stops it and removes the login agent
 ```
+
+On Linux this writes the systemd user unit
+`~/.config/systemd/user/hxo-daemon.service` (enabled, restarted if it stops).
+On Windows it adds `hxo-daemon` to your Run key
+(`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), which starts the
+daemon hidden at sign-in; a terminal starts it again if it stops. On macOS:
 
 This writes `~/Library/LaunchAgents/dev.xolang.hxo.daemon.plist`, which runs
 the installed `hxo` in that folder at login and restarts it if it stops; its

@@ -27,7 +27,9 @@ pub fn session_scratch_dir(state_dir: Str, sid: Str) -> Str {
 /// realpath print), /tmp elsewhere. Not $TMPDIR, which on macOS is a
 /// per-user /var/folders/... directory.
 pub fn tmp_root() -> Str {
-  if target.os == TargetOs.Darwin { "/private/tmp" } else { "/tmp" }
+  // Windows: the system temp folder, where every user may make a folder
+  // of their own.
+  if target.os == TargetOs.Darwin { "/private/tmp" } else if target.os == TargetOs.Windows { "C:/Windows/Temp" } else { "/tmp" }
 }
 
 /// TMP/hxo-USER/PROJECT/scratch (TMP from tmp_root), from a state dir ~USER/.hxo/projects/PROJECT.

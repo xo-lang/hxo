@@ -810,7 +810,8 @@ pub fn text_page(txt: Str, offset: Int, max: Int) -> (Str, Int) {
 fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: List[(Str, Str)], base: Map[Str, Str] = {}) -> (Int, Str) uses (clock, env, fs.read, proc, sync) {
   let t = if timeout_s < 1 { 1 } else if timeout_s > 60 { 60 } else { timeout_s }
   let run_dir = if workdir.trim() != "" { canonicalize_path(os.fs, workdir) } else { "." }
-  var cmd = os.proc.cmd("sh", ["-c", cmd_s]).dir(run_dir).merge_stderr().new_group()
+  let (sh_prog, sh_args) = shell_argv(os.fs, os.env, cmd_s, true)
+  var cmd = os.proc.cmd(sh_prog, sh_args).dir(run_dir).merge_stderr().new_group()
   cmd = with_session_env(os.env, cmd, base, env_pairs)
   let ch = match cmd.spawn() {
     Ok(c) => c
@@ -824,6 +825,7 @@ fn exec_hook_now(os: Os, cmd_s: Str, workdir: Str, timeout_s: Int, env_pairs: Li
       match os.clock.sleep_or_cancel(Duration.from_secs_int(t)) {
         Ok(_) => {
           timed_out.set(true)
+          if is_windows() { windows_kill_tree(os.proc, ch.pid()) }
           let _ = ch.kill_group("KILL").ignore_err("kill hook group")
           ch.kill()
         }

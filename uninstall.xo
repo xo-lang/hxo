@@ -56,7 +56,7 @@ pub fn cmd_uninstall(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
       return 2
     }
   }
-  let home = os.env.get("HOME") ?? ""
+  let home = env_home(os.env) ?? ""
   if home == "" {
     os.stdio.eprintln("hxo uninstall: HOME is not set")
     return 1
@@ -66,7 +66,7 @@ pub fn cmd_uninstall(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
   let agent = launchd_installed(os)
 
   os.stdio.println("hxo uninstall removes:")
-  if agent { os.stdio.println("  the daemon that starts at login (${launchd_plist_path(home)})") }
+  if agent { os.stdio.println("  the daemon that starts at login (${agent_file(os)})") }
   os.stdio.println("  a running daemon (stopped, running turns cancelled)")
   if exe != "" { os.stdio.println("  ${exe} (and hxo.prev beside it)") }
   os.stdio.println("  the PATH lines the hxo installer added to your shell profile")

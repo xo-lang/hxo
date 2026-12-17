@@ -1,8 +1,10 @@
-// `hxo daemon install` and `hxo daemon uninstall` (macOS): the user's daemon
-// as a launchd LaunchAgent, so it starts at login and is started again when it
-// exits. Under launchd (HXO_LAUNCHD set in the agent's environment) a daemon
-// restarting on an update only exits, and launchd starts the new binary; a
-// terminal replacing an older daemon stops it and waits for launchd likewise.
+// `hxo daemon install` and `hxo daemon uninstall`: the user's daemon starts
+// at login. macOS: a launchd LaunchAgent; Linux: a systemd user unit (both
+// start it again when it exits); Windows: the per-user Run key (no admin),
+// which starts it hidden at sign-in. Under launchd or systemd (HXO_LAUNCHD set
+// in the daemon's environment) a daemon restarting on an update only exits,
+// and the supervisor starts the new binary; a terminal replacing an older
+// daemon stops it and waits for the supervisor likewise.
 
 use github.com/xo-lang/ambient
 use std/path
@@ -18,9 +20,31 @@ pub fn under_launchd(os: Os) -> Bool uses env {
   (os.env.get("HXO_LAUNCHD") ?? "") != ""
 }
 
-/// The LaunchAgent is installed for this user.
+pub const SYSTEMD_UNIT: Str = "hxo-daemon.service"
+pub const WINDOWS_RUN_VALUE: Str = "hxo-daemon"
+const WINDOWS_RUN_KEY: Str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+pub fn systemd_unit_path(home: Str) -> Str {
+  path.join(path.join(home, ".config/systemd/user"), SYSTEMD_UNIT)
+}
+
+/// Windows: the Run key's value is not readable without a process, so
+/// install also writes ~/.hxo/login-agent (the binary on its first line).
+pub fn windows_agent_marker(home: Str) -> Str {
+  path.join(path.join(home, ".hxo"), "login-agent")
+}
+
+/// The file that says the login agent is installed, for this system.
+pub fn agent_file(os: Os) -> Str uses env {
+  let home = env_home(os.env) ?? ""
+  if home == "" { return "" }
+  if target.os == TargetOs.Darwin { launchd_plist_path(home) } else if target.os == TargetOs.Linux { systemd_unit_path(home) } else if target.os == TargetOs.Windows { windows_agent_marker(home) } else { "" }
+}
+
+/// The login agent is installed for this user.
 pub fn launchd_installed(os: Os) -> Bool uses (env, fs.read) {
-  target.os == TargetOs.Darwin && (os.fs.exists(launchd_plist_path(os.env.get("HOME") ?? "")) ?? _ => false)
+  let f = agent_file(os)
+  f != "" && (os.fs.exists(f) ?? _ => false)
 }
 
 /// The binary the LaunchAgent runs (its first program argument), from the
@@ -34,11 +58,32 @@ pub fn launchd_plist_program(plist: Str) -> Str {
   after[0..close].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
 }
 
-/// The binary the installed LaunchAgent runs, when one is installed.
+/// The binary a systemd unit's ExecStart runs (its first word, quoted or not).
+pub fn systemd_unit_program(unit: Str) -> Str {
+  for ln in unit.split("\n") {
+    let t = ln.trim()
+    if !t.starts_with("ExecStart=") { continue }
+    let v = t["ExecStart=".len()..t.len()].trim()
+    if v.starts_with("\"") {
+      let rest = v[1..v.len()]
+      return match rest.find("\"") {
+        Some(i) => rest[0..i]
+        None => ""
+      }
+    }
+    return match v.find(" ") {
+      Some(i) => v[0..i]
+      None => v
+    }
+  }
+  ""
+}
+
+/// The binary the installed login agent runs, when one is installed.
 pub fn launchd_program(os: Os) -> Str? uses (env, fs.read) {
   if !launchd_installed(os) { return None }
-  let text = os.fs.read_text(launchd_plist_path(os.env.get("HOME") ?? "")) ?? _ => return Some("")
-  Some(launchd_plist_program(text))
+  let text = os.fs.read_text(agent_file(os)) ?? _ => return Some("")
+  if target.os == TargetOs.Darwin { Some(launchd_plist_program(text)) } else if target.os == TargetOs.Linux { Some(systemd_unit_program(text)) } else { Some(text.split("\n")[0].trim()) }
 }
 
 /// Whether a terminal on build `own` (binary `own_exe`) stops the daemon
@@ -91,9 +136,43 @@ pub fn launchd_plist(exe: Str, args: List[Str], workdir: Str, log: Str, path_env
   "  </dict>\n</dict>\n</plist>\n"
 }
 
-/// Starts the LaunchAgent's daemon now: launchd otherwise waits up to 10 s
-/// before it starts a job that just exited again.
-pub fn launchd_kickstart(os: Os) uses proc {
+/// A systemd user unit: `exe daemon ARGS...` at login, started again when
+/// it exits, in `workdir`, its output appended to `log`.
+pub fn systemd_unit(exe: Str, args: List[Str], workdir: Str, log: Str, path_env: Str) -> Str {
+  let q = fn(a: Str) -> Str { "\"" + a.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" }
+  var cmd = "${q(exe)} daemon"
+  for a in args { cmd = cmd + " " + q(a) }
+  "[Unit]\nDescription=hxo daemon\nAfter=network-online.target\n\n" +
+  "[Service]\nExecStart=${cmd}\nWorkingDirectory=${workdir}\nRestart=always\nRestartSec=5\n" +
+  "Environment=HXO_LAUNCHD=1\nEnvironment=${q("PATH=" + path_env)}\n" +
+  "StandardOutput=append:${log}\nStandardError=append:${log}\n\n" +
+  "[Install]\nWantedBy=default.target\n"
+}
+
+/// The Run key's command: PowerShell starts `exe daemon ARGS...` with no
+/// window, its output in `log`.
+pub fn windows_run_command(exe: Str, args: List[Str], workdir: Str, log: Str) -> Str {
+  let arglist = (["daemon"] + args).map(fn(a: Str) -> Str { "\\\"" + a + "\\\"" }).join(" ")
+  "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Process -FilePath ${ps_quote(exe)} -ArgumentList ${ps_quote(arglist)} -WorkingDirectory ${ps_quote(workdir)} -WindowStyle Hidden -RedirectStandardOutput ${ps_quote(log)} -RedirectStandardError ${ps_quote(log + ".err")}\""
+}
+
+/// Starts the login agent's daemon now: launchd otherwise waits up to 10 s
+/// before it starts a job that just exited again; Windows has no
+/// supervisor, so the daemon is started directly.
+pub fn launchd_kickstart(os: Os) uses (env, fs.read, proc) {
+  if target.os == TargetOs.Linux {
+    let _ = os.proc.cmd("systemctl", ["--user", "start", SYSTEMD_UNIT]).output().ignore_err("start unit")
+    return
+  }
+  if target.os == TargetOs.Windows {
+    let home = env_home(os.env) ?? ""
+    let ws = saved_daemon_workspace(os)
+    let exe = (launchd_program(os) ?? "")
+    if exe != "" && ws != "" {
+      let _ = windows_start_detached(os, exe, ["daemon", "--workspace", ws], ws, path.join(path.join(home, ".hxo"), "daemon.log"))
+    }
+    return
+  }
   match launchd_domain(os) {
     Ok(d) => { let _ = os.proc.cmd("launchctl", ["kickstart", "${d}/${LAUNCHD_LABEL}"]).output().ignore_err("kickstart agent") }
     Err(_) => {}
@@ -134,11 +213,11 @@ pub fn install_workspace_arg(args: List[Str]) -> (Str, List[Str]) {
 
 /// `hxo daemon install --workspace DIR [--hub URL] [daemon flags]`.
 pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
-  if target.os != TargetOs.Darwin {
-    os.stdio.eprintln("hxo daemon install: macOS only (on Linux, run hxo daemon from a systemd --user unit)")
+  if target.os != TargetOs.Darwin && target.os != TargetOs.Linux && target.os != TargetOs.Windows {
+    os.stdio.eprintln("hxo daemon install: macOS, Linux and Windows only")
     return 2
   }
-  let home = os.env.get("HOME") ?? ""
+  let home = env_home(os.env) ?? ""
   let exe = own_executable(os)
   if home == "" || exe == "" {
     os.stdio.eprintln("hxo daemon install: cannot tell HOME or this hxo's path")
@@ -149,26 +228,35 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     os.stdio.eprintln("hxo daemon install: give the folder its sessions start in: hxo daemon install --workspace DIR (not your home folder: macOS would ask the daemon for Desktop, Documents and iCloud Drive)")
     return 2
   }
-  let ws = canonicalize_path(os.fs, if ws_raw.starts_with("~/") { path.join(home, ws_raw[2..ws_raw.len()]) } else { ws_raw })
-  if ws == canonicalize_path(os.fs, home) || ws == "/" {
-    os.stdio.eprintln("hxo daemon install: --workspace ${ws} is your home folder (or the disk): pick the folder you work in, such as ~/code")
+  let ws = check_daemon_workspace(os, ws_raw) ?? e => {
+    os.stdio.eprintln("hxo daemon install: --workspace ${e}")
     return 2
   }
-  let is_dir = match os.fs.stat(ws) {
-    Ok(Some(fi)) => fi.is_dir
-    _ => false
+  // Linux without a user systemd (a container, some distributions): said
+  // before anything is stopped or written.
+  if target.os == TargetOs.Linux {
+    let ok = match os.proc.cmd("systemctl", ["--user", "show-environment"]).output() {
+      Ok(o) => o.code == 0
+      Err(_) => false
+    }
+    if !ok {
+      os.stdio.eprintln("hxo daemon install: this system has no systemd user session (systemctl --user), so nothing can start the daemon at login; start it with: hxo daemon start --workspace ${ws}")
+      return 1
+    }
   }
-  if !is_dir {
-    os.stdio.eprintln("hxo daemon install: --workspace ${ws} is not a folder")
-    return 2
-  }
-  let domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon install: ${e}"); return 1 }
   let hxo_dir = path.join(home, ".hxo")
   let _ = os.fs.create_dir_all(hxo_dir).ignore_err("mkdir hxo dir")
-  let plist = launchd_plist_path(home)
-  let _ = os.fs.create_dir_all(path.dir(plist)).ignore_err("mkdir LaunchAgents")
+  let log = path.join(hxo_dir, "daemon.log")
+  let plist = agent_file(os)
+  let _ = os.fs.create_dir_all(path.dir(plist)).ignore_err("mkdir agent dir")
+  var domain = ""
   // An earlier agent: unloaded first, so the new one is read.
-  let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout old agent")
+  if target.os == TargetOs.Darwin {
+    domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon install: ${e}"); return 1 }
+    let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout old agent")
+  } else if target.os == TargetOs.Linux {
+    let _ = os.proc.cmd("systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT]).output().ignore_err("stop old unit")
+  }
   // A daemon started by a terminal: stopped, so launchd's is the only one.
   match discover_live_daemon(os.net, os.fs, hxo_dir) {
     Some((url, hv)) => {
@@ -184,19 +272,46 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     None => {}
   }
   save_daemon_workspace(os, ws)
-  let body = launchd_plist(exe, ["--workspace", ws] + rest_args, ws, path.join(hxo_dir, "daemon.log"), os.env.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin")
-  os.fs.write(plist, body.bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
-  let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => { os.stdio.eprintln("hxo daemon install: launchctl: ${e}"); return 1 }
-  if res.code != 0 {
-    os.stdio.eprintln("hxo daemon install: launchctl bootstrap failed: ${res.stderr.to_str_lossy().trim()}")
-    return 1
+  let dargs = ["--workspace", ws] + rest_args
+  let path_env = os.env.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+  if target.os == TargetOs.Darwin {
+    let body = launchd_plist(exe, dargs, ws, log, path_env)
+    os.fs.write(plist, body.bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
+    let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => { os.stdio.eprintln("hxo daemon install: launchctl: ${e}"); return 1 }
+    if res.code != 0 {
+      os.stdio.eprintln("hxo daemon install: launchctl bootstrap failed: ${res.stderr.to_str_lossy().trim()}")
+      return 1
+    }
+  } else if target.os == TargetOs.Linux {
+    os.fs.write(plist, systemd_unit(exe, dargs, ws, log, path_env).bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
+    let _ = os.proc.cmd("systemctl", ["--user", "daemon-reload"]).output().ignore_err("daemon-reload")
+    let res = os.proc.cmd("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT]).output() ?? e => { os.stdio.eprintln("hxo daemon install: systemctl: ${e}"); return 1 }
+    if res.code != 0 {
+      os.stdio.eprintln("hxo daemon install: systemctl --user enable failed: ${res.stderr.to_str_lossy().trim()} (a system without a user systemd: start it with hxo daemon start)")
+      let _ = os.fs.remove(plist).ignore_err("drop unit")
+      return 1
+    }
+  } else {
+    let cmd = windows_run_command(exe, dargs, ws, log)
+    let res = os.proc.cmd("reg", ["add", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/t", "REG_SZ", "/d", cmd, "/f"]).output() ?? e => { os.stdio.eprintln("hxo daemon install: reg: ${e}"); return 1 }
+    if res.code != 0 {
+      os.stdio.eprintln("hxo daemon install: reg add failed: ${res.stderr.to_str_lossy().trim()}")
+      return 1
+    }
+    os.fs.write(plist, "${exe}\n".bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
+    // Windows has no supervisor to start it now.
+    if !windows_start_detached(os, exe, ["daemon"] + dargs, ws, log) {
+      os.stdio.eprintln("hxo daemon install: installed, but the daemon did not start; see ${log}")
+      return 1
+    }
   }
   // Up within 10 s.
   var waited = 0
   while waited < 10000 {
     match discover_live_daemon(os.net, os.fs, hxo_dir) {
       Some((url, _)) => {
-        os.stdio.println("Installed: the daemon starts at login in ${ws} and restarts if it stops (${plist}).")
+        let how = if target.os == TargetOs.Windows { "at sign-in (the Run key ${WINDOWS_RUN_VALUE})" } else { "at login in ${ws} and restarts if it stops (${plist})" }
+        os.stdio.println("Installed: the daemon starts ${how}.")
         os.stdio.println("Running at ${plain_url(url)}; log ${path.join(hxo_dir, "daemon.log")}. Remove it with: hxo daemon uninstall")
         return 0
       }
@@ -210,18 +325,26 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
 }
 
 /// `hxo daemon uninstall`: unloads the agent (stopping its daemon) and removes it.
-pub fn cmd_daemon_uninstall(os: Os) -> Int uses (env, fs, proc, stdio) {
-  if target.os != TargetOs.Darwin {
-    os.stdio.eprintln("hxo daemon uninstall: macOS only")
-    return 2
-  }
-  let plist = launchd_plist_path(os.env.get("HOME") ?? "")
-  if !(os.fs.exists(plist) ?? _ => false) {
+pub fn cmd_daemon_uninstall(os: Os) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let plist = agent_file(os)
+  if plist == "" || !(os.fs.exists(plist) ?? _ => false) {
     os.stdio.println("hxo daemon: not installed")
     return 0
   }
-  let domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon uninstall: ${e}"); return 1 }
-  let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout agent")
+  if target.os == TargetOs.Darwin {
+    let domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon uninstall: ${e}"); return 1 }
+    let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout agent")
+  } else if target.os == TargetOs.Linux {
+    let _ = os.proc.cmd("systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT]).output().ignore_err("disable unit")
+  } else {
+    let _ = os.proc.cmd("reg", ["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"]).output().ignore_err("reg delete")
+    // No supervisor stops it: the daemon is asked to.
+    let hxo_dir = path.join(env_home(os.env) ?? "", ".hxo")
+    match discover_live_daemon(os.net, os.fs, hxo_dir) {
+      Some((url, _)) => { let _ = stop_user_daemon(os, hxo_dir, url, true) }
+      None => {}
+    }
+  }
   os.fs.remove(plist) ?? e => { os.stdio.eprintln("hxo daemon uninstall: remove ${plist}: ${e}"); return 1 }
   os.stdio.println("Uninstalled: the daemon no longer starts at login, and it was stopped. A terminal starts one again when it needs it.")
   0
@@ -238,11 +361,12 @@ pub fn saved_daemon_workspace(os: Os) -> Str uses (env, fs.read) {
 /// and not the home folder or the disk (macOS would ask the daemon for
 /// Desktop, Documents and iCloud Drive).
 pub fn check_daemon_workspace(os: Os, raw: Str) -> Str ! Str uses (env, fs.read) {
-  let home = os.env.get("HOME") ?? ""
+  let home = env_home(os.env) ?? ""
   let r = raw.trim()
   if r == "" { return Err("give the folder its sessions start in: --workspace DIR") }
   let ws = canonicalize_path(os.fs, if r == "~" { home } else if r.starts_with("~/") { path.join(home, r[2..r.len()]) } else { r })
-  if ws == "/" || (home != "" && ws == canonicalize_path(os.fs, home)) {
+  let drive_root = is_windows() && ws.len() <= 3 && ws.ends_with(":/")
+  if ws == "/" || drive_root || (home != "" && ws == canonicalize_path(os.fs, home)) {
     return Err("${ws} is your home folder (or the disk): pick the folder you work in, such as ~/code")
   }
   let is_dir = match os.fs.stat(ws) {
@@ -256,7 +380,7 @@ pub fn check_daemon_workspace(os: Os, raw: Str) -> Str ! Str uses (env, fs.read)
 /// Saves `ws` as the daemon's folder when it changed.
 pub fn save_daemon_workspace(os: Os, ws: Str) uses (env, fs, proc) {
   if saved_daemon_workspace(os) == ws { return }
-  let _ = save_global_config_value(os.fs, os.proc, os.env.get("HOME") ?? "", "daemon_workspace", ambient.jstr(ws)).ignore_err("save daemon_workspace")
+  let _ = save_global_config_value(os.fs, os.proc, env_home(os.env) ?? "", "daemon_workspace", ambient.jstr(ws)).ignore_err("save daemon_workspace")
 }
 
 /// The message when no folder is saved yet.

@@ -1412,7 +1412,7 @@ fn expand_user_dir(home: Str, ws: Str, raw: Str) -> Str {
   if tr.starts_with("~/") && home != "" {
     return path.clean(path.join(home, tr[2..tr.len()]))
   }
-  if path.is_abs(tr) {
+  if is_abs_path(tr) {
     return path.clean(tr)
   }
   path.clean(path.join(ws, tr))
@@ -1476,7 +1476,7 @@ pub fn read_live_dir_rules(
   static_allowed: List[Str],
   static_disallowed: List[Str] = [],
 ) -> (List[Str], List[Str]) uses (env, fs.read) {
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   let ws_abs = if workspace.trim() != "" { workspace.trim() } else { "." }
   var allowed: List[Str] = []
   var disallowed: List[Str] = []
@@ -1497,7 +1497,7 @@ pub fn read_live_dir_rules(
 
 /// The live `read_only_dirs` from ~/.hxo/config.json and the workspace's config files.
 pub fn read_live_read_only_dirs(fs: Fs, env: Env, workspace: Str) -> List[Str] uses (env, fs.read) {
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   let ws_abs = if workspace.trim() != "" { workspace.trim() } else { "." }
   var out: List[Str] = []
   var files: List[(Str, Str)] = []

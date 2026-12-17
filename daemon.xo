@@ -376,8 +376,8 @@ pub fn build_daemon_router(
   let owners = new_owner_cache()
   // Computers connected with `hxo daemon --hub` (device.xo): the sign-in
   // checks their credential, the tunnel ends a removed one's connection.
-  let devices = new_device_state(devices_file(os.env.get("HOME") ?? ""))
-  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(os.env.get("HOME") ?? ""), if is_hub { Some(devices) } else { None }))
+  let devices = new_device_state(devices_file(env_home(os.env) ?? ""))
+  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(env_home(os.env) ?? ""), if is_hub { Some(devices) } else { None }))
   // Sessions someone is watching here (an open event stream): with the ones
   // running a turn, what this process claims when a hub asks (?live=1).
   let watched: Mutex[Map[Str, Int]] = Mutex.new({})
@@ -800,13 +800,13 @@ pub fn build_daemon_router(
   // inside the workspace.
   r.handle("GET /sessions/{id}/dir", fn(req: http.Request) -> http.Response ! Str {
     let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
-    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
+    let (root, p) = read_root_for(os.fs, env_home(os.env) ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
     Ok(workspace_dir_resp(os.fs, root, p))
   })
 
   r.handle("GET /sessions/{id}/file", fn(req: http.Request) -> http.Response ! Str {
     let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
-    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
+    let (root, p) = read_root_for(os.fs, env_home(os.env) ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
     Ok(workspace_read_resp(os.fs, root, p))
   })
 
@@ -826,7 +826,7 @@ pub fn build_daemon_router(
   r.handle("GET /sessions/{id}/resolve", fn(req: http.Request) -> http.Response ! Str {
     let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
     let q = req.query("path") ?? ""
-    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, q)
+    let (root, p) = read_root_for(os.fs, env_home(os.env) ?? "", s.workspace, cfg.allowed_dirs, q)
     if root != s.workspace {
       // A file of another worktree or an allowed dir: named by its absolute path.
       match os.fs.stat(p) {
@@ -842,7 +842,7 @@ pub fn build_daemon_router(
     // Not in the workspace: a relative path the agent wrote from another
     // worktree (its Bash folder first) or an allowed dir.
     let lister = fn(root: Str) -> List[Str]? uses (clock, env, fs, proc, sync) { index_files_any(os, fic, root) }
-    match resolve_elsewhere(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, st.get_bash_cwd(s.id), p, Some(lister)) {
+    match resolve_elsewhere(os.fs, env_home(os.env) ?? "", s.workspace, cfg.allowed_dirs, st.get_bash_cwd(s.id), p, Some(lister)) {
       Some(abs_p) => Ok(json_resp(200, ambient.jobj([("path", ambient.jstr(abs_p)), ("abs", ambient.jstr(abs_p))]).encode()))
       None => Ok(resp)
     }
@@ -855,7 +855,7 @@ pub fn build_daemon_router(
   // An image file of the session's workspace, as itself (the pane's image viewer).
   r.handle("GET /sessions/{id}/raw", fn(req: http.Request) -> http.Response ! Str {
     let s = ensure_session_loaded(os, st, req.param("id")) ?? return Ok(json_err(404, "session not found"))
-    let (root, p) = read_root_for(os.fs, os.env.get("HOME") ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
+    let (root, p) = read_root_for(os.fs, env_home(os.env) ?? "", s.workspace, cfg.allowed_dirs, req.query("path") ?? "")
     Ok(workspace_raw_resp(os.fs, root, p))
   })
 
@@ -1169,7 +1169,7 @@ pub fn build_daemon_router(
     let reg = projects_registry_path(st.bus_dir)
     if reg == "" { return Ok(json_err(400, "projects need a global hxo folder (~/.hxo)")) }
     var raw = ambient.get_str(v, "path").trim()
-    let home = os.env.get("HOME") ?? ""
+    let home = env_home(os.env) ?? ""
     if (raw == "~" || raw.starts_with("~/")) && home != "" { raw = path.join(home, raw[1..raw.len()]) }
     if raw == "" { return Ok(json_err(400, "missing 'path'")) }
     raw = anchor_path(cfg.workspace, raw)
@@ -1237,7 +1237,7 @@ pub fn build_daemon_router(
   // The folder browser in "New project from folder": one folder's subfolders.
   // ?path= (default the home folder; ~ is home), ?hidden=1 lists dot folders.
   r.handle("GET /fs/browse", fn(req: http.Request) -> http.Response ! Str {
-    let home = os.env.get("HOME") ?? ""
+    let home = env_home(os.env) ?? ""
     var raw = (req.query("path") ?? "").trim()
     if raw == "" || raw == "~" { raw = if home != "" { home } else { "/" } }
     if raw.starts_with("~/") && home != "" { raw = home + raw[1..raw.len()] }
@@ -1271,7 +1271,7 @@ pub fn build_daemon_router(
 
   // Folder suggestions for the "new project from folder" field.
   r.handle("GET /fs/dirs", fn(req: http.Request) -> http.Response ! Str {
-    let home = os.env.get("HOME") ?? ""
+    let home = env_home(os.env) ?? ""
     var vals: List[json.Value] = []
     for d in list_dir_suggestions(os.fs, home, req.query("prefix") ?? "") { vals.push(ambient.jstr(d)) }
     Ok(json_resp(200, ambient.jobj([("dirs", ambient.jlist(vals))]).encode()))
@@ -1329,7 +1329,7 @@ pub fn build_daemon_router(
       Some(cb) => write_cfg_box(cb, next)
       None => {}
     }
-    let home = os.env.get("HOME") ?? ""
+    let home = env_home(os.env) ?? ""
     match save_global_config_value(os.fs, os.proc, home, key, config_json_value(key, val)) {
       Ok(p) => Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("key", ambient.jstr(key)), ("value", ambient.jstr(val)), ("saved", ambient.jstr(p))]).encode()))
       Err(e) => Ok(json_err(500, "applied, but saving failed: ${e}"))
@@ -1362,7 +1362,7 @@ pub fn build_daemon_router(
       Some(cb) => write_cfg_box(cb, next)
       None => {}
     }
-    let home = os.env.get("HOME") ?? ""
+    let home = env_home(os.env) ?? ""
     let _ = save_global_config_value(os.fs, os.proc, home, "user_name", ambient.jstr(name)) ?? e => return Ok(json_err(500, "applied, but saving failed: ${e}"))
     let _ = save_global_config_value(os.fs, os.proc, home, "time_zone", ambient.jstr(zone)) ?? e => return Ok(json_err(500, "applied, but saving failed: ${e}"))
     let sys = time.local(os.env) ?? _ => time.utc()
@@ -1835,7 +1835,7 @@ pub fn build_daemon_router(
           None => cfg
         }
         let cur_cfg = session_run_cfg(os.env, rt, st, sid, cur_cfg0)
-        let home_d = os.env.get("HOME") ?? ""
+        let home_d = env_home(os.env) ?? ""
         let bd = compute_context_breakdown(os.fs, rt, s, cur_cfg, home_d)
         Ok(json_resp(200, json.encode_str(bd)))
       }
@@ -2225,7 +2225,7 @@ pub fn workspace_resolve_resp(fs: Fs, workspace: Str, p0: Str, listed: List[Str]
     }
     Err(_) => {}
   }
-  if path.is_abs(p) {
+  if is_abs_path(p) {
     // An image the agent saved in a temp folder (a screenshot) opens too.
     let c = canonicalize_path(fs, p)
     if image_type_of(c) != "" && in_temp_dir(c) && (fs.exists(c) ?? _ => false) {
@@ -2306,7 +2306,7 @@ pub fn workspace_raw_resp(fs: Fs, workspace: Str, rel: Str) -> http.Response use
     Ok(p) => p
     Err(e) => {
       let c = canonicalize_path(fs, r)
-      if !path.is_abs(r) || !in_temp_dir(c) { return json_err(403, e) }
+      if !is_abs_path(r) || !in_temp_dir(c) { return json_err(403, e) }
       c
     }
   }
@@ -2323,6 +2323,8 @@ fn in_temp_dir(p: Str) -> Bool {
   for root in ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"] {
     if p.starts_with(root) && !p.contains("/../") { return true }
   }
+  let lp = slash_path(p).to_lower()
+  if is_windows() && !lp.contains("/../") && (lp.contains("/appdata/local/temp/") || lp.starts_with("c:/windows/temp/")) { return true }
   false
 }
 
@@ -2457,7 +2459,7 @@ fn subagent_detail_json(fs: Fs, rr: RunRecord) -> json.Value uses fs.read {
 pub fn read_root_for(fs: Fs, home: Str, workspace: Str, allowed: List[Str], p0: Str) -> (Str, Str) uses fs.read {
   var p = p0.trim()
   if home != "" && (p == "~" || p.starts_with("~/")) { p = home + p[1..p.len()] }
-  if !path.is_abs(p) { return (workspace, p) }
+  if !is_abs_path(p) { return (workspace, p) }
   let c = canonicalize_path(fs, path.clean(p))
   let ws = canonicalize_path(fs, workspace)
   if under_dir(c, ws) { return (workspace, p) }
@@ -2465,7 +2467,7 @@ pub fn read_root_for(fs: Fs, home: Str, workspace: Str, allowed: List[Str], p0: 
   for a0 in allowed {
     var a = a0.trim()
     if home != "" && a.starts_with("~/") { a = home + a[1..a.len()] }
-    if a != "" && path.is_abs(a) { roots.push(canonicalize_path(fs, a)) }
+    if a != "" && is_abs_path(a) { roots.push(canonicalize_path(fs, a)) }
   }
   var best = ""
   for r in roots {
@@ -2523,14 +2525,14 @@ pub fn git_worktree_roots(fs: Fs, ws: Str) -> List[Str] uses fs.read {
 pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], cwd: Str, p0: Str, listed: (fn(Str) -> List[Str]? uses (clock, env, fs, proc, sync))? = None) -> Str? uses (clock, env, fs, proc, sync) {
   var p = p0.trim()
   if p.starts_with("./") { p = p[2..p.len()] }
-  if p == "" || path.is_abs(p) || p.starts_with("~") || p.contains("..") { return None }
+  if p == "" || is_abs_path(p) || p.starts_with("~") || p.contains("..") { return None }
   let is_file = fn(c: Str) -> Bool {
     match fs.stat(c) {
       Ok(Some(info)) => !info.is_dir
       _ => false
     }
   }
-  if cwd != "" && path.is_abs(cwd) {
+  if cwd != "" && is_abs_path(cwd) {
     let c = path.join(cwd, p)
     if is_file(c) { return Some(canonicalize_path(fs, c)) }
     for r in git_worktree_roots(fs, cwd) {
@@ -2544,7 +2546,7 @@ pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], 
   for a0 in allowed {
     var a = a0.trim()
     if home != "" && a.starts_with("~/") { a = home + a[1..a.len()] }
-    if a != "" && path.is_abs(a) { roots.push(canonicalize_path(fs, a)) }
+    if a != "" && is_abs_path(a) { roots.push(canonicalize_path(fs, a)) }
   }
   var best = ""
   var best_ms = -1
@@ -2566,7 +2568,7 @@ pub fn resolve_elsewhere(fs: Fs, home: Str, workspace: Str, allowed: List[Str], 
   // only in the worktree of the session's Bash folder (one walk, like the
   // workspace's; walking every worktree took seconds and the hovers that
   // ask piled up).
-  if cwd == "" || !path.is_abs(cwd) { return None }
+  if cwd == "" || !is_abs_path(cwd) { return None }
   let cw = canonicalize_path(fs, cwd)
   let ws_c = canonicalize_path(fs, workspace)
   var root = ""

@@ -1231,9 +1231,9 @@ struct DriftState {
 /// or relative to `ws`; a symlinked root such as /tmp vs /private/tmp still matches).
 pub fn drift_path_is_gone(tracked: Str, gone: List[Str], ws: Str) -> Bool {
   for g in gone {
-    let gc = path.clean(if path.is_abs(g) { g } else { path.join(ws, g) })
+    let gc = path.clean(if is_abs_path(g) { g } else { path.join(ws, g) })
     if tracked == gc || tracked == "/private${gc}" || "/private${tracked}" == gc { return true }
-    if !path.is_abs(g) && tracked.ends_with("/${path.clean(g)}") { return true }
+    if !is_abs_path(g) && tracked.ends_with("/${path.clean(g)}") { return true }
   }
   false
 }

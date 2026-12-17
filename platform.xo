@@ -1,0 +1,190 @@
+// What differs between macOS, Linux and Windows: the home folder, the shell
+// commands run in, the temp folder and the null device. Every other file
+// asks here instead of assuming a Unix system.
+
+use std/path
+
+/// True in a Windows build.
+pub fn is_windows() -> Bool {
+  target.os == TargetOs.Windows
+}
+
+/// `p` with Windows' \ separators turned into /, as every path in hxo is
+/// written (Windows accepts both).
+pub fn slash_path(p: Str) -> Str {
+  if is_windows() { p.replace("\\", "/") } else { p }
+}
+
+/// The user's home folder: HOME, else (Windows) USERPROFILE, with /
+/// separators. None when neither is set.
+pub fn env_home(env: Env) -> Str? uses env {
+  match env.get("HOME") {
+    Some(h) => if h != "" { return Some(slash_path(h)) }
+    None => {}
+  }
+  if is_windows() {
+    match env.get("USERPROFILE") {
+      Some(h) => if h != "" { return Some(slash_path(h)) }
+      None => {}
+    }
+  }
+  None
+}
+
+/// The null device: /dev/null, or NUL on Windows.
+pub fn null_device() -> Str {
+  if is_windows() { "NUL" } else { "/dev/null" }
+}
+
+/// Git for Windows' bash.exe, where it is installed: the shell the Bash tool
+/// runs on Windows (the same commands as on macOS and Linux). "" when there
+/// is none. Never C:\Windows\System32\bash.exe, which starts WSL instead.
+pub fn windows_git_bash(fs: Fs, env: Env) -> Str uses (env, fs.read) {
+  var roots: List[Str] = []
+  for v in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+    match env.get(v) {
+      Some(r) => if r != "" {
+        let base = slash_path(r)
+        roots.push(if v == "LOCALAPPDATA" { path.join(base, "Programs/Git") } else { path.join(base, "Git") })
+      }
+      None => {}
+    }
+  }
+  roots.push("C:/Program Files/Git")
+  for r in roots {
+    for rel in ["bin/bash.exe", "usr/bin/bash.exe"] {
+      let p = path.join(r, rel)
+      if fs.exists(p) ?? _ => false { return p }
+    }
+  }
+  // Git on PATH: git.exe in Git/cmd or Git/bin, bash.exe in Git/bin.
+  match env.get("PATH") {
+    Some(pv) => {
+      for d in pv.split(";") {
+        let dir = slash_path(d.trim())
+        let low = dir.to_lower()
+        // System32 and WindowsApps hold the WSL launcher, not a shell here.
+        if dir == "" || low.contains("system32") || low.contains("windowsapps") { continue }
+        let b = path.join(dir, "bash.exe")
+        if fs.exists(b) ?? _ => false { return b }
+        if fs.exists(path.join(dir, "git.exe")) ?? _ => false {
+          let p = path.join(path.dir(dir), "bin/bash.exe")
+          if fs.exists(p) ?? _ => false { return p }
+        }
+      }
+    }
+    None => {}
+  }
+  ""
+}
+
+/// The program and arguments that run `script` in a shell: bash -c (sh -c
+/// with `posix`) on macOS and Linux; on Windows Git Bash when installed,
+/// else PowerShell (-NoProfile -Command).
+pub fn shell_argv(fs: Fs, env: Env, script: Str, posix: Bool = false) -> (Str, List[Str]) uses (env, fs.read) {
+  if !is_windows() {
+    return (if posix { "sh" } else { "bash" }, ["-c", script])
+  }
+  let bash = windows_git_bash(fs, env)
+  if bash != "" { return (bash, ["-c", script]) }
+  ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+}
+
+/// Which shell shell_argv runs: "bash", "sh", "git-bash" or "powershell".
+pub fn shell_kind(fs: Fs, env: Env) -> Str uses (env, fs.read) {
+  if !is_windows() { return "bash" }
+  if windows_git_bash(fs, env) != "" { "git-bash" } else { "powershell" }
+}
+
+/// `s` as a PowerShell literal ('...', with ' doubled).
+pub fn ps_quote(s: Str) -> Str {
+  "'" + s.replace("'", "''") + "'"
+}
+
+/// `s` quoted for cmd.exe: "...", with " doubled.
+fn cmd_quote(s: Str) -> Str {
+  "\"" + s.replace("\"", "\"\"") + "\""
+}
+
+/// Windows: starts `exe` with `args` in the background with no window,
+/// detached from this console (it outlives it), its output appended to
+/// `log` and errors to `log`.err, after `delay_s` seconds. `env_pairs` are
+/// set for it.
+///
+/// From a terminal: PowerShell's Start-Process, which keeps this
+/// environment. In an SSH session: WMI's Win32_Process.Create, since the
+/// SSH server ends every process a session started when it closes; a
+/// process WMI starts gets the user's default environment, so HOME and
+/// `env_pairs` are set for it in the command line.
+pub fn windows_start_detached(os: Os, exe: Str, args: List[Str], dir: Str, log: Str, delay_s: Int = 0, env_pairs: List[(Str, Str)] = []) -> Bool uses (env, proc) {
+  let in_ssh = (os.env.get("SSH_CONNECTION") ?? "") != ""
+  var ps = ""
+  if in_ssh {
+    var line = ""
+    if delay_s > 0 { line = line + "ping -n ${delay_s + 1} 127.0.0.1 >NUL & " }
+    var pairs = env_pairs
+    match os.env.get("HOME") {
+      Some(h) => if h != "" { pairs = [("HOME", h)] + pairs }
+      None => {}
+    }
+    for (k, v) in pairs { line = line + "set " + cmd_quote("${k}=${v}") + "& " }
+    line = line + cmd_quote(exe)
+    for a in args { line = line + " " + cmd_quote(a) }
+    line = line + " >> " + cmd_quote(log) + " 2>> " + cmd_quote(log + ".err")
+    let cl = "cmd.exe /d /s /c \"" + line + "\""
+    ps = "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow = [uint16]0}; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine = ${ps_quote(cl)}; CurrentDirectory = ${ps_quote(dir)}; ProcessStartupInformation = $si}; exit $r.ReturnValue"
+  } else {
+    if delay_s > 0 { ps = ps + "Start-Sleep -Seconds ${delay_s}; " }
+    for (k, v) in env_pairs { ps = ps + "$env:${k} = ${ps_quote(v)}; " }
+    // Start-Process quotes nothing itself: each argument is quoted here.
+    let arglist = args.map(fn(a: Str) -> Str { "\"" + a.replace("\"", "\\\"") + "\"" }).join(" ")
+    ps = ps + "Start-Process -FilePath ${ps_quote(exe)} -WindowStyle Hidden -WorkingDirectory ${ps_quote(dir)} -RedirectStandardOutput ${ps_quote(log)} -RedirectStandardError ${ps_quote(log + ".err")}"
+    if arglist != "" { ps = ps + " -ArgumentList ${ps_quote(arglist)}" }
+  }
+  // No -WindowStyle Hidden here: this PowerShell shares the caller's console,
+  // and hiding its window would hide the user's terminal.
+  let c = os.proc.cmd("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]).dir(dir)
+  // Not output(): the started program inherits PowerShell's output pipe, so
+  // reading it to the end would wait for that program to exit.
+  let ch = c.spawn() ?? _ => return false
+  // The caller exits meanwhile: the waiting PowerShell runs on.
+  if delay_s > 0 && !in_ssh { return true }
+  match ch.wait() {
+    Ok(code) => code == 0
+    Err(_) => false
+  }
+}
+
+/// Kills `pid` and everything it started (Windows has no process groups:
+/// taskkill /T walks the tree).
+pub fn windows_kill_tree(proc: Proc, pid: Int) uses proc {
+  let _ = proc.cmd("taskkill", ["/T", "/F", "/PID", "${pid}"]).output().ignore_err("taskkill")
+}
+
+/// Whether `p` is absolute: /... everywhere, and on Windows also a drive
+/// path (C:/..., C:\...) or a UNC one (//server/...). std/path's is_abs
+/// knows only the first.
+pub fn is_abs_path(p: Str) -> Bool {
+  if path.is_abs(p) { return true }
+  if !is_windows() { return false }
+  let q = slash_path(p)
+  if q.starts_with("//") { return true }
+  let b = q.bytes()
+  b.len() >= 3 && ((b[0] >= 65 && b[0] <= 90) || (b[0] >= 97 && b[0] <= 122)) && b[1] == 58 && b[2] == 47
+}
+
+/// The prompt's line on Windows: which shell the Bash tool runs.
+pub fn windows_shell_note(shell: Str) -> Str {
+  if shell == "powershell" {
+    "System: Windows (${update_platform()}). The Bash tool runs Windows PowerShell 5.1 (powershell.exe -Command), not bash: write PowerShell (Get-ChildItem, Select-String, `;` between commands, $env:NAME), and paths as C:/... or relative ones. Installing Git for Windows would give it Git Bash."
+  } else {
+    "System: Windows (${update_platform()}). The Bash tool runs Git Bash (bash -c from Git for Windows): Unix commands work, C:/... paths are /c/... there, and Windows programs (.exe) run as usual."
+  }
+}
+
+/// Which shell to name in the prompt on Windows (shell_kind; "" elsewhere,
+/// where nothing is checked). Kept in the config (win_shell) when the
+/// runtime starts.
+pub fn windows_prompt_shell(fs: Fs, env: Env) -> Str uses (env, fs.read) {
+  if is_windows() { shell_kind(fs, env) } else { "" }
+}

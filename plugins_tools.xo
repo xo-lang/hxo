@@ -302,7 +302,7 @@ fn resolve_symlinks_direct(fs: Fs, abs_p: Str) -> Str uses fs.read {
       prefix = "${prefix}/${segs[i]}"
       match fs.read_link(prefix) {
         Ok(Some(target)) => {
-          var next_p = if path.is_abs(target) {
+          var next_p = if is_abs_path(target) {
             path.clean(target)
           } else {
             path.clean(path.join(path.dir(prefix), target))
@@ -343,7 +343,7 @@ pub fn resolve_safe_path(fs: Fs, workspace: Str, rel: Str) -> Str ! Str uses fs.
     return Err("empty path")
   }
   let ws_root = canonicalize_path(fs, workspace)
-  let candidate = if path.is_abs(tr) { path.clean(tr) } else { path.clean(path.join(ws_root, tr)) }
+  let candidate = if is_abs_path(tr) { path.clean(tr) } else { path.clean(path.join(ws_root, tr)) }
   let resolved = canonicalize_path(fs, candidate)
   let ws_slash = if ws_root.ends_with("/") { ws_root } else { "${ws_root}/" }
   if resolved != ws_root && !resolved.starts_with(ws_slash) {
@@ -469,7 +469,7 @@ pub fn resolve_tool_path(
   if tr0 == "" {
     return Err("empty path")
   }
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   let tr = if tr0 == "~" && home != "" {
     home
   } else if tr0.starts_with("~/") && home != "" {
@@ -478,7 +478,7 @@ pub fn resolve_tool_path(
     tr0
   }
   let ws_root = canonicalize_path(fs, workspace)
-  let candidate = if path.is_abs(tr) { path.clean(tr) } else { path.clean(path.join(ws_root, tr)) }
+  let candidate = if is_abs_path(tr) { path.clean(tr) } else { path.clean(path.join(ws_root, tr)) }
   let resolved = canonicalize_path(fs, candidate)
   let (extra_dirs, deny_dirs) = read_live_dir_rules(fs, env, ws_root, static_dirs, static_disallowed)
   if is_path_disallowed(fs, resolved, deny_dirs) {
@@ -860,7 +860,7 @@ fn exec_glob_files(
   for f in files {
     if !matches_file_glob(f, pat) { continue }
     if !deny_dirs.is_empty() {
-      let abs_f = canonicalize_path(fs, if path.is_abs(f) { f } else { path.join(base_root, f) })
+      let abs_f = canonicalize_path(fs, if is_abs_path(f) { f } else { path.join(base_root, f) })
       if is_path_disallowed(fs, abs_f, deny_dirs) { continue }
     }
     matched.push(f)
@@ -879,7 +879,7 @@ fn exec_glob_files(
   } else {
     var keyed: List[(Int, Str)] = []
     for f in matched {
-      let abs_f = if path.is_abs(f) { f } else { path.join(base_root, f) }
+      let abs_f = if is_abs_path(f) { f } else { path.join(base_root, f) }
       let mt = match fs.stat(abs_f) {
         Ok(Some(info)) => info.modified.unix_nanos()
         _ => 0
@@ -1005,7 +1005,7 @@ fn exec_grep_files(
     if glob_pat != "" && !matches_file_glob(rel, glob_pat) { continue }
     glob_kept = glob_kept + 1
     if is_likely_binary_ext(rel) { continue }
-    let full = if path.is_abs(rel) { rel } else { path.join(walk_root, rel) }
+    let full = if is_abs_path(rel) { rel } else { path.join(walk_root, rel) }
     if !deny_dirs.is_empty() {
       let abs_f = canonicalize_path(fs, full)
       if is_path_disallowed(fs, abs_f, deny_dirs) { continue }
@@ -1296,13 +1296,13 @@ pub fn shorten_scratch_paths(out: Str, scratch_dir: Str, home: Str) -> Str {
 }
 
 pub fn home_short(env: Env, p: Str) -> Str uses env {
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   if home != "" && (p == home || p.starts_with("${home}/")) { "~${p[home.len()..p.len()]}" } else { p }
 }
 
 pub fn diff_header_path(fp: Str, side: Str) -> Str {
   // An absolute path reads as itself; a relative one gets git's a/ or b/.
-  if fp.starts_with("/") || fp.starts_with("~") || fp.starts_with("scratch:") { fp } else { "${side}/${fp}" }
+  if is_abs_path(fp) || fp.starts_with("~") || fp.starts_with("scratch:") { fp } else { "${side}/${fp}" }
 }
 
 /// The note where a diff is cut at `max_lines` changed lines (op `from` on):
@@ -2125,7 +2125,7 @@ fn bash_cwd_note(
 /// Joins a relative path onto `base`; absolute, `~` and empty paths are unchanged.
 pub fn rebase_rel_path(base: Str, p: Str) -> Str {
   let t = p.trim()
-  if base == "" || t == "" || path.is_abs(t) || t == "~" || t.starts_with("~/") { return p }
+  if base == "" || t == "" || is_abs_path(t) || t == "~" || t.starts_with("~/") { return p }
   path.clean(path.join(base, t))
 }
 
@@ -2232,7 +2232,8 @@ fn resolve_session_bash_cwd(
   Ok(canonicalize_path(fs, ws))
 }
 
-fn kill_child_group(ch: Child) uses proc {
+fn kill_child_group(proc: Proc, ch: Child) uses proc {
+  if is_windows() { windows_kill_tree(proc, ch.pid()) }
   let _ = ch.kill_group("KILL").ignore_err("kill process group")
   ch.kill()
 }
@@ -2318,12 +2319,14 @@ fn exec_bash_cmd_ex(
   }
   let t_req = ambient.get_int(args, "timeout", default_timeout_s)
   let timeout_s = if t_req < 1 { 1 } else if t_req > 600 { 600 } else { t_req }
-  let wrapped = if cwd_path != "" {
+  // PowerShell (Windows without Git Bash) has no trap: the folder is not kept.
+  let wrapped = if cwd_path != "" && shell_kind(os.fs, os.env) != "powershell" {
     "trap 'pwd -P > \"${cwd_path}\" 2>/dev/null' EXIT\n${cmd_s}"
   } else {
     cmd_s
   }
-  var cmd = os.proc.cmd("bash", ["-c", wrapped]).dir(run_dir).merge_stderr().new_group()
+  let (sh_prog, sh_args) = shell_argv(os.fs, os.env, wrapped)
+  var cmd = os.proc.cmd(sh_prog, sh_args).dir(run_dir).merge_stderr().new_group()
   for (ek, ev) in env_pairs {
     cmd = cmd.set_env(ek, ev)
   }
@@ -2340,7 +2343,7 @@ fn exec_bash_cmd_ex(
       match os.clock.sleep_or_cancel(Duration.from_secs_int(timeout_s)) {
         Ok(_) => {
           timed_out.set(true)
-          kill_child_group(ch)
+          kill_child_group(os.proc, ch)
         }
         Err(_) => {}
       }
@@ -2516,11 +2519,11 @@ fn read_git_head_fast(fs: Fs, workspace: Str) -> Str uses fs.read {
           if first.starts_with("gitdir:") {
             let raw_gd = first[7..first.len()].trim()
             if raw_gd != "" {
-              gitdir = if path.is_abs(raw_gd) { path.clean(raw_gd) } else { path.clean(path.join(dir, raw_gd)) }
+              gitdir = if is_abs_path(raw_gd) { path.clean(raw_gd) } else { path.clean(path.join(dir, raw_gd)) }
               let cd_raw = (fs.read_text(path.join(gitdir, "commondir")) ?? _ => "").trim()
               commondir = if cd_raw == "" {
                 gitdir
-              } else if path.is_abs(cd_raw) {
+              } else if is_abs_path(cd_raw) {
                 path.clean(cd_raw)
               } else {
                 path.clean(path.join(gitdir, cd_raw))
@@ -2727,7 +2730,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
               Some(_) => {
                 let ch_opt = bg_children.with(fn(var m: Map[Str, Child]) -> Child? { m.remove(tid) })
                 match ch_opt {
-                  Some(ch) => kill_child_group(ch)
+                  Some(ch) => kill_child_group(os.proc, ch)
                   None => {}
                 }
                 let stop_ms = os.clock.now().unix_millis()
@@ -2785,7 +2788,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                   Ok(run_dir) => {
                     let t_req = ambient.get_int(args, "timeout", 0)
                     let timeout_s = if t_req <= 0 { 0 } else { t_req }
-                    let bg_cmd = with_session_env(os.env, os.proc.cmd("bash", ["-c", cmd_s]).dir(run_dir).merge_stderr().new_group(), st.session_env(sid), bash_env)
+                    let bg_cmd = with_session_env(os.env, os.proc.cmd(shell_argv(os.fs, os.env, cmd_s).0, shell_argv(os.fs, os.env, cmd_s).1).dir(run_dir).merge_stderr().new_group(), st.session_env(sid), bash_env)
                     match bg_cmd.spawn() {
                       Err(e) => "error: bash failed: ${e}"
                       Ok(ch) => {
@@ -2819,7 +2822,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                 match os.clock.sleep_or_cancel(Duration.from_secs_int(timeout_s)) {
                                   Ok(_) => {
                                     timed_out.set(true)
-                                    kill_child_group(ch)
+                                    kill_child_group(os.proc, ch)
                                   }
                                   Err(_) => {}
                                 }
@@ -2904,11 +2907,12 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                       let fgn = fg_seq.add(1)
                       let fg_key = "fg-${fgn}"
                       let fg_cwd_p = "${tmp_root()}/hxo-fg-${run_nonce}-${fgn}.cwd"
-                      let wrapped_fg = "trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s}"
+                      let wrapped_fg = if shell_kind(os.fs, os.env) == "powershell" { cmd_s } else { "trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s}" }
+                      let (fg_prog, fg_args) = shell_argv(os.fs, os.env, wrapped_fg)
                       let git_before = if sid != "" { git_dirty(os, eff_cwd) } else { None }
-                      let home_sk = (os.env.get("HOME") ?? "").trim()
+                      let home_sk = (env_home(os.env) ?? "").trim()
                       let skills_before = skills_snapshot(os.fs, ws, home_sk)
-                      let fg_cmd = with_session_env(os.env, os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd).merge_stderr().new_group(), st.session_env(sid), bash_env)
+                      let fg_cmd = with_session_env(os.env, os.proc.cmd(fg_prog, fg_args).dir(eff_cwd).merge_stderr().new_group(), st.session_env(sid), bash_env)
                       match fg_cmd.spawn() {
                         Err(e) => "error: bash failed: ${e}"
                         Ok(ch) => {
@@ -3033,14 +3037,14 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               let _ = fg_st.with(fn(var fs0: FgBashState) -> Int { fs0.canceled = true; 0 })
                               let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { let _ = m.remove(fg_key); 0 })
                               let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
-                              kill_child_group(ch)
+                              kill_child_group(os.proc, ch)
                               result_str = "canceled"
                               break
                             }
                             let user_bg = bg_req.get()
                             let now_ms = os.clock.now().unix_millis()
                             if !user_bg && now_ms >= deadline_ms && ambient.get_str(args, "on_timeout") == "stop" {
-                              kill_child_group(ch)
+                              kill_child_group(os.proc, ch)
                               var w_ms = 0
                               while w_ms < 1000 && !fg_st.with(fn(fs0: FgBashState) -> Bool { fs0.done }) {
                                 os.clock.sleep(50ms)
@@ -3179,7 +3183,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
               }
             }
           }
-          let out_short = if is_file_tool_kind(kind) { shorten_scratch_paths(out_txt, scratch_dir, (os.env.get("HOME") ?? "").trim()) } else { out_txt }
+          let out_short = if is_file_tool_kind(kind) { shorten_scratch_paths(out_txt, scratch_dir, (env_home(os.env) ?? "").trim()) } else { out_txt }
           let _ = rch.send(Ok(ambient.jstr(out_short + skill_note)))
           })
         }
@@ -3226,7 +3230,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             cs
           })
           for ch in active_fgs {
-            kill_child_group(ch)
+            kill_child_group(os.proc, ch)
           }
           let active_bgs = bg_children.with(fn(m: Map[Str, Child]) -> List[Child] {
             var cs: List[Child] = []
@@ -3234,7 +3238,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             cs
           })
           for ch in active_bgs {
-            kill_child_group(ch)
+            kill_child_group(os.proc, ch)
           }
           bg_sc.cancel()
           break
@@ -3354,7 +3358,7 @@ fn register_fs_edit_tools(ctx: ambient.Context, b: OsBridge) uses sync {
 fn register_bash_tools(ctx: ambient.Context, b: OsBridge) uses sync {
   register_tool(ctx, ToolDef{
     name: "Bash",
-    description: "Standard input is empty (a command that reads stdin, like `cat` alone, ends at once). Execute a bash command (`bash -c`, foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs), except in a batch: calls sent together all start in the same directory and keep no `cd`. Pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
+    description: "Standard input is empty (a command that reads stdin, like `cat` alone, ends at once). Execute a bash command (`bash -c`; on Windows Git Bash, or PowerShell where Git is not installed: the system prompt says which; foreground default 120s / max 600s). If a foreground command exceeds its timeout (or the user presses Ctrl+B), it is automatically moved to the background instead of killed. Working directory (`cd`) persists across calls within the session (inside allowed dirs), except in a batch: calls sent together all start in the same directory and keep no `cd`. Pass workdir to override. Pass background=true for long-running builds/tests/servers with no timeout; you are automatically notified when a background task finishes, or inspect live output via TaskOutput.",
     input_schema: ambient.jobj([
       ("type", ambient.jstr("object")),
       ("properties", ambient.jobj([

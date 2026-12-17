@@ -14,7 +14,7 @@ set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 REPO="${HXO_RELEASE_REPO:-xo-lang/hxo}"
-PLATFORMS="${HXO_RELEASE_PLATFORMS:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64}"
+PLATFORMS="${HXO_RELEASE_PLATFORMS:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64}"
 XO_BIN="${XO_BIN:-$(command -v xo || true)}"
 CHANNEL="${1:-}"
 VERSION="${2:-}"
@@ -61,6 +61,8 @@ for P in $PLATFORMS; do
   NAME="hxo-$OS-$ARCH"
   echo "Building $NAME ($HXO_VERSION, $BUILD_ID)..."
   "$XO_BIN" build --targets="$P" --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$BUILD_ID" -o "$OUT/$NAME" .
+  # Windows: xo writes NAME.exe and its debug symbols (NAME.pdb, not shipped).
+  if [ "$OS" = "windows" ]; then rm -f "$OUT/$NAME.pdb"; NAME="$NAME.exe"; fi
   SPECS="$SPECS $OS-$ARCH=$OUT/$NAME"
   [ "$OS" = "$HOST_OS" ] && [ "$ARCH" = "$HOST_ARCH" ] && HOST_BIN="$OUT/$NAME"
 done
@@ -68,6 +70,7 @@ done
 
 # The installer rides along with each release (curl .../latest/download/install.sh | bash).
 cp "$ROOT/install.sh" "$OUT/install.sh"
+cp "$ROOT/install.ps1" "$OUT/install.ps1"
 
 MAN="$OUT/manifest-$CHANNEL.json"
 # shellcheck disable=SC2086
@@ -105,9 +108,9 @@ fi
 if [ "$CHANNEL" = "stable" ]; then
   git tag -a "$TAG" -m "hxo $TAG"
   git push -q origin "$TAG"
-  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes-file "$NOTES_FILE" --latest "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh
+  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes-file "$NOTES_FILE" --latest "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh "$OUT"/install.ps1
 else
   gh release delete dev --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
-  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes-file "$NOTES_FILE" "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh
+  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes-file "$NOTES_FILE" "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh "$OUT"/install.ps1
 fi
 echo "Published hxo $HXO_VERSION ($CHANNEL): https://github.com/$REPO/releases/tag/$TAG"

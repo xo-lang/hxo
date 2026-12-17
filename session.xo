@@ -330,7 +330,7 @@ pub fn encode_workspace_slug(abs_workspace: Str) -> Str {
 /// (holds `sessions/`, `traces/`, `daemon.json`, `history.json`, `uploads/`).
 pub fn default_project_state_dir(fs: Fs, env: Env, workspace: Str) -> Str uses (env, fs.read) {
   let abs_ws = canonicalize_path(fs, if workspace.trim() != "" { workspace.trim() } else { "." })
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   if home != "" {
     let hxo_dir = path.join(home, ".hxo")
     return path.join(path.join(hxo_dir, "projects"), encode_workspace_slug(abs_ws))
@@ -340,7 +340,7 @@ pub fn default_project_state_dir(fs: Fs, env: Env, workspace: Str) -> Str uses (
 
 /// Global agent bus & live presence directory (`~/.hxo` -> `active/` and `mailboxes/`).
 pub fn default_global_bus_dir(env: Env, fallback_state_dir: Str) -> Str uses env {
-  let home = (env.get("HOME") ?? "").trim()
+  let home = (env_home(env) ?? "").trim()
   if home != "" {
     return path.join(home, ".hxo")
   }
@@ -2001,7 +2001,7 @@ pub fn (st: SessionStore) reload_if_changed_on_disk(fs: Fs, clock: Clock, sid: S
         f.cancel_flag = cur.cancel_flag
         f.live_stream_chars = cur.live_stream_chars
         f.status = cur.status
-        if !path.is_abs(f.workspace) { f.workspace = cur.workspace }
+        if !is_abs_path(f.workspace) { f.workspace = cur.workspace }
         m.put(sid, f)
         cur.messages.len()
       }
@@ -2071,7 +2071,7 @@ pub fn (st: SessionStore) load_session_file(fs: Fs, sid: Str) -> Session ! Str u
   // Older sessions stored the folder as given ("."): a relative folder means
   // whatever directory the serving process runs in, so take the absolute one
   // from where the session is saved.
-  if !path.is_abs(sess.workspace) {
+  if !is_abs_path(sess.workspace) {
     let fixed = workspace_of_state_dir(fs, path.dir(path.dir(fp)))
     if fixed != "" { sess.workspace = fixed }
   }

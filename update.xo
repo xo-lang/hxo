@@ -205,7 +205,7 @@ fn update_get(os: Os, url: Str, max_bytes: Int) -> Bytes ! Str uses net.dial {
 
 /// This binary's path.
 pub fn own_executable(os: Os) -> Str uses (env, fs.read) {
-  let prog = os.env.program()
+  let prog = slash_path(os.env.program())
   if prog.contains("/") { canonicalize_path(os.fs, prog) } else { look_path(os.env, os.fs, prog) ?? _ => "" }
 }
 
@@ -224,7 +224,7 @@ pub fn install_binary(fs: Fs, exe: Str, bin: Bytes) -> () ! Str uses fs {
   if exe == "" { return Err("cannot find this hxo's binary") }
   let tmp = "${exe}.new"
   fs.write(tmp, bin) ?? e => return Err("cannot write ${tmp}: ${e} (is ${path.dir(exe)} writable? reinstall with scripts/install.sh)")
-  fs.set_mode(tmp, 0o755) ?? e => return Err("chmod ${tmp}: ${e}")
+  if !is_windows() { fs.set_mode(tmp, 0o755) ?? e => return Err("chmod ${tmp}: ${e}") }
   let prev = "${exe}.prev"
   if fs.exists(exe) ?? _ => false {
     let _ = fs.remove(prev).ignore_err("old prev")
@@ -264,7 +264,7 @@ pub fn stage_binary(fs: Fs, dir: Str, m_body: Bytes, m_sig: Str, bin: Bytes) -> 
   fs.create_dir_all(dir) ?? e => return Err("mkdir ${dir}: ${e}")
   let tmp = path.join(dir, "hxo.new")
   fs.write(tmp, bin) ?? e => return Err("write ${tmp}: ${e}")
-  fs.set_mode(tmp, 0o755) ?? e => return Err("chmod ${tmp}: ${e}")
+  if !is_windows() { fs.set_mode(tmp, 0o755) ?? e => return Err("chmod ${tmp}: ${e}") }
   fs.write(path.join(dir, "manifest.json"), m_body) ?? e => return Err("write manifest: ${e}")
   fs.write(path.join(dir, "manifest.json.sig"), m_sig.bytes()) ?? e => return Err("write signature: ${e}")
   fs.rename(tmp, path.join(dir, "hxo")) ?? e => return Err("put the binary in place: ${e}")
@@ -309,11 +309,11 @@ pub struct UpdateState {
 pub fn update_state_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "update.json") }
 
 pub fn load_update_state(os: Os) -> UpdateState uses (env, fs.read) {
-  load_update_state_at(os.fs, update_state_path(os.env.get("HOME") ?? ""))
+  load_update_state_at(os.fs, update_state_path(env_home(os.env) ?? ""))
 }
 
 pub fn save_update_state(os: Os, s: UpdateState) uses (env, fs) {
-  save_update_state_at(os.fs, update_state_path(os.env.get("HOME") ?? ""), s)
+  save_update_state_at(os.fs, update_state_path(env_home(os.env) ?? ""), s)
 }
 
 pub fn load_update_state_at(fs: Fs, p: Str) -> UpdateState uses fs.read {
@@ -347,7 +347,7 @@ pub struct UpdateTarget {
 /// The update for this computer: checked, and installed when `install`
 /// (in place, or into the stage folder on a hub). Returns the state saved.
 pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateTarget{}) -> UpdateState uses (clock, env, fs, net.dial) {
-  let sp = if t.state != "" { t.state } else { update_state_path(os.env.get("HOME") ?? "") }
+  let sp = if t.state != "" { t.state } else { update_state_path(env_home(os.env) ?? "") }
   var s = load_update_state_at(os.fs, sp)
   s.checked_ms = os.clock.now().unix_millis()
   s.channel = channel
