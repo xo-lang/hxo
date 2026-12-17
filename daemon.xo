@@ -1287,15 +1287,20 @@ pub fn build_daemon_router(
       if !is_web_setting(s) { continue }
       var ch: List[json.Value] = []
       for c in s.choices { ch.push(ambient.jstr(c)) }
+      // A daemon-only setting is listed on a hub too, with no value and
+      // disabled: each computer sets it for itself.
+      let off_here = is_hub && is_daemon_only_setting(s.key)
       items.push(ambient.jobj([
         ("key", ambient.jstr(s.key)),
         ("label", ambient.jstr(s.label)),
         ("help", ambient.jstr(s.help)),
         ("choices", ambient.jlist(ch)),
-        ("value", ambient.jstr(config_value(cur, s.key))),
+        ("value", ambient.jstr(if off_here { "" } else { config_value(cur, s.key) })),
+        ("daemon_only", ambient.jbool(is_daemon_only_setting(s.key))),
+        ("disabled", ambient.jbool(off_here)),
       ]))
     }
-    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links))]).encode()))
+    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links))]).encode()))
   })
 
   r.handle("POST /web/settings", fn(req: http.Request) -> http.Response ! Str {
@@ -1307,6 +1312,7 @@ pub fn build_daemon_router(
       None => return Ok(json_err(400, "unknown setting '${key}'"))
     }
     if !is_web_setting(s) { return Ok(json_err(400, "'${key}' is not a Web UI setting")) }
+    if is_hub && is_daemon_only_setting(key) { return Ok(json_err(400, "'${key}' is a daemon setting: set it on each computer (hxo setup, or /config there), not on the hub")) }
     let base = match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg
@@ -2182,6 +2188,18 @@ fn subseq_match(s: Str, q: Str) -> Bool {
 /// the ones it shares with the terminal.
 pub fn is_web_setting(s: ConfigSetting) -> Bool {
   s.tab == "Web UI" || s.key == "file_links"
+}
+
+/// Settings that only mean something on a computer whose terminals run
+/// sessions (a daemon or a terminal), never on a hub: a hub publishes nowhere.
+pub fn is_daemon_only_setting(key: Str) -> Bool {
+  key == "connection"
+}
+
+/// What serves the Web UI: "hub" (`hxo hub`), "daemon" (`hxo daemon`, which
+/// can be stopped over HTTP) or "terminal" (one terminal's own Web UI).
+pub fn server_role(is_hub: Bool, has_stopper: Bool) -> Str {
+  if is_hub { "hub" } else if has_stopper { "daemon" } else { "terminal" }
 }
 
 pub fn workspace_resolve_resp(fs: Fs, workspace: Str, p0: Str, listed: List[Str]? = None) -> http.Response uses fs.read {

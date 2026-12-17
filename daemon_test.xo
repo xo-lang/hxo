@@ -294,6 +294,58 @@ test "only a hub takes computers: a daemon refuses device sign-up and credential
   expect(rc) == 0
 }
 
+test "Settings on a hub: the role is hub, Connection is daemon only, disabled and refused" uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_setrole_${o.clock.now().unix_millis()}"
+    let ws = "${base}/w"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let st = new_session_store("${base}/home/projects/${encode_workspace_slug(ws)}", "${base}/home")
+    let cfg = HxoConfig{workspace: ws, model: "qwen4", models: ["qwen4"], remote_control: "local"}
+    let authed = {"Host": "127.0.0.1", "Authorization": "Bearer tok"}
+    let connection_of = fn(r: http.Router) -> (Str, json.Value?) {
+      let body = r.call(http.new_request("GET", "http://127.0.0.1/web/settings", authed, b"")).body.to_str_lossy()
+      let v = json.parse_value(body) ?? _ => return ("", None)
+      var found: json.Value? = None
+      match v.get("settings") {
+        Some(json.Value.List(xs)) => { for x in xs { if ambient.get_str(x, "key") == "connection" { found = Some(x) } } }
+        _ => {}
+      }
+      (ambient.get_str(v, "role"), found)
+    }
+    let hub = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, Some(new_tunnel_hub()), None, None, None, true)
+    let (hub_role, hub_conn) = connection_of(hub)
+    expect(hub_role) == "hub"
+    expect(hub_conn.is_some()) == true
+    let hc = hub_conn ?? return Ok(())
+    expect(ambient.get_str(hc, "value")) == ""
+    expect(hc.get("disabled")) == Some(json.Value.Bool(true))
+    expect(hc.get("daemon_only")) == Some(json.Value.Bool(true))
+    let set = http.new_request("POST", "http://127.0.0.1/web/settings", {"Host": "127.0.0.1", "Authorization": "Bearer tok", "Content-Type": "application/json"}, "{\"key\":\"connection\",\"value\":\"connected\"}".bytes())
+    let res = hub.call(set)
+    expect(res.status) == 400
+    expect(res.body.to_str_lossy().contains("daemon setting")) == true
+    // A terminal's own Web UI shows the value and lets it change.
+    let term = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, None, None, None, None, false)
+    let (term_role, term_conn) = connection_of(term)
+    expect(term_role) == "terminal"
+    expect(term_conn.is_some()) == true
+    let tc = term_conn ?? return Ok(())
+    expect(ambient.get_str(tc, "value")) == "connected"
+    expect(tc.get("disabled")) == Some(json.Value.Bool(false))
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "server_role: hub, daemon (stoppable) or terminal" {
+  expect(server_role(true, true)) == "hub"
+  expect(server_role(false, true)) == "daemon"
+  expect(server_role(false, false)) == "terminal"
+}
+
 test "a Home Screen app's files need no sign-in; push routes do; a computer's note reaches the hub" uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let base = canonicalize_path(o.fs, "/tmp") + "/hxo_push_${o.clock.now().unix_millis()}"

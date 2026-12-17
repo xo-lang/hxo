@@ -4806,6 +4806,7 @@ function ensureSettingsModal() {
   m.addEventListener('click', (e) => { if (e.target === m) closeSettings(); });
   m.innerHTML = '<div class="settings-card" role="dialog" aria-modal="true" aria-label="Settings">' +
     '<nav class="settings-nav" id="settings-nav"></nav>' +
+    '<div class="settings-role" id="settings-role" hidden></div>' +
     '<section class="settings-main"><button class="icon-btn settings-x" title="Close (Esc)" aria-label="Close" onclick="closeSettings()"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button><div id="settings-page"></div></section></div>';
   document.body.appendChild(m);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && m.classList.contains('open')) closeSettings(); });
@@ -4882,12 +4883,21 @@ async function loadSettingsProfile() {
 async function openSettingsDrawer() { await openSettings('general'); }
 async function openPluginsDrawer() { await openSettings('plugins'); }
 
-function settingsSeg(key, choices, value) {
+function settingsSeg(key, choices, value, disabled) {
   const labels = SETTING_CHOICE_LABELS[key] || {};
   const opts = choices.slice();
   if (value && !opts.includes(value)) opts.push(value);
-  return uiSeg(opts.map((c) => ({ label: labels[c] || c, on: c === value, onclick: `setWebSetting('${esc(key)}','${esc(c)}')` })));
+  const seg = uiSeg(opts.map((c) => ({ label: labels[c] || c, on: c === value, onclick: disabled ? '' : `setWebSetting('${esc(key)}','${esc(c)}')` })));
+  return disabled ? seg.replace('<div class="seg"', '<div class="seg seg-disabled" aria-disabled="true"').replace(/<button /g, '<button disabled ') : seg;
 }
+
+// What serves this Web UI (GET /web/settings role), shown in the corner of
+// Settings: a hub only receives sessions, a daemon runs this computer's.
+const SERVER_ROLES = {
+  hub: { label: 'Hub mode', tip: 'This is a hub (hxo hub): computers publish their sessions here. Settings saved here apply to the hub, and daemon settings are set on each computer.' },
+  daemon: { label: 'Daemon mode', tip: "This is a computer's daemon (hxo daemon): its terminals run their sessions here." },
+  terminal: { label: 'Terminal', tip: "This is one terminal's own Web UI." },
+};
 
 function settingsRow(title, help, control) {
   return `<div class="set-row"><div class="set-text"><div class="set-title">${title}</div>${help ? `<div class="set-help">${help}</div>` : ''}</div><div class="set-ctl">${control}</div></div>`;
@@ -4907,10 +4917,23 @@ function renderSettings() {
   let body = `<h2 class="set-h">${esc(pg.label)}</h2><p class="set-sub">${esc(pg.sub)}</p>`;
   const byKey = {};
   for (const s of (settingsData && settingsData.settings) || []) byKey[s.key] = s;
+  const role = SERVER_ROLES[settingsData && settingsData.role];
+  const roleEl = el('settings-role');
+  roleEl.hidden = !role;
+  if (role) {
+    roleEl.className = `settings-role settings-role-${settingsData.role}`;
+    roleEl.textContent = role.label;
+    roleEl.title = role.tip;
+  }
   const row = (key) => {
     const s = byKey[key];
     if (!s) return '';
-    return settingsRow(esc(SETTING_TITLES[key] || s.label), esc(SETTING_HELP[key] || s.help), settingsSeg(key, s.choices, s.value));
+    const title = esc(SETTING_TITLES[key] || s.label) + (s.daemon_only ? ' <span class="set-badge">Daemon only</span>' : '');
+    const help = s.disabled
+      ? 'A hub publishes nowhere, so this does nothing here. Each computer sets its own: <code>hxo setup</code> or <code>/config</code> in a terminal there, or Settings in that computer\'s Web UI.'
+      : esc(SETTING_HELP[key] || s.help);
+    const r = settingsRow(title, help, settingsSeg(key, s.choices, s.value, s.disabled));
+    return s.disabled ? r.replace('<div class="set-row">', '<div class="set-row set-row-disabled">') : r;
   };
   if (!settingsData && settingsPage !== 'appearance') body += '<p class="set-sub">Could not load settings from the server.</p>';
   if (settingsPage === 'general') {
