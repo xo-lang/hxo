@@ -7,9 +7,9 @@
 // "stable" (tagged releases, the latest non-prerelease) and "dev" (builds of
 // main, the moving `dev` prerelease).
 //
-// A computer's `update` setting: "notify" (the default: say a newer build is
-// out, change nothing), "auto" (install it, and restart the daemon when no
-// turn runs), or "off". `update_channel`: "stable" (default) or "dev".
+// A computer's `update` setting: "auto" (the default: install a newer build,
+// and restart the daemon when no turn runs), "notify" (say a newer build is
+// out, change nothing), or "off". `update_channel`: "stable" (default) or "dev".
 //
 // Installing swaps the binary in place (the old one kept as hxo.prev for
 // `hxo update --rollback`). A hub on a read-only image (HXO_UPDATE_STAGE set,
@@ -174,13 +174,15 @@ pub fn release_key_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "
 /// environment override (HXO_UPDATE, HXO_UPDATE_CHANNEL; for the hub).
 pub fn update_settings(os: Os) -> (Str, Str) uses (env, fs.read) {
   let root = global_cfg_root(os)
-  var mode = os.env.get("HXO_UPDATE") ?? ambient.get_str(root, "update")
-  var ch = os.env.get("HXO_UPDATE_CHANNEL") ?? ambient.get_str(root, "update_channel")
-  mode = mode.trim()
-  ch = ch.trim()
-  if mode != "auto" && mode != "off" { mode = "notify" }
-  if ch != "dev" { ch = "stable" }
-  (mode, ch)
+  let mode = os.env.get("HXO_UPDATE") ?? ambient.get_str(root, "update")
+  let ch = (os.env.get("HXO_UPDATE_CHANNEL") ?? ambient.get_str(root, "update_channel")).trim()
+  (update_mode_of(mode), if ch == "dev" { "dev" } else { "stable" })
+}
+
+/// A configured `update` value as a mode: "notify" or "off" as written, else "auto".
+pub fn update_mode_of(v: Str) -> Str {
+  let m = v.trim()
+  if m == "notify" || m == "off" { m } else { "auto" }
 }
 
 pub fn update_base(os: Os) -> Str uses env {

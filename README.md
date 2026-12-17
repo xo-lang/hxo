@@ -263,7 +263,7 @@ Each computer chooses in `~/.hxo/config.json` (or `HXO_UPDATE`, `HXO_UPDATE_CHAN
 
 | Key | Values |
 | --- | --- |
-| `update` | `notify` (default): the terminal's banner says when a newer build is out. `auto`: the daemon installs it and restarts when no turn runs. `off`: never checks. |
+| `update` | `auto` (default): installs a newer build; the daemon restarts on it when no turn runs, and a terminal runs it from its next start. `notify`: the terminal's banner says when a newer build is out, and nothing is installed. `off`: never checks. |
 | `update_channel` | `stable` (default): tagged releases. `dev`: the build of the latest commit on main. |
 
 The daemon checks every 6 hours; a terminal with no daemon checks at most once

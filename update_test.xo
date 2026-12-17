@@ -25,6 +25,14 @@ test "a newer build sorts later; an unstamped one never updates" {
   expect(build_is_newer("bad", "20261217000000")) == false
 }
 
+test "updates install by default; notify and off only when set" {
+  expect(update_mode_of("")) == "auto"
+  expect(update_mode_of("auto")) == "auto"
+  expect(update_mode_of(" notify ")) == "notify"
+  expect(update_mode_of("off")) == "off"
+  expect(update_mode_of("bogus")) == "auto"
+}
+
 test "manifests: only a release key's signature is accepted" {
   let body = encode_manifest(umanifest("stable", "20261218000000", "BIN".bytes())).bytes()
   let sig = sign_manifest(useed(), body)
