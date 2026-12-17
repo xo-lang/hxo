@@ -3513,10 +3513,11 @@ fn cli_default_palette() -> tui.CliPalette {
   tui.CliPalette{
     ansi: true,
     accent: HXO_ANSI_ACCENT,
+    accent2: HXO_ANSI_VIOLET,
     bold: "\x1b[1m",
     muted: "\x1b[38;2;158;150;139m",
     ok: "\x1b[38;2;107;191;138m",
-    warn: "\x1b[38;2;224;169;82m",
+    warn: HXO_ANSI_AMBER,
     err: "\x1b[38;2;224;108;101m",
     reset: "\x1b[0m",
   }
@@ -4321,10 +4322,11 @@ fn cmd_render(os: Os, args: List[Str]) -> Int uses (fs.read, proc, stdio) {
   let pal = tui.CliPalette{
     ansi: true,
     accent: HXO_ANSI_ACCENT,
+    accent2: HXO_ANSI_VIOLET,
     bold: "\x1b[1m",
     muted: "\x1b[38;2;158;150;139m",
     ok: "\x1b[38;2;107;191;138m",
-    warn: "\x1b[38;2;224;169;82m",
+    warn: HXO_ANSI_AMBER,
     err: "\x1b[38;2;224;108;101m",
     reset: "\x1b[0m",
   }
@@ -4585,7 +4587,7 @@ fn cmd_trace(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
     bold: if is_tty { "\x1b[1m" } else { "" },
     muted: if is_tty { "\x1b[38;2;158;150;139m" } else { "" },
     ok: if is_tty { "\x1b[38;2;107;191;138m" } else { "" },
-    warn: if is_tty { "\x1b[38;2;224;169;82m" } else { "" },
+    warn: if is_tty { HXO_ANSI_AMBER } else { "" },
     err: if is_tty { "\x1b[38;2;224;108;101m" } else { "" },
     reset: if is_tty { "\x1b[0m" } else { "" },
   }

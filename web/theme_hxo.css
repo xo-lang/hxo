@@ -11,8 +11,14 @@
   --accent-soft: rgba(0, 210, 255, 0.14);
   --on-accent: #04141A;
   --link: var(--accent);
+  /* Violet: the agent at work (thinking, plan mode, subagents, code). */
+  --accent-2: #A78BFA;
+  --accent-2-soft: rgba(167, 139, 250, 0.10);
+  /* Amber: anything that needs the person (approvals, questions, warnings). */
+  --attn: #FFC247;
+  --attn-soft: rgba(255, 194, 71, 0.07);
   --ok: #6BBF8A;
-  --warn: #E0A952;
+  --warn: #FFC247;
   --err: #E06C65;
   --font-sans: "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-body: var(--font-sans);
@@ -33,8 +39,12 @@
   --accent-soft: rgba(0, 124, 153, 0.12);
   --on-accent: #FFFFFF;
   --link: var(--accent);
+  --accent-2: #6D4FD8;
+  --accent-2-soft: rgba(109, 79, 216, 0.08);
+  --attn: #9A6700;
+  --attn-soft: rgba(154, 103, 0, 0.07);
   --ok: #2E7D52;
-  --warn: #B87A14;
+  --warn: #9A6700;
   --err: #C0392B;
 }
 

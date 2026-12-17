@@ -18,6 +18,10 @@ const DEFAULT_THEME_CSS: Str = embed("web/theme_default.css")
 const HXO_THEME_CSS: Str = embed("web/theme_hxo.css")
 /// The terminal's accent: Hxo cyan #00D2FF as a truecolor escape.
 pub const HXO_ANSI_ACCENT: Str = "\x1b[38;2;0;210;255m"
+/// Violet #A78BFA: the agent at work (plan mode, code).
+pub const HXO_ANSI_VIOLET: Str = "\x1b[38;2;167;139;250m"
+/// Amber #FFC247: anything that needs the person (warnings, approvals).
+pub const HXO_ANSI_AMBER: Str = "\x1b[38;2;255;194;71m"
 
 /// A Web UI file's version: the start of its content hash, so its URL
 /// (`/assets/app.js?v=...`) changes exactly when the file does and a browser
@@ -28,7 +32,7 @@ pub fn asset_version(body: Str) -> Str {
 
 fn hxo_theme_css(palette: Str) -> Str {
   if palette == "light" {
-    HXO_THEME_CSS + "\n:root{--bg:#F7F4EE;--surface:#FFFFFF;--surface-2:#F0EBE1;--border:#E3DACB;--text:#1F1C18;--muted:#756E63;--accent:#007C99;--accent-hover:#006A83;--accent-soft:rgba(0,124,153,0.12);--on-accent:#FFFFFF;--link:#007C99;--ok:#2E7D52;--warn:#B87A14;--err:#C0392B;}\n"
+    HXO_THEME_CSS + "\n:root{--bg:#F7F4EE;--surface:#FFFFFF;--surface-2:#F0EBE1;--border:#E3DACB;--text:#1F1C18;--muted:#756E63;--accent:#007C99;--accent-hover:#006A83;--accent-soft:rgba(0,124,153,0.12);--on-accent:#FFFFFF;--link:#007C99;--accent-2:#6D4FD8;--accent-2-soft:rgba(109,79,216,0.08);--attn:#9A6700;--attn-soft:rgba(154,103,0,0.07);--ok:#2E7D52;--warn:#9A6700;--err:#C0392B;}\n"
   } else {
     HXO_THEME_CSS
   }
@@ -134,7 +138,8 @@ pub fn cli_hxo_theme_plugin() -> ambient.PluginSpec {
         ("bold", ambient.jstr("\x1b[1m")),
         ("muted", ambient.jstr("\x1b[38;2;158;150;139m")),
         ("ok", ambient.jstr("\x1b[38;2;107;191;138m")),
-        ("warn", ambient.jstr("\x1b[38;2;224;169;82m")),
+        ("accent2", ambient.jstr(HXO_ANSI_VIOLET)),
+        ("warn", ambient.jstr(HXO_ANSI_AMBER)),
         ("err", ambient.jstr("\x1b[38;2;224;108;101m")),
         ("reset", ambient.jstr("\x1b[0m")),
       ]), 50)

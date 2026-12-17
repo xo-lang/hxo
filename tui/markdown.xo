@@ -15,6 +15,8 @@ use std/json
 pub struct CliPalette {
   pub ansi: Bool = false
   pub accent: Str = ""
+  /// The second color (Hxo violet): plan mode. "" falls back to ok.
+  pub accent2: Str = ""
   pub bold: Str = ""
   pub muted: Str = ""
   pub ok: Str = ""
@@ -290,7 +292,7 @@ pub fn render_cli_inline_styled(s: Str, pal: CliPalette, base_style: Str) -> Str
   if !pal.ansi {
     return s
   }
-  let code_fg = "\x1b[38;2;140;166;248m"
+  let code_fg = "\x1b[38;2;167;139;250m"
   let italic_on = "\x1b[3m"
   let strike_on = "\x1b[9m"
   let restore = pal.reset + base_style
@@ -1123,6 +1125,7 @@ pub fn palette_from_theme_json(v: json.Value?) -> CliPalette {
       CliPalette{
         ansi: true,
         accent: gs("accent"),
+        accent2: gs("accent2"),
         bold: gs("bold"),
         muted: gs("muted"),
         ok: gs("ok"),

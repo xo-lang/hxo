@@ -2406,7 +2406,7 @@ pub fn build_footer_ansi(st: TuiState, pal: CliPalette) -> Str {
   } else {
     // Footer line 1: left = colored mode label (`▸▸ edit on` / `▸▸ ask on` / `▸▸ plan on`) + cycle hint,
     // right = muted `Ctrl-C stop` flush right.
-    let mode_color = if st.mode == "plan" { pal.ok } else if st.mode == "ask" { pal.accent } else { pal.warn }
+    let mode_color = if st.mode == "plan" { if pal.accent2 != "" { pal.accent2 } else { pal.ok } } else if st.mode == "ask" { pal.accent } else { pal.warn }
     let mode_label = if st.mode == "plan" { "plan on" } else if st.mode == "ask" { "ask on" } else { "edit on" }
     let right_txt = if st.activity_line != "" && st.activity_line.contains("Bash") {
       "Ctrl-B bg · Ctrl-C stop"

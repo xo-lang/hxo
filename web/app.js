@@ -3752,7 +3752,7 @@ function Question({ item }) {
   return html`<div class="approval-card" data-qid=${qr.id || ''}>
     <div><strong>Question${qs.length > 1 ? 's' : ''} from agent</strong></div>
     ${qs.map((q, qi) => html`<div key=${qi} style="margin-top:8px;" data-qi=${qi} data-multi=${q.multi_select ? '1' : '0'}>
-      <div style="font-weight:600;margin-bottom:4px;">${q.header ? html`<span style="color:var(--accent);margin-right:6px;">[${q.header}]</span>` : null}${q.question || ''}</div>
+      <div style="font-weight:600;margin-bottom:4px;">${q.header ? html`<span style="color:var(--attn, var(--warn));margin-right:6px;">[${q.header}]</span>` : null}${q.question || ''}</div>
       ${(q.options || []).map((opt, oi) => html`<label key=${oi} style="display:block;margin:3px 0;cursor:pointer;">
         <input type=${q.multi_select ? 'checkbox' : 'radio'} name=${`ask_${qr.id}_${qi}`} value=${opt.label} defaultChecked=${!q.multi_select && oi === 0} />
         ${' '}${opt.label}${opt.description ? html` <span style="color:var(--muted)">— ${opt.description}</span>` : null}
