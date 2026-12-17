@@ -412,16 +412,16 @@ function ensureMermaid() {
   return mermaidLoadPromise;
 }
 
-function toggleMermaidSource(btn) {
+// The Diagram / Source toggle on a rendered Mermaid block.
+function setMermaidView(btn, view) {
   const card = btn.closest('.md-mermaid');
   if (!card) return;
   const svgBox = card.querySelector('.mermaid-svg');
   const srcBox = card.querySelector('.mermaid-src');
   if (!svgBox || !srcBox) return;
-  const showingSrc = !srcBox.hidden;
-  srcBox.hidden = showingSrc;
-  svgBox.hidden = !showingSrc;
-  btn.textContent = showingSrc ? 'Source' : 'Diagram';
+  srcBox.hidden = view !== 'source';
+  svgBox.hidden = view === 'source';
+  segSelect(card.querySelector('.mermaid-toggle'), view === 'source' ? 1 : 0);
 }
 
 function copyMermaid(btn) {
@@ -463,7 +463,7 @@ async function renderMermaidBlocks(root) {
       card.dataset.renderedTheme = theme;
       card.dataset.renderedSrc = src;
       const tog = card.querySelector('.mermaid-toggle');
-      if (tog) { tog.hidden = false; tog.textContent = 'Source'; }
+      if (tog) { tog.hidden = false; segSelect(tog, 0); }
     } catch (_) {
       // Keep raw source visible if Mermaid syntax is invalid or incomplete.
       svgBox.hidden = true;
@@ -490,7 +490,7 @@ function renderMarkdown(raw) {
           `<div class="md-code md-mermaid">` +
           `<div class="md-code-head"><span>mermaid</span>` +
           `<div style="display:flex;gap:6px;">` +
-          `<button class="btn btn-sm mermaid-toggle" hidden onclick="toggleMermaidSource(this)">Source</button>` +
+          `<span class="mermaid-toggle" hidden>${uiSeg([{ label: 'Diagram', on: true, onclick: "setMermaidView(this,'diagram')" }, { label: 'Source', on: false, onclick: "setMermaidView(this,'source')" }])}</span>` +
           `<button class="btn btn-sm md-expand" onclick="openViewer(this)" title="Expand (zoom, pan, export)" aria-label="Expand"><svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5h4.5V8M8 16.5H3.5V12M16.5 3.5L11 9M3.5 16.5L9 11"/></svg></button>` +
           `<button class="btn btn-sm" onclick="copyMermaid(this)">Copy</button>` +
           `</div></div>` +
@@ -708,7 +708,115 @@ function updateNewChatView() {
   if (btn) btn.classList.toggle('active', isNew);
   if (isNew) {
     const gr = el('landing-greeting');
-    if (gr) gr.textContent = greetingForHour();
+    if (gr) gr.textContent = greetingForHour() + (userInfo && userInfo.first_name ? `, ${userInfo.first_name}` : '');
+  }
+}
+
+// ---- The first setup: first name and time zone (GET/POST /user) ----
+
+let userInfo = null;
+
+// "18:30" as "6:30 PM".
+function clock12(hhmm) {
+  const [h, m] = String(hhmm || '0:0').split(':').map((x) => parseInt(x, 10) || 0);
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
+function timeZoneNames() {
+  let zones = [];
+  try { zones = Intl.supportedValuesOf('timeZone'); } catch (_) { zones = []; }
+  if (!zones.includes('UTC')) zones.unshift('UTC');
+  return zones;
+}
+
+function browserTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; }
+}
+
+// Asks once (until both are saved): the user's first name and time zone,
+// with this server's clock and zone shown for comparison. "Later" skips it
+// for this tab.
+function showFirstSetup(info) {
+  return new Promise((resolve) => {
+    const sys = info.system || {};
+    const guess = info.time_zone || browserTimeZone();
+    const zones = timeZoneNames();
+    if (!zones.includes(guess)) zones.unshift(guess);
+    const wrap = document.createElement('div');
+    wrap.className = 'ui-dialog-wrap';
+    wrap.innerHTML = '<form class="ui-dialog setup-dialog" role="dialog" aria-modal="true" aria-labelledby="setup-title">' +
+      '<h3 id="setup-title" class="ui-dialog-title">Welcome to Hxo</h3>' +
+      '<p class="ui-dialog-msg">A few items before we get the hub up and running.</p>' +
+      '<label class="setup-label" for="setup-name">Your first name</label>' +
+      '<input id="setup-name" class="ui-dialog-input" name="first_name" autocomplete="given-name" spellcheck="false" maxlength="40" required/>' +
+      '<label class="setup-label" id="setup-zone-label">Your time zone</label>' +
+      '<div id="setup-zone" class="ui-select-host"></div>' +
+      '<div class="setup-clocks">' +
+      `<div><span class="setup-k">System time</span><span class="setup-v">${esc(clock12(sys.time))} ${esc(sys.abbreviation || '')}</span><span class="setup-z">${esc(sys.zone || 'UTC')} (${esc(sys.offset || '')})</span></div>` +
+      '<div><span class="setup-k">Your time</span><span class="setup-v" id="setup-user-time"></span><span class="setup-z" id="setup-user-zone"></span></div>' +
+      '</div>' +
+      '<p class="setup-err" id="setup-err" hidden></p>' +
+      '<div class="ui-dialog-btns"><button type="button" class="btn ui-dialog-cancel">Later</button><button type="submit" class="btn btn-accent">Save</button></div></form>';
+    document.body.appendChild(wrap);
+    const form = wrap.querySelector('form');
+    const nameIn = form.elements.first_name;
+    nameIn.value = info.first_name || '';
+    let zoneVal = guess;
+    const showUser = () => {
+      const z = zoneVal;
+      let t = '';
+      let abbr = '';
+      try {
+        t = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: z });
+        abbr = (new Intl.DateTimeFormat([], { timeZone: z, timeZoneName: 'short' }).formatToParts(new Date()).find((p) => p.type === 'timeZoneName') || {}).value || '';
+      } catch (_) {}
+      el('setup-user-time').textContent = `${t} ${abbr}`.trim();
+      el('setup-user-zone').textContent = z;
+    };
+    uiSelect(el('setup-zone'), {
+      options: zones.map((z) => ({ value: z, label: z.replace(/_/g, ' ') })),
+      value: guess,
+      search: true,
+      label: 'Your time zone',
+      onChange: (v) => { zoneVal = v; showUser(); },
+    });
+    showUser();
+    const done = (v) => { wrap.remove(); resolve(v); };
+    form.querySelector('.ui-dialog-cancel').addEventListener('click', () => {
+      try { sessionStorage.setItem('hxo_setup_later', '1'); } catch (_) {}
+      done(null);
+    });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await api('/user', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ first_name: nameIn.value.trim(), time_zone: zoneVal }),
+      });
+      if (!r.ok) {
+        const err = el('setup-err');
+        err.textContent = (r.data && r.data.error) || 'Saving failed.';
+        err.hidden = false;
+        return;
+      }
+      done(r.data);
+    });
+    setTimeout(() => nameIn.focus(), 0);
+  });
+}
+
+async function checkFirstSetup() {
+  const r = await api('/user');
+  if (!r.ok || !r.data) return;
+  userInfo = r.data;
+  updateNewChatView();
+  let later = false;
+  try { later = sessionStorage.getItem('hxo_setup_later') === '1'; } catch (_) {}
+  if (!userInfo.needs_setup || later) return;
+  const saved = await showFirstSetup(userInfo);
+  if (saved) {
+    userInfo = saved;
+    updateNewChatView();
   }
 }
 
@@ -807,10 +915,10 @@ async function loadTeamPanel() {
   const [sr, mr] = await Promise.all([api('/sessions'), api('/team/messages')]);
   const sessions = (sr.ok && Array.isArray(sr.data)) ? sr.data : [];
   const msgs = (mr.ok && Array.isArray(mr.data)) ? mr.data : [];
-  const opts = [
-    `<option value="*">* (Broadcast all)</option>`,
-    ...sessions.map((s) => `<option value="${esc(s.name || s.id)}">${esc(s.name ? `${s.name} (${s.id})` : s.id)}</option>`),
-  ].join('');
+  const teamOpts = [
+    { value: '*', label: '* (Broadcast all)' },
+    ...sessions.map((s) => ({ value: s.name || s.id, label: s.name ? `${s.name} (${s.id})` : s.id })),
+  ];
   let html =
     `<div class="files-head"><span style="color:var(--muted)">${sessions.length} peer sessions</span>` +
     `<button class="btn btn-sm" onclick="loadTeamPanel()">Refresh</button></div>`;
@@ -826,7 +934,7 @@ async function loadTeamPanel() {
   html +=
     `<div style="border-top:1px solid var(--border);padding-top:8px;margin-bottom:10px;">` +
     `<div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">Send message from current session:</div>` +
-    `<select id="team-to" style="width:100%;margin-bottom:4px;padding:4px 6px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:12px;">${opts}</select>` +
+    `<div id="team-to" class="ui-select-host ui-select-sm" style="margin-bottom:4px;"></div>` +
     `<div style="display:flex;gap:4px;">` +
     `<input id="team-msg" placeholder="Message peer agent..." style="flex:1;padding:4px 6px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:12px;"/>` +
     `<button class="btn btn-sm btn-accent" onclick="sendTeamPanelMsg()">Send</button>` +
@@ -844,6 +952,8 @@ async function loadTeamPanel() {
     }).join('');
   }
   rb.innerHTML = html;
+  const tt = el('team-to');
+  if (tt) uiSelect(tt, { options: teamOpts, value: teamOpts.length ? teamOpts[0].value : '', label: 'Send to', placeholder: 'No other sessions' });
 }
 
 async function sendTeamPanelMsg() {
@@ -851,7 +961,7 @@ async function sendTeamPanelMsg() {
   const toEl = el('team-to');
   const msgEl = el('team-msg');
   if (!sid || !toEl || !msgEl) return;
-  const to = toEl.value.trim();
+  const to = (toEl.dataset.value || '').trim();
   const message = msgEl.value.trim();
   if (!to || !message) return;
   msgEl.value = '';
@@ -1757,7 +1867,7 @@ function renderFileView(t) {
   const actions = t.editing
     ? `<button class="btn btn-sm btn-accent" onclick="saveFile()">Save</button><button class="btn btn-sm" onclick="cancelEdit()">Cancel</button>`
     : `${note}` + (isMarkdownPath(t.path) && t.content != null && !t.err
-      ? `<div class="seg md-seg"><button class="${mdPreview(t) ? 'on' : ''}" onclick="setMdView('preview')">Preview</button><button class="${mdPreview(t) ? '' : 'on'}" onclick="setMdView('raw')">Raw</button></div>`
+      ? uiSeg([{ label: 'Preview', on: mdPreview(t), onclick: "setMdView('preview')" }, { label: 'Raw', on: !mdPreview(t), onclick: "setMdView('raw')" }])
       : '') +
       `<button class="icon-btn" onclick="fileMenu(this)" data-tip="More" aria-label="More">${ICONS.more}</button>` +
       `<button class="icon-btn" onclick="reloadFile()" data-tip="Reload" aria-label="Reload">${ICONS.refresh}</button>`;
@@ -2926,6 +3036,121 @@ function setProjectFilter(id) {
 
 // In-page dialogs (no native prompt/confirm/alert). Each returns a promise:
 // uiPrompt the trimmed text or null, uiConfirm true or false.
+// ---- Shared UI elements (docs/ui-elements.md) ----
+
+// The toggle: a segmented control, one button per choice, the chosen one
+// marked .on. items: [{label, on, onclick (inline handler text)}].
+function uiSeg(items) {
+  return '<div class="seg" role="group">' + items.map((it) =>
+    `<button type="button" class="${it.on ? 'on' : ''}" aria-pressed="${it.on ? 'true' : 'false'}" onclick="${it.onclick}">${esc(it.label)}</button>`
+  ).join('') + '</div>';
+}
+
+// Marks choice i of the toggle inside host (or host itself) as chosen.
+function segSelect(host, i) {
+  const seg = host && (host.classList && host.classList.contains('seg') ? host : host.querySelector('.seg'));
+  if (!seg) return;
+  [...seg.children].forEach((b, j) => {
+    b.classList.toggle('on', j === i);
+    b.setAttribute('aria-pressed', j === i ? 'true' : 'false');
+  });
+}
+
+// The dropdown, in place of a native <select>: a button with the chosen
+// label and our chevron, opening a pop-menu list (with a filter box when
+// search is set). Keys: arrows, Enter, Escape; typing filters. The value is
+// kept in host.dataset.value. opts: {options: [{value, label}], value,
+// onChange(value), search, label (for screen readers), placeholder}.
+function uiSelect(host, opts) {
+  const options = opts.options || [];
+  let value = opts.value != null ? String(opts.value) : '';
+  host.classList.add('ui-select');
+  host.dataset.value = value;
+  const labelOf = (v) => { const o = options.find((x) => String(x.value) === v); return o ? o.label : ''; };
+  host.innerHTML =
+    `<button type="button" class="ui-select-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="${esc(opts.label || '')}">` +
+    '<span class="ui-select-val"></span><span class="dd-chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span></button>';
+  const btn = host.querySelector('.ui-select-btn');
+  const valEl = host.querySelector('.ui-select-val');
+  const show = () => {
+    const l = labelOf(value);
+    valEl.textContent = l || opts.placeholder || '';
+    valEl.classList.toggle('ui-select-ph', !l);
+  };
+  show();
+  let menu = null;
+  let shown = [];
+  let cur = 0;
+  const close = (refocus) => {
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    btn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('mousedown', onDoc, true);
+    if (refocus) btn.focus();
+  };
+  const onDoc = (e) => { if (menu && !host.contains(e.target)) close(false); };
+  const pick = (v) => {
+    value = String(v);
+    host.dataset.value = value;
+    show();
+    close(true);
+    if (opts.onChange) opts.onChange(value);
+  };
+  const draw = (q) => {
+    const f = String(q || '').toLowerCase().replace(/[\s_]+/g, ' ');
+    shown = options.filter((o) => !f || String(o.label).toLowerCase().replace(/[\s_]+/g, ' ').includes(f));
+    if (cur >= shown.length) cur = Math.max(0, shown.length - 1);
+    const list = menu.querySelector('.pop-list');
+    list.innerHTML = shown.length ? shown.map((o, i) =>
+      `<button type="button" role="option" class="pop-item${i === cur ? ' open' : ''}" aria-selected="${String(o.value) === value}" data-i="${i}"><span>${esc(o.label)}</span>${String(o.value) === value ? '<span class="pop-check">✓</span>' : ''}</button>`
+    ).join('') : '<div class="pop-head">No matches</div>';
+    const c = list.querySelector('.pop-item.open');
+    if (c) c.scrollIntoView({ block: 'nearest' });
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!shown.length) return;
+      cur = (cur + (e.key === 'ArrowDown' ? 1 : shown.length - 1)) % shown.length;
+      draw(menu.querySelector('.ui-select-q') ? menu.querySelector('.ui-select-q').value : '');
+      return;
+    }
+    if (e.key === 'Enter') { e.preventDefault(); if (shown[cur]) pick(shown[cur].value); }
+    if (e.key === 'Tab') close(false);
+  };
+  const open = () => {
+    if (menu) { close(true); return; }
+    menu = document.createElement('div');
+    menu.className = 'pop-menu ui-select-menu';
+    menu.setAttribute('role', 'listbox');
+    menu.innerHTML = (opts.search ? '<input class="ui-select-q" placeholder="Search" autocomplete="off" spellcheck="false"/>' : '') + '<div class="pop-list"></div>';
+    host.appendChild(menu);
+    btn.setAttribute('aria-expanded', 'true');
+    cur = Math.max(0, options.findIndex((o) => String(o.value) === value));
+    draw('');
+    menu.addEventListener('mousedown', (e) => {
+      const it = e.target.closest('.pop-item');
+      if (it) { e.preventDefault(); pick(shown[+it.dataset.i].value); }
+    });
+    menu.addEventListener('keydown', onKey);
+    const q = menu.querySelector('.ui-select-q');
+    if (q) {
+      q.addEventListener('input', () => { cur = 0; draw(q.value); });
+      q.focus();
+    } else {
+      menu.tabIndex = -1;
+      menu.focus();
+    }
+    document.addEventListener('mousedown', onDoc, true);
+  };
+  btn.addEventListener('click', open);
+  btn.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!menu) open(); }
+  });
+}
+
 function uiDialog({ title, message = '', input = null, okLabel = 'OK', cancelLabel = 'Cancel', danger = false }) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
@@ -4603,9 +4828,7 @@ function settingsSeg(key, choices, value) {
   const labels = SETTING_CHOICE_LABELS[key] || {};
   const opts = choices.slice();
   if (value && !opts.includes(value)) opts.push(value);
-  return '<div class="seg">' + opts.map((c) =>
-    `<button class="${c === value ? 'on' : ''}" onclick="setWebSetting('${esc(key)}','${esc(c)}')">${esc(labels[c] || c)}</button>`
-  ).join('') + '</div>';
+  return uiSeg(opts.map((c) => ({ label: labels[c] || c, on: c === value, onclick: `setWebSetting('${esc(key)}','${esc(c)}')` })));
 }
 
 function settingsRow(title, help, control) {
@@ -4649,7 +4872,7 @@ function renderSettings() {
   } else if (settingsPage === 'appearance') {
     const pal = state.palette === 'light' ? 'light' : 'dark';
     body += settingsGroup('Palette', settingsRow('Light or dark', 'Saved for every window of this Web UI.',
-      `<div class="seg"><button class="${pal === 'light' ? 'on' : ''}" onclick="setPalette('light')">Light</button><button class="${pal === 'dark' ? 'on' : ''}" onclick="setPalette('dark')">Dark</button></div>`));
+      uiSeg([{ label: 'Light', on: pal === 'light', onclick: "setPalette('light')" }, { label: 'Dark', on: pal === 'dark', onclick: "setPalette('dark')" }])));
     body += settingsGroup('Theme', settingsRow('Theme plugin', 'The theme comes from a theme plugin; turn one on under Plugins.',
       '<button class="btn btn-sm" onclick="openSettings(\'plugins\')">Plugins</button>'));
   } else if (settingsPage === 'plugins') {
@@ -4683,7 +4906,7 @@ async function loadSettingsPlugins() {
   const on = rows.filter((r) => r.enabled).length;
   let html = settingsGroup(`Ambient plugins <span class="set-count">${on} of ${rows.length} on</span>`, rows.map((r) =>
     settingsRow(esc(r.name), '',
-      `<button class="switch ${r.enabled ? 'on' : ''}" role="switch" aria-checked="${r.enabled}" title="${r.enabled ? 'Turn off' : 'Turn on'}" onclick="togglePlugin('${esc(r.name)}',${!r.enabled})"><span></span></button>`)
+      uiSeg([{ label: 'On', on: r.enabled, onclick: `togglePlugin('${esc(r.name)}',true)` }, { label: 'Off', on: !r.enabled, onclick: `togglePlugin('${esc(r.name)}',false)` }]))
   ).join('') || settingsRow('No plugins', '', ''));
   html += `<details class="set-details"><summary>Runtime status (${mounted.length} mounted)</summary><div class="set-group">` +
     mounted.map((p) => settingsRow(`#${p.id} ${esc(p.name)}`, '', `<span class="set-muted">${esc(p.state)} · ${p.active_effects} fx</span>`)).join('') +
@@ -5053,6 +5276,8 @@ window.addEventListener('popstate', () => {
     newSession(false);
   }
 });
+
+window.addEventListener('DOMContentLoaded', () => { setTimeout(checkFirstSetup, 0); });
 
 window.addEventListener('DOMContentLoaded', async () => {
   const ta = el('prompt-input');

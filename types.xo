@@ -31,6 +31,11 @@ pub struct HxoConfig {
   pub file_links: Bool = true
   /// The Web UI's palette: "dark", "light", or "" for the theme's own.
   pub web_palette: Str = ""
+  /// The user's first name (the Web UI greets with it); "" until set up.
+  pub user_name: Str = ""
+  /// The user's time zone, an IANA name such as America/New_York; "" until
+  /// set up (then this machine's zone is used).
+  pub time_zone: Str = ""
   pub repeat_breaker: Bool = false
   /// Per request, never saved: ask the provider for a native compaction
   /// (compaction.xo) instead of a reply, with these instructions ("": its own).
@@ -122,6 +127,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     web_collapse: c.web_collapse,
     file_links: c.file_links,
     web_palette: c.web_palette,
+    user_name: c.user_name,
+    time_zone: c.time_zone,
     repeat_breaker: c.repeat_breaker,
     compact_request: c.compact_request,
     compact_instructions: c.compact_instructions,

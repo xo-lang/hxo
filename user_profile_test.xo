@@ -1,0 +1,33 @@
+use github.com/xo-lang/ambient
+
+use std/time
+
+test "a first name is trimmed and checked" {
+  expect(clean_user_name("  Sam ") ?? _ => "") == "Sam"
+  expect(clean_user_name("   ").is_err()) == true
+  expect(clean_user_name("a\tb").is_err()) == true
+  expect(clean_user_name("x".repeat(41)).is_err()) == true
+}
+
+test "a time zone must be one the program knows" {
+  expect(clean_time_zone("America/New_York") ?? _ => "") == "America/New_York"
+  expect(clean_time_zone("UTC") ?? _ => "") == "UTC"
+  expect(clean_time_zone("Mars/Olympus").is_err()) == true
+  expect(clean_time_zone("").is_err()) == true
+}
+
+test "GET /user shows the user's clock beside the system's" {
+  // 2026-12-17 18:30 UTC is 13:30 in New York (EST).
+  let now = Time.from_unix(1797532200)
+  let cfg = HxoConfig{user_name: "Sam", time_zone: "America/New_York"}
+  let v = user_info_json(cfg, time.utc(), now)
+  expect(ambient.get_bool(v, "needs_setup", true)) == false
+  let sys = v.get("system") ?? fault("no system")
+  let usr = v.get("user") ?? fault("no user")
+  expect(ambient.get_str(sys, "time")) == "18:30"
+  expect(ambient.get_str(sys, "offset")) == "UTC+00:00"
+  expect(ambient.get_str(usr, "time")) == "13:30"
+  expect(ambient.get_str(usr, "offset")) == "UTC-05:00"
+  expect(ambient.get_str(usr, "zone")) == "America/New_York"
+  expect(ambient.get_bool(user_info_json(HxoConfig{}, time.utc(), now), "needs_setup", false)) == true
+}

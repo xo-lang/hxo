@@ -6,6 +6,7 @@ use github.com/xo-lang/hxo/tui
 use std/base64
 use std/http
 use std/json
+use std/time
 use std/path
 
 /// Cache-Control for a Web UI file: kept for good when the URL names its
@@ -1323,6 +1324,39 @@ pub fn build_daemon_router(
       Ok(p) => Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("key", ambient.jstr(key)), ("value", ambient.jstr(val)), ("saved", ambient.jstr(p))]).encode()))
       Err(e) => Ok(json_err(500, "applied, but saving failed: ${e}"))
     }
+  })
+
+  // The first setup: the user's first name and time zone, beside this
+  // machine's clock (user_profile.xo).
+  r.handle("GET /user", fn(_req: http.Request) -> http.Response ! Str {
+    let cur = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let sys = time.local(os.env) ?? _ => time.utc()
+    Ok(json_resp(200, user_info_json(cur, sys, os.clock.now()).encode()))
+  })
+
+  r.handle("POST /user", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let name = clean_user_name(ambient.get_str(v, "first_name")) ?? e => return Ok(json_err(400, e))
+    let zone = clean_time_zone(ambient.get_str(v, "time_zone")) ?? e => return Ok(json_err(400, e))
+    let base = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    var next = base.clone_config()
+    next.user_name = name
+    next.time_zone = zone
+    match cfg_box {
+      Some(cb) => write_cfg_box(cb, next)
+      None => {}
+    }
+    let home = os.env.get("HOME") ?? ""
+    let _ = save_global_config_value(os.fs, os.proc, home, "user_name", ambient.jstr(name)) ?? e => return Ok(json_err(500, "applied, but saving failed: ${e}"))
+    let _ = save_global_config_value(os.fs, os.proc, home, "time_zone", ambient.jstr(zone)) ?? e => return Ok(json_err(500, "applied, but saving failed: ${e}"))
+    let sys = time.local(os.env) ?? _ => time.utc()
+    Ok(json_resp(200, user_info_json(next, sys, os.clock.now()).encode()))
   })
 
   r.handle("POST /mode", fn(req: http.Request) -> http.Response ! Str {

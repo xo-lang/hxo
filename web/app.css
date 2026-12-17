@@ -1371,28 +1371,21 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
 .set-help code { font-family: var(--font-mono); font-size: 12px; }
 .set-ctl { flex-shrink: 0; display: flex; align-items: center; }
 .set-muted { color: var(--muted); font-size: 12px; }
-.seg { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
+/* The toggle (uiSeg): the markdown Raw/Preview look, used for every choice
+   between a few options (docs/ui-elements.md). */
+.seg { display: inline-flex; background: transparent; border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 0; }
 .seg button {
-  background: transparent; border: 0; color: var(--muted); font-size: 13px;
-  padding: 6px 12px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+  background: transparent; border: 0; color: var(--muted); font-family: inherit; font-size: 12.5px; font-weight: 500;
+  padding: 3px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; box-shadow: none;
 }
 .seg button:hover { color: var(--text); }
-.seg button.on { background: var(--bg); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); }
+.seg button.on { background: var(--surface-2); color: var(--text); }
+[data-palette='dark'] .seg button.on, :root:not([data-palette='light']) .seg button.on { background: #26262b; color: #f5f5f7; }
 .set-inline { display: flex; gap: 6px; }
 .set-input {
   background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
   border-radius: 8px; padding: 5px 9px; font-size: 13px; width: 140px;
 }
-.switch {
-  width: 36px; height: 20px; border-radius: 999px; border: 1px solid var(--border);
-  background: var(--surface-2); position: relative; cursor: pointer; padding: 0;
-}
-.switch span {
-  position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
-  background: var(--muted); transition: left 0.12s;
-}
-.switch.on { background: var(--accent); border-color: var(--accent); }
-.switch.on span { left: 18px; background: #fff; }
 .set-details { margin-top: 22px; }
 .set-details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 8px; }
 @media (max-width: 720px) {
@@ -1419,6 +1412,37 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
 }
 .ui-dialog-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .ui-dialog-btns { display: flex; justify-content: flex-end; gap: 8px; }
+/* The first setup: name, time zone, and the two clocks. */
+.setup-label { display: block; font-size: 12.5px; color: var(--muted); margin: 2px 0 2px; }
+.setup-clocks { display: grid; gap: 6px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); font-size: 13px; }
+.setup-clocks > div { display: grid; grid-template-columns: 96px auto 1fr; gap: 8px; align-items: baseline; }
+.setup-k { color: var(--muted); }
+.setup-v { font-variant-numeric: tabular-nums; font-weight: 600; }
+.setup-z { color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-err { color: var(--err); font-size: 13px; margin: 0 0 10px; }
+.setup-dialog .ui-select { margin: 4px 0 16px; }
+
+/* The dropdown (uiSelect): a button like an input, our chevron, a pop-menu
+   list below it (docs/ui-elements.md). No native <select>. */
+.ui-select { position: relative; display: block; }
+.ui-select-btn {
+  width: 100%; display: flex; align-items: center; gap: 8px; box-sizing: border-box;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+  border-radius: 9px; padding: 9px 11px; font-family: inherit; font-size: 14px; text-align: left; cursor: pointer;
+}
+.ui-select-btn:hover { border-color: var(--muted); }
+.ui-select-btn:focus-visible, .ui-select-btn[aria-expanded='true'] { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.ui-select-val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-select-ph { color: var(--muted); }
+.ui-select-btn .dd-chev { display: inline-flex; color: var(--muted); }
+.ui-select-sm .ui-select-btn { padding: 4px 8px; font-size: 12px; border-radius: 6px; }
+.ui-select-menu { top: calc(100% + 4px); bottom: auto; left: 0; right: 0; min-width: 0; outline: none; }
+.ui-select-menu .pop-list { max-height: 260px; }
+.ui-select-q {
+  width: 100%; box-sizing: border-box; margin: 0 0 6px; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-family: inherit; font-size: 13px; outline: none;
+}
+.ui-select-q:focus { border-color: var(--accent); }
 .ui-dialog-btns .btn { padding: 7px 14px; font-size: 13px; }
 .btn-danger { background: var(--err); border-color: var(--err); color: #fff; }
 .btn-danger:hover { opacity: 0.92; }
@@ -1808,9 +1832,6 @@ html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grays
 .composer-wrap { padding-top: 16px; }
 
 /* Markdown files: a rendered preview (Preview | Raw in the file bar) */
-.md-seg { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: 9px; gap: 2px; margin-right: 4px; }
-.md-seg button { border: none; background: none; color: var(--muted); font: inherit; font-size: 12.5px; padding: 3px 10px; border-radius: 7px; cursor: pointer; }
-.md-seg button.on { background: var(--surface-2); color: var(--text); }
 .md-preview { padding: 18px 26px 40px; font-size: 14px; line-height: 1.65; max-width: 900px; }
 .md-preview h1 { font-size: 1.6em; margin: 0 0 12px; }
 .md-preview h2 { font-size: 1.3em; margin: 22px 0 10px; }
@@ -1841,12 +1862,6 @@ html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grays
 .ptab-new { width: 26px; height: 26px; }
 :root:not([data-palette='light']) .right .fv-nums { background: #070708; }
 /* Preview | Raw: a thin outline, no fill; the chosen side a soft gray chip */
-.seg.md-seg { background: transparent; border: 1px solid #26262b; border-radius: 8px; padding: 2px; gap: 0; }
-.seg.md-seg button { font-size: 12.5px; font-weight: 500; padding: 3px 10px; border-radius: 6px; color: #8d8e94; background: transparent; box-shadow: none; }
-.seg.md-seg button:hover { color: var(--text); }
-.seg.md-seg button.on { background: #26262b; color: #f5f5f7; box-shadow: none; }
-[data-palette='light'] .seg.md-seg { border-color: var(--border); }
-[data-palette='light'] .seg.md-seg button.on { background: var(--surface-2); color: var(--text); }
 /* Dropdown chevron (projects): a thin gray v */
 .dd-chev { display: inline-flex; align-items: center; margin-left: auto; color: var(--muted); flex-shrink: 0; }
 .proj-btn:hover .dd-chev { color: var(--text); }

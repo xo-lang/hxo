@@ -1,0 +1,71 @@
+// The user's first name and time zone: asked once in the Web UI's first
+// setup (GET and POST /user), saved to ~/.hxo/config.json as user_name and
+// time_zone. The system clock (this machine's zone) is shown beside them so
+// a hub in UTC is visible as such.
+
+use github.com/xo-lang/ambient
+use std/json
+use std/time
+
+/// A first name as typed: trimmed, 1 to 40 characters, no control characters.
+pub fn clean_user_name(raw: Str) -> Str ! Str {
+  let n = raw.trim()
+  if n == "" { return Err("give your first name") }
+  if n.runes().len() > 40 { return Err("the name is longer than 40 characters") }
+  for ch in n.runes() {
+    if ch.is_control() { return Err("the name has a control character") }
+  }
+  Ok(n)
+}
+
+/// An IANA time zone name this program knows ("America/New_York", "UTC").
+pub fn clean_time_zone(raw: Str) -> Str ! Str {
+  let n = raw.trim()
+  if n == "" { return Err("pick a time zone") }
+  if n == "UTC" { return Ok(n) }
+  match time.zone(n) {
+    Ok(_) => Ok(n)
+    Err(_) => Err("unknown time zone '${n}'")
+  }
+}
+
+/// The zone the user's wall clock follows: their setting, else this machine's.
+pub fn user_zone(cfg: HxoConfig, system: time.Zone) -> time.Zone {
+  if cfg.time_zone == "" { return system }
+  if cfg.time_zone == "UTC" { return time.utc() }
+  time.zone(cfg.time_zone) ?? _ => system
+}
+
+fn pad2(n: Int) -> Str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// "UTC-05:00" for an offset in seconds.
+pub fn utc_offset_label(secs: Int) -> Str {
+  let sign = if secs < 0 { "-" } else { "+" }
+  let a = if secs < 0 { -secs } else { secs }
+  "UTC${sign}${pad2(a / 3600)}:${pad2((a % 3600) / 60)}"
+}
+
+/// A clock reading in `z` at `now`: {zone, abbreviation, offset, date, time}.
+pub fn clock_json(now: Time, z: time.Zone) -> json.Value {
+  let c = time.civil(now, z)
+  let secs = z.offset_at(now).nanos() / 1000000000
+  ambient.jobj([
+    ("zone", ambient.jstr(z.name())),
+    ("abbreviation", ambient.jstr(z.abbreviation_at(now))),
+    ("offset", ambient.jstr(utc_offset_label(secs))),
+    ("date", ambient.jstr("${c.date.year}-${pad2(c.date.month)}-${pad2(c.date.day)}")),
+    ("time", ambient.jstr("${pad2(c.time.hour)}:${pad2(c.time.minute)}")),
+  ])
+}
+
+/// GET /user: the name and zone (needs_setup until both are set), and the
+/// system clock.
+pub fn user_info_json(cfg: HxoConfig, system: time.Zone, now: Time) -> json.Value {
+  ambient.jobj([
+    ("first_name", ambient.jstr(cfg.user_name)),
+    ("time_zone", ambient.jstr(cfg.time_zone)),
+    ("needs_setup", ambient.jbool(cfg.user_name == "" || cfg.time_zone == "")),
+    ("system", clock_json(now, system)),
+    ("user", clock_json(now, user_zone(cfg, system))),
+  ])
+}

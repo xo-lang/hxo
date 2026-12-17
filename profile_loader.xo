@@ -53,6 +53,8 @@ pub struct HxoProfileDoc {
   pub warn_limit_tokens: Int = 0
   pub has_stream: Bool = false
   pub web_palette: Str = ""
+  pub user_name: Str = ""
+  pub time_zone: Str = ""
   pub has_web_collapse: Bool = false
   pub web_collapse: Bool = true
   pub has_file_links: Bool = false
@@ -226,6 +228,8 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   let wp = ambient.get_str(v, "web_palette").trim().to_lower()
   if wp == "dark" || wp == "light" { doc.web_palette = wp }
+  doc.user_name = ambient.get_str(v, "user_name").trim()
+  doc.time_zone = ambient.get_str(v, "time_zone").trim()
   match v.get("web_collapse") {
     Some(json.Value.Bool(b)) => { doc.has_web_collapse = true; doc.web_collapse = b }
     _ => {}
@@ -514,6 +518,8 @@ pub fn apply_profile_doc_defaults(
   if doc.has_web_collapse { cfg.web_collapse = doc.web_collapse }
   if doc.has_file_links { cfg.file_links = doc.file_links }
   if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
+  if doc.user_name != "" { cfg.user_name = doc.user_name }
+  if doc.time_zone != "" { cfg.time_zone = doc.time_zone }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }
   if doc.has_request_compression { cfg.request_compression = doc.request_compression }
   if doc.has_repeat_breaker { cfg.repeat_breaker = doc.repeat_breaker }
