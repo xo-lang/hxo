@@ -677,7 +677,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     ambient.PluginRow{name: "fs_guard", enabled: false},
     ambient.PluginRow{name: "rewind", enabled: true},
     ambient.PluginRow{name: "ui.web", enabled: true},
-    ambient.PluginRow{name: "ui.theme.desert", enabled: true},
+    ambient.PluginRow{name: "ui.theme.hxo", enabled: true},
     ambient.PluginRow{name: "ui.sidebar.files", enabled: true},
     ambient.PluginRow{name: "ui.sidebar.team", enabled: true},
     ambient.PluginRow{name: "ui.cli.claude", enabled: true},
@@ -953,9 +953,9 @@ pub fn builtin_plugin_factories(
     name: "ui.web",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { web_ui_plugin() },
   })
-  facs.put("ui.theme.desert", ambient.PluginFactory{
-    name: "ui.theme.desert",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { desert_theme_plugin(cfg) },
+  facs.put("ui.theme.hxo", ambient.PluginFactory{
+    name: "ui.theme.hxo",
+    build: fn(cfg: json.Value) -> ambient.PluginSpec { hxo_theme_plugin(cfg) },
   })
   facs.put("ui.sidebar.files", ambient.PluginFactory{
     name: "ui.sidebar.files",
@@ -967,7 +967,7 @@ pub fn builtin_plugin_factories(
   })
   facs.put("ui.cli.claude", ambient.PluginFactory{
     name: "ui.cli.claude",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_desert_theme_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_hxo_theme_plugin() },
   })
   facs.put("ui.cli.tui", ambient.PluginFactory{
     name: "ui.cli.tui",

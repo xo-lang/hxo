@@ -367,8 +367,8 @@ const SIGNIN_HTML: Str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>Sign in to Hxo</title>
 <style>
-  :root { color-scheme: dark light; --bg:#191817; --card:#22201e; --border:#3a3633; --text:#ece8e1; --muted:#a39d94; --accent:#d97757; --err:#e5695a; }
-  @media (prefers-color-scheme: light) { :root { --bg:#f7f4ee; --card:#fff; --border:#e3dacb; --text:#1f1c18; --muted:#756e63; --accent:#c15f3c; --err:#c0392b; } }
+  :root { color-scheme: dark light; --bg:#191817; --card:#22201e; --border:#3a3633; --text:#ece8e1; --muted:#a39d94; --accent:#00d2ff; --on-accent:#04141a; --err:#e5695a; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f7f4ee; --card:#fff; --border:#e3dacb; --text:#1f1c18; --muted:#756e63; --accent:#007c99; --on-accent:#fff; --err:#c0392b; } }
   * { box-sizing: border-box; }
   body { margin:0; min-height:100vh; min-height:100dvh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--text);
          font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; padding: 20px; }
@@ -380,7 +380,7 @@ const SIGNIN_HTML: Str = r#"<!doctype html>
   input { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:transparent; color:var(--text);
           font: 16px ui-monospace, Menlo, monospace; outline:none; } /* 16px: iOS does not zoom in on focus */
   input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
-  button { margin-top:16px; width:100%; padding:10px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  button { margin-top:16px; width:100%; padding:10px; border:0; border-radius:10px; background:var(--accent); color:var(--on-accent); font-size:14px; font-weight:600; cursor:pointer; }
   button:hover { opacity:.92; }
   .err { color:var(--err); margin:0 0 14px; }
   .hint { margin:18px 0 0; font-size:12.5px; }

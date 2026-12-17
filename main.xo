@@ -3511,7 +3511,7 @@ fn daemon_http_json(
 fn cli_default_palette() -> tui.CliPalette {
   tui.CliPalette{
     ansi: true,
-    accent: "\x1b[38;2;217;119;87m",
+    accent: HXO_ANSI_ACCENT,
     bold: "\x1b[1m",
     muted: "\x1b[38;2;158;150;139m",
     ok: "\x1b[38;2;107;191;138m",
@@ -4297,7 +4297,7 @@ fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (env, fs.read, stdio) {
   let state_dir = if cli.cfg.state_dir != "" { cli.cfg.state_dir } else { default_project_state_dir(os.fs, os.env, cli.cfg.workspace) }
   let pal = tui.CliPalette{
     ansi: os.stdio.stdout_is_tty(),
-    accent: if os.stdio.stdout_is_tty() { "\x1b[38;2;217;119;87m" } else { "" },
+    accent: if os.stdio.stdout_is_tty() { HXO_ANSI_ACCENT } else { "" },
     bold: if os.stdio.stdout_is_tty() { "\x1b[1m" } else { "" },
     muted: if os.stdio.stdout_is_tty() { "\x1b[38;2;158;150;139m" } else { "" },
     ok: if os.stdio.stdout_is_tty() { "\x1b[38;2;107;191;138m" } else { "" },
@@ -4319,7 +4319,7 @@ fn cmd_render(os: Os, args: List[Str]) -> Int uses (fs.read, proc, stdio) {
   let (_, cols) = tui.detect_term_size(os)
   let pal = tui.CliPalette{
     ansi: true,
-    accent: "\x1b[38;2;217;119;87m",
+    accent: HXO_ANSI_ACCENT,
     bold: "\x1b[1m",
     muted: "\x1b[38;2;158;150;139m",
     ok: "\x1b[38;2;107;191;138m",
@@ -4580,7 +4580,7 @@ fn cmd_trace(os: Os, args: List[Str]) -> Int uses (env, fs, stdio) {
   let is_tty = os.stdio.stdout_is_tty()
   let pal = tui.CliPalette{
     ansi: is_tty,
-    accent: if is_tty { "\x1b[38;2;217;119;87m" } else { "" },
+    accent: if is_tty { HXO_ANSI_ACCENT } else { "" },
     bold: if is_tty { "\x1b[1m" } else { "" },
     muted: if is_tty { "\x1b[38;2;158;150;139m" } else { "" },
     ok: if is_tty { "\x1b[38;2;107;191;138m" } else { "" },

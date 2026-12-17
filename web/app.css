@@ -174,7 +174,7 @@ html, body {
 
 .btn-accent {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent, #fff);
   border-color: var(--accent);
 }
 
@@ -399,7 +399,7 @@ html, body {
 }
 
 .msg-prose a {
-  color: var(--accent);
+  color: var(--link, var(--accent));
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -1209,7 +1209,7 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
   justify-content: center;
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent, #fff);
   cursor: pointer;
   transition: opacity .15s, transform .1s;
 }
@@ -1615,12 +1615,11 @@ span.file-ref:not(.file-link), a.file-ref, a.img-link { text-decoration: underli
 .sa-meta { margin-top: 14px; font-size: 12.5px; color: var(--muted); }
 
 /* Files named in replies: an icon and link color, no code box */
-.file-link, .file-link:hover { color: var(--link, #8ab4f8); white-space: nowrap; border-radius: 4px; text-decoration: none; }
-.file-link:hover { color: var(--link, #8ab4f8); text-decoration: underline; text-underline-offset: 3px; }
+.file-link, .file-link:hover { color: var(--link, var(--accent)); white-space: nowrap; border-radius: 4px; text-decoration: none; }
+.file-link:hover { color: var(--link, var(--accent)); text-decoration: underline; text-underline-offset: 3px; }
 .fl-ic { display: inline-flex; align-items: center; justify-content: center; margin-right: 3px; vertical-align: -2px; opacity: .9; }
 .fl-ic svg { width: 14px; height: 14px; }
 .fl-ic .fbadge { font-size: 10px; min-width: 12px; }
-[data-palette='light'] .file-link { --link: #1a62d6; }
 
 /* Bash calls: "Ran ...", then the command and its output in one box */
 .bx { margin: 6px 0 10px; }
@@ -1742,10 +1741,11 @@ html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grays
 :root:not([data-palette='light']) .bx-box { background: #0c0c0e; border-color: #1f1f22; }
 :root:not([data-palette='light']) .composer-box { background: #131317; border-color: #232327; }
 :root:not([data-palette='light']) .left-foot { border-top-color: transparent; }
-/* No orange in the dark theme: a soft blue accent (links, spinners, focus),
-   a neutral send button. */
+/* Hxo cyan in the dark theme (links, buttons, spinners, focus), dark text
+   on it, and a neutral send button. */
 :root:not([data-palette='light']), :root:not([data-palette='light']) body {
-  --accent: #8ab4f8; --accent-hover: #a6c5fa; --accent-soft: rgba(138, 180, 248, 0.12);
+  --accent: #00D2FF; --accent-hover: #5CE1FF; --accent-soft: rgba(0, 210, 255, 0.14);
+  --on-accent: #04141A; --link: #00D2FF;
   --warn: #c9b27a;
 }
 :root:not([data-palette='light']) .send-btn { background: #2a2a2f; color: #ffffff; }

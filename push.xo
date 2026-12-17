@@ -447,8 +447,8 @@ pub fn web_manifest(title: Str) -> Str {
     ("start_url", ambient.jstr("/")),
     ("scope", ambient.jstr("/")),
     ("display", ambient.jstr("standalone")),
-    ("background_color", ambient.jstr("#1F1C18")),
-    ("theme_color", ambient.jstr("#1F1C18")),
+    ("background_color", ambient.jstr("#0D0D0F")),
+    ("theme_color", ambient.jstr("#0D0D0F")),
     ("icons", ambient.jlist([icon(192, "any"), icon(512, "any"), icon(512, "maskable")])),
   ]).encode()
 }

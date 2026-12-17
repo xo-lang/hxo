@@ -249,7 +249,7 @@ Every subsystem is an Ambient plugin that can be toggled live with `/profile ena
 | Prompt | `prompt.agents_md`, `prompt.git_context`, skills, rules |
 | Guardrails | `policy`, `hooks`, `loop_guard`, `compactor`, `auto_continue`, `verify_nudge`, `turn_meter`, `rewind` |
 | Storage | `store.json`, `telemetry.jsonl` |
-| UI | `ui.web`, `ui.theme.desert`, `ui.sidebar.files`, `ui.sidebar.team`, `ui.cli.claude`, `ui.cli.tui` |
+| UI | `ui.web`, `ui.theme.hxo`, `ui.sidebar.files`, `ui.sidebar.team`, `ui.cli.claude`, `ui.cli.tui` |
 
 - **Language servers** start on demand: `xo lsp`, `gopls`, `rust-analyzer`, `typescript-language-server`, `pyright`, `clangd`, `sourcekit-lsp`.
 - **Plugin bundles** (`.hxo-plugin/manifest.json` or `.claude-plugin/plugin.json`) package skills, rules, MCP servers, hooks, and language servers for reuse.

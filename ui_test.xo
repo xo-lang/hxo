@@ -1,10 +1,10 @@
-// Unit tests for Ambient plugin-driven Web UI, Desert theme hot-swapping,
+// Unit tests for Ambient plugin-driven Web UI, Hxo theme hot-swapping,
 // workspace file sidebar endpoints, CLI ANSI theme slot, and SSE/events API.
 use github.com/xo-lang/ambient
 use std/http
 use std/testing
 
-test "Web UI composes Desert theme + file sidebar and hot-reverts when disabled via POST /profile" uses (clock, fs, sync) {
+test "Web UI composes Hxo theme + file sidebar and hot-reverts when disabled via POST /profile" uses (clock, fs, sync) {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let ws = "/tmp/hxo_ui_test_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(ws)?
@@ -19,7 +19,7 @@ test "Web UI composes Desert theme + file sidebar and hot-reverts when disabled 
     let cfg = HxoConfig{workspace: ws, model: "subconscious/deepseek-v4.1-flash-marathon", api_format: "responses"}
     let r = build_daemon_router(o, rt, st, cfg, jobs, Some(ctrl))
 
-    // 1. Default profile has ui.theme.desert + ui.sidebar.files + ui.cli.claude active!
+    // 1. Default profile has ui.theme.hxo + ui.sidebar.files + ui.cli.claude active!
     let html1 = r.call(http.new_request("GET", "http://x/", {}, b""))
     expect(html1.status) == 200
     let body1 = html1.body.to_str_lossy()
@@ -28,7 +28,7 @@ test "Web UI composes Desert theme + file sidebar and hot-reverts when disabled 
     expect(body1.contains("brand-icon")) == false
     expect(body1.contains("new-chat-btn")) == true
     expect(body1.contains("new-session-opts")) == true
-    expect(body1.contains("#D97757")) == true
+    expect(body1.contains("#00D2FF")) == true
     expect(body1.contains("subconscious/deepseek-v4.1-flash-marathon")) == true
     expect(body1.contains("/assets/app.css")) == true
     expect(body1.contains("/assets/app.js")) == true
@@ -53,7 +53,7 @@ test "Web UI composes Desert theme + file sidebar and hot-reverts when disabled 
 
     let m1 = r.call(http.new_request("GET", "http://x/ui/manifest", {}, b""))
     expect(m1.status) == 200
-    expect(m1.body.to_str_lossy().contains("\"name\":\"desert\"")) == true
+    expect(m1.body.to_str_lossy().contains("\"name\":\"hxo\"")) == true
     expect(m1.body.to_str_lossy().contains("\"kind\":\"workspace_files\"")) == true
     expect(active_cli_palette(rt).accent != "") == true
 
@@ -81,8 +81,8 @@ test "Web UI composes Desert theme + file sidebar and hot-reverts when disabled 
     expect(wplan.status) == 403
     rt.set_label("mode", "edit")
 
-    // 3. Hot-disable ui.theme.desert, ui.sidebar.files, ui.sidebar.team, and ui.cli.claude via POST /profile!
-    let off = r.call(http.new_request("POST", "http://x/profile", {}, "{\"plugins\":[{\"name\":\"ui.theme.desert\",\"enabled\":false},{\"name\":\"ui.sidebar.files\",\"enabled\":false},{\"name\":\"ui.sidebar.team\",\"enabled\":false},{\"name\":\"ui.cli.claude\",\"enabled\":false}]}".bytes()))
+    // 3. Hot-disable ui.theme.hxo, ui.sidebar.files, ui.sidebar.team, and ui.cli.claude via POST /profile!
+    let off = r.call(http.new_request("POST", "http://x/profile", {}, "{\"plugins\":[{\"name\":\"ui.theme.hxo\",\"enabled\":false},{\"name\":\"ui.sidebar.files\",\"enabled\":false},{\"name\":\"ui.sidebar.team\",\"enabled\":false},{\"name\":\"ui.cli.claude\",\"enabled\":false}]}".bytes()))
     expect(off.status) == 200
 
     let m2 = r.call(http.new_request("GET", "http://x/ui/manifest", {}, b""))
@@ -91,7 +91,7 @@ test "Web UI composes Desert theme + file sidebar and hot-reverts when disabled 
     expect(active_cli_palette(rt).accent) == ""
 
     let html2 = r.call(http.new_request("GET", "http://x/", {}, b""))
-    expect(html2.body.to_str_lossy().contains("#D97757")) == false
+    expect(html2.body.to_str_lossy().contains("#00D2FF")) == false
 
     // 4. Session events JSON endpoint returns pushed events.
     let s = st.create_session(o.clock, ws, "edit")

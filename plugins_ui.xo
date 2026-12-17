@@ -1,4 +1,4 @@
-// Plugin-driven Web UI + Desert theme (`ui.theme.desert`), Workspace
+// Plugin-driven Web UI + Hxo theme (`ui.theme.hxo`), Workspace
 // File Sidebar (`ui.sidebar.files`), and Claude-style CLI ANSI theme
 // (`ui.cli.claude`) composed via Ambient priority-shadowed service slots.
 //
@@ -15,7 +15,9 @@ pub const WEB_APP_CSS: Str = embed("web/app.css")
 pub const WEB_APP_JS: Str = embed("web/app.js")
 pub const WEB_VENDOR_JS: Str = embed("web/vendor.js")
 const DEFAULT_THEME_CSS: Str = embed("web/theme_default.css")
-const DESERT_THEME_CSS: Str = embed("web/theme_desert.css")
+const HXO_THEME_CSS: Str = embed("web/theme_hxo.css")
+/// The terminal's accent: Hxo cyan #00D2FF as a truecolor escape.
+pub const HXO_ANSI_ACCENT: Str = "\x1b[38;2;0;210;255m"
 
 /// A Web UI file's version: the start of its content hash, so its URL
 /// (`/assets/app.js?v=...`) changes exactly when the file does and a browser
@@ -24,11 +26,11 @@ pub fn asset_version(body: Str) -> Str {
   crypto.sha256(body.bytes()).to_hex()[0..12]
 }
 
-fn desert_theme_css(palette: Str) -> Str {
+fn hxo_theme_css(palette: Str) -> Str {
   if palette == "light" {
-    DESERT_THEME_CSS + "\n:root{--bg:#F7F4EE;--surface:#FFFFFF;--surface-2:#F0EBE1;--border:#E3DACB;--text:#1F1C18;--muted:#756E63;--accent:#C15F3C;--accent-hover:#AD5130;--accent-soft:rgba(193,95,60,0.12);--ok:#2E7D52;--warn:#B87A14;--err:#C0392B;}\n"
+    HXO_THEME_CSS + "\n:root{--bg:#F7F4EE;--surface:#FFFFFF;--surface-2:#F0EBE1;--border:#E3DACB;--text:#1F1C18;--muted:#756E63;--accent:#007C99;--accent-hover:#006A83;--accent-soft:rgba(0,124,153,0.12);--on-accent:#FFFFFF;--link:#007C99;--ok:#2E7D52;--warn:#B87A14;--err:#C0392B;}\n"
   } else {
-    DESERT_THEME_CSS
+    HXO_THEME_CSS
   }
 }
 
@@ -49,11 +51,12 @@ pub fn web_ui_plugin() -> ambient.PluginSpec {
   }
 }
 
-/// `ui.theme.desert` Ambient plugin: shadows `ui:theme` at priority 50 with
-/// warm obsidian/ivory palette, terra-cotta accent `#D97757`, and serif reading prose.
-pub fn desert_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
+/// `ui.theme.hxo` Ambient plugin: shadows `ui:theme` at priority 50 with
+/// the Hxo palette: near-black surfaces and the cyan accent `#00D2FF`
+/// (`#007C99` on the light palette, where plain cyan is too faint to read).
+pub fn hxo_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
   ambient.PluginSpec{
-    name: "ui.theme.desert",
+    name: "ui.theme.hxo",
     config: config,
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       let palette = ambient.get_str(ctx.config, "palette")
@@ -61,11 +64,11 @@ pub fn desert_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.Plu
       let title0 = ambient.get_str(ctx.config, "brand_title")
       let title = if title0 != "" { title0 } else { "Hxo" }
       let _ = ctx.provide("ui:theme", ambient.jobj([
-        ("name", ambient.jstr("desert")),
+        ("name", ambient.jstr("hxo")),
         ("palette", ambient.jstr(pal)),
         ("brand_title", ambient.jstr(title)),
         ("brand_icon", ambient.jstr("")),
-        ("css", ambient.jstr(desert_theme_css(pal))),
+        ("css", ambient.jstr(hxo_theme_css(pal))),
       ]), 50)
       Ok(())
     },
@@ -120,14 +123,14 @@ pub fn cli_tui_plugin() -> ambient.PluginSpec {
 
 /// `ui.cli.claude` Ambient plugin: provides ANSI truecolor palette tokens for
 /// `hxo chat` (`ui:cli_theme`, priority 50). Disable to revert to plain text.
-pub fn cli_desert_theme_plugin() -> ambient.PluginSpec {
+pub fn cli_hxo_theme_plugin() -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "ui.cli.claude",
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
       let _ = ctx.provide("ui:cli_theme", ambient.jobj([
         ("name", ambient.jstr("claude")),
         ("ansi", ambient.jbool(true)),
-        ("accent", ambient.jstr("\x1b[38;2;217;119;87m")),
+        ("accent", ambient.jstr(HXO_ANSI_ACCENT)),
         ("bold", ambient.jstr("\x1b[1m")),
         ("muted", ambient.jstr("\x1b[38;2;158;150;139m")),
         ("ok", ambient.jstr("\x1b[38;2;107;191;138m")),
