@@ -1,15 +1,19 @@
 #!/bin/sh
-# Build and install the `hxo` binary (default: ~/.local/bin/hxo).
+# Build and install the `hxo` binary into ~/.local/bin/hxo, the only place
+# hxo is installed (updates land there too).
 #
 # ~/.local/bin is yours, so hxo can update itself there, and it is the usual
 # per-user folder for command-line tools. When the default folder is not in
 # PATH, the line that adds it goes in your shell's login profile.
-# Pass a folder to install somewhere else: ./scripts/install.sh ~/bin
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 DEFAULT_DIR="$HOME/.local/bin"
-INSTALL_DIR="${1:-$DEFAULT_DIR}"
+if [ $# -gt 0 ]; then
+  echo "error: scripts/install.sh takes no folder: hxo always installs to ~/.local/bin" >&2
+  exit 2
+fi
+INSTALL_DIR="$DEFAULT_DIR"
 XO_BIN="${XO_BIN:-$(command -v xo || true)}"
 
 if [ -z "$XO_BIN" ]; then
