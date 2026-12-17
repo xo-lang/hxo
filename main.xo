@@ -4119,6 +4119,15 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   let addr = cli.addr
   let public = is_public_addr(addr)
   let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+  // One daemon per computer (and one hub per Fly.io app) until there is a
+  // plan for several: a second refuses to start.
+  match second_daemon_reason(os, hxo_dir) {
+    Some(why) => {
+      os.stdio.eprintln("hxo daemon: ${why}")
+      return 1
+    }
+    None => {}
+  }
   // The machine's one daemon: its token lasts across restarts (hxo daemon token).
   let token = load_or_create_token(os, hxo_dir)
   // --hub: this computer's sessions also show on that hub. The first time,

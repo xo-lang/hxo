@@ -95,7 +95,7 @@ hxo daemon --tls --addr 0.0.0.0:7781    # hub reachable from other machines (sel
 hxo remote add cloud https://host:7781 --token T [--pin SHA256]
 ```
 
-After an upgrade, the next `hxo` restarts an idle daemon of an older build.
+After an upgrade, the next `hxo` restarts an idle daemon of an older build. One daemon runs per computer (per `~/.hxo`), and one hub per Fly.io app: a second refuses to start.
 
 `--workspace DIR` sets the default folder for new sessions and acts exactly like starting in `DIR`: relative paths in other flags, and MCP and plugin servers, resolve inside it.
 

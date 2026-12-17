@@ -257,3 +257,12 @@ test "the LaunchAgent runs hxo daemon at login, kept alive, with this PATH, unde
     expect(r.code) == 0
   }
 }
+
+test "a Fly.io hub app with two machines keeps one hub: the first by ID" {
+  let ids = fly_machine_ids(["148e lax,0e28 iad", "0e28 iad"])
+  expect(ids) == ["148e", "0e28"]
+  expect(fly_is_extra_machine(ids, "0e28")) == false
+  expect(fly_is_extra_machine(ids, "148e")) == true
+  expect(fly_is_extra_machine(["148e"], "148e")) == false
+  expect(fly_machine_ids([])) == []
+}

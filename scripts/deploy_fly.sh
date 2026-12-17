@@ -52,6 +52,9 @@ XO_VER="$("$XO_BIN" version | head -1)"
 
 echo "Deploying $APP..."
 (cd "$DIR" && flyctl deploy --app "$APP" --ha=false --remote-only)
+# One hub machine: a second would split computers and sessions between two
+# volumes (and the second refuses to start).
+flyctl scale count 1 --app "$APP" --yes >/dev/null
 
 URL="https://$APP.fly.dev"
 echo

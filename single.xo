@@ -1,0 +1,55 @@
+// One daemon per computer, and one hub per Fly.io app, until there is a plan
+// for several (sessions and computers would split between them): a second
+// refuses to start.
+
+use github.com/xo-lang/ambient
+use std/dns
+
+/// Why this daemon must not start (None if it may): a daemon already answers
+/// from `hxo_dir`, or this is a second machine of a Fly.io hub app.
+pub fn second_daemon_reason(os: Os, hxo_dir: Str) -> Str? uses (clock, env, fs, net.dial) {
+  // Started by an update restart: the old daemon is on its way out.
+  if (os.env.get("HXO_RELAUNCHED") ?? "") != "" {
+    var waited = 0
+    while waited < 15000 && discover_live_daemon(os.net, os.fs, hxo_dir).is_some() {
+      os.clock.sleep(250ms)
+      waited = waited + 250
+    }
+  }
+  match discover_live_daemon(os.net, os.fs, hxo_dir) {
+    Some((url, hv)) => return Some("a daemon is already running at ${plain_url(url)} (build ${ambient.get_str(hv, "build")}); one runs per computer. Stop it first: hxo daemon stop")
+    None => {}
+  }
+  let app = os.env.get("FLY_APP_NAME") ?? ""
+  let me = os.env.get("FLY_MACHINE_ID") ?? ""
+  if app != "" && me != "" {
+    // Fly's private DNS lists the app's machines: "ID REGION,ID REGION".
+    let txt = dns.lookup_txt(os.net, "vms.${app}.internal") ?? _ => []
+    let ids = fly_machine_ids(txt)
+    if fly_is_extra_machine(ids, me) {
+      return Some("this Fly.io app runs ${ids.len()} machines (${ids.join(", ")}); a hub runs on one. Remove the others: fly scale count 1 --app ${app}")
+    }
+  }
+  None
+}
+
+/// The machine IDs in Fly's `vms.APP.internal` TXT records.
+pub fn fly_machine_ids(txt: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  for rec in txt {
+    for part in rec.split(",") {
+      let id = (part.trim().split(" "))[0].trim()
+      if id != "" && !out.contains(id) { out.push(id) }
+    }
+  }
+  out
+}
+
+/// With several machines, every one but the first by ID stands down, so one
+/// hub keeps serving.
+pub fn fly_is_extra_machine(ids: List[Str], me: Str) -> Bool {
+  if ids.len() < 2 { return false }
+  var first = ids[0]
+  for id in ids { if id < first { first = id } }
+  me != first
+}

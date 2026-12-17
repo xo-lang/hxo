@@ -197,7 +197,8 @@ pub fn relaunch_daemon(os: Os) -> Bool uses (env, fs, proc) {
   if exe == "" { return false }
   let home = os.env.get("HOME") ?? "/"
   let log = path.join(path.join(home, ".hxo"), "daemon.log")
-  let script = "b=\"$0\"; l=\"$1\"; shift; (sleep 2; nohup \"$b\" \"$@\" </dev/null >>\"$l\" 2>&1) >/dev/null 2>&1 &"
+  // HXO_RELAUNCHED: the new daemon waits for this one to be gone (one per computer).
+  let script = "b=\"$0\"; l=\"$1\"; shift; (sleep 2; HXO_RELAUNCHED=1 nohup \"$b\" \"$@\" </dev/null >>\"$l\" 2>&1) >/dev/null 2>&1 &"
   var argv: List[Str] = [script, exe, log]
   for a in os.env.args() { argv.push(a) }
   os.proc.cmd("sh", ["-c"] + argv).dir(home).new_group().output().is_ok()
