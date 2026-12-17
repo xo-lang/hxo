@@ -88,7 +88,7 @@ hxo daemon                              # this computer's server: one per machin
 hxo daemon --hub https://APP.fly.dev    # also show its sessions on a hub (first time: approve in a browser)
 hxo daemon status                       # address, build, sessions, connected terminals
 hxo daemon stop [--force]               # --force cancels running turns
-hxo daemon install [--hub URL]          # macOS: start at login and keep running (a LaunchAgent)
+hxo daemon install --workspace DIR [--hub URL]   # macOS: start at login in DIR and keep running (a LaunchAgent; not your home folder)
 hxo daemon uninstall                    # remove it (and stop the daemon)
 hxo daemon token [--rotate]             # print or rotate the access token
 hxo daemon --tls --addr 0.0.0.0:7781    # hub reachable from other machines (self-signed, pinned)

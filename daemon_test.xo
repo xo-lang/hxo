@@ -241,9 +241,10 @@ test "a starting daemon prints its access token only to a terminal" {
 }
 
 test "the LaunchAgent runs hxo daemon at login, kept alive, with this PATH, under HXO_LAUNCHD" uses (clock, fs, proc) {
-  let p = launchd_plist("/Users/me/xo/bin/hxo", ["--hub", "https://a&b.fly.dev"], "/Users/me", "/Users/me/.hxo/daemon.log", "/opt/homebrew/bin:/usr/bin")
+  let p = launchd_plist("/Users/me/xo/bin/hxo", ["--workspace", "/Users/me/code", "--hub", "https://a&b.fly.dev"], "/Users/me/code", "/Users/me/.hxo/daemon.log", "/opt/homebrew/bin:/usr/bin")
+  expect(p.contains("<key>WorkingDirectory</key>\n  <string>/Users/me/code</string>")) == true
   expect(p.contains("<string>dev.xolang.hxo.daemon</string>")) == true
-  expect(p.contains("<string>/Users/me/xo/bin/hxo</string>\n    <string>daemon</string>\n    <string>--hub</string>\n    <string>https://a&amp;b.fly.dev</string>")) == true
+  expect(p.contains("<string>/Users/me/xo/bin/hxo</string>\n    <string>daemon</string>\n    <string>--workspace</string>\n    <string>/Users/me/code</string>\n    <string>--hub</string>\n    <string>https://a&amp;b.fly.dev</string>")) == true
   expect(p.contains("<key>KeepAlive</key>\n  <true/>")) == true
   expect(p.contains("<key>HXO_LAUNCHD</key>")) == true
   expect(p.contains("/opt/homebrew/bin:/usr/bin")) == true
@@ -265,4 +266,10 @@ test "a Fly.io hub app with two machines keeps one hub: the first by ID" {
   expect(fly_is_extra_machine(ids, "148e")) == true
   expect(fly_is_extra_machine(["148e"], "148e")) == false
   expect(fly_machine_ids([])) == []
+}
+
+test "hxo daemon install takes --workspace out of the daemon flags" {
+  expect(install_workspace_arg(["--hub", "U", "--workspace", "~/code"])) == ("~/code", ["--hub", "U"])
+  expect(install_workspace_arg(["--workspace=/w", "--tls"])) == ("/w", ["--tls"])
+  expect(install_workspace_arg(["--hub", "U"])) == ("", ["--hub", "U"])
 }

@@ -29,7 +29,7 @@ fn xml_esc(s: Str) -> Str {
 
 /// The agent: `exe daemon ARGS...` at login, kept running, logging to `log`,
 /// with this shell's PATH (launchd's own finds no git, xo, or node).
-pub fn launchd_plist(exe: Str, args: List[Str], home: Str, log: Str, path_env: Str) -> Str {
+pub fn launchd_plist(exe: Str, args: List[Str], workdir: Str, log: Str, path_env: Str) -> Str {
   var argv = "    <string>${xml_esc(exe)}</string>\n    <string>daemon</string>\n"
   for a in args { argv = argv + "    <string>${xml_esc(a)}</string>\n" }
   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
@@ -40,7 +40,7 @@ pub fn launchd_plist(exe: Str, args: List[Str], home: Str, log: Str, path_env: S
   "  <key>RunAtLoad</key>\n  <true/>\n" +
   "  <key>KeepAlive</key>\n  <true/>\n" +
   "  <key>ThrottleInterval</key>\n  <integer>5</integer>\n" +
-  "  <key>WorkingDirectory</key>\n  <string>${xml_esc(home)}</string>\n" +
+  "  <key>WorkingDirectory</key>\n  <string>${xml_esc(workdir)}</string>\n" +
   "  <key>StandardOutPath</key>\n  <string>${xml_esc(log)}</string>\n" +
   "  <key>StandardErrorPath</key>\n  <string>${xml_esc(log)}</string>\n" +
   "  <key>EnvironmentVariables</key>\n  <dict>\n" +
@@ -56,7 +56,32 @@ fn launchd_domain(os: Os) -> Str ! Str uses proc {
   Ok("gui/${uid}")
 }
 
-/// `hxo daemon install [--hub URL] [daemon flags]`.
+/// `--workspace DIR` from install's flags, and the other flags: required,
+/// since the daemon's default folder would be the home folder, whose
+/// Desktop, Documents and iCloud Drive macOS guards (a daemon under launchd
+/// asks for each itself, where one started from a terminal is covered by
+/// the terminal's access).
+pub fn install_workspace_arg(args: List[Str]) -> (Str, List[Str]) {
+  var ws = ""
+  var rest: List[Str] = []
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--workspace" && i + 1 < args.len() {
+      ws = args[i + 1]
+      i = i + 2
+    } else if a.starts_with("--workspace=") {
+      ws = a["--workspace=".len()..a.len()]
+      i = i + 1
+    } else {
+      rest.push(a)
+      i = i + 1
+    }
+  }
+  (ws.trim(), rest)
+}
+
+/// `hxo daemon install --workspace DIR [--hub URL] [daemon flags]`.
 pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
   if target.os != TargetOs.Darwin {
     os.stdio.eprintln("hxo daemon install: macOS only (on Linux, run hxo daemon from a systemd --user unit)")
@@ -67,6 +92,24 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
   if home == "" || exe == "" {
     os.stdio.eprintln("hxo daemon install: cannot tell HOME or this hxo's path")
     return 1
+  }
+  let (ws_raw, rest_args) = install_workspace_arg(args)
+  if ws_raw == "" {
+    os.stdio.eprintln("hxo daemon install: give the folder its sessions start in: hxo daemon install --workspace DIR (not your home folder: macOS would ask the daemon for Desktop, Documents and iCloud Drive)")
+    return 2
+  }
+  let ws = canonicalize_path(os.fs, if ws_raw.starts_with("~/") { path.join(home, ws_raw[2..ws_raw.len()]) } else { ws_raw })
+  if ws == canonicalize_path(os.fs, home) || ws == "/" {
+    os.stdio.eprintln("hxo daemon install: --workspace ${ws} is your home folder (or the disk): pick the folder you work in, such as ~/code")
+    return 2
+  }
+  let is_dir = match os.fs.stat(ws) {
+    Ok(Some(fi)) => fi.is_dir
+    _ => false
+  }
+  if !is_dir {
+    os.stdio.eprintln("hxo daemon install: --workspace ${ws} is not a folder")
+    return 2
   }
   let domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon install: ${e}"); return 1 }
   let hxo_dir = path.join(home, ".hxo")
@@ -89,7 +132,7 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     }
     None => {}
   }
-  let body = launchd_plist(exe, args, home, path.join(hxo_dir, "daemon.log"), os.env.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+  let body = launchd_plist(exe, ["--workspace", ws] + rest_args, ws, path.join(hxo_dir, "daemon.log"), os.env.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin")
   os.fs.write(plist, body.bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
   let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => { os.stdio.eprintln("hxo daemon install: launchctl: ${e}"); return 1 }
   if res.code != 0 {
@@ -101,7 +144,7 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
   while waited < 10000 {
     match discover_live_daemon(os.net, os.fs, hxo_dir) {
       Some((url, _)) => {
-        os.stdio.println("Installed: the daemon starts at login and restarts if it stops (${plist}).")
+        os.stdio.println("Installed: the daemon starts at login in ${ws} and restarts if it stops (${plist}).")
         os.stdio.println("Running at ${plain_url(url)}; log ${path.join(hxo_dir, "daemon.log")}. Remove it with: hxo daemon uninstall")
         return 0
       }
