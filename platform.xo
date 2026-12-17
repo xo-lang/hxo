@@ -2,6 +2,8 @@
 // commands run in, the temp folder and the null device. Every other file
 // asks here instead of assuming a Unix system.
 
+use std/base64
+use std/charset
 use std/path
 
 /// True in a Windows build.
@@ -101,14 +103,42 @@ pub fn ps_quote(s: Str) -> Str {
   "'" + s.replace("'", "''") + "'"
 }
 
+/// `script` for powershell.exe -EncodedCommand: UTF-16LE, base64. No quoting
+/// survives three layers (a Run key, PowerShell, cmd.exe) as well.
+pub fn ps_encoded(script: Str) -> Str {
+  var out: List[UInt8] = []
+  for u in charset.utf16_units(script) {
+    out.push(UInt8(u & 255))
+    out.push(UInt8((u >> 8) & 255))
+  }
+  base64.encode(Bytes.from_list(out))
+}
+
+/// The cmd.exe line that runs `exe ARGS` with its output and errors both
+/// appended to `log` (as nohup >> does on macOS and Linux), after `delay_s`
+/// seconds, with `env_pairs` set.
+pub fn cmd_append_line(exe: Str, args: List[Str], log: Str, delay_s: Int = 0, env_pairs: List[(Str, Str)] = []) -> Str {
+  var line = ""
+  if delay_s > 0 { line = line + "ping -n ${delay_s + 1} 127.0.0.1 >NUL & " }
+  for (k, v) in env_pairs { line = line + "set " + cmd_quote("${k}=${v}") + "& " }
+  line = line + cmd_quote(exe)
+  for a in args { line = line + " " + cmd_quote(a) }
+  line + " >> " + cmd_quote(log) + " 2>&1"
+}
+
+/// The PowerShell that starts `line` (cmd_append_line) hidden, detached.
+pub fn ps_start_hidden_cmd(line: Str, dir: Str) -> Str {
+  "Start-Process -FilePath 'cmd.exe' -ArgumentList ${ps_quote("/d /s /c \"" + line + "\"")} -WorkingDirectory ${ps_quote(dir)} -WindowStyle Hidden"
+}
+
 /// `s` quoted for cmd.exe: "...", with " doubled.
 fn cmd_quote(s: Str) -> Str {
   "\"" + s.replace("\"", "\"\"") + "\""
 }
 
 /// Windows: starts `exe` with `args` in the background with no window,
-/// detached from this console (it outlives it), its output appended to
-/// `log` and errors to `log`.err, after `delay_s` seconds. `env_pairs` are
+/// detached from this console (it outlives it), its output and errors
+/// appended to `log`, after `delay_s` seconds. `env_pairs` are
 /// set for it.
 ///
 /// From a terminal: PowerShell's Start-Process, which keeps this
@@ -120,35 +150,24 @@ pub fn windows_start_detached(os: Os, exe: Str, args: List[Str], dir: Str, log: 
   let in_ssh = (os.env.get("SSH_CONNECTION") ?? "") != ""
   var ps = ""
   if in_ssh {
-    var line = ""
-    if delay_s > 0 { line = line + "ping -n ${delay_s + 1} 127.0.0.1 >NUL & " }
+    // WMI's process gets the user's default environment: HOME too is set.
     var pairs = env_pairs
     match os.env.get("HOME") {
       Some(h) => if h != "" { pairs = [("HOME", h)] + pairs }
       None => {}
     }
-    for (k, v) in pairs { line = line + "set " + cmd_quote("${k}=${v}") + "& " }
-    line = line + cmd_quote(exe)
-    for a in args { line = line + " " + cmd_quote(a) }
-    line = line + " >> " + cmd_quote(log) + " 2>> " + cmd_quote(log + ".err")
-    let cl = "cmd.exe /d /s /c \"" + line + "\""
+    let cl = "cmd.exe /d /s /c \"" + cmd_append_line(exe, args, log, delay_s, pairs) + "\""
     ps = "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow = [uint16]0}; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine = ${ps_quote(cl)}; CurrentDirectory = ${ps_quote(dir)}; ProcessStartupInformation = $si}; exit $r.ReturnValue"
   } else {
-    if delay_s > 0 { ps = ps + "Start-Sleep -Seconds ${delay_s}; " }
-    for (k, v) in env_pairs { ps = ps + "$env:${k} = ${ps_quote(v)}; " }
-    // Start-Process quotes nothing itself: each argument is quoted here.
-    let arglist = args.map(fn(a: Str) -> Str { "\"" + a.replace("\"", "\\\"") + "\"" }).join(" ")
-    ps = ps + "Start-Process -FilePath ${ps_quote(exe)} -WindowStyle Hidden -WorkingDirectory ${ps_quote(dir)} -RedirectStandardOutput ${ps_quote(log)} -RedirectStandardError ${ps_quote(log + ".err")}"
-    if arglist != "" { ps = ps + " -ArgumentList ${ps_quote(arglist)}" }
+    // Start-Process keeps this environment; cmd.exe appends the output.
+    ps = ps_start_hidden_cmd(cmd_append_line(exe, args, log, delay_s, env_pairs), dir)
   }
   // No -WindowStyle Hidden here: this PowerShell shares the caller's console,
   // and hiding its window would hide the user's terminal.
-  let c = os.proc.cmd("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]).dir(dir)
+  let c = os.proc.cmd("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", ps_encoded(ps)]).dir(dir)
   // Not output(): the started program inherits PowerShell's output pipe, so
   // reading it to the end would wait for that program to exit.
   let ch = c.spawn() ?? _ => return false
-  // The caller exits meanwhile: the waiting PowerShell runs on.
-  if delay_s > 0 && !in_ssh { return true }
   match ch.wait() {
     Ok(code) => code == 0
     Err(_) => false

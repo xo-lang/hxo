@@ -7,12 +7,22 @@ test "a systemd unit names its binary, quoted or not" {
   expect(systemd_unit_program("[Service]\nExecStart=/usr/bin/hxo daemon\n")) == "/usr/bin/hxo"
 }
 
-test "the Windows Run key command starts hxo hidden" {
+test "the Windows Run key command starts hxo hidden, appending to one log" {
   let c = windows_run_command("C:/Users/x/AppData/Local/Programs/hxo/hxo.exe", ["--workspace", "C:/code"], "C:/code", "C:/Users/x/.hxo/daemon.log")
-  expect(c.starts_with("powershell.exe -NoProfile")) == true
-  expect(c.contains("-FilePath 'C:/Users/x/AppData/Local/Programs/hxo/hxo.exe'")) == true
-  expect(c.contains("-WindowStyle Hidden -RedirectStandardOutput 'C:/Users/x/.hxo/daemon.log'")) == true
+  expect(c.starts_with("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ")) == true
+  expect(c.contains("\"")) == false
   expect(ps_quote("it's")) == "'it''s'"
+}
+
+test "a detached Windows start appends output and errors to the log" {
+  let l = cmd_append_line("C:/p/hxo.exe", ["daemon", "--workspace", "C:/my code"], "C:/h/.hxo/daemon.log")
+  expect(l) == "\"C:/p/hxo.exe\" \"daemon\" \"--workspace\" \"C:/my code\" >> \"C:/h/.hxo/daemon.log\" 2>&1"
+  let d = cmd_append_line("x.exe", [], "l.log", 2, [("HXO_RELAUNCHED", "1")])
+  expect(d) == "ping -n 3 127.0.0.1 >NUL & set \"HXO_RELAUNCHED=1\"& \"x.exe\" >> \"l.log\" 2>&1"
+  expect(ps_start_hidden_cmd("\"a\" >> \"b\" 2>&1", "C:/w")) == "Start-Process -FilePath 'cmd.exe' -ArgumentList '/d /s /c \"\"a\" >> \"b\" 2>&1\"' -WorkingDirectory 'C:/w' -WindowStyle Hidden"
+  // UTF-16LE then base64, as powershell -EncodedCommand reads it.
+  expect(ps_encoded("A")) == "QQA="
+  expect(ps_encoded("é")) == "6QA="
 }
 
 test "absolute paths: / everywhere, drive letters only on Windows" {

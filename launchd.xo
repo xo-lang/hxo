@@ -152,8 +152,8 @@ pub fn systemd_unit(exe: Str, args: List[Str], workdir: Str, log: Str, path_env:
 /// The Run key's command: PowerShell starts `exe daemon ARGS...` with no
 /// window, its output in `log`.
 pub fn windows_run_command(exe: Str, args: List[Str], workdir: Str, log: Str) -> Str {
-  let arglist = (["daemon"] + args).map(fn(a: Str) -> Str { "\\\"" + a + "\\\"" }).join(" ")
-  "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Process -FilePath ${ps_quote(exe)} -ArgumentList ${ps_quote(arglist)} -WorkingDirectory ${ps_quote(workdir)} -WindowStyle Hidden -RedirectStandardOutput ${ps_quote(log)} -RedirectStandardError ${ps_quote(log + ".err")}\""
+  let ps = ps_start_hidden_cmd(cmd_append_line(exe, ["daemon"] + args, log), workdir)
+  "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${ps_encoded(ps)}"
 }
 
 /// Starts the login agent's daemon now: launchd otherwise waits up to 10 s
