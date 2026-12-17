@@ -4302,6 +4302,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     write_daemon_info(os.fs, info_dir, base_url, "", cfg.workspace, token, dtls.pin, os.proc.pid())
     defer { remove_daemon_info_if_owner(os.fs, info_dir, base_url, os.proc.pid()) }
     os.stdio.println("hxo ${role} ${hxo_version()} (build ${if own_build_id() == "" { "unstamped" } else { own_build_id() }}, ${update_platform()}) listening on ${scheme}://${ln.addr()} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
+    os.stdio.println("Workspace: ${canonicalize_path(os.fs, cfg.workspace)}")
     if use_tls { os.stdio.println("TLS: ${dtls.label}${if dtls.pin != "" { ", pin sha256 ${dtls.pin}" } else { "" }}") }
     for ln_out in daemon_access_lines(base_url, "${scheme}://<this host>:${host_port(ln.addr())}", token, dtls.pin, public, os.stdio.stdout_is_tty()) {
       os.stdio.println(ln_out)

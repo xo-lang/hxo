@@ -1387,6 +1387,13 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
   border-radius: 8px; padding: 5px 9px; font-size: 13px; width: 140px;
 }
 .set-details { margin-top: 22px; }
+/* Settings, Profile */
+.set-input-wide { width: 220px; }
+.set-select { width: 260px; }
+.set-select .ui-select-btn { padding: 5px 9px; font-size: 13px; border-radius: 8px; }
+.set-clocks { margin: 0; min-width: 300px; }
+#prof-msg { margin-right: 10px; }
+.set-err { color: var(--err); }
 .set-details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 8px; }
 @media (max-width: 720px) {
   .settings-card { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }

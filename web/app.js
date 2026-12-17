@@ -4773,6 +4773,7 @@ async function cancelRun() {
 // ~/.hxo/config.json.
 const SETTINGS_PAGES = [
   { id: 'general', label: 'General', sub: 'How conversations are shown, and where terminals publish their sessions.' },
+  { id: 'profile', label: 'Profile', sub: 'Your first name and time zone, saved on this server.' },
   { id: 'appearance', label: 'Appearance', sub: 'Colors of the Web UI.' },
   { id: 'plugins', label: 'Plugins', sub: 'Ambient plugins of this server. A change applies at once, with no restart.' },
   { id: 'access', label: 'Access', sub: 'How this browser is signed in to the server.' },
@@ -4819,6 +4820,62 @@ async function openSettings(page) {
   const r = await api('/web/settings');
   settingsData = r.ok ? r.data : null;
   renderSettings();
+}
+
+// Settings, Profile: the first name and time zone from the first setup
+// (GET/POST /user), with this server's clock beside yours.
+async function loadSettingsProfile() {
+  const r = await api('/user');
+  const host = el('set-profile');
+  if (!host || settingsPage !== 'profile') return;
+  if (!r.ok || !r.data) { host.innerHTML = '<p class="set-sub">Could not load your profile from the server.</p>'; return; }
+  const info = r.data;
+  const sys = info.system || {};
+  let zoneVal = info.time_zone || browserTimeZone();
+  const zones = timeZoneNames();
+  if (!zones.includes(zoneVal)) zones.unshift(zoneVal);
+  host.innerHTML = settingsGroup('You',
+    settingsRow('First name', 'Hxo greets you with it.', `<input id="prof-name" class="set-input set-input-wide" maxlength="40" autocomplete="given-name" spellcheck="false"/>`) +
+    settingsRow('Time zone', 'Times are read in this zone.', '<div id="prof-zone" class="ui-select-host set-select"></div>') +
+    settingsRow('Clocks', '', '<div class="setup-clocks set-clocks">' +
+      `<div><span class="setup-k">System time</span><span class="setup-v">${esc(clock12(sys.time))} ${esc(sys.abbreviation || '')}</span><span class="setup-z">${esc(sys.zone || 'UTC')}</span></div>` +
+      '<div><span class="setup-k">Your time</span><span class="setup-v" id="prof-user-time"></span><span class="setup-z" id="prof-user-zone"></span></div></div>') +
+    settingsRow('', '', '<span id="prof-msg" class="set-muted"></span><button class="btn btn-sm btn-accent" id="prof-save">Save</button>'));
+  const nameIn = el('prof-name');
+  nameIn.value = info.first_name || '';
+  const showUser = () => {
+    let t = '';
+    let abbr = '';
+    try {
+      t = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: zoneVal });
+      abbr = (new Intl.DateTimeFormat([], { timeZone: zoneVal, timeZoneName: 'short' }).formatToParts(new Date()).find((p) => p.type === 'timeZoneName') || {}).value || '';
+    } catch (_) {}
+    el('prof-user-time').textContent = `${t} ${abbr}`.trim();
+    el('prof-user-zone').textContent = zoneVal;
+  };
+  uiSelect(el('prof-zone'), {
+    options: zones.map((z) => ({ value: z, label: z.replace(/_/g, ' ') })),
+    value: zoneVal, search: true, label: 'Time zone',
+    onChange: (v) => { zoneVal = v; showUser(); },
+  });
+  showUser();
+  el('prof-save').addEventListener('click', async () => {
+    const msg = el('prof-msg');
+    const res = await api('/user', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ first_name: nameIn.value.trim(), time_zone: zoneVal }),
+    });
+    if (!res.ok) {
+      msg.textContent = (res.data && res.data.error) || 'Saving failed.';
+      msg.classList.add('set-err');
+      return;
+    }
+    msg.classList.remove('set-err');
+    msg.textContent = 'Saved';
+    userInfo = res.data;
+    updateNewChatView();
+  });
 }
 
 async function openSettingsDrawer() { await openSettings('general'); }
@@ -4875,6 +4932,9 @@ function renderSettings() {
       uiSeg([{ label: 'Light', on: pal === 'light', onclick: "setPalette('light')" }, { label: 'Dark', on: pal === 'dark', onclick: "setPalette('dark')" }])));
     body += settingsGroup('Theme', settingsRow('Theme plugin', 'The theme comes from a theme plugin; turn one on under Plugins.',
       '<button class="btn btn-sm" onclick="openSettings(\'plugins\')">Plugins</button>'));
+  } else if (settingsPage === 'profile') {
+    body += '<div id="set-profile"><p class="set-sub">Loading…</p></div>';
+    loadSettingsProfile();
   } else if (settingsPage === 'plugins') {
     body += '<div id="set-plugins"><p class="set-sub">Loading…</p></div>';
     loadSettingsPlugins();
