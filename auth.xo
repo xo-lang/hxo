@@ -79,7 +79,8 @@ pub fn web_link(base: Str, path: Str) -> Str {
 /// itself only for `Client.get`).
 pub fn authed_request(req: http.Request) -> http.Request {
   match req.url.password {
-    Some(p) => if req.url.user != "" && p != "" { req.with_basic_auth(req.url.user, p) } else { req }
+    // A computer's key never leaves it (hub_request signs with it instead).
+    Some(p) => if req.url.user != "" && p != "" && !p.starts_with(DEVICE_KEY_PREFIX) { req.with_basic_auth(req.url.user, p) } else { req }
     None => req
   }
 }

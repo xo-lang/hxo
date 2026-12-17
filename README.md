@@ -97,7 +97,7 @@ After an upgrade, the next `hxo` restarts an idle daemon of an older build.
 
 `--workspace DIR` sets the default folder for new sessions and acts exactly like starting in `DIR`: relative paths in other flags, and MCP and plugin servers, resolve inside it.
 
-**Connecting a computer to a hub.** The first `hxo daemon --hub URL` shows a link and a code, and opens the link in a browser (`HXO_NO_BROWSER=1` only prints it). Sign in to the hub there (token or passkey), check the code, and approve. The computer gets a credential of its own, saved as a remote in `~/.hxo/remote.json`; later runs connect without asking. That credential only lets the computer publish its sessions: it cannot read or drive anything else on the hub, and the hub keeps only its hash. Remove a computer under Settings → Access → Connected computers: its connection ends at once.
+**Connecting a computer to a hub.** The first `hxo daemon --hub URL` shows a link and a code, and opens the link in a browser (`HXO_NO_BROWSER=1` only prints it). Sign in to the hub there (token or passkey), check the code, and approve. The computer makes its own Ed25519 key and sends the hub only the public half; the key stays in `~/.hxo/remote.json` (readable only by you) and later runs connect without asking. Every request to the hub is signed (method, path, query, time, a one-time nonce and the body's hash), so nothing reusable crosses the network: a recorded request is refused after five minutes or a second time. The key only lets the computer publish its sessions: it cannot read or drive anything else on the hub. Computers approved before keys switch to one the next time they connect. Remove a computer under Settings → Access → Connected computers: its connection ends at once.
 
 ### Access
 
@@ -106,7 +106,7 @@ After an upgrade, the next `hxo` restarts an idle daemon of an older build.
 | Access token | Required on every request: `Authorization: Bearer`, Basic auth, cookie, or a `?token=` link |
 | Browser sign-in | A valid token sets an HttpOnly, SameSite=Strict cookie for 30 days. Sign out under Settings → Access |
 | Passkeys | Over HTTPS (or on localhost), Settings → Access sets up Face ID, Touch ID or a security key; the sign-in page then offers it. Keys are kept in `~/.hxo/passkeys.json` |
-| Connected computers | `hxo daemon --hub` credentials open only the tunnel; listed and removed under Settings → Access |
+| Connected computers | `hxo daemon --hub` computers sign each request with their own Ed25519 key, which opens only the tunnel; listed and removed under Settings → Access |
 | Rate limit | 5 wrong tokens per client per minute (30 overall) lock the form for a minute; clients sending the token are unaffected |
 | Host checks | Non-local host names are refused unless the server listens publicly; cross-site writes are refused |
 | TLS | Public listeners use TLS by default, with a self-signed certificate verified by its pin |

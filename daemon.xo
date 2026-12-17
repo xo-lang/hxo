@@ -365,7 +365,7 @@ pub fn build_daemon_router(
   rc_target: Mutex[Str]? = None,
   /// Set to end the tunnel's wait before it reconnects (a new hub).
   rc_kick: Atomic[Bool]? = None,
-) -> http.Router uses (clock, env, fs, net.dial, proc, sync) {
+) -> http.Router uses (clock, env, fs, net.dial, proc, rand, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
   let owners = new_owner_cache()

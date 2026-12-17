@@ -1,3 +1,8 @@
+use std/base64
+use std/crypto
+use std/http
+
+
 test "connecting a computer: a code is approved once, its credential works until removed; denied and expired codes give nothing" uses (clock, fs, sync) {
   let dir = "/tmp/xo_hxo_device_${os.clock.now().unix_millis()}"
   defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup device test") }
@@ -8,9 +13,9 @@ test "connecting a computer: a code is approved once, its credential works until
   let (code, dsecret) = s.start(secret, "Laptop", now)
   expect(code.len()) == 9
   expect(code[4..5]) == "-"
-  expect(s.poll(dsecret, now)) == ("pending", "")
+  expect(s.poll(dsecret, now)) == ("pending", "", "")
   // A wrong secret learns nothing.
-  expect(s.poll("not-the-secret", now)) == ("expired", "")
+  expect(s.poll("not-the-secret", now)) == ("expired", "", "")
   // Codes are matched without regard to case.
   match s.pending(code.to_lower(), now) {
     Some(c) => expect(c.name) == "Laptop"
@@ -19,11 +24,11 @@ test "connecting a computer: a code is approved once, its credential works until
   expect(s.decide(os.fs, secret, code, true, now + 1000)) == Some("Laptop")
   // Approved once: a second approval finds nothing.
   expect(s.decide(os.fs, secret, code, true, now + 1000)) == None
-  let (st, tok) = s.poll(dsecret, now + 2000)
+  let (st, tok, _) = s.poll(dsecret, now + 2000)
   expect(st) == "approved"
   expect(tok.starts_with(DEVICE_TOKEN_PREFIX)) == true
   // Handed out once.
-  expect(s.poll(dsecret, now + 3000)) == ("expired", "")
+  expect(s.poll(dsecret, now + 3000)) == ("expired", "", "")
 
   // The credential: only its hash is kept.
   let ds = load_devices(os.fs, s.file)
@@ -45,12 +50,12 @@ test "connecting a computer: a code is approved once, its credential works until
   // Denied.
   let (code2, sec2) = s.start(secret, "Other", now)
   expect(s.decide(os.fs, secret, code2, false, now)) == Some("Other")
-  expect(s.poll(sec2, now)) == ("denied", "")
+  expect(s.poll(sec2, now)) == ("denied", "", "")
   expect(load_devices(os.fs, s.file).len()) == 0
   // Expired.
   let (code3, sec3) = s.start(secret, "Late", now)
   expect(s.decide(os.fs, secret, code3, true, now + DEVICE_CODE_MS + 1)) == None
-  expect(s.poll(sec3, now + DEVICE_CODE_MS + 1)) == ("expired", "")
+  expect(s.poll(sec3, now + DEVICE_CODE_MS + 1)) == ("expired", "", "")
   // Two codes at once differ.
   let (a, _) = s.start(secret, "A", now)
   let (b, _) = s.start(secret, "B", now)
@@ -63,4 +68,62 @@ test "a hub's saved remote is named after its first label, uniquely" {
   expect(hub_remote_name("http://127.0.0.1:7781", [])) == "127-0-0-1"
   expect(hub_remote_name("http://localhost:7781", [])) == "localhost"
   expect(hub_base("https://hxo:secret@hub.example/ ")) == "https://hub.example"
+}
+
+test "a computer with a key: approved without a bearer credential, each request signed once, refused when tampered, late, replayed or removed" uses (clock, fs, sync) {
+  let dir = "/tmp/xo_hxo_devkey_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup device key test") }
+  let s = new_device_state("${dir}/.hxo/devices.json")
+  let now = 7000000
+  let seed = crypto.sha256("test seed".bytes())
+  let pubkey = base64.encode(crypto.ed25519_public_key(seed), base64.Base64.RawUrl)
+
+  let (code, dsecret) = s.start("hub-secret", "Laptop", now, pubkey)
+  expect(s.decide(os.fs, "hub-secret", code, true, now)) == Some("Laptop")
+  let (st, tok, id) = s.poll(dsecret, now)
+  expect(st) == "approved"
+  // No bearer credential: the computer signs with its own key.
+  expect(tok) == ""
+  expect(id.len()) == 12
+  let ds = load_devices(os.fs, s.file)
+  expect(ds[0].pubkey) == pubkey
+  expect(ds[0].hash) == ""
+  expect(device_key_credential(id, "SEED").starts_with(DEVICE_KEY_PREFIX)) == true
+
+  let signed = fn(method: Str, u: Str, body: Bytes, ts: Int, nonce: Str) -> http.Request {
+    let r = http.new_request(method, u, {}, body)
+    let msg = device_sig_message(method, r.url.path, r.url.query, "${ts}", nonce, body)
+    let sig = base64.encode(crypto.ed25519_sign(seed, msg), base64.Base64.RawUrl)
+    r.with_header(DEVICE_SIG_HEADER, "v1 ${id} ${ts} ${nonce} ${sig}")
+  }
+  let u = "http://hub.test/tunnel/t1/reply/r1?kind=full"
+  let ok_req = signed("POST", u, b"answer", now, "0123456789abcdef01")
+  match s.check_signature(os.fs, ok_req, now + 1000) {
+    Ok(d) => expect(d.id) == id
+    Err(e) => expect(e) == "accepted"
+  }
+  // The same request again: refused.
+  expect(s.check_signature(os.fs, ok_req, now + 2000).is_err()) == true
+  // A changed body, path or query: refused.
+  let r2 = signed("POST", u, b"answer", now, "0123456789abcdef02")
+  expect(s.check_signature(os.fs, http.new_request("POST", u, {}, b"other").with_header(DEVICE_SIG_HEADER, r2.header(DEVICE_SIG_HEADER) ?? ""), now).is_err()) == true
+  let r3 = signed("POST", u, b"answer", now, "0123456789abcdef03")
+  expect(s.check_signature(os.fs, http.new_request("POST", "http://hub.test/tunnel/t1/reply/r1?kind=end", {}, b"answer").with_header(DEVICE_SIG_HEADER, r3.header(DEVICE_SIG_HEADER) ?? ""), now).is_err()) == true
+  // Too old, or signed by another key: refused.
+  expect(s.check_signature(os.fs, signed("POST", u, b"x", now, "0123456789abcdef04"), now + DEVICE_SIG_WINDOW_MS + 1).is_err()) == true
+  let other = crypto.sha256("another seed".bytes())
+  let r5 = http.new_request("POST", u, {}, b"x")
+  let sig5 = base64.encode(crypto.ed25519_sign(other, device_sig_message("POST", r5.url.path, r5.url.query, "${now}", "0123456789abcdef05", b"x")), base64.Base64.RawUrl)
+  expect(s.check_signature(os.fs, r5.with_header(DEVICE_SIG_HEADER, "v1 ${id} ${now} 0123456789abcdef05 ${sig5}"), now).is_err()) == true
+  // Removed: refused.
+  expect(s.remove(os.fs, id)) == true
+  expect(s.check_signature(os.fs, signed("POST", u, b"x", now, "0123456789abcdef06"), now).is_err()) == true
+
+  // A computer approved before keys switches to one: its bearer credential stops working.
+  let (c2, sec2) = s.start("hub-secret", "Old", now)
+  let _ = s.decide(os.fs, "hub-secret", c2, true, now)
+  let (_, old_tok, old_id) = s.poll(sec2, now)
+  expect(old_tok.starts_with(DEVICE_TOKEN_PREFIX)) == true
+  expect(s.set_key(os.fs, old_id, pubkey)) == true
+  expect(s.check(os.fs, old_tok, now) == None) == true
 }

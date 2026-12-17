@@ -344,7 +344,7 @@ pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomi
 /// `hub_of()` before each attempt, so a restarted hub is found) and answers
 /// what comes down it from its own server at `local_url`. Returns when
 /// `alive` goes false. `connected` holds the hub's URL while connected.
-pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None) uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var backoff = 1000
   while alive.get() {
     let hub = hub_of()
@@ -371,13 +371,13 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
 }
 
 /// One connection to the hub, until it drops; true when it was made.
-fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)]) -> Bool uses (clock, net.dial, sync) {
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)]) -> Bool uses (clock, net.dial, rand, sync) {
   let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
   // One client for every reply of this connection: its pool keeps the TLS
   // connections to the hub open between replies (a new one per reply costs
   // a TCP and a TLS handshake: about two round trips over the internet).
   let reply_c = hxo_client(os.net, 30s, hub)
-  let req = authed_request(http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}", {"Accept": "text/event-stream"}, b""))
+  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}", {"Accept": "text/event-stream"}, b""))
   var stream = c.open(req) ?? _ => return false
   var tid = ""
   defer { stream.close() }
@@ -429,8 +429,8 @@ fn url_escape_q(s: Str) -> Str {
   url.query_escape(s)
 }
 
-fn tunnel_post(c: http.Client, hub: Str, tid: Str, rid: Str, kind: Str, body: Bytes) -> Bool uses net.dial {
-  let req = authed_request(http.new_request("POST", "${hub}/tunnel/${tid}/reply/${rid}?kind=${kind}", {"Content-Type": "application/octet-stream"}, body))
+fn tunnel_post(os: Os, c: http.Client, hub: Str, tid: Str, rid: Str, kind: Str, body: Bytes) -> Bool uses (clock, net.dial, rand) {
+  let req = hub_request(os, http.new_request("POST", "${hub}/tunnel/${tid}/reply/${rid}?kind=${kind}", {"Content-Type": "application/octet-stream"}, body))
   match c.send(req) {
     Ok(r) => r.status == 200
     Err(_) => false
@@ -438,7 +438,7 @@ fn tunnel_post(c: http.Client, hub: Str, tid: Str, rid: Str, kind: Str, body: By
 }
 
 /// Runs one request from the hub against this CLI's own server and sends the answer back.
-fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: Str, v: json.Value, alive: Atomic[Bool]) uses (clock, net.dial, sync) {
+fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: Str, v: json.Value, alive: Atomic[Bool]) uses (clock, net.dial, rand, sync) {
   let rid = ambient.get_str(v, "rid")
   let method = ambient.get_str(v, "method")
   let p = ambient.get_str(v, "path")
@@ -457,7 +457,7 @@ fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: St
     Ok(x) => x
     Err(e) => {
       let full = ambient.jobj([("status", ambient.jint(502)), ("headers", ambient.jobj([("Content-Type", ambient.jstr("application/json"))])), ("body", ambient.jstr(base64.encode(ambient.jobj([("error", ambient.jstr("${e}"))]).encode().bytes())))])
-      let _ = tunnel_post(reply_c, hub, tid, rid, "full", full.encode().bytes())
+      let _ = tunnel_post(os, reply_c, hub, tid, rid, "full", full.encode().bytes())
       return
     }
   }
@@ -474,20 +474,20 @@ fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: St
   if !ct.starts_with("text/event-stream") {
     let all = s.read_all() ?? _ => b""
     let full = ambient.jobj([("status", ambient.jint(head.status)), ("headers", ambient.jobj(head_hs)), ("body", ambient.jstr(base64.encode(all)))])
-    let _ = tunnel_post(reply_c, hub, tid, rid, "full", full.encode().bytes())
+    let _ = tunnel_post(os, reply_c, hub, tid, rid, "full", full.encode().bytes())
     return
   }
   let hd = ambient.jobj([("status", ambient.jint(head.status)), ("headers", ambient.jobj(head_hs))])
-  if !tunnel_post(reply_c, hub, tid, rid, "head", hd.encode().bytes()) { return }
+  if !tunnel_post(os, reply_c, hub, tid, rid, "head", hd.encode().bytes()) { return }
   while alive.get() {
     let chunk = match s.read(16384) {
       Ok(Some(b)) => b
       _ => break
     }
     // The browser went away (410): stop reading.
-    if !tunnel_post(reply_c, hub, tid, rid, "data", chunk) { return }
+    if !tunnel_post(os, reply_c, hub, tid, rid, "data", chunk) { return }
   }
-  let _ = tunnel_post(reply_c, hub, tid, rid, "end", b"")
+  let _ = tunnel_post(os, reply_c, hub, tid, rid, "end", b"")
 }
 
 /// The hub this terminal is connected to ("" when none).
@@ -497,10 +497,10 @@ pub fn tunnel_hub_url(connected: Mutex[(Str, Str)]) -> Str uses sync {
 
 /// Tells the hub this terminal is leaving, so its sessions go at once.
 /// Call before cancelling the tunnel's task (a cancelled task's request fails).
-pub fn tunnel_goodbye(os: Os, connected: Mutex[(Str, Str)]) uses (net.dial, sync) {
+pub fn tunnel_goodbye(os: Os, connected: Mutex[(Str, Str)]) uses (clock, net.dial, rand, sync) {
   let (hub, tid) = connected.with(fn(s: (Str, Str)) -> (Str, Str) { s })
   if hub == "" || tid == "" { return }
-  let bye = authed_request(http.new_request("POST", "${hub}/tunnel/${tid}/close", {}, b""))
+  let bye = hub_request(os, http.new_request("POST", "${hub}/tunnel/${tid}/close", {}, b""))
   let _ = hxo_client(os.net, 3s, hub).send(bye).ignore_err("tunnel close")
 }
 

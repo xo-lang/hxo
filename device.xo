@@ -6,10 +6,18 @@
 // The daemon, asking every two seconds, then gets a credential for this
 // computer alone, saves it as a remote (~/.hxo/remote.json) and connects.
 //
-// A computer's credential opens only the hub's tunnel (`/tunnel/*`, where a
+// Each computer has its own Ed25519 key: it makes the key, sends only the
+// public half with its request for a code, and signs every request to the
+// hub's tunnel (method, path, query, a timestamp, a one-time nonce and the
+// body's SHA-256). Nothing reusable crosses the network: a recorded request
+// is refused after five minutes or a second time. The hub keeps the public
+// keys in ~/.hxo/devices.json; removing a computer in Settings refuses it at
+// once. Computers approved before keys keep a bearer credential (hxd_, the
+// hub keeps its SHA-256) until they connect once and switch to a key.
+//
+// A computer's key opens only the hub's tunnel (`/tunnel/*`, where a
 // computer publishes its sessions): it cannot read or drive the hub's own
-// sessions. The hub keeps only its SHA-256, in ~/.hxo/devices.json; removing
-// the computer in Settings refuses it at once.
+// sessions.
 use github.com/xo-lang/ambient
 use std/base64
 use std/crypto
@@ -21,8 +29,10 @@ use std/path
 pub struct Device {
   id: Str
   name: Str
-  /// SHA-256 (hex) of its credential.
-  hash: Str
+  /// SHA-256 (hex) of its bearer credential; "" for a computer with a key.
+  hash: Str = ""
+  /// Its Ed25519 public key (base64url); "" for one with a bearer credential.
+  pubkey: Str = ""
   created_ms: Int
   last_ms: Int = 0
 }
@@ -36,8 +46,12 @@ pub struct DeviceCode {
   expires_ms: Int
   /// "pending", "approved" or "denied".
   state: Str = "pending"
-  /// The credential handed out once, on approval.
+  /// The credential handed out once, on approval (a computer without a key).
   token: Str = ""
+  /// The computer's public key, sent with its request for a code.
+  pubkey: Str = ""
+  /// The computer's id once approved.
+  dev_id: Str = ""
 }
 
 /// How long a code may be approved.
@@ -46,6 +60,19 @@ pub const DEVICE_CODE_MS: Int = 10 * 60 * 1000
 /// Credentials of computers start with this, so a stray one is recognisable.
 pub const DEVICE_TOKEN_PREFIX: Str = "hxd_"
 
+/// A saved remote's credential for a computer with a key: `hxk_ID.SEED`. It
+/// stays on the computer: requests carry a signature made with it instead.
+pub const DEVICE_KEY_PREFIX: Str = "hxk_"
+
+/// The header a computer signs its requests with: `v1 ID TS NONCE SIG`.
+pub const DEVICE_SIG_HEADER: Str = "X-Hxo-Signature"
+
+/// How far a signed request's time may be from the hub's.
+pub const DEVICE_SIG_WINDOW_MS: Int = 5 * 60 * 1000
+
+/// Whether `c` is a computer's credential (a key or a bearer one).
+pub fn is_device_credential(c: Str) -> Bool { c.starts_with(DEVICE_KEY_PREFIX) || c.starts_with(DEVICE_TOKEN_PREFIX) }
+
 pub struct DeviceState {
   file: Str
   codes: Mutex[List[DeviceCode]]
@@ -53,10 +80,12 @@ pub struct DeviceState {
   store: Mutex[Int]
   /// Computers removed while this server runs: their open connections end.
   removed: Mutex[List[Str]]
+  /// Nonces of signed requests seen in the last window ("ID NONCE" -> time).
+  nonces: Mutex[Map[Str, Int]]
 }
 
 pub fn new_device_state(file: Str) -> DeviceState {
-  DeviceState{file: file, codes: Mutex.new([]), seq: Atomic.new(0), store: Mutex.new(0), removed: Mutex.new([])}
+  DeviceState{file: file, codes: Mutex.new([]), seq: Atomic.new(0), store: Mutex.new(0), removed: Mutex.new([]), nonces: Mutex.new({})}
 }
 
 /// Whether the computer `id` was removed while this server runs.
@@ -103,8 +132,9 @@ pub fn load_devices(fs: Fs, file: Str) -> List[Device] uses fs {
       for it in items {
         let id = ambient.get_str(it, "id")
         let h = ambient.get_str(it, "hash")
-        if id == "" || h == "" { continue }
-        out.push(Device{id: id, name: ambient.get_str(it, "name"), hash: h, created_ms: ambient.get_int(it, "created_ms", 0), last_ms: ambient.get_int(it, "last_ms", 0)})
+        let pk = ambient.get_str(it, "pubkey")
+        if id == "" || (h == "" && pk == "") { continue }
+        out.push(Device{id: id, name: ambient.get_str(it, "name"), hash: h, pubkey: pk, created_ms: ambient.get_int(it, "created_ms", 0), last_ms: ambient.get_int(it, "last_ms", 0)})
       }
     }
     _ => {}
@@ -120,6 +150,7 @@ fn save_devices(fs: Fs, file: Str, ds: List[Device]) -> Bool uses fs {
       ("id", ambient.jstr(d.id)),
       ("name", ambient.jstr(d.name)),
       ("hash", ambient.jstr(d.hash)),
+      ("pubkey", ambient.jstr(d.pubkey)),
       ("created_ms", ambient.jint(d.created_ms)),
       ("last_ms", ambient.jint(d.last_ms)),
     ]))
@@ -139,13 +170,13 @@ fn save_devices(fs: Fs, file: Str, ds: List[Device]) -> Bool uses fs {
 }
 
 /// A new code for a computer called `name`: (code, the daemon's secret).
-pub fn (s: DeviceState) start(secret: Str, name: Str, now_ms: Int) -> (Str, Str) uses sync {
+pub fn (s: DeviceState) start(secret: Str, name: Str, now_ms: Int, pubkey: Str = "") -> (Str, Str) uses sync {
   let code = code_from(s.unguessable(secret, "code", now_ms))
   let dsecret = base64.encode(s.unguessable(secret, "secret", now_ms), base64.Base64.RawUrl)
   var nm = name.trim()
   if nm == "" { nm = "A computer" }
   if nm.len() > 60 { nm = nm[0..60] }
-  let entry = DeviceCode{code: code, secret_hash: sha_hex(dsecret), name: nm, expires_ms: now_ms + DEVICE_CODE_MS}
+  let entry = DeviceCode{code: code, secret_hash: sha_hex(dsecret), name: nm, expires_ms: now_ms + DEVICE_CODE_MS, pubkey: pubkey}
   s.codes.with(fn(var cs: List[DeviceCode]) {
     var keep: List[DeviceCode] = []
     for c in cs { if c.expires_ms > now_ms { keep.push(c) } }
@@ -178,32 +209,34 @@ pub fn (s: DeviceState) decide(fs: Fs, secret: Str, code: Str, approve: Bool, no
     })
     return Some(found.name)
   }
-  let token = DEVICE_TOKEN_PREFIX + base64.encode(s.unguessable(secret, "token", now_ms), base64.Base64.RawUrl)
-  let id = sha_hex(token)[0..12]
-  let dev = Device{id: id, name: found.name, hash: sha_hex(token), created_ms: now_ms}
+  // A computer that sent a key gets none: it signs with its own.
+  let token = if found.pubkey != "" { "" } else { DEVICE_TOKEN_PREFIX + base64.encode(s.unguessable(secret, "token", now_ms), base64.Base64.RawUrl) }
+  let id = if found.pubkey != "" { sha_hex(found.pubkey)[0..12] } else { sha_hex(token)[0..12] }
+  let dev = Device{id: id, name: found.name, hash: if token != "" { sha_hex(token) } else { "" }, pubkey: found.pubkey, created_ms: now_ms}
   let saved = s.store.with(fn(var _n: Int) -> Bool {
-    var cur = load_devices(fs, s.file)
+    var cur: List[Device] = []
+    for x in load_devices(fs, s.file) { if x.id != dev.id { cur.push(x) } }
     cur.push(dev)
     save_devices(fs, s.file, cur)
   })
   if !saved { return None }
   s.codes.with(fn(var cs: List[DeviceCode]) {
-    cs = cs.map(fn(c: DeviceCode) -> DeviceCode { if c.code == want { var d = c; d.state = "approved"; d.token = token; d } else { c } })
+    cs = cs.map(fn(c: DeviceCode) -> DeviceCode { if c.code == want { var d = c; d.state = "approved"; d.token = token; d.dev_id = id; d } else { c } })
   })
   Some(found.name)
 }
 
-/// What the daemon holding `dsecret` gets when it asks: ("pending", ""),
-/// ("approved", credential) once (the code is used up), ("denied", "") or
-/// ("expired", "").
-pub fn (s: DeviceState) poll(dsecret: Str, now_ms: Int) -> (Str, Str) uses sync {
+/// What the daemon holding `dsecret` gets when it asks: (state, bearer
+/// credential, computer id). "approved" comes once (the code is used up), with
+/// the id, and a bearer credential only for a computer that sent no key.
+pub fn (s: DeviceState) poll(dsecret: Str, now_ms: Int) -> (Str, Str, Str) uses sync {
   let h = sha_hex(dsecret)
-  s.codes.with(fn(var cs: List[DeviceCode]) -> (Str, Str) {
-    var out = ("expired", "")
+  s.codes.with(fn(var cs: List[DeviceCode]) -> (Str, Str, Str) {
+    var out = ("expired", "", "")
     var keep: List[DeviceCode] = []
     for c in cs {
       if c.secret_hash == h && c.expires_ms > now_ms {
-        out = (c.state, c.token)
+        out = (c.state, c.token, c.dev_id)
         // Handed out or refused: the code is done.
         if c.state != "pending" { continue }
       }
@@ -222,15 +255,117 @@ pub fn (s: DeviceState) check(fs: Fs, token: Str, now_ms: Int) -> Device? uses (
   var found: Device? = None
   for d in ds { if crypto.equal(d.hash.bytes(), h.bytes()) { found = Some(d) } }
   let d = found ?? return None
-  // Note the time, at most once a minute (every tunnel reply comes here).
-  if now_ms - d.last_ms > 60000 {
-    s.store.with(fn(var _n: Int) {
-      var cur = load_devices(fs, s.file)
-      for (i, x) in cur.indexed() { if x.id == d.id { var u = x; u.last_ms = now_ms; cur[i] = u } }
-      let _ = save_devices(fs, s.file, cur)
-    })
-  }
+  s.note_seen(fs, d, now_ms)
   Some(d)
+}
+
+/// Notes that `d` was just seen, at most once a minute (every tunnel reply comes here).
+fn (s: DeviceState) note_seen(fs: Fs, d: Device, now_ms: Int) uses (fs, sync) {
+  if now_ms - d.last_ms <= 60000 { return }
+  s.store.with(fn(var _n: Int) {
+    var cur = load_devices(fs, s.file)
+    for (i, x) in cur.indexed() { if x.id == d.id { var u = x; u.last_ms = now_ms; cur[i] = u } }
+    let _ = save_devices(fs, s.file, cur)
+  })
+}
+
+/// The computer that signed `req`, or why the signature is refused.
+pub fn (s: DeviceState) check_signature(fs: Fs, req: http.Request, now_ms: Int) -> Device ! Str uses (fs, sync) {
+  let parts = (req.header(DEVICE_SIG_HEADER) ?? "").trim().split(" ")
+  if parts.len() != 5 || parts[0] != "v1" { return Err("malformed signature") }
+  let (id, ts_s, nonce, sig_s) = (parts[1], parts[2], parts[3], parts[4])
+  let ts = Int.parse(ts_s) ?? return Err("malformed signature time")
+  let skew = if now_ms > ts { now_ms - ts } else { ts - now_ms }
+  if skew > DEVICE_SIG_WINDOW_MS { return Err("the signature's time is more than five minutes off: check this computer's clock") }
+  if nonce.len() < 16 || nonce.len() > 64 { return Err("malformed signature nonce") }
+  var found: Device? = None
+  for d in load_devices(fs, s.file) { if d.id == id && d.pubkey != "" { found = Some(d) } }
+  let d = found ?? return Err("unknown computer")
+  let pubk = base64.decode(d.pubkey, base64.Base64.RawUrl) ?? _ => return Err("bad stored key")
+  let sig = base64.decode(sig_s, base64.Base64.RawUrl) ?? _ => return Err("malformed signature")
+  let msg = device_sig_message(req.method, req.path, req.url.query, ts_s, nonce, req.body)
+  if !crypto.ed25519_verify(pubk, msg, sig) { return Err("the signature does not match") }
+  // Each nonce once: a recorded request cannot be sent again.
+  let fresh = s.nonces.with(fn(var m: Map[Str, Int]) -> Bool {
+    let k = "${id} ${nonce}"
+    if m.get(k).is_some() { return false }
+    if m.len() > 50000 {
+      var keep: Map[Str, Int] = {}
+      for (kk, t) in m { if now_ms - t <= 2 * DEVICE_SIG_WINDOW_MS { keep.put(kk, t) } }
+      m = keep
+    }
+    m.put(k, now_ms)
+    true
+  })
+  if !fresh { return Err("this signed request was already used") }
+  s.note_seen(fs, d, now_ms)
+  Ok(d)
+}
+
+/// What a computer signs: the request's method, path, query (sorted, without
+/// any token), time, nonce and the SHA-256 of its body.
+pub fn device_sig_message(method: Str, p: Str, query: Map[Str, Str], ts: Str, nonce: Str, body: Bytes) -> Bytes {
+  var keys: List[Str] = []
+  for (k, _) in query { if k != "token" { keys.push(k) } }
+  keys = keys.sort()
+  var q: List[Str] = []
+  for k in keys { q.push("${k}=${query.get(k) ?? ""}") }
+  "hxo-device-sig-v1\n${method}\n${p}\n${q.join("&")}\n${ts}\n${nonce}\n${crypto.sha256(body).to_hex()}".bytes()
+}
+
+/// A new key for this computer: (its seed, kept here; its public key, sent to the hub), both base64url.
+pub fn new_device_key(os: Os) -> (Str, Str) uses rand {
+  let seed = os.rand.bytes(32)
+  (base64.encode(seed, base64.Base64.RawUrl), base64.encode(crypto.ed25519_public_key(seed), base64.Base64.RawUrl))
+}
+
+/// The saved credential of a computer with a key.
+pub fn device_key_credential(id: Str, seed: Str) -> Str { "${DEVICE_KEY_PREFIX}${id}.${seed}" }
+
+/// (id, seed bytes) of a key credential.
+fn parse_key_credential(c: Str) -> (Str, Bytes)? {
+  if !c.starts_with(DEVICE_KEY_PREFIX) { return None }
+  let rest = c[DEVICE_KEY_PREFIX.len()..c.len()]
+  let dot = rest.find(".") ?? return None
+  let seed = base64.decode(rest[dot + 1..rest.len()], base64.Base64.RawUrl) ?? _ => return None
+  if seed.len() != 32 { return None }
+  Some((rest[0..dot], seed))
+}
+
+/// `req` ready to send to a hub: signed when its URL carries a computer's key
+/// (which is never sent), else with its URL's userinfo as Basic auth.
+pub fn hub_request(os: Os, req: http.Request) -> http.Request uses (clock, rand) {
+  let cred = req.url.password ?? ""
+  match parse_key_credential(cred) {
+    Some((id, seed)) => {
+      let ts = "${os.clock.now().unix_millis()}"
+      let nonce = os.rand.bytes(16).to_hex()
+      let msg = device_sig_message(req.method, req.url.path, req.url.query, ts, nonce, req.body)
+      let sig = base64.encode(crypto.ed25519_sign(seed, msg), base64.Base64.RawUrl)
+      req.with_header(DEVICE_SIG_HEADER, "v1 ${id} ${ts} ${nonce} ${sig}")
+    }
+    None => authed_request(req)
+  }
+}
+
+/// A JSON request to a hub (signed as `hub_request` does): (status, body).
+pub fn hub_json(os: Os, method: Str, url: Str, body: Str, timeout_ms: Int = 15000) -> (Int, json.Value) ! Str uses (clock, net.dial, rand) {
+  let req = hub_request(os, http.new_request(method, url, {"Content-Type": "application/json"}, body.bytes()))
+  let resp = hxo_client(os.net, Duration.from_millis(timeout_ms), url).send(req) ?? e => return Err("${e}")
+  let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => ambient.jobj([])
+  Ok((resp.status, v))
+}
+
+/// Gives the bearer computer `id` the public key `pubkey` in place of its
+/// credential, which stops working. False when there is no such computer.
+pub fn (s: DeviceState) set_key(fs: Fs, id: Str, pubkey: Str) -> Bool uses (fs, sync) {
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur = load_devices(fs, s.file)
+    var hit = false
+    for (i, x) in cur.indexed() { if x.id == id { var u = x; u.pubkey = pubkey; u.hash = ""; cur[i] = u; hit = true } }
+    if hit { let _ = save_devices(fs, s.file, cur) }
+    hit
+  })
 }
 
 /// Forgets the computer `id`; false when there is none.
@@ -270,7 +405,9 @@ pub fn device_public_route(os: Os, s: DeviceState, req: http.Request, secret: St
   if req.method == "POST" && req.path == "/device/start" {
     if s.file == "" { return Some(passkey_err(503, "This hub has no home folder to keep computers in.")) }
     let body = json.parse_value(req.body.to_str_lossy()) ?? _ => ambient.jobj([])
-    let (code, dsecret) = s.start(secret, ambient.get_str(body, "name"), now)
+    let pk = ambient.get_str(body, "public_key").trim()
+    if pk != "" && (base64.decode(pk, base64.Base64.RawUrl) ?? _ => b"").len() != 32 { return Some(passkey_err(400, "public_key must be an Ed25519 key (32 bytes, base64url)")) }
+    let (code, dsecret) = s.start(secret, ambient.get_str(body, "name"), now, pk)
     let scheme = if req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https" { "https" } else { "http" }
     return Some(passkey_json(200, ambient.jobj([
       ("code", ambient.jstr(code)),
@@ -282,9 +419,10 @@ pub fn device_public_route(os: Os, s: DeviceState, req: http.Request, secret: St
   }
   if req.method == "POST" && req.path == "/device/poll" {
     let body = json.parse_value(req.body.to_str_lossy()) ?? _ => ambient.jobj([])
-    let (state, token) = s.poll(ambient.get_str(body, "secret"), now)
+    let (state, token, id) = s.poll(ambient.get_str(body, "secret"), now)
     var f = [("status", ambient.jstr(state))]
     if token != "" { f.push(("token", ambient.jstr(token))) }
+    if id != "" { f.push(("id", ambient.jstr(id))) }
     return Some(passkey_json(if state == "expired" { 404 } else { 200 }, ambient.jobj(f)))
   }
   None
@@ -294,15 +432,34 @@ pub fn device_public_route(os: Os, s: DeviceState, req: http.Request, secret: St
 /// `/device/check` (which answers who it is). None when the request is not one.
 pub fn device_credential_route(os: Os, s: DeviceState, req: http.Request, next: http.Next) -> http.Response? uses (clock, fs, sync) {
   let tunnel = req.path.starts_with("/tunnel/")
-  if !tunnel && req.path != "/device/check" { return None }
-  let t = presented_token(req)
-  if !t.starts_with(DEVICE_TOKEN_PREFIX) { return None }
-  match s.check(os.fs, t, os.clock.now().unix_millis()) {
+  if !tunnel && req.path != "/device/check" && req.path != "/device/upgrade" { return None }
+  let now = os.clock.now().unix_millis()
+  let signed = (req.header(DEVICE_SIG_HEADER) ?? "") != ""
+  let dev: Device? = if signed {
+    match s.check_signature(os.fs, req, now) {
+      Ok(d) => Some(d)
+      Err(e) => return Some(passkey_err(401, "This computer's signature was refused: ${e}. If it was removed, connect it again: hxo daemon --hub URL"))
+    }
+  } else {
+    let t = presented_token(req)
+    if !t.starts_with(DEVICE_TOKEN_PREFIX) { return None }
+    s.check(os.fs, t, now)
+  }
+  match dev {
     Some(d) => if tunnel {
       // The tunnel ends its connection when this computer is removed.
       Some(next(req.with_header(DEVICE_HEADER, d.id)))
+    } else if req.path == "/device/upgrade" {
+      // A computer with a bearer credential switches to a key (once).
+      if req.method != "POST" { return Some(passkey_err(405, "Use POST.")) }
+      if d.pubkey != "" { return Some(passkey_err(409, "This computer already has a key.")) }
+      let body = json.parse_value(req.body.to_str_lossy()) ?? _ => ambient.jobj([])
+      let pk = ambient.get_str(body, "public_key").trim()
+      if (base64.decode(pk, base64.Base64.RawUrl) ?? _ => b"").len() != 32 { return Some(passkey_err(400, "public_key must be an Ed25519 key (32 bytes, base64url)")) }
+      if !s.set_key(os.fs, d.id, pk) { return Some(passkey_err(404, "No such computer.")) }
+      Some(passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("id", ambient.jstr(d.id))])))
     } else {
-      Some(passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("computer", ambient.jstr(d.name))])))
+      Some(passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("computer", ambient.jstr(d.name)), ("key", ambient.jbool(d.pubkey != ""))])))
     }
     None => Some(passkey_err(401, "This computer is not connected to the hub (it was removed, or never approved). Connect it again: hxo daemon --hub URL"))
   }
@@ -431,7 +588,7 @@ pub fn hub_base(hub: Str) -> Str {
 /// The saved remote that connects this computer to `hub`: one that already
 /// works, else a new one approved in a browser (token or passkey) while this
 /// waits. Its name, or why it failed.
-pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses (stdio, sync)) -> Str ! Str uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses (stdio, sync)) -> Str ! Str uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   let base = hub_base(hub)
   if !base.starts_with("https://") && !base.starts_with("http://") { return Err("--hub needs a URL such as https://APP.fly.dev") }
   let rs = load_remotes(os.fs, hxo_dir)
@@ -440,15 +597,37 @@ pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses (stdio, sync)
     if hub_base(r.url) != base { continue }
     existing = r.name
     if r.token == "" { continue }
-    match daemon_http_json(os.net, "GET", "${url_with_access(base, r.token, r.pin)}/device/check", "", 10000) {
+    let at = url_with_access(base, r.token, r.pin)
+    match hub_json(os, "GET", "${at}/device/check", "", 10000) {
       // Works; or the hub cannot be reached now (the connection keeps trying).
-      Ok((code, _)) => if code != 401 { return Ok(r.name) }
+      Ok((code, cv)) => if code != 401 {
+        // Approved before keys: switch to one, so the credential stops crossing the network.
+        if code == 200 && r.token.starts_with(DEVICE_TOKEN_PREFIX) && !ambient.get_bool(cv, "key", false) {
+          let (seed, pubkey) = new_device_key(os)
+          match hub_json(os, "POST", "${at}/device/upgrade", ambient.jobj([("public_key", ambient.jstr(pubkey))]).encode(), 10000) {
+            Ok((200, uv)) => {
+              let id = ambient.get_str(uv, "id")
+              var kept: List[Remote] = []
+              for x in load_remotes(os.fs, hxo_dir) {
+                if x.name == r.name { kept.push(Remote{name: x.name, url: x.url, token: device_key_credential(id, seed), pin: x.pin}) } else { kept.push(x) }
+              }
+              match save_remotes(os.fs, hxo_dir, kept) {
+                Ok(_) => say("[hxo] this computer now signs in to ${base} with its own key.")
+                Err(e) => say("[hxo] switched to a key but could not save it: ${e}")
+              }
+            }
+            _ => {}
+          }
+        }
+        return Ok(r.name)
+      }
       Err(_) => return Ok(r.name)
     }
     say("[hxo] the hub no longer accepts this computer's saved credential; approving it again.")
   }
   let me = computer_name(os)
-  let (code0, sv) = daemon_http_json(os.net, "POST", "${base}/device/start", ambient.jobj([("name", ambient.jstr(me))]).encode(), 15000) ?? e => return Err("could not reach the hub: ${e}")
+  let (seed, pubkey) = new_device_key(os)
+  let (code0, sv) = daemon_http_json(os.net, "POST", "${base}/device/start", ambient.jobj([("name", ambient.jstr(me)), ("public_key", ambient.jstr(pubkey))]).encode(), 15000) ?? e => return Err("could not reach the hub: ${e}")
   if code0 == 404 { return Err("this hub does not support connecting computers yet: update it (scripts/deploy_fly.sh)") }
   if code0 != 200 { return Err("the hub refused (${code0}): ${ambient.get_str(sv, "error")}") }
   let code = ambient.get_str(sv, "code")
@@ -477,7 +656,9 @@ pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses (stdio, sync)
     if status == "pending" { continue }
     if status == "denied" { return Err("the hub's owner denied this computer") }
     if status == "approved" {
-      let tok = ambient.get_str(pv, "token")
+      // A hub that knows keys sends this computer's id; an older one a bearer credential.
+      let id = ambient.get_str(pv, "id")
+      let tok = if ambient.get_str(pv, "token") != "" { ambient.get_str(pv, "token") } else if id != "" { device_key_credential(id, seed) } else { "" }
       if tok == "" { return Err("the hub approved but sent no credential") }
       var names: List[Str] = []
       var kept: List[Remote] = []
@@ -501,5 +682,5 @@ pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses (stdio, sync)
 /// so the browser signs in, but never a computer's credential, which opens
 /// only the tunnel.
 pub fn hub_link(hub: Str, p: Str) -> Str {
-  if url_token(hub).starts_with(DEVICE_TOKEN_PREFIX) { web_link(plain_url(hub), p) } else { web_link(hub, p) }
+  if is_device_credential(url_token(hub)) { web_link(plain_url(hub), p) } else { web_link(hub, p) }
 }

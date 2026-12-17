@@ -321,7 +321,7 @@ pub fn setup_needed(os: Os) -> Bool uses (env, fs.read) {
 /// The walkthrough: connection (and a hub), default mode, providers. With
 /// `all` false only the questions this computer has no answer to yet.
 /// False when cancelled.
-pub fn run_setup(os: Os, ui: SetupUi, all: Bool) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn run_setup(os: Os, ui: SetupUi, all: Bool) -> Bool uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   let root = global_cfg_root(os)
   let hxo_dir = home_hxo_dir(os)
   if ui.screen.is_none() {
@@ -527,7 +527,7 @@ pub fn confirm_folder(os: Os, ui: SetupUi, dir: Str) -> Bool uses (env, fs, proc
 
 /// Before a terminal (`interactive`) or `hxo run` starts in `dir`: setup the
 /// first time, then the folder check. False to exit.
-pub fn start_gate(os: Os, dir: Str, trust: Bool, interactive: Bool, use_tui: Bool = true) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn start_gate(os: Os, dir: Str, trust: Bool, interactive: Bool, use_tui: Bool = true) -> Bool uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   let tty = os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty()
   let need_setup = interactive && tty && setup_needed(os)
   if trust {
