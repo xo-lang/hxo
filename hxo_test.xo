@@ -172,6 +172,20 @@ test "end-to-end turn executes parallel reads, Write/Edit snapshots, verify_nudg
         Err(_) => {}
       }
 
+      // A dry run lists the files and changes nothing.
+      let n_before = (st.get_session(s.id) ?? s).messages.len()
+      let dry = rt.call_service("rewind", ambient.jobj([
+        ("session_id", ambient.jstr(s.id)),
+        ("target_turn", ambient.jint(1)),
+        ("dry_run", ambient.jbool(true)),
+      ]))?
+      match dry.get("files") {
+        Some(json.Value.List(fs)) => expect(fs.len()) == 2
+        _ => expect("no files") == ""
+      }
+      expect((st.get_session(s.id) ?? s).messages.len()) == n_before
+      expect(o.fs.exists("${ws}/new.txt") ?? _ => false) == true
+
       // `/rewind 1`: truncates messages AND rolls back app.xo to `{ 1 }` AND deletes new.txt!
       let rw = rt.call_service("rewind", ambient.jobj([
         ("session_id", ambient.jstr(s.id)),
@@ -871,6 +885,7 @@ test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored 
       let s = st.create_session(o.clock, ws, "edit")
       var s_mut = s
       for idx in 0..8 {
+        s_mut.turn_msg_offsets.put(idx * 2 + 1, idx * 2)
         s_mut.messages.push(ChatMsg{role: "user", content: ambient.jstr("Question #${idx} with context payload")})
         s_mut.messages.push(ChatMsg{role: "assistant", content: ambient.jstr("Answer #${idx} explaining details")})
       }
@@ -886,6 +901,20 @@ test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored 
       expect(cr.method) == "snippets"
       expect(cr.messages_after) == 2
       expect(cr.compacted_items) == 16
+      // What it replaced is kept: a rewind into it brings the messages back.
+      let after = st.get_session(s.id) ?? return Ok(())
+      expect(after.compacted.len()) == 1
+      expect(after.compacted[0].messages.len()) == 16
+      expect(display_history(after).len()) == 18
+      let dry = rt.call_service("rewind", ambient.jobj([("session_id", ambient.jstr(s.id)), ("target_turn", ambient.jint(5)), ("dry_run", ambient.jbool(true))]))?
+      expect(ambient.get_bool(dry, "from_compacted", false)) == true
+      expect(ambient.get_str(dry, "prompt")) == "Question #2 with context payload"
+      expect((st.get_session(s.id) ?? after).messages.len()) == 2
+      let rw = rt.call_service("rewind", ambient.jobj([("session_id", ambient.jstr(s.id)), ("target_turn", ambient.jint(5))]))?
+      expect(ambient.get_int(rw, "messages_remaining", -1)) == 4
+      let rs = st.get_session(s.id) ?? after
+      expect(rs.compacted.len()) == 0
+      expect(rs.messages.len()) == 4
 
       rt.shutdown()
       bridge.stop()

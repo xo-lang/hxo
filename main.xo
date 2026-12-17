@@ -3213,10 +3213,11 @@ fn is_tool_result_only_msg(m: ChatMsg) -> Bool {
 /// The assistant text a replay of `s` prints (its last `max_msgs` messages),
 /// for looking up the files it names.
 pub fn session_replay_text(s: Session, max_msgs: Int = 30) -> Str {
+  let hist = display_history(s)
   var sb = StrBuilder.new()
-  var i = replay_history_start_index(s.messages, max_msgs)
-  while i < s.messages.len() {
-    let m = s.messages[i]
+  var i = replay_history_start_index(hist, max_msgs)
+  while i < hist.len() {
+    let m = hist[i]
     if m.role == "assistant" {
       match m.content {
         json.Value.Str(t) => { sb.write(t); sb.write("\n") }
@@ -3316,9 +3317,10 @@ fn replay_session_history_tui(
   zone: time.Zone,
   max_msgs: Int = 30,
 ) uses (stdio, sync) {
-  if s.messages.is_empty() { return }
-  let total = s.messages.len()
-  let start = replay_history_start_index(s.messages, max_msgs)
+  let hist = display_history(s)
+  if hist.is_empty() { return }
+  let total = hist.len()
+  let start = replay_history_start_index(hist, max_msgs)
   let tok_str = if s.input_tokens > 0 || s.output_tokens > 0 {
     " · ${tui.format_tok_short(s.input_tokens)} in / ${tui.format_tok_short(s.output_tokens)} out"
   } else {
@@ -3342,7 +3344,7 @@ fn replay_session_history_tui(
       "  ",
       2,
       2,
-      "${pal.muted}… showing last ${total - start} of ${total} messages (full history loaded in context)${pal.reset}",
+      "${pal.muted}… showing last ${total - start} of ${total} messages${if s.compacted.is_empty() { " (full history loaded in context)" } else { " (the model sees them from the last compaction on)" }}${pal.reset}",
     )
   }
   scr.println(io, pal, "")
@@ -3351,7 +3353,7 @@ fn replay_session_history_tui(
   var paired_results: Map[Str, Bool] = {}
   var i = start
   while i < total {
-    let m = s.messages[i]
+    let m = hist[i]
     replay_display_events(io, scr, pal, s.display_events, zone, i, i + 1)
     if m.role == "user" {
       match m.content {
@@ -3402,8 +3404,8 @@ fn replay_session_history_tui(
       // Look ahead at the immediately following user message so parallel tool_use blocks
       // pair inline with their matching tool_result blocks (with a blank line between each pair).
       var next_results: Map[Str, Str] = {}
-      if i + 1 < total && s.messages[i + 1].role == "user" {
-        match s.messages[i + 1].content {
+      if i + 1 < total && hist[i + 1].role == "user" {
+        match hist[i + 1].content {
           json.Value.List(nblocks) => {
             for nb in nblocks {
               if ambient.get_str(nb, "type") == "tool_result" {

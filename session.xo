@@ -58,6 +58,8 @@ pub struct Session {
   pub updated_ms: Int = 0
   pub messages: List[ChatMsg] = []
   pub turn_msg_offsets: Map[Int, Int] = {}
+  /// What each compaction replaced, oldest first (compaction_history.xo).
+  pub compacted: List[CompactSegment] = []
   pub snapshots: List[FileSnapshot] = []
   pub todos: List[TodoStep] = []
   /// Screen-only lines replayed by /resume (DisplayEvent).
@@ -510,6 +512,67 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
     }
     m.put(sid, saved)
     saved
+  })
+}
+
+/// Apply a rewind (rewind_plan in compaction_history.xo): the history,
+/// compaction records, turn positions and snapshots it leaves, and the screen
+/// lines that still fall inside it.
+pub fn (st: SessionStore) apply_rewind_plan(sid: Str, p: RewindPlan) -> Session? {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.messages = p.messages
+        s.compacted = p.compacted
+        s.snapshots = p.snapshots
+        s.turns = p.turn - 1
+        s.turn_msg_offsets = p.offsets
+        s.display_events = display_events_within(s0.display_events, p.display_len)
+        s.last_response_id = ""
+        s.synced_msg_count = 0
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
+    }
+  })
+}
+
+/// Apply a compaction of the whole session (compact_session_now): the
+/// replaced messages kept (with_compaction in compaction_history.xo).
+pub fn (st: SessionStore) apply_compaction(sid: Str, new_msgs: List[ChatMsg], split: Int, by: Str) -> Session? {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        let s = with_compaction(s0, new_msgs, split, by)
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
+    }
+  })
+}
+
+/// Move the screen lines at or after display position `from` by `by` (a
+/// compaction mid-turn put a head of `by` messages there).
+pub fn (st: SessionStore) shift_display_events(sid: Str, from: Int, by: Int) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        var evs: List[DisplayEvent] = []
+        for e in s0.display_events {
+          var e2 = e
+          if e.at >= from { e2.at = e.at + by }
+          evs.push(e2)
+        }
+        s.display_events = evs
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
   })
 }
 
@@ -1427,6 +1490,7 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("updated_ms", ambient.jint(s.updated_ms)),
     ("messages", ambient.jlist(msg_vals)),
     ("turn_msg_offsets", ambient.jobj(off_fields)),
+    ("compacted", encode_compact_segments(s.compacted)),
     ("snapshots", ambient.jlist(snap_vals)),
     ("todos", ambient.jlist(todo_vals)),
     ("display_events", ambient.jlist(display_event_values(s.display_events))),
@@ -1580,7 +1644,9 @@ fn strip_tag_blocks(raw: Str, tag: Str) -> Str {
   s.trim()
 }
 
-pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[TurnEvent] {
+/// turn_keys: display position -> turn (display_turn_keys); a prompt found
+/// there carries that turn (what /rewind takes), other prompts turn 0.
+pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int, turn_keys: Map[Int, Int] = {}) -> List[TurnEvent] {
   var evs: List[TurnEvent] = []
   var tool_names: Map[Str, Str] = {}
   var paired_results: Map[Str, Bool] = {}
@@ -1604,7 +1670,8 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
               turn_num = turn_num + 1
               "user"
             }
-            evs.push(TurnEvent{seq: evs.len() + 1, kind: kind, turn: if turn_num > 0 { turn_num } else { 1 }, message: truncate_head_tail(tr, 2000), ts_ms: ts_ms})
+            if !turn_keys.is_empty() { turn_num = turn_keys.get(mi) ?? 0 }
+            evs.push(TurnEvent{seq: evs.len() + 1, kind: kind, turn: if !turn_keys.is_empty() || turn_num > 0 { turn_num } else { 1 }, message: truncate_head_tail(tr, 2000), ts_ms: ts_ms})
           }
         }
         json.Value.List(blocks) => {
@@ -1632,7 +1699,8 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
                   turn_num = turn_num + 1
                   "user"
                 }
-                evs.push(TurnEvent{seq: evs.len() + 1, kind: kind, turn: if turn_num > 0 { turn_num } else { 1 }, message: truncate_head_tail(tr, 2000), ts_ms: ts_ms})
+                if !turn_keys.is_empty() { turn_num = turn_keys.get(mi) ?? 0 }
+            evs.push(TurnEvent{seq: evs.len() + 1, kind: kind, turn: if !turn_keys.is_empty() || turn_num > 0 { turn_num } else { 1 }, message: truncate_head_tail(tr, 2000), ts_ms: ts_ms})
               }
             }
           }
@@ -1772,7 +1840,8 @@ pub fn decode_session_value(v: json.Value) -> Session {
     _ => {}
   }
   let upd_ms = ambient.get_int(v, "updated_ms", 0)
-  var replay_evs = synthesize_events_from_messages(msgs, upd_ms)
+  let compacted = decode_compact_segments(v.get("compacted"))
+  var replay_evs = synthesize_events_from_messages(display_history_of(compacted, msgs), upd_ms, display_turn_keys_of(compacted, msgs, offs))
   if !todos.is_empty() {
     replay_evs.push(TurnEvent{
       seq: replay_evs.len() + 1,
@@ -1804,6 +1873,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     updated_ms: upd_ms,
     messages: msgs,
     turn_msg_offsets: offs,
+    compacted: compacted,
     snapshots: snaps,
     todos: todos,
     display_events: display_events,
@@ -2404,7 +2474,7 @@ pub fn compact_session_now(
   }
   let tools = parse_cached_tools(s0.cached_tools_json)
   let sys_prompt = s0.cached_system_prompt
-  let (out, how) = checkpoint_compact(cfg, s0.messages, 0, focus_note, fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
+  let (out, how, split) = checkpoint_compact(cfg, s0.messages, 0, focus_note, fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
     call_llm_service_only(rt, sid, s0.turns, c, sys_prompt, ms, tools)
   })
   if how == "" {
@@ -2416,7 +2486,8 @@ pub fn compact_session_now(
     }
     None => return Err("session not found: ${sid}")
   }
-  let _ = st.apply_compacted_messages(sid, out)
+  let by = compaction_method_label(cfg, how)
+  let _ = st.apply_compaction(sid, out, split, by)
   let _ = st.persist_session_file(fs, sid).ignore_err("persist after compact")
   Ok(CompactResult{
     before_tokens: before_tok,
@@ -2425,7 +2496,7 @@ pub fn compact_session_now(
     messages_before: msgs_before,
     messages_after: out.len(),
     method: how,
-    by: compaction_method_label(cfg, how),
+    by: by,
   })
 }
 

@@ -1,0 +1,184 @@
+// Tests for compaction_history.xo: what a compaction replaces is kept, turn
+// positions follow it, and /rewind refuses positions that no longer match.
+use github.com/xo-lang/ambient
+use std/json
+
+fn hu(t: Str) -> ChatMsg { ChatMsg{role: "user", content: ambient.jstr(t)} }
+fn ha(t: Str) -> ChatMsg { ChatMsg{role: "assistant", content: ambient.jstr(t)} }
+
+fn htool_result() -> ChatMsg {
+  ChatMsg{role: "user", content: ambient.jlist([
+    ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("t1")), ("content", ambient.jstr("out"))]),
+  ])}
+}
+
+fn hblock() -> ChatMsg {
+  ChatMsg{role: "assistant", content: ambient.jlist([
+    ambient.jobj([("type", ambient.jstr("compaction")), ("content", ambient.jstr("summary")), ("signature", ambient.jstr("s"))]),
+  ])}
+}
+
+/// Three prompts: turn 1 at 0, turn 3 at 2 (one tool round), turn 6 at 5.
+fn hsession() -> Session {
+  var offs: Map[Int, Int] = {}
+  offs.put(1, 0)
+  offs.put(3, 2)
+  offs.put(6, 5)
+  Session{
+    id: "s1",
+    workspace: "/w",
+    cancel_flag: Atomic.new(false),
+    live_stream_chars: Atomic.new(0),
+    messages: [hu("first"), ha("one"), hu("second"), ha("calls a tool"), htool_result(), hu("third"), ha("three")],
+    turn_msg_offsets: offs,
+    turns: 7,
+    display_events: [
+      DisplayEvent{at: 2, kind: "turn_done", message: "{}", ts_ms: 1},
+      DisplayEvent{at: 5, kind: "turn_done", message: "{}", ts_ms: 2},
+      DisplayEvent{at: 7, kind: "turn_done", message: "{}", ts_ms: 3},
+    ],
+  }
+}
+
+fn texts(ms: List[ChatMsg]) -> Str {
+  var out: List[Str] = []
+  for m in ms {
+    match m.content {
+      json.Value.Str(t) => out.push(t)
+      _ => out.push("#")
+    }
+  }
+  out.join(",")
+}
+
+test "a compaction keeps what it replaced and moves later turns" {
+  let s = hsession()
+  // Native compaction of the first 5 messages: one block, then the kept tail.
+  let s2 = with_compaction(s, [hblock(), hu("third"), ha("three")], 5, "by Anthropic")
+  expect(s2.compacted.len()) == 1
+  expect(texts(s2.compacted[0].messages)) == "first,one,second,calls a tool,#"
+  expect(s2.compacted[0].head_len) == 1
+  expect(s2.compacted[0].offsets.get(3) ?? -1) == 2
+  expect(s2.turn_msg_offsets.get(6) ?? -1) == 1
+  expect(s2.turn_msg_offsets.contains(1)) == false
+  // The display history keeps everything; the head marks the compaction.
+  expect(texts(display_history(s2))) == "first,one,second,calls a tool,#,#,third,three"
+  // A screen line in the replaced span stays; one after it moves past the head.
+  expect(s2.display_events[0].at) == 2
+  expect(s2.display_events[1].at) == 5
+  expect(s2.display_events[2].at) == 8
+  let keys = display_turn_keys(s2)
+  expect(keys.get(0) ?? -1) == 1
+  expect(keys.get(2) ?? -1) == 3
+  expect(keys.get(6) ?? -1) == 6
+}
+
+test "rewind into a compacted turn restores its messages" {
+  let s2 = with_compaction(hsession(), [hblock(), hu("third"), ha("three")], 5, "by Anthropic")
+  var s3 = s2
+  s3.messages.push(hu("fourth"))
+  s3.messages.push(ha("four"))
+  s3.turn_msg_offsets.put(8, 3)
+
+  let p = rewind_plan(s3, 3) ?? e => { expect(e) == ""; return }
+  expect(p.from_compacted) == true
+  expect(texts(p.messages)) == "first,one"
+  expect(p.compacted.len()) == 0
+  expect(p.offsets.get(1) ?? -1) == 0
+  expect(p.offsets.contains(6)) == false
+  expect(p.display_len) == 2
+  expect(p.dropped) == 8
+
+  // A turn after the compaction cuts the current history only.
+  let p8 = rewind_plan(s3, 8) ?? e => { expect(e) == ""; return }
+  expect(p8.from_compacted) == false
+  expect(texts(p8.messages)) == "#,third,three"
+  expect(p8.compacted.len()) == 1
+
+  // Two compactions: turn 1 comes back through both.
+  let s4 = with_compaction(s3, [hblock(), hu("fourth"), ha("four")], 3, "by Anthropic")
+  expect(s4.turn_msg_offsets.get(8) ?? -1) == 1
+  let p1 = rewind_plan(s4, 1) ?? e => { expect(e) == ""; return }
+  expect(texts(p1.messages)) == ""
+  let p6 = rewind_plan(s4, 6) ?? e => { expect(e) == ""; return }
+  expect(texts(p6.messages)) == "#"
+  expect(p6.compacted.len()) == 1
+}
+
+test "rewind refuses a turn position from before an unkept compaction" {
+  // hxo before 0.2.0-161: a recap replaced the history and the old turn
+  // positions stayed. Turn 2's position 1 now lands on a later prompt.
+  var offs: Map[Int, Int] = {}
+  offs.put(1, 0)
+  offs.put(2, 1)
+  offs.put(590, 642)
+  let s = Session{
+    id: "old",
+    workspace: "/w",
+    cancel_flag: Atomic.new(false),
+    live_stream_chars: Atomic.new(0),
+    messages: [hu("[Compacted earlier context (648 messages summarized)] - user: ..."), hu("later prompt"), ha("reply")],
+    turn_msg_offsets: offs,
+    turns: 593,
+  }
+  expect(valid_turn_offsets(s.messages, s.turn_msg_offsets).is_empty()) == true
+  expect(rewind_plan(s, 2).is_err()) == true
+  // Turn 1 is always the empty start.
+  expect((rewind_plan(s, 1) ?? _ => return).messages.len()) == 0
+  expect(rewind_plan(s, 590).is_err()) == true
+  expect(rewind_points(s).is_empty()) == true
+
+  // A turn recorded after it is fine.
+  var s2 = s
+  s2.messages.push(hu("newest"))
+  s2.turn_msg_offsets.put(594, 3)
+  let p = rewind_plan(s2, 594) ?? e => { expect(e) == ""; return }
+  expect(p.messages.len()) == 3
+  expect(rewind_plan(s2, 2).is_err()) == true
+}
+
+test "turn positions: a canceled turn's shared position is skipped" {
+  var offs: Map[Int, Int] = {}
+  offs.put(1, 0)
+  offs.put(2, 2)
+  offs.put(3, 2)
+  let v = valid_turn_offsets([hu("a"), ha("b"), hu("c"), ha("d")], offs)
+  expect(v.get(1) ?? -1) == 0
+  expect(v.get(3) ?? -1) == 2
+  expect(v.contains(2)) == false
+}
+
+test "rewind plan lists the files it puts back" {
+  var s = hsession()
+  s.snapshots = [
+    FileSnapshot{id: 1, turn: 1, rel_path: "a.xo", existed: true, content: "x"},
+    FileSnapshot{id: 2, turn: 3, rel_path: "b.xo", existed: true, content: "y"},
+    FileSnapshot{id: 3, turn: 6, rel_path: "b.xo", existed: true, content: "z"},
+    FileSnapshot{id: 4, turn: 6, rel_path: "c.xo", existed: false, content: ""},
+  ]
+  let p = rewind_plan(s, 3) ?? e => { expect(e) == ""; return }
+  expect(p.files.join(",")) == "b.xo,c.xo"
+  expect(p.snapshots.len()) == 1
+  let txt = format_rewind_plan(rewind_plan_json(s, p))
+  expect(txt.contains("before turn 3: \"second\"")) == true
+  expect(txt.contains("These 2 files")) == true
+  expect(txt.contains("/rewind 3 confirm")) == true
+  expect(rewind_plan(s, 2).is_err()) == true
+  let pts = format_rewind_points(rewind_points(s))
+  expect(pts.contains("3  second")) == true
+}
+
+test "compaction records survive the session file" {
+  let s2 = with_compaction(hsession(), [hblock(), hu("third"), ha("three")], 5, "by Anthropic")
+  let back = decode_session_value(encode_session_value(s2))
+  expect(back.compacted.len()) == 1
+  expect(texts(back.compacted[0].messages)) == "first,one,second,calls a tool,#"
+  expect(back.compacted[0].offsets.get(3) ?? -1) == 2
+  expect(back.compacted[0].by) == "by Anthropic"
+  // The Web UI's replay shows every message, prompts keyed by their rewind turn.
+  var prompts: List[Str] = []
+  for e in back.events {
+    if e.kind == "user" { prompts.push("${e.turn}:${e.message}") }
+  }
+  expect(prompts.join(",")) == "1:first,3:second,6:third"
+}

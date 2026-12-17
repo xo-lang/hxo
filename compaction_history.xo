@@ -1,0 +1,493 @@
+// What compaction replaces is kept: each compaction stores the messages it
+// summarized (a CompactSegment) in the session, so /rewind can go back into
+// them, and /resume and the Web UI can show the whole conversation.
+//
+// A compaction turns `old` into `new = head + old[split..]`, where head is the
+// summary (a native block, or hxo's summary message and its reply, plus a
+// continue note when everything was summarized). Its segment keeps
+// old[0..split], head's length, and the turns that started in old[0..split].
+// So the history before the newest compaction is
+// `seg.messages + cur[seg.head_len..]`, and older ones follow the same way.
+//
+// The display history (what /resume and the Web UI show) is every segment's
+// messages followed by the current ones: a head stays in place as the marker
+// where a compaction happened. Saved screen lines (DisplayEvent.at) count
+// positions in it.
+use github.com/xo-lang/ambient
+use std/json
+
+pub struct CompactSegment {
+  /// The messages this compaction replaced (old[0..split]).
+  pub messages: List[ChatMsg]
+  /// How many messages replaced them at the front of the history.
+  pub head_len: Int
+  /// The turns that started in `messages`: turn -> index in `messages`.
+  pub offsets: Map[Int, Int]
+  /// The session's turn count when it ran.
+  pub at_turn: Int = 0
+  /// How it was made ("by Anthropic", "by a model summary", ...).
+  pub by: Str = ""
+}
+
+fn msgs_json(ms: List[ChatMsg]) -> json.Value {
+  var out: List[json.Value] = []
+  for m in ms {
+    out.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+  }
+  ambient.jlist(out)
+}
+
+fn msgs_from_json(v: json.Value?) -> List[ChatMsg] {
+  var out: List[ChatMsg] = []
+  match v {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        out.push(ChatMsg{role: ambient.get_str(it, "role"), content: it.get("content") ?? ambient.jstr("")})
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn offsets_json(offs: Map[Int, Int]) -> json.Value {
+  var f: List[(Str, json.Value)] = []
+  for (k, v) in offs { f.push(("${k}", ambient.jint(v))) }
+  ambient.jobj(f)
+}
+
+fn offsets_from_json(v: json.Value?) -> Map[Int, Int] {
+  var out: Map[Int, Int] = {}
+  match v {
+    Some(json.Value.Object(fs)) => {
+      for (k, fv) in fs {
+        match (Int.parse(k), fv) {
+          (Some(t), json.Value.Int(n)) => out.put(t, n)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+pub fn encode_compact_segments(segs: List[CompactSegment]) -> json.Value {
+  var out: List[json.Value] = []
+  for sg in segs {
+    out.push(ambient.jobj([
+      ("messages", msgs_json(sg.messages)),
+      ("head_len", ambient.jint(sg.head_len)),
+      ("offsets", offsets_json(sg.offsets)),
+      ("at_turn", ambient.jint(sg.at_turn)),
+      ("by", ambient.jstr(sg.by)),
+    ]))
+  }
+  ambient.jlist(out)
+}
+
+pub fn decode_compact_segments(v: json.Value?) -> List[CompactSegment] {
+  var out: List[CompactSegment] = []
+  match v {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        out.push(CompactSegment{
+          messages: msgs_from_json(it.get("messages")),
+          head_len: ambient.get_int(it, "head_len", 0),
+          offsets: offsets_from_json(it.get("offsets")),
+          at_turn: ambient.get_int(it, "at_turn", 0),
+          by: ambient.get_str(it, "by"),
+        })
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// How many messages the segments hold: where the current history starts in
+/// the display history.
+pub fn archived_len(segs: List[CompactSegment]) -> Int {
+  var n = 0
+  for sg in segs { n = n + sg.messages.len() }
+  n
+}
+
+/// The session after a compaction of its history into `new_msgs` that
+/// summarized messages[0..split]: the replaced messages kept in a segment,
+/// later turns' positions shifted to the new history, saved screen lines moved
+/// past the head (one at the split stays before it). Unchanged when split is
+/// out of range.
+pub fn with_compaction(s: Session, new_msgs: List[ChatMsg], split: Int, by: Str) -> Session {
+  let old = s.messages
+  if split <= 0 || split > old.len() { return s }
+  let tail_len = old.len() - split
+  let head_len = new_msgs.len() - tail_len
+  if head_len < 1 { return s }
+  var seg_offs: Map[Int, Int] = {}
+  var cur_offs: Map[Int, Int] = {}
+  for (t, off) in valid_turn_offsets(old, s.turn_msg_offsets) {
+    if off < split {
+      seg_offs.put(t, off)
+    } else {
+      cur_offs.put(t, off - split + head_len)
+    }
+  }
+  let base = archived_len(s.compacted)
+  var evs: List[DisplayEvent] = []
+  for e in s.display_events {
+    var e2 = e
+    // A line at the split was shown before the compaction ran: it stays
+    // before the head.
+    if e.at > base + split { e2.at = e.at + head_len }
+    evs.push(e2)
+  }
+  var out = s
+  out.compacted.push(CompactSegment{messages: old[0..split], head_len: head_len, offsets: seg_offs, at_turn: s.turns, by: by})
+  out.messages = new_msgs
+  out.turn_msg_offsets = cur_offs
+  out.display_events = evs
+  out.last_response_id = ""
+  out.synced_msg_count = 0
+  out
+}
+
+/// Every message shown for the session: each segment's, then the current ones.
+pub fn display_history(s: Session) -> List[ChatMsg] {
+  display_history_of(s.compacted, s.messages)
+}
+
+pub fn display_history_of(segs: List[CompactSegment], msgs: List[ChatMsg]) -> List[ChatMsg] {
+  if segs.is_empty() { return msgs }
+  var out: List[ChatMsg] = []
+  for sg in segs {
+    for m in sg.messages { out.push(m) }
+  }
+  for m in msgs { out.push(m) }
+  out
+}
+
+/// Display-history index -> the turn that starts there.
+pub fn display_turn_keys(s: Session) -> Map[Int, Int] {
+  display_turn_keys_of(s.compacted, s.messages, s.turn_msg_offsets)
+}
+
+pub fn display_turn_keys_of(segs: List[CompactSegment], msgs: List[ChatMsg], offs: Map[Int, Int]) -> Map[Int, Int] {
+  var out: Map[Int, Int] = {}
+  var base = 0
+  for sg in segs {
+    for (t, off) in sg.offsets { out.put(base + off, t) }
+    base = base + sg.messages.len()
+  }
+  for (t, off) in valid_turn_offsets(msgs, offs) { out.put(base + off, t) }
+  out
+}
+
+/// Whether a message is a compaction's head: a native block or window, hxo's
+/// summary or its reply or continue note, or the recap of hxo before 0.2.0-158.
+pub fn is_compaction_head(m: ChatMsg) -> Bool {
+  match m.content {
+    json.Value.Str(t) => {
+      t.contains("<compacted-summary>") || t == COMPACT_ACK || t == COMPACT_CONTINUE_NOTE || t.starts_with("[Compacted earlier context (")
+    }
+    json.Value.List(blocks) => {
+      for b in blocks {
+        let bt = ambient.get_str(b, "type")
+        if bt == "compaction" || bt == OPENAI_WINDOW_BLOCK { return true }
+        if bt == "text" {
+          let t = ambient.get_str(b, "text")
+          if t.contains("<compacted-summary>") || t.starts_with("[Compacted earlier context (") { return true }
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn has_tool_result(m: ChatMsg) -> Bool {
+  match m.content {
+    json.Value.List(blocks) => {
+      for b in blocks {
+        if ambient.get_str(b, "type") == "tool_result" { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn is_prompt_msg(m: ChatMsg) -> Bool {
+  m.role == "user" && !has_tool_result(m) && !is_compaction_head(m)
+}
+
+/// The recorded turn positions that still match msgs: from the newest turn
+/// back, each must be a prompt after the last compaction head and before the
+/// next turn's position. The first that fails ends the list, so a position
+/// recorded before a compaction that did not keep its messages (hxo before
+/// 0.2.0-161) is never used to cut the history.
+pub fn valid_turn_offsets(msgs: List[ChatMsg], offs: Map[Int, Int]) -> Map[Int, Int] {
+  var last_head = -1
+  var i = 0
+  while i < msgs.len() {
+    if is_compaction_head(msgs[i]) { last_head = i }
+    i = i + 1
+  }
+  var ts: List[Int] = []
+  for (t, _) in offs { ts.push(t) }
+  ts = ts.sort()
+  var out: Map[Int, Int] = {}
+  var limit = msgs.len()
+  var k = ts.len() - 1
+  while k >= 0 {
+    let t = ts[k]
+    let off = offs.get(t) ?? -1
+    // A turn that left no messages (canceled before its prompt was kept)
+    // shares the next turn's position: skip it.
+    if off == limit && limit < msgs.len() {
+      k = k - 1
+      continue
+    }
+    if off <= last_head || off >= limit || !is_prompt_msg(msgs[off]) { break }
+    out.put(t, off)
+    limit = off
+    k = k - 1
+  }
+  out
+}
+
+/// What a rewind to `turn` does, worked out before anything changes.
+pub struct RewindPlan {
+  pub turn: Int
+  pub messages: List[ChatMsg]
+  pub offsets: Map[Int, Int]
+  pub compacted: List[CompactSegment]
+  pub snapshots: List[FileSnapshot]
+  /// The files it puts back (relative paths, each once).
+  pub files: List[Str]
+  /// Messages the conversation loses (counted in the display history).
+  pub dropped: Int
+  /// The turn's messages had been compacted; the rewind restores them.
+  pub from_compacted: Bool
+  pub display_len: Int
+}
+
+/// The plan for rewinding session s to before `turn`: an error when `turn` is
+/// not a rewind point or its position no longer matches the history.
+pub fn rewind_plan(s: Session, turn: Int) -> RewindPlan ! Str {
+  // Turn 1 is the start of the conversation, whatever was recorded.
+  if turn == 1 {
+    var files: List[Str] = []
+    for sn in s.snapshots {
+      if !files.contains(sn.rel_path) { files.push(sn.rel_path) }
+    }
+    return Ok(RewindPlan{
+      turn: 1,
+      messages: [],
+      offsets: {},
+      compacted: [],
+      snapshots: [],
+      files: files,
+      dropped: archived_len(s.compacted) + s.messages.len(),
+      from_compacted: false,
+      display_len: 0,
+    })
+  }
+  var msgs = s.messages
+  var offs = s.turn_msg_offsets
+  var segs = s.compacted
+  var from_compacted = false
+  let cur_valid = valid_turn_offsets(msgs, offs)
+  if cur_valid.contains(turn) {
+    offs = cur_valid
+  } else if offs.contains(turn) {
+    return Err("turn ${turn}'s recorded position no longer matches the conversation (it was compacted by an hxo that did not keep compacted messages), so nothing was changed")
+  } else {
+    var k = segs.len() - 1
+    while k >= 0 && !segs[k].offsets.contains(turn) { k = k - 1 }
+    if k < 0 {
+      return Err("turn ${turn} is not a rewind point (/rewind lists them)")
+    }
+    var full = msgs
+    var j = segs.len() - 1
+    while j >= k {
+      let sg = segs[j]
+      if full.len() < sg.head_len {
+        return Err("the history no longer matches its compaction record, so turn ${turn} cannot be restored")
+      }
+      var rebuilt: List[ChatMsg] = []
+      for m in sg.messages { rebuilt.push(m) }
+      var x = sg.head_len
+      while x < full.len() {
+        rebuilt.push(full[x])
+        x = x + 1
+      }
+      full = rebuilt
+      j = j - 1
+    }
+    msgs = full
+    offs = segs[k].offsets
+    segs = segs[0..k]
+    from_compacted = true
+  }
+  let off = offs.get(turn) ?? return Err("turn ${turn} is not a rewind point")
+  if off < 0 || off >= msgs.len() || !is_prompt_msg(msgs[off]) {
+    return Err("turn ${turn}'s recorded position no longer matches the conversation, so nothing was changed")
+  }
+  var kept: Map[Int, Int] = {}
+  for (t, o) in offs {
+    if t < turn { kept.put(t, o) }
+  }
+  var snaps: List[FileSnapshot] = []
+  var files: List[Str] = []
+  for sn in s.snapshots {
+    if sn.turn >= turn {
+      if !files.contains(sn.rel_path) { files.push(sn.rel_path) }
+    } else {
+      snaps.push(sn)
+    }
+  }
+  let new_msgs = msgs[0..off]
+  let new_display = archived_len(segs) + new_msgs.len()
+  let old_display = archived_len(s.compacted) + s.messages.len()
+  Ok(RewindPlan{
+    turn: turn,
+    messages: new_msgs,
+    offsets: kept,
+    compacted: segs,
+    snapshots: snaps,
+    files: files,
+    dropped: if old_display > new_display { old_display - new_display } else { 0 },
+    from_compacted: from_compacted,
+    display_len: new_display,
+  })
+}
+
+/// One place /rewind can go back to.
+pub struct RewindPoint {
+  pub turn: Int
+  pub prompt: Str
+  pub compacted: Bool
+}
+
+/// A rewind plan for the user to confirm: the prompt it goes back to, what
+/// the conversation loses, the files it puts back.
+pub fn rewind_plan_json(s: Session, p: RewindPlan) -> json.Value {
+  let full = display_history(s)
+  let at = p.display_len
+  let prompt = if at < full.len() { first_line_of(full[at]) } else { "" }
+  var fs: List[json.Value] = []
+  for f in p.files { fs.push(ambient.jstr(f)) }
+  ambient.jobj([
+    ("session_id", ambient.jstr(s.id)),
+    ("turn", ambient.jint(p.turn)),
+    ("prompt", ambient.jstr(prompt)),
+    ("messages_dropped", ambient.jint(p.dropped)),
+    ("messages_remaining", ambient.jint(p.messages.len())),
+    ("from_compacted", ambient.jbool(p.from_compacted)),
+    ("files", ambient.jlist(fs)),
+  ])
+}
+
+/// The text /rewind shows before it asks for confirmation.
+pub fn format_rewind_plan(v: json.Value) -> Str {
+  let turn = ambient.get_int(v, "turn", 0)
+  var lines: List[Str] = ["Rewind to before turn ${turn}: \"${ambient.get_str(v, "prompt")}\""]
+  lines.push("  The conversation drops ${ambient.get_int(v, "messages_dropped", 0)} messages.")
+  if ambient.get_bool(v, "from_compacted", false) {
+    lines.push("  This turn was compacted; its messages come back from the session's history.")
+  }
+  match v.get("files") {
+    Some(json.Value.List(fs)) => {
+      if fs.is_empty() {
+        lines.push("  No files change.")
+      } else {
+        lines.push("  These ${fs.len()} files go back to how they were before turn ${turn}:")
+        for f in fs {
+          match f {
+            json.Value.Str(t) => lines.push("    ${t}")
+            _ => {}
+          }
+        }
+      }
+    }
+    _ => lines.push("  No files change.")
+  }
+  lines.push("Run /rewind ${turn} confirm to rewind. This cannot be undone.")
+  lines.join("\n")
+}
+
+/// The list /rewind (no turn) shows.
+pub fn format_rewind_points(pts: List[RewindPoint]) -> Str {
+  if pts.is_empty() { return "No turns to rewind to." }
+  var lines: List[Str] = ["Turns you can rewind to (/rewind TURN):"]
+  var start = 0
+  if pts.len() > 40 {
+    start = pts.len() - 40
+    lines.push("  ... ${start} earlier")
+  }
+  var i = start
+  while i < pts.len() {
+    let p = pts[i]
+    lines.push("  ${p.turn}${if p.compacted { " (compacted)" } else { "" }}  ${p.prompt}")
+    i = i + 1
+  }
+  lines.join("\n")
+}
+
+fn first_line_of(m: ChatMsg) -> Str {
+  let raw = match m.content {
+    json.Value.Str(t) => t
+    json.Value.List(blocks) => {
+      var t = ""
+      for b in blocks {
+        if ambient.get_str(b, "type") == "text" && t == "" { t = ambient.get_str(b, "text") }
+      }
+      t
+    }
+    _ => ""
+  }
+  let tr = strip_hook_context_blocks(raw).trim()
+  let ln = match tr.find("\n") {
+    Some(i) => tr[0..i]
+    None => tr
+  }
+  truncate_head_tail(ln, 90)
+}
+
+/// The rewind points, oldest first: each turn's prompt, and whether its
+/// messages were compacted (a rewind to it restores them). Turns whose
+/// position no longer matches are left out.
+pub fn rewind_points(s: Session) -> List[RewindPoint] {
+  var out: List[RewindPoint] = []
+  for sg in s.compacted {
+    var ts: List[Int] = []
+    for (t, _) in sg.offsets { ts.push(t) }
+    ts = ts.sort()
+    for t in ts {
+      let off = sg.offsets.get(t) ?? 0
+      if off < sg.messages.len() {
+        out.push(RewindPoint{turn: t, prompt: first_line_of(sg.messages[off]), compacted: true})
+      }
+    }
+  }
+  let cur = valid_turn_offsets(s.messages, s.turn_msg_offsets)
+  var ts: List[Int] = []
+  for (t, _) in cur { ts.push(t) }
+  ts = ts.sort()
+  for t in ts {
+    let off = cur.get(t) ?? 0
+    out.push(RewindPoint{turn: t, prompt: first_line_of(s.messages[off]), compacted: false})
+  }
+  out
+}
+
+/// The saved screen lines that stay after a rewind leaves `display_len`
+/// messages.
+pub fn display_events_within(evs: List[DisplayEvent], display_len: Int) -> List[DisplayEvent] {
+  var out: List[DisplayEvent] = []
+  for e in evs {
+    if e.at <= display_len { out.push(e) }
+  }
+  out
+}

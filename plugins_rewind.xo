@@ -11,48 +11,39 @@ pub fn rewind_plugin(st: SessionStore, b: OsBridge) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "rewind",
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      // dry_run: the plan only (the prompt, messages dropped, files put back),
+      // for the user to confirm; nothing changes.
       let _ = ctx.provide_fn("rewind", fn(inp: json.Value) -> json.Value ! Str uses sync {
         let sid = ambient.get_str(inp, "session_id")
-        let target_turn = ambient.get_int(inp, "target_turn", 1)
+        let target_turn = ambient.get_int(inp, "target_turn", 0)
         let restore_files = ambient.get_bool(inp, "restore_files", true)
+        let dry_run = ambient.get_bool(inp, "dry_run", false)
         if target_turn < 1 {
           return Err("target_turn must be >= 1")
         }
         let s0 = st.get_session(sid) ?? return Err("session not found: ${sid}")
-        let cut_offset = match s0.turn_msg_offsets.get(target_turn) {
-          Some(off) => off
-          None => if target_turn == 1 { 0 } else { return Err("no recorded message offset for turn ${target_turn}") }
+        if s0.status == "running" {
+          return Err("a turn is running; rewind after it ends")
         }
-
+        let plan = rewind_plan(s0, target_turn)?
+        if dry_run {
+          return Ok(rewind_plan_json(s0, plan))
+        }
         var to_rollback: List[FileSnapshot] = []
-        var kept_snaps: List[FileSnapshot] = []
         for sn in s0.snapshots {
-          if sn.turn >= target_turn {
-            to_rollback.push(sn)
-          } else {
-            kept_snaps.push(sn)
-          }
+          if sn.turn >= target_turn { to_rollback.push(sn) }
         }
-
         var restored_files = 0
         if restore_files && !to_rollback.is_empty() {
           restored_files = b.rewind_files(s0.workspace, to_rollback)?
         }
-
-        let new_msgs = if cut_offset <= s0.messages.len() { s0.messages[0..cut_offset] } else { s0.messages }
-        var kept_offs: Map[Int, Int] = {}
-        for (tk, tv) in s0.turn_msg_offsets {
-          if tk < target_turn {
-            kept_offs.put(tk, tv)
-          }
-        }
-        let _ = st.apply_rewind_state(sid, new_msgs, kept_snaps, target_turn - 1, kept_offs)
-
+        let _ = st.apply_rewind_plan(sid, plan)
         Ok(ambient.jobj([
           ("session_id", ambient.jstr(sid)),
           ("rewound_to_turn", ambient.jint(target_turn)),
-          ("messages_remaining", ambient.jint(new_msgs.len())),
+          ("messages_remaining", ambient.jint(plan.messages.len())),
           ("files_restored", ambient.jint(restored_files)),
+          ("from_compacted", ambient.jbool(plan.from_compacted)),
         ]))
       })
       Ok(())

@@ -3727,7 +3727,7 @@ function UserActions({ item }) {
   return html`<div class="user-actions">
     ${item.ts ? html`<span class="ua-time" data-tip=${fullTime(item.ts)}>${agoText(item.ts)}</span>` : null}
     <button class="ua-btn" data-tip=${copied ? 'Copied' : 'Copy'} aria-label="Copy" onClick=${copy}>${copied ? ICON_CHECK : ICON_COPY}</button>
-    ${b.kind === 'rewind' ? html`<button class="ua-btn" data-tip="Rewind to here" aria-label="Rewind to here" onClick=${() => rewindTurn(b.turn)}>${ICON_REWIND}</button>` : null}
+    ${b.kind === 'rewind' && b.turn > 0 ? html`<button class="ua-btn" data-tip="Rewind to here" aria-label="Rewind to here" onClick=${() => rewindTurn(b.turn)}>${ICON_REWIND}</button>` : null}
   </div>`;
 }
 
@@ -4091,22 +4091,39 @@ async function submitQuestionCard(itemId, qid, declined, btn) {
 }
 
 async function rewindTurn(turn) {
-  if (!state.sid) return;
-  const ok = await uiDialog({
-    title: 'Rewind to here?',
-    message: `The conversation goes back to before turn ${turn}, and files the agent changed since then are restored to how they were. This cannot be undone.`,
-    okLabel: 'Rewind',
-    danger: true,
-  });
-  if (!ok) return;
-  const r = await api(`/sessions/${encodeURIComponent(state.sid)}/rewind`, {
+  if (!state.sid || !(turn > 0)) return;
+  const url = `/sessions/${encodeURIComponent(state.sid)}/rewind`;
+  const post = (extra) => api(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target_turn: turn, restore_files: true }),
+    body: JSON.stringify({ target_turn: turn, restore_files: true, ...extra }),
   });
+  // Ask the server what the rewind does first: it refuses a turn whose
+  // position no longer matches, and lists the files it would put back.
+  const plan = await post({ dry_run: true });
+  if (!plan.ok) {
+    chatNote(`✕ Rewind refused: ${(plan.data && plan.data.error) || 'unknown error'}`);
+    return;
+  }
+  const p = plan.data || {};
+  const files = p.files || [];
+  let msg = `The conversation goes back to before turn ${turn}` + (p.prompt ? ` ("${p.prompt}")` : '') + `, dropping ${p.messages_dropped || 0} messages.`;
+  if (p.from_compacted) msg += '\nThis turn was compacted; its messages come back from the session history.';
+  if (files.length) {
+    const shown = files.slice(0, 20).map((f) => `  ${f}`).join('\n');
+    msg += `\n\nThese ${files.length} files go back to how they were:\n${shown}` + (files.length > 20 ? `\n  and ${files.length - 20} more` : '');
+  } else {
+    msg += '\n\nNo files change.';
+  }
+  msg += '\n\nThis cannot be undone.';
+  const ok = await uiDialog({ title: 'Rewind to here?', message: msg, okLabel: 'Rewind', danger: true });
+  if (!ok) return;
+  const r = await post({});
   if (r.ok) {
     chatNote(`↺ Rewound to turn ${turn} (files restored: ${r.data.files_restored})`);
     if (state.pane) refreshTree();
+  } else {
+    chatNote(`✕ Rewind failed: ${(r.data && r.data.error) || 'unknown error'}`);
   }
 }
 
@@ -4398,7 +4415,8 @@ async function handleWebSlash(txt) {
     return true;
   }
   if (txt.startsWith('/rewind')) {
-    const t = parseInt(txt.slice(7).trim(), 10) || 1;
+    const t = parseInt(txt.slice(7).trim(), 10);
+    if (!(t > 0)) { chatNote('Usage: /rewind <turn> (hover a message for its rewind button)'); return true; }
     await rewindTurn(t);
     return true;
   }

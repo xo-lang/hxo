@@ -200,6 +200,12 @@ Hooks, Bash, MCP servers, and language servers run with the environment of the t
 
 Text after `/compact` steers the summary. A provider that cannot read another's block (after `/model` switches) gets the summary as text; an OpenAI window's encrypted part is readable only by OpenAI models. A resumed session shows one "Earlier conversation compacted" line where the summary sits.
 
+Compaction changes only what the model sees. The session file keeps every message a compaction replaced, so `/resume` and the Web UI show the whole conversation, and `/rewind` can go back into it.
+
+### Rewind
+
+`/rewind` lists the turns you can go back to; `(compacted)` marks one whose messages a compaction replaced. `/rewind TURN` shows what it would do (the prompt, how many messages the conversation drops, every file it puts back) and changes nothing; `/rewind TURN confirm` does it. The Web UI's rewind button shows the same list in its confirmation. A rewind refuses a turn whose recorded position no longer matches the conversation, as in sessions compacted by hxo before 0.2.0-161, which did not keep the replaced messages.
+
 ## Terminal reference
 
 | Key | Action |

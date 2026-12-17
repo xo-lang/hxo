@@ -1624,6 +1624,7 @@ pub fn build_daemon_router(
         var s = s0
         s.messages = []
         s.turn_msg_offsets = {}
+        s.compacted = []
         s.turns = 0
         s.last_response_id = ""
         s.synced_msg_count = 0
@@ -1803,15 +1804,17 @@ pub fn build_daemon_router(
     let sid = req.param("id")
     let raw = req.body.to_str_lossy().trim()
     let v = if raw == "" { ambient.jobj([]) } else { json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}")) }
-    let target_turn = ambient.get_int(v, "target_turn", 1)
+    let target_turn = ambient.get_int(v, "target_turn", 0)
     let restore_files = ambient.get_bool(v, "restore_files", true)
+    let dry_run = ambient.get_bool(v, "dry_run", false)
     match rt.call_service("rewind", ambient.jobj([
       ("session_id", ambient.jstr(sid)),
       ("target_turn", ambient.jint(target_turn)),
       ("restore_files", ambient.jbool(restore_files)),
+      ("dry_run", ambient.jbool(dry_run)),
     ])) {
       Ok(out) => {
-        let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rewind")
+        if !dry_run { let _ = st.persist_session_file(os.fs, sid).ignore_err("persist after rewind") }
         Ok(json_resp(200, out.encode()))
       }
       Err(e) => Ok(json_err(400, e))

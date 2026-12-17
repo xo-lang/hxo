@@ -324,6 +324,7 @@ fn run_cmd_bridge_loop(
               var s = s0
               s.messages = []
               s.turn_msg_offsets = {}
+              s.compacted = []
               s.turns = 0
               s.last_response_id = ""
               s.synced_msg_count = 0
@@ -334,17 +335,37 @@ fn run_cmd_bridge_loop(
             None => cmd_ok("Started fresh session context", "", false, true)
           }
         } else if name == "rewind" {
-          let tgt = Int.parse(arg) ?? 1
-          match rt.call_service("rewind", ambient.jobj([
-            ("session_id", ambient.jstr(sid)),
-            ("target_turn", ambient.jint(tgt)),
-            ("restore_files", ambient.jbool(true)),
-          ])) {
-            Ok(rv) => {
-              let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist rewind")
-              cmd_ok("[rewind] ${rv.encode()}")
+          // /rewind: the turns; /rewind N: what it would do; /rewind N confirm: do it.
+          let parts = arg.trim().split(" ").filter(fn(w: Str) -> Bool { w != "" })
+          if parts.is_empty() {
+            match st.get_session(sid) {
+              Some(s) => cmd_ok(format_rewind_points(rewind_points(s)))
+              None => cmd_err("[rewind] session not found: ${sid}")
             }
-            Err(e) => cmd_err("[rewind] failed: ${e}")
+          } else {
+            match Int.parse(parts[0]) {
+              Some(tgt) => {
+                let confirmed = parts.len() > 1 && (parts[1] == "confirm" || parts[1] == "yes")
+                match rt.call_service("rewind", ambient.jobj([
+                  ("session_id", ambient.jstr(sid)),
+                  ("target_turn", ambient.jint(tgt)),
+                  ("restore_files", ambient.jbool(true)),
+                  ("dry_run", ambient.jbool(!confirmed)),
+                ])) {
+                  Ok(rv) => {
+                    if confirmed {
+                      let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist rewind")
+                      let back = if ambient.get_bool(rv, "from_compacted", false) { ", compacted messages restored" } else { "" }
+                      cmd_ok("Rewound to before turn ${tgt} (${ambient.get_int(rv, "messages_remaining", 0)} messages left, ${ambient.get_int(rv, "files_restored", 0)} files restored${back})")
+                    } else {
+                      cmd_ok(format_rewind_plan(rv))
+                    }
+                  }
+                  Err(e) => cmd_err("[rewind] ${e}")
+                }
+              }
+              None => cmd_err("[rewind] usage: /rewind (list turns), /rewind TURN, /rewind TURN confirm")
+            }
           }
         } else if name == "plugins" {
           cmd_ok(format_plugins_lines(rt))
@@ -1197,7 +1218,7 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("profile", "Inspect or toggle Ambient plugins (/profile enable|disable <name>)", false),
         ("project", "Show this session's project, or rename it (/project [rename <name>])", false),
         ("rename", "Rename this session for /resume and peer agent messaging (/rename <name>)", true),
-        ("rewind", "Restore conversation and files to an earlier turn (/rewind <turn>)", true),
+        ("rewind", "Rewind to an earlier turn: /rewind lists them, /rewind <turn> shows what changes", false),
         ("rules", "List or reload scoped rules and nested AGENTS.md files (/rules [list|reload])", false),
         ("schedule", "Create, list, or cancel timers and cron jobs (/schedule [in|every|cron|list|cancel|clear])", false),
         ("skills", "List, inspect, or reload discovered skills (/skills [list|show <name>|reload])", false),

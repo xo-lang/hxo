@@ -144,6 +144,12 @@ test "daemon router serves health, plugins, mode, sessions, messages, cancel, ap
 
     // POST /sessions/{id}/rewind: 200 with rewind plugin mounted, 400 on target_turn < 1
     let _ = rt.mount(rewind_plugin(st, bridge)).ignore_err("mount rewind plugin")
+    let rwd = r.call(http.new_request("POST", "http://x/sessions/${sid}/rewind", {}, "{\"target_turn\":1,\"dry_run\":true}".bytes()))
+    expect(rwd.status) == 200
+    expect(rwd.body.to_str_lossy().contains("\"files\":[")) == true
+    expect(rwd.body.to_str_lossy().contains("rewound_to_turn")) == false
+    let rwbad = r.call(http.new_request("POST", "http://x/sessions/${sid}/rewind", {}, "{\"target_turn\":7,\"dry_run\":true}".bytes()))
+    expect(rwbad.status) == 400
     let rw = r.call(http.new_request("POST", "http://x/sessions/${sid}/rewind", {}, "{\"target_turn\":1,\"restore_files\":false}".bytes()))
     expect(rw.status) == 200
     expect(rw.body.to_str_lossy().contains("\"rewound_to_turn\":1")) == true

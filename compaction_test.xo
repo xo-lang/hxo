@@ -134,7 +134,7 @@ test "checkpoint_compact: native first, the summary prompt when that fails, snip
   let cfg = claude_cfg("https://api.anthropic.com/v1")
   // Native answers.
   let calls = Mutex.new([])
-  let (out, how) = checkpoint_compact(cfg, conv(), 0, "the lexer", fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
+  let (out, how, _) = checkpoint_compact(cfg, conv(), 0, "the lexer", fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
     let _ = calls.with(fn(var xs: List[Str]) -> Int { xs.push("${c.compact_request}:${c.stream}:${ms.len()}:${c.compact_instructions.contains("the lexer")}"); 0 })
     Ok(LlmReply{thinking: "", text: "", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: "compaction", content_blocks: [cblock("native summary")]})
   })
@@ -142,7 +142,7 @@ test "checkpoint_compact: native first, the summary prompt when that fails, snip
   expect(out.len()) == 1
   expect(calls.with(fn(xs: List[Str]) -> List[Str] { xs })) == ["true:false:6:true"]
   // Native refused: the model's summary from hxo's prompt.
-  let (out2, how2) = checkpoint_compact(cfg, conv(), 0, "", fn(c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
+  let (out2, how2, _) = checkpoint_compact(cfg, conv(), 0, "", fn(c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
     if c.compact_request { return Err("LLM HTTP 400: compaction not supported") }
     Ok(LlmReply{thinking: "", text: "model summary", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: "end_turn"})
   })
@@ -150,13 +150,13 @@ test "checkpoint_compact: native first, the summary prompt when that fails, snip
   expect(out2.len()) == 2
   expect(out2[0].content.encode().contains("model summary")) == true
   // A provider without native compaction never gets a compaction request.
-  let (_, how3) = checkpoint_compact(HxoConfig{api_format: "openai", model: "x"}, conv(), 0, "", fn(c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
+  let (_, how3, _) = checkpoint_compact(HxoConfig{api_format: "openai", model: "x"}, conv(), 0, "", fn(c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
     if c.compact_request { fault("compaction request to a provider without it") }
     Err("offline")
   })
   expect(how3) == "snippets"
   // Mid-turn with a tail to keep: the summary prompt path keeps it.
-  let (out4, how4) = checkpoint_compact(HxoConfig{api_format: "openai", model: "x"}, conv(), 2, "", fn(_c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
+  let (out4, how4, _) = checkpoint_compact(HxoConfig{api_format: "openai", model: "x"}, conv(), 2, "", fn(_c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
     Ok(LlmReply{thinking: "", text: "sum", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: "end_turn"})
   })
   expect(how4) == "summary"
