@@ -5,7 +5,8 @@ use std/json
 use std/testing
 
 // A stdio MCP server that notes each start in the file named by its first
-// argument and answers its one tool with the variable A it runs with.
+// argument and answers its tool with the variable A it runs with; with the
+// file "$1.v2" present it has a second tool (another version).
 const FAKE_BROKER_MCP_SH: Str = r#"#!/bin/sh
 echo start >> "$1"
 while IFS= read -r line; do
@@ -14,7 +15,9 @@ while IFS= read -r line; do
     *'"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"instructions":"demo rules"}}\n' "$id" ;;
     *'"tools/list"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"Ping tool","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
+      extra=""
+      if [ -f "$1.v2" ]; then extra=',{"name":"ping2","inputSchema":{"type":"object"}}'; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"Ping tool","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}%s]}}\n' "$id" "$extra" ;;
     *'"tools/call"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong A=%s"}]}}\n' "$id" "$A" ;;
   esac
@@ -142,6 +145,21 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
       sc.spawn(fn() { let _ = http.server(ln2, r).with_stopper(stopper2).serve().ignore_err("broker test stop 2") })
       expect(got.recv()) == Some(Ok(ambient.jstr("pong A=one")))
       expect(count_starts(o.fs, log)) == 4
+
+      // Restarted onto a version with another tool: each terminal reloads
+      // the server's tools after its next call.
+      o.fs.write("${log}.v2", "".bytes())?
+      let _ = dmgr.restart("demo") ?? e => fault(e)
+      expect(dmgr.list()[0].tools.len()) == 2
+      for (t, m) in [(t1, m1), (t2, m2)] {
+        expect(call(t)) == Ok(ambient.jstr("pong A=one"))
+        var waited = 0
+        while waited < 5000 && !(m.list()[0].tools.contains("mcp__demo__ping2")) {
+          o.clock.sleep(100ms)
+          waited = waited + 100
+        }
+        expect(m.list()[0].tools) == ["mcp__demo__ping", "mcp__demo__ping2"]
+      }
 
       m1.stop()
       m2.stop()

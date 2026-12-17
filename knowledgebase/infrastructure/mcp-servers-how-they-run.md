@@ -70,6 +70,7 @@ reaches them all at their next call.
 - Any hub-wide or per-computer management of which servers run.
 - The MCP features that tie a connection to one client: roots, sampling,
   elicitation, and `notifications/tools/list_changed`. Only
-  `notifications/initialized` is sent.
+  `notifications/initialized` is sent. (A terminal using the daemon's copy
+  learns of changed tools from a digest on each answer instead.)
 
 Proposal to change this: [../designs/mcp-daemon-broker.md](../designs/mcp-daemon-broker.md).

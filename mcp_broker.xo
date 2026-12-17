@@ -42,6 +42,23 @@ pub fn mcp_broker_list(routes: List[McpRoute]) -> json.Value {
   ambient.jobj([("servers", ambient.jlist(out))])
 }
 
+/// The `_meta` key of a broker answer that holds the digest of the server's
+/// tools (mcp_tools_digest): a terminal that sees it change reloads them.
+pub const MCP_TOOLS_META: Str = "hxo/tools"
+
+/// What a server's tools are, as a digest.
+pub fn mcp_tools_digest(tools: List[McpDiscoveredTool]) -> Str {
+  var text = ""
+  for t in tools { text = text + tool_json(t).encode() + "\n" }
+  crypto.sha256(text.bytes()).to_hex()[0..16]
+}
+
+fn with_tools_meta(result: List[(Str, json.Value)], tools: List[McpDiscoveredTool]) -> json.Value {
+  var r = result
+  r.push(("_meta", ambient.jobj([(MCP_TOOLS_META, ambient.jstr(mcp_tools_digest(tools)))])))
+  ambient.jobj(r)
+}
+
 fn rpc_result(id: json.Value, result: json.Value) -> Str {
   ambient.jobj([("jsonrpc", ambient.jstr("2.0")), ("id", id), ("result", result)]).encode()
 }
@@ -113,7 +130,7 @@ pub fn mcp_broker_handle(mgr: McpManager, name: Str, body: Str) -> (Int, Str) us
   if method == "tools/list" {
     var ts: List[json.Value] = []
     for t in route.tools { ts.push(tool_json(t)) }
-    return (200, rpc_result(id, ambient.jobj([("tools", ambient.jlist(ts))])))
+    return (200, rpc_result(id, with_tools_meta([("tools", ambient.jlist(ts))], route.tools)))
   }
   if method == "tools/call" {
     let tool = ambient.get_str(params, "name")
@@ -130,7 +147,7 @@ pub fn mcp_broker_handle(mgr: McpManager, name: Str, body: Str) -> (Int, Str) us
     // The text the daemon's own sessions would see (format_mcp_result), as
     // one text item: the terminal formats it to the same text again.
     return match res {
-      Ok(txt) => (200, rpc_result(id, ambient.jobj([("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(txt))])]))])))
+      Ok(txt) => (200, rpc_result(id, with_tools_meta([("content", ambient.jlist([ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(txt))])]))], (mgr.route(name) ?? route).tools)))
       Err(e) => (200, rpc_error(id, -32000, e))
     }
   }
@@ -238,6 +255,13 @@ pub fn fetch_broker_offer(net: Net, base: Str) -> Map[Str, Str] uses net.dial {
 /// within this.
 pub const MCP_DAEMON_GRACE: Duration = 15s
 
+fn meta_tools_digest(v: json.Value) -> Str {
+  match v.get("_meta") {
+    Some(m) => ambient.get_str(m, MCP_TOOLS_META)
+    None => ""
+  }
+}
+
 /// `spec` (a brokered one) as the terminal would run it itself.
 pub fn local_mcp_spec(spec: McpSpec) -> McpSpec {
   var l = spec
@@ -263,11 +287,20 @@ pub fn run_mcp_daemon_actor(
   req_ch: Chan[McpReq],
   log_stderr: Bool = true,
   grace: Duration = MCP_DAEMON_GRACE,
+  /// Called once when the daemon's copy has other tools than at start (a
+  /// restart onto another version): the terminal reloads the server.
+  on_tools_changed: (fn() uses sync)? = None,
 ) uses (clock, env, net.dial, proc, stdio, sync) {
   let url = spec.url
   let headers = spec.headers
   let rpc_id = Atomic.new(10)
   let closing = Atomic.new(false)
+  // The tools as the terminal mounted them (read again here, a moment later).
+  let baseline = match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/list", ambient.jobj([])) {
+    Ok((v, _)) => meta_tools_digest(v)
+    Err(_) => ""
+  }
+  let reloading = Atomic.new(false)
   var local: Chan[McpReq]? = None
   scope sc {
     while true {
@@ -311,7 +344,18 @@ pub fn run_mcp_daemon_actor(
             let until = os.clock.now() + grace
             while true {
               match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/call", params) {
-                Ok((v, _)) => { let _ = rch.send(Ok(format_mcp_result(v))); return }
+                Ok((v, _)) => {
+                  let _ = rch.send(Ok(format_mcp_result(v)))
+                  let now_d = meta_tools_digest(v)
+                  if baseline != "" && now_d != "" && now_d != baseline && reloading.compare_and_swap(false, true) {
+                    if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' has other tools now: reloading them") }
+                    match on_tools_changed {
+                      Some(f) => f()
+                      None => {}
+                    }
+                  }
+                  return
+                }
                 Err(e) => {
                   if !is_daemon_failure(e) || closing.get() { let _ = rch.send(Err(e)); return }
                   if os.clock.now() >= until {

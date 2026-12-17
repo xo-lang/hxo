@@ -86,15 +86,21 @@ client and no id mapping is needed.
   that the terminal starts its own copy of that server from the command it
   kept (`local_mcp_spec`) and uses it until it ends
   (`run_mcp_daemon_actor`).
+- Tools that change: every broker answer carries a digest of the server's
+  current tools in `_meta["hxo/tools"]`. A terminal that sees one other
+  than at its start reloads that server (`McpManager.restart` on its side:
+  an HTTP reconnect, nothing restarts), so a restart onto another version
+  reaches terminals after their next call to it.
 
 Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
 first fix the Consequences below name, so terminals sharing a server do not
 queue behind each other's slow calls.
 
 Not yet: an `https` daemon (its pinned certificate is not passed to the MCP
-client), the `hxo mcp` stdio shim for other harnesses, a terminal seeing
-a changed tool list after a restart (it keeps the list it read at start), a
-terminal that fell back to its own copy moving back to the daemon's, a
+client), the `hxo mcp` stdio shim for other harnesses, a terminal learning
+of changed tools before it calls the server (MCP's list-changed
+notification needs a stream the broker does not keep open), a terminal that
+fell back to its own copy moving back to the daemon's, a
 daemon on a new address after a restart, and a switch of the default to
 `daemon`. Test: mcp_broker_test.xo.
 

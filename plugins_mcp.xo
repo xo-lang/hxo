@@ -1406,7 +1406,12 @@ pub fn run_mcp_manager_actor(
             let mhdrs = spec.headers
             let via = spec.via_daemon
             if via {
-              mcp_sc.spawn(fn() { run_mcp_daemon_actor(os, spec0, cfg_env, req_ch, log_stderr) })
+              let sname = spec0.name
+              let reload = fn() uses sync {
+                // From a task of its own: the manager ends this server's actor first.
+                let _ = mcp_sc.spawn(fn() { let _ = mgr.restart(sname).ignore_err("reload a brokered MCP server") })
+              }
+              mcp_sc.spawn(fn() { run_mcp_daemon_actor(os, spec0, cfg_env, req_ch, log_stderr, MCP_DAEMON_GRACE, Some(reload)) })
             } else {
               mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id) })
             }
