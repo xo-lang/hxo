@@ -2671,7 +2671,8 @@ function updateDocTitle() {
   const sess = cur ? (cur.name || cur.id) : (state.sid || '');
   const proj = cur && cur.project_id ? projectById(cur.project_id) : null;
   const parts = [proj && proj.name, sess].filter(Boolean);
-  document.title = parts.length ? `${parts.join(' / ')} · ${brand}` : brand;
+  // The home page: "Hxo | AI Harness"; a conversation: "project / session · Hxo".
+  document.title = parts.length ? `${parts.join(' / ')} · ${brand}` : `${brand} | AI Harness`;
   // The top bar too: "project / session", the project dimmed.
   const pill = el('sess-pill');
   if (pill) {
