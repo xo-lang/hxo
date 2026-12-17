@@ -44,7 +44,8 @@ test "broker_mcp_specs uses the daemon's copy only of a stdio server that runs t
   expect(out.len()) == 5
   expect(out[0].url) == "http://127.0.0.1:7781/mcp/a"
   expect(out[0].via_daemon) == true
-  expect(out[0].command) == ""
+  // It keeps its command, to start its own copy if the daemon goes away.
+  expect(local_mcp_spec(out[0]) == a) == true
   expect(out[0].headers) == [("Authorization", "Bearer tok")]
   expect((out[0].scope, out[0].priority, out[0].defer_tools)) == ("user", 3, true)
   // not offered, an HTTP server, disabled, or run another way: its own
@@ -128,10 +129,24 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
       expect(st404) == 404
       expect(body404.contains("not running in the daemon")) == true
 
+      // The daemon's server goes away for a moment (a restart onto a new
+      // build): a call made meanwhile waits for it, and no terminal starts
+      // its own copy.
+      let addr = ln.addr()
+      stopper.stop()
+      let got: Chan[Result[json.Value, Str]] = Chan.new(1)
+      sc.spawn(fn() { got.send(call(t1)) })
+      o.clock.sleep(700ms)
+      let ln2 = o.net.listen(addr)?
+      let stopper2 = http.stopper()
+      sc.spawn(fn() { let _ = http.server(ln2, r).with_stopper(stopper2).serve().ignore_err("broker test stop 2") })
+      expect(got.recv()) == Some(Ok(ambient.jstr("pong A=one")))
+      expect(count_starts(o.fs, log)) == 4
+
       m1.stop()
       m2.stop()
       dmgr.stop()
-      stopper.stop()
+      stopper2.stop()
     }
     Ok(())
   }, os)
@@ -216,4 +231,44 @@ test "a stdio MCP server that exits during a call is started again and the call 
     expect(mcp_call_text(req_ch, "fast")) == Ok("fast")
     req_ch.send(McpReq.Shutdown)
   }
+}
+
+test "a terminal whose daemon stays gone starts its own copy of a brokered server, and the call is answered" uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_brokergone_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup broker gone test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/fake-mcp.sh"
+    let log = "${tmp}/starts.log"
+    o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+    let spec = McpSpec{name: "demo", command: "/bin/sh", args: [script, log]}
+    // A daemon address nothing answers at: a port opened and closed again.
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    ln.close()
+    let base = url_with_token("http://${addr}", "tok")
+    let bspec = broker_mcp_specs([spec], {"demo": mcp_spec_fingerprint(spec)}, base)[0]
+    expect(bspec.via_daemon) == true
+    let req_ch: Chan[McpReq] = Chan.new(8)
+    scope sc {
+      sc.spawn(fn() { run_mcp_daemon_actor(o, bspec, {}, req_ch, false, 1s) })
+      let t0 = o.clock.now()
+      let rch: Chan[Result[Str, Str]] = Chan.new(1)
+      req_ch.send(McpReq.CallTool(raw_name: "ping", args: ambient.jobj([]), reply: rch, env: {"A": "own", "PATH": "/usr/bin:/bin"}))
+      expect(rch.recv()) == Some(Ok("pong A=own"))
+      // It tried the daemon for the grace period first.
+      expect((o.clock.now() - t0).millis() >= 1000) == true
+      expect(count_starts(o.fs, log) >= 1) == true
+      // Later calls go to its own copy at once.
+      let t1 = o.clock.now()
+      let rch2: Chan[Result[Str, Str]] = Chan.new(1)
+      req_ch.send(McpReq.CallTool(raw_name: "ping", args: ambient.jobj([]), reply: rch2, env: {"A": "own", "PATH": "/usr/bin:/bin"}))
+      expect(rch2.recv()) == Some(Ok("pong A=own"))
+      expect((o.clock.now() - t1).millis() < 900) == true
+      req_ch.send(McpReq.Shutdown)
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }

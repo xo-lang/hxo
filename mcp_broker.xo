@@ -198,15 +198,13 @@ pub fn broker_mcp_specs(specs: List[McpSpec], offered: Map[Str, Str], base: Str)
     }
     var hdrs: List[(Str, Str)] = []
     if token != "" { hdrs.push(("Authorization", "Bearer ${token}")) }
-    out.push(McpSpec{
-      name: sp.name,
-      url: "${root}/mcp/${sp.name}",
-      headers: hdrs,
-      priority: sp.priority,
-      defer_tools: sp.defer_tools,
-      scope: sp.scope,
-      via_daemon: true,
-    })
+    // The command stays: the terminal starts it itself if the daemon goes
+    // away (run_mcp_daemon_actor). The URL wins while it is set.
+    var b = sp
+    b.url = "${root}/mcp/${sp.name}"
+    b.headers = hdrs
+    b.via_daemon = true
+    out.push(b)
   }
   out
 }
@@ -233,4 +231,122 @@ pub fn fetch_broker_offer(net: Net, base: Str) -> Map[Str, Str] uses net.dial {
     _ => {}
   }
   out
+}
+
+/// How long a terminal keeps trying the daemon for a call before it starts
+/// its own copy of the server: a daemon restarting onto a new build is back
+/// within this.
+pub const MCP_DAEMON_GRACE: Duration = 15s
+
+/// `spec` (a brokered one) as the terminal would run it itself.
+pub fn local_mcp_spec(spec: McpSpec) -> McpSpec {
+  var l = spec
+  l.url = ""
+  l.headers = []
+  l.via_daemon = false
+  l
+}
+
+/// An error from the daemon itself (unreachable, refused, the server not
+/// running there), not from the server's answer.
+pub fn is_daemon_failure(e: Str) -> Bool { e.starts_with("mcp http ") }
+
+/// The actor of a server a terminal uses through the daemon's broker. Each
+/// call runs in its own task. A call the daemon cannot take is tried again
+/// for MCP_DAEMON_GRACE; if the daemon is still gone, the terminal starts
+/// its own copy of the server (as it would without the broker) and sends
+/// that call and every later one there, until the terminal ends.
+pub fn run_mcp_daemon_actor(
+  os: Os,
+  spec: McpSpec,
+  cfg_env: Map[Str, Str],
+  req_ch: Chan[McpReq],
+  log_stderr: Bool = true,
+  grace: Duration = MCP_DAEMON_GRACE,
+) uses (clock, env, net.dial, proc, stdio, sync) {
+  let url = spec.url
+  let headers = spec.headers
+  let rpc_id = Atomic.new(10)
+  let closing = Atomic.new(false)
+  var local: Chan[McpReq]? = None
+  scope sc {
+    while true {
+      let msg = req_ch.recv()
+      match msg {
+        Some(McpReq.Shutdown) | None => break
+        _ => {}
+      }
+      // Gone to its own copy: everything goes there.
+      match (local, msg) {
+        (Some(l), Some(McpReq.RetryCall(raw_name: a, args: b, reply: c, env: d))) => { l.send(McpReq.CallTool(raw_name: a, args: b, reply: c, env: d)); continue }
+        (Some(l), Some(m)) => { l.send(m); continue }
+        _ => {}
+      }
+      match msg {
+        Some(McpReq.RetryCall(raw_name: rname, args: args, reply: rch, env: cenv)) => {
+          // The daemon stayed away for a call: start this terminal's own copy.
+          let lspec = local_mcp_spec(spec)
+          let rs = resolve_mcp_spec_env(lspec, os.env, cfg_env)
+          match spawn_and_init_mcp_stdio(os.proc, os.clock, rs) {
+            Ok((child, _)) => {
+              let lch: Chan[McpReq] = Chan.new(32)
+              let spawn_env = fn(base: Map[Str, Str]) -> (Child, Str) ! Str uses (clock, env, proc) {
+                spawn_and_init_mcp_stdio(os.proc, os.clock, resolve_mcp_spec_env(lspec, os.env, cfg_env, base), base, Some(os.env))
+              }
+              sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, lch, Some(os.proc), Some(rs), Some(spawn_env)) })
+              local = Some(lch)
+              if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' is gone: this terminal runs its own") }
+              lch.send(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv))
+            }
+            Err(e) => { let _ = rch.send(Err("the daemon's MCP server '${spec.name}' is gone, and this terminal could not start its own: ${e}")) }
+          }
+        }
+        Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv)) => {
+          sc.spawn(fn() {
+            let params = if cenv.is_empty() {
+              ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
+            } else {
+              ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args), ("_meta", ambient.jobj([(MCP_ENV_META, encode_env_map(cenv))]))])
+            }
+            let until = os.clock.now() + grace
+            while true {
+              match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/call", params) {
+                Ok((v, _)) => { let _ = rch.send(Ok(format_mcp_result(v))); return }
+                Err(e) => {
+                  if !is_daemon_failure(e) || closing.get() { let _ = rch.send(Err(e)); return }
+                  if os.clock.now() >= until {
+                    if req_ch.try_send(McpReq.RetryCall(raw_name: rname, args: args, reply: rch, env: cenv)) { return }
+                    let _ = rch.send(Err(e))
+                    return
+                  }
+                  os.clock.sleep(500ms)
+                }
+              }
+            }
+          })
+        }
+        Some(McpReq.ListResources(reply: rch)) => {
+          sc.spawn(fn() {
+            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "resources/list", ambient.jobj([])) { Ok((v, _)) => Ok(v); Err(e) => Err(e) })
+          })
+        }
+        Some(McpReq.ListPrompts(reply: rch)) => {
+          sc.spawn(fn() {
+            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "prompts/list", ambient.jobj([])) { Ok((v, _)) => Ok(v); Err(e) => Err(e) })
+          })
+        }
+        Some(McpReq.ReadResource(uri: u, reply: rch)) => {
+          sc.spawn(fn() {
+            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "resources/read", ambient.jobj([("uri", ambient.jstr(u))])) { Ok((v, _)) => Ok(v.encode()); Err(e) => Err(e) })
+          })
+        }
+        _ => {}
+      }
+    }
+    closing.set(true)
+    match local {
+      Some(l) => l.send(McpReq.Shutdown)
+      None => {}
+    }
+  }
 }

@@ -910,21 +910,15 @@ pub fn run_mcp_http_actor(
   req_ch: Chan[McpReq],
   headers: List[(Str, Str)] = [],
   init_session_id: Str = "",
-  /// The server is this computer's daemon (McpSpec.via_daemon): each call
-  /// carries the calling session's environment in `_meta`.
-  send_env: Bool = false,
 ) uses net.dial {
   var rpc_id = 10
   var sess_id = init_session_id
   while true {
     match req_ch.recv() {
-      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv)) => {
+      // No environment goes to an HTTP server (only to the daemon: run_mcp_daemon_actor).
+      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: _)) => {
         rpc_id = rpc_id + 1
-        let params = if send_env && !cenv.is_empty() {
-          ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args), ("_meta", ambient.jobj([(MCP_ENV_META, encode_env_map(cenv))]))])
-        } else {
-          ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
-        }
+        let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
         let res = match mcp_http_exchange(net, url, headers, sess_id, rpc_id, "tools/call", params) {
           Ok((v, nsid)) => {
             sess_id = nsid
@@ -1411,7 +1405,11 @@ pub fn run_mcp_manager_actor(
             let murl = spec.url
             let mhdrs = spec.headers
             let via = spec.via_daemon
-            mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id, via) })
+            if via {
+              mcp_sc.spawn(fn() { run_mcp_daemon_actor(os, spec0, cfg_env, req_ch, log_stderr) })
+            } else {
+              mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id) })
+            }
             let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
             match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, if via { env_of } else { None }) {
               Ok(pid) => {

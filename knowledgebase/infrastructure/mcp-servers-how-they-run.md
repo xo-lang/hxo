@@ -31,7 +31,9 @@ the daemon runs the same way (`GET /mcp`, `POST /mcp/{name}` on the
 daemon, mcp_broker.xo). Its log says `[mcp] using the daemon's NAME` and
 `/mcp` shows that server as `http` to the daemon's `/mcp/NAME`. Solo
 terminals, `--solo`, and servers the daemon does not run the same way keep
-their own copies.
+their own copies. If the daemon stops answering for more than 15 s, the
+terminal starts its own copy of that server (log: `[mcp] the daemon's
+'NAME' is gone: this terminal runs its own`) and keeps it until it ends.
 
 ## How a stdio server runs
 

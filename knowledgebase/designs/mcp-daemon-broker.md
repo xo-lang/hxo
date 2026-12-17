@@ -80,15 +80,22 @@ client and no id mapping is needed.
   closed one is sent again once). Terminals restart nothing.
 - A tool result is the text the daemon's own sessions would get
   (`format_mcp_result`), sent as one text item.
+- The daemon going away: a call it cannot take (unreachable, an HTTP error,
+  the server not running there) is tried again for `MCP_DAEMON_GRACE`
+  (15 s), which covers a restart onto a new build on the same address. Past
+  that the terminal starts its own copy of that server from the command it
+  kept (`local_mcp_spec`) and uses it until it ends
+  (`run_mcp_daemon_actor`).
 
 Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
 first fix the Consequences below name, so terminals sharing a server do not
 queue behind each other's slow calls.
 
 Not yet: an `https` daemon (its pinned certificate is not passed to the MCP
-client), the `hxo mcp` stdio shim for other harnesses, a terminal seeing a changed tool list after a restart
-(it keeps the list it read at start), a terminal falling back to its own
-copy when the daemon goes away mid-run, and a switch of the default to
+client), the `hxo mcp` stdio shim for other harnesses, a terminal seeing
+a changed tool list after a restart (it keeps the list it read at start), a
+terminal that fell back to its own copy moving back to the daemon's, a
+daemon on a new address after a restart, and a switch of the default to
 `daemon`. Test: mcp_broker_test.xo.
 
 ## Consequences
