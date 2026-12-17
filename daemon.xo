@@ -354,6 +354,11 @@ pub fn build_daemon_router(
   /// A terminal publishing by Remote Control: (hub URL, tunnel id) while connected.
   /// Before it opens a session it asks the hub to let go of it.
   rc_connected: Mutex[(Str, Str)]? = None,
+  /// The Remote Control hub this terminal publishes to ("off", "local", a
+  /// saved remote's name or a URL), changed by `/connect`; the tunnel follows.
+  rc_target: Mutex[Str]? = None,
+  /// Set to end the tunnel's wait before it reconnects (a new hub).
+  rc_kick: Atomic[Bool]? = None,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -595,6 +600,54 @@ pub fn build_daemon_router(
   r.handle("DELETE /sessions/{id}/presence", fn(req: http.Request) -> http.Response ! Str {
     remove_active_presence(os.fs, st.effective_bus_dir(), req.param("id"))
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
+  })
+
+  // Remote Control while running (`/connect`): where this terminal publishes its sessions.
+  let rc_status = fn(sid: Str) -> json.Value uses sync {
+    let target = match rc_target {
+      Some(t) => t.with(fn(v: Str) -> Str { v })
+      None => "off"
+    }
+    let hub = match rc_connected {
+      Some(c) => tunnel_hub_url(c)
+      None => ""
+    }
+    ambient.jobj([
+      ("target", ambient.jstr(target)),
+      ("connected", ambient.jbool(hub != "")),
+      ("hub", ambient.jstr(plain_url(hub))),
+      ("web_url", ambient.jstr(if hub != "" { web_link(hub, if sid != "" { "/s/${sid}" } else { "/" }) } else { "" })),
+    ])
+  }
+  r.handle("GET /remote-control", fn(req: http.Request) -> http.Response ! Str {
+    Ok(json_resp(200, rc_status(req.query("sid") ?? "").encode()))
+  })
+  r.handle("POST /remote-control", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let (tb, conn) = match (rc_target, rc_connected) {
+      (Some(t), Some(c)) => (t, c)
+      _ => return Ok(json_err(400, "Remote Control cannot be changed in this process"))
+    }
+    let sid = ambient.get_str(v, "sid")
+    let target = normalize_remote_control(ambient.get_str(v, "target"))
+    let next = if target == "" { "off" } else { target }
+    tb.with(fn(var t: Str) { t = next })
+    // Leave the current hub now; the tunnel then dials the new one.
+    tunnel_goodbye(os, conn)
+    conn.with(fn(var s: (Str, Str)) { s = ("", "") })
+    match rc_kick {
+      Some(k) => k.set(true)
+      None => {}
+    }
+    if next != "off" {
+      // Wait a little for the new connection, so the answer can carry its link.
+      var waited = 0
+      while waited < 8000 && tunnel_hub_url(conn) == "" {
+        os.clock.sleep(200ms)
+        waited = waited + 200
+      }
+    }
+    Ok(json_resp(200, rc_status(sid).encode()))
   })
 
   r.handle("GET /watch", fn(_req: http.Request) -> http.Response ! Str {

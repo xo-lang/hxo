@@ -337,7 +337,7 @@ pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomi
 /// `hub_of()` before each attempt, so a restarted hub is found) and answers
 /// what comes down it from its own server at `local_url`. Returns when
 /// `alive` goes false. `connected` holds the hub's URL while connected.
-pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)]) uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None) uses (clock, env, fs, net.dial, proc, stdio, sync) {
   var backoff = 1000
   while alive.get() {
     let hub = hub_of()
@@ -347,12 +347,19 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
       if ok { backoff = 1000 }
     }
     // Wait before trying again, a little longer each time (to 15 s).
+    // (`/connect` chose another hub: dial it now.)
     var waited = 0
+    var kicked = false
     while waited < backoff && alive.get() {
+      kicked = match kick {
+        Some(k) => k.swap(false)
+        None => false
+      }
+      if kicked { break }
       os.clock.sleep(200ms)
       waited = waited + 200
     }
-    backoff = if backoff * 2 > 15000 { 15000 } else { backoff * 2 }
+    backoff = if kicked { 1000 } else if backoff * 2 > 15000 { 15000 } else { backoff * 2 }
   }
 }
 

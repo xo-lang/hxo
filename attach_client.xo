@@ -284,6 +284,36 @@ fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str, ansi: Boo
   }
 }
 
+/// `/connect [URL|remote|local|off]`: where this terminal publishes its
+/// sessions (Remote Control), changed while it runs. No argument: where now.
+fn att_connect(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, arg: Str) uses (net.dial, stdio, sync) {
+  let io = os.stdio
+  let sid = att_sid(sh)
+  let v = if arg.trim() == "" {
+    att_get(os, sh, "/remote-control?sid=${sid}") ?? ambient.jobj([("error", ambient.jstr("this terminal's server did not answer"))])
+  } else {
+    emit_tui_cmd_output(io, scr, pal, "${pal.muted}Connecting to ${plain_url(arg.trim())}…${pal.reset}")
+    let (code, rv) = att_post(os, sh, "/remote-control", ambient.jobj([("target", ambient.jstr(arg.trim())), ("sid", ambient.jstr(sid))]), 20000)
+    if code != 200 {
+      emit_tui_cmd_output(io, scr, pal, "[connect] ${ambient.get_str(rv, "error")}", false)
+      return
+    }
+    rv
+  }
+  if ambient.get_str(v, "error") != "" {
+    emit_tui_cmd_output(io, scr, pal, "[connect] ${ambient.get_str(v, "error")}", false)
+    return
+  }
+  let target = ambient.get_str(v, "target")
+  if target == "off" || target == "" {
+    emit_tui_cmd_output(io, scr, pal, "Remote Control: ${pal.bold}off${pal.reset} ${pal.muted}(this session is only on this machine; /connect <URL|remote|local> publishes it)${pal.reset}")
+  } else if ambient.get_bool(v, "connected", false) {
+    emit_tui_cmd_output(io, scr, pal, "Remote Control: ${pal.bold}connected${pal.reset} to ${ambient.get_str(v, "hub")}\n${pal.muted}It still runs here; open it anywhere, e.g. on your phone:${pal.reset}\n${ambient.get_str(v, "web_url")}")
+  } else {
+    emit_tui_cmd_output(io, scr, pal, "Remote Control: ${pal.warn}not connected yet${pal.reset} to ${target}. ${pal.muted}It keeps trying; /connect shows when it is up. A cloud daemon needs its token: hxo remote add NAME https://hxo:TOKEN@host, then /connect NAME.${pal.reset}")
+  }
+}
+
 fn att_get(os: Os, sh: AttShared, rel: Str, timeout_ms: Int = 15000) -> json.Value? uses net.dial {
   match daemon_http_json(os.net, "GET", "${sh.base_url}${rel}", "", timeout_ms) {
     Ok((200, v)) => Some(v)
@@ -1742,6 +1772,8 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     att_login(os, scr, pal, sh, arg[0..sp], arg[sp..arg.len()].trim())
   } else if cmd == "/tasks" {
     att_open_tasks(os, scr, pal, sh)
+  } else if cmd == "/connect" {
+    att_connect(os, scr, pal, sh, arg)
   } else if cmd == "/watch" {
     let cur = match att_get(os, sh, "/watch") {
       Some(v) => ambient.get_bool(v, "on", true)

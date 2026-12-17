@@ -3510,8 +3510,12 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   let rc_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { "" }
   let rc_target = cfg.remote_control
   let rc_wanted = !force_standalone && tty_ok && rc_target != "off" && rc_target != "" && (rc_target != "local" || rc_dir != "")
+  // `/connect` changes the hub while the terminal runs.
+  let rc_target_box: Mutex[Str] = Mutex.new(if rc_wanted { rc_target } else { "off" })
+  let rc_kick = Atomic.new(false)
   let hub_of = fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) {
-    if !rc_wanted { return "" }
+    let rc_target = rc_target_box.with(fn(t: Str) -> Str { t })
+    if force_standalone || rc_target == "off" || rc_target == "" || (rc_target == "local" && rc_dir == "") { return "" }
     if rc_target != "local" {
       let home_hxo = if rc_dir != "" { rc_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
       return resolve_attach_target(os.fs, os.env, home_hxo, rc_target)
@@ -3612,7 +3616,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
         }
         let waker_alive = Atomic.new(true)
         let watch_flag = Atomic.new(cli.watch_inbox)
-        let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), Some(active_sid_box), Some(waker_alive), Some(chat_os_bridge), Some(watch_flag), token, None, false, None, if rc_wanted { Some(rc_connected) } else { None })
+        let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), Some(active_sid_box), Some(waker_alive), Some(chat_os_bridge), Some(watch_flag), token, None, false, None, if rc_wanted || self_attach { Some(rc_connected) } else { None }, if rc_wanted || self_attach { Some(rc_target_box) } else { None }, Some(rc_kick))
         let stopper = http.stopper()
         scope wsc {
           for _ in 0..2 {
@@ -3643,10 +3647,10 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
           wsc.spawn(fn() {
             let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("embedded web stop")
           })
-          if rc_wanted {
+          if rc_wanted || self_attach {
             let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
             let rc_name = "${path.base(canonicalize_path(os.fs, cfg.workspace))} (pid ${os.proc.pid()})"
-            wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected) })
+            wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick)) })
           }
           if self_attach {
             let cur_c = read_cfg_box(cfg_box)
