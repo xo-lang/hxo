@@ -53,7 +53,7 @@ pub fn cmd_update(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial
   let (_, ch0) = update_settings(os)
   let ch = if channel != "" { channel } else { ch0 }
   if rollback {
-    let exe = own_executable(os)
+    let exe = install_target(os)
     match rollback_binary(os.fs, exe) {
       Ok(_) => {
         var s = load_update_state(os)
@@ -81,7 +81,7 @@ pub fn cmd_update(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial
     return 1
   }
   if !check_only && s.installed_build_id != "" && s.installed_build_id == s.latest_build_id && build_is_newer(s.installed_build_id, own_build_id()) {
-    let where = if update_stage_dir(os) != "" { "into ${update_stage_dir(os)}" } else { "at ${own_executable(os)} (the old one is kept as hxo.prev)" }
+    let where = if update_stage_dir(os) != "" { "into ${update_stage_dir(os)}" } else { "at ${install_target(os)} (the old one is kept as hxo.prev)" }
     os.stdio.println("Installed hxo ${s.latest_version} ${where}. New terminals run it; restart open ones to use it.")
     restart_daemon_when_idle(os)
     return 0
@@ -193,7 +193,7 @@ pub fn cmd_release(os: Os, args: List[Str]) -> Int uses (env, fs, rand, stdio) {
 pub fn relaunch_daemon(os: Os) -> Bool uses (env, fs, proc) {
   // A hub on Fly.io and a LaunchAgent: exiting is enough, they start it again.
   if update_stage_dir(os) != "" || under_launchd(os) { return true }
-  let exe = own_executable(os)
+  let exe = install_target(os)
   if exe == "" { return false }
   let home = os.env.get("HOME") ?? "/"
   let log = path.join(path.join(home, ".hxo"), "daemon.log")
@@ -276,7 +276,7 @@ pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], res
       if s.error != "" {
         log("check failed (${ch}): ${s.error}")
       } else if s.installed_build_id != "" && s.installed_build_id != before.installed_build_id {
-        let where = if update_stage_dir(os) != "" { "staged in ${update_stage_dir(os)}" } else { "installed at ${own_executable(os)} (the old one kept as hxo.prev)" }
+        let where = if update_stage_dir(os) != "" { "staged in ${update_stage_dir(os)}" } else { "installed at ${install_target(os)} (the old one kept as hxo.prev)" }
         log("downloaded ${s.installed_version} (build ${s.installed_build_id}), signature and SHA-256 verified, ${where}")
       } else if s.waiting_for_hub {
         log("${s.latest_version} (build ${s.latest_build_id}) is out; waiting for the hub to run it (hub on build ${if hub.build == "" { "unknown" } else { hub.build }})")

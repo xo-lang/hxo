@@ -209,6 +209,27 @@ pub fn own_executable(os: Os) -> Str uses (env, fs.read) {
   if prog.contains("/") { canonicalize_path(os.fs, prog) } else { look_path(os.env, os.fs, prog) ?? _ => "" }
 }
 
+/// Where hxo is installed: `~/.local/bin/hxo`, the same place the installer
+/// and scripts/install.sh put it. Updates land there and replace what is
+/// there, whichever copy is running; with no HOME, this binary's own path.
+pub fn install_target(os: Os) -> Str uses (env, fs.read) {
+  let h = os.env.get("HOME") ?? ""
+  if h == "" { return own_executable(os) }
+  path.join(path.join(path.join(h, ".local"), "bin"), "hxo")
+}
+
+/// Copies this running binary to `install_target` (keeping the old one as
+/// hxo.prev) unless it is already there: the path to give launchd.
+pub fn install_self(os: Os) -> Str ! Str uses (env, fs) {
+  let target = install_target(os)
+  let own = own_executable(os)
+  if own == "" || own == target || canonicalize_path(os.fs, target) == own { return Ok(target) }
+  let bin = os.fs.read(own) ?? e => return Err("cannot read ${own}: ${e}")
+  os.fs.create_dir_all(path.dir(target)) ?? e => return Err("cannot create ${path.dir(target)}: ${e}")
+  install_binary(os.fs, target, bin)?
+  Ok(target)
+}
+
 /// Downloads `m`'s binary for this platform and checks its SHA-256: the bytes.
 pub fn download_update(os: Os, m: UpdateManifest, base: Str) -> Bytes ! Str uses net.dial {
   let f = m.files.get(update_platform()) ?? return Err("release ${m.version} has no build for ${update_platform()}")
@@ -388,7 +409,7 @@ pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateT
     match download_update(os, m, base) {
       Ok(bin) => {
         let stage = if t.stage != "" { t.stage } else { update_stage_dir(os) }
-        let res = if stage != "" { stage_binary(os.fs, stage, body, sig, bin) } else { install_binary(os.fs, if t.exe != "" { t.exe } else { own_executable(os) }, bin) }
+        let res = if stage != "" { stage_binary(os.fs, stage, body, sig, bin) } else { install_binary(os.fs, if t.exe != "" { t.exe } else { install_target(os) }, bin) }
         match res {
           Ok(_) => {
             s.installed_version = m.version

@@ -3982,7 +3982,16 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
     Some((url, hv)) => {
       let theirs = ambient.get_str(hv, "build")
       if theirs == hxo_build_id() { return Some((url, hv)) }
-      // Another build of hxo: replace it when no turn is running, else keep it for now.
+      // Another build: an older one is replaced when no turn runs (with a
+      // LaunchAgent, only when the agent runs this binary); a newer one, or
+      // the one the agent runs, is used as it is.
+      let agent_bin = launchd_program(os)
+      let own_exe = own_executable(os)
+      let agent_exe = match agent_bin {
+        Some(b) => Some(if b == "" { "" } else { canonicalize_path(os.fs, b) })
+        None => None
+      }
+      if !should_replace_daemon(hxo_build_id(), theirs, agent_exe, own_exe) { return Some((url, hv)) }
       let busy = ambient.get_int(hv, "busy", 0)
       if busy > 0 {
         os.stdio.eprintln("[hxo] the background daemon runs another build (${if theirs == "" { "older" } else { theirs }}); ${busy} session(s) busy, so it stays until idle. Restart it later with: hxo daemon stop")
@@ -3997,6 +4006,7 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
   }
   // A LaunchAgent (hxo daemon install) starts it again by itself: wait for it.
   if launchd_installed(os) {
+    launchd_kickstart(os)
     var lw = 0
     while lw < 15000 {
       match discover_live_daemon(os.net, os.fs, bus_dir) {

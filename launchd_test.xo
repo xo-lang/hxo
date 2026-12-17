@@ -1,0 +1,21 @@
+test "a terminal replaces only an older daemon, and with a LaunchAgent only its own binary" {
+  let old = "v0.4.0-5-gf7dd445+20261217095100"
+  let new = "v0.4.0-7-gbd7856e+20261217155841"
+  // No LaunchAgent: an older daemon is replaced, a newer one is used.
+  expect(should_replace_daemon(new, old, None, "/u/.local/bin/hxo")) == true
+  expect(should_replace_daemon(old, new, None, "/u/xo/bin/hxo")) == false
+  expect(should_replace_daemon(new, new, None, "/u/.local/bin/hxo")) == false
+  expect(should_replace_daemon(new, "", None, "/u/.local/bin/hxo")) == true
+  // A plain xo build has no time: it never replaces one.
+  expect(should_replace_daemon("dev", old, None, "/u/.local/bin/hxo")) == false
+  // LaunchAgent: only when it runs this binary (launchd starts its own again).
+  expect(should_replace_daemon(new, old, Some("/u/.local/bin/hxo"), "/u/.local/bin/hxo")) == true
+  expect(should_replace_daemon(new, old, Some("/u/.local/bin/hxo"), "/u/xo/bin/hxo")) == false
+  expect(should_replace_daemon(old, new, Some("/u/.local/bin/hxo"), "/u/xo/bin/hxo")) == false
+}
+
+test "the LaunchAgent's binary comes from its plist" {
+  let p = launchd_plist("/Users/me/a&b/hxo", ["--workspace", "/w"], "/w", "/l", "/usr/bin")
+  expect(launchd_plist_program(p)) == "/Users/me/a&b/hxo"
+  expect(launchd_plist_program("<plist></plist>")) == ""
+}

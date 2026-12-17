@@ -31,7 +31,10 @@ for zsh, `~/.bash_profile` or `~/.bashrc` for bash), under a `# hxo installer`
 line. On a computer with no `~/.hxo/config.json` it then asks the setup
 questions (`hxo setup` asks again later). It always installs to `~/.local/bin`:
 when another `hxo` comes first in PATH it says so, and removing that copy is
-up to you.
+up to you. Updates (`hxo update` and the daemon's own) replace
+`~/.local/bin/hxo` too, whichever copy runs them, keeping the old one as
+`hxo.prev`; `hxo daemon install` copies itself there first, so the login
+daemon always runs `~/.local/bin/hxo`.
 
 ```sh
 curl -fsSL .../install.sh | bash -s -- --channel dev       # the latest commit's build

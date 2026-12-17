@@ -23,6 +23,48 @@ pub fn launchd_installed(os: Os) -> Bool uses (env, fs.read) {
   target.os == TargetOs.Darwin && (os.fs.exists(launchd_plist_path(os.env.get("HOME") ?? "")) ?? _ => false)
 }
 
+/// The binary the LaunchAgent runs (its first program argument), from the
+/// plist's text; "" when there is none.
+pub fn launchd_plist_program(plist: Str) -> Str {
+  let at = plist.find("<key>ProgramArguments</key>") ?? return ""
+  let rest = plist[at..plist.len()]
+  let open = rest.find("<string>") ?? return ""
+  let after = rest[open + "<string>".len()..rest.len()]
+  let close = after.find("</string>") ?? return ""
+  after[0..close].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// The binary the installed LaunchAgent runs, when one is installed.
+pub fn launchd_program(os: Os) -> Str? uses (env, fs.read) {
+  if !launchd_installed(os) { return None }
+  let text = os.fs.read_text(launchd_plist_path(os.env.get("HOME") ?? "")) ?? _ => return Some("")
+  Some(launchd_plist_program(text))
+}
+
+/// Whether a terminal on build `own` (binary `own_exe`) stops the daemon
+/// running build `theirs` so a new one starts: only for a newer build, and
+/// with a LaunchAgent only when the agent runs this same binary. launchd
+/// starts the agent's binary again, so stopping a daemon for any other build
+/// would only bring the same one back, again and again.
+/// Builds are named "VERSION+yyyymmddHHMMSS" (hxo_build_id): the time.
+fn build_time_of(id: Str) -> Str {
+  match id.rfind("+") {
+    Some(i) => id[i + 1..id.len()]
+    None => ""
+  }
+}
+
+pub fn should_replace_daemon(own: Str, theirs: Str, agent_bin: Str?, own_exe: Str) -> Bool {
+  if own == theirs { return false }
+  let mine = build_time_of(own)
+  let newer = if theirs == "" { mine != "" } else { build_is_newer(mine, build_time_of(theirs)) }
+  if !newer { return false }
+  match agent_bin {
+    Some(b) => b != "" && b == own_exe
+    None => true
+  }
+}
+
 fn xml_esc(s: Str) -> Str {
   s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
@@ -47,6 +89,15 @@ pub fn launchd_plist(exe: Str, args: List[Str], workdir: Str, log: Str, path_env
   "    <key>HXO_LAUNCHD</key>\n    <string>1</string>\n" +
   "    <key>PATH</key>\n    <string>${xml_esc(path_env)}</string>\n" +
   "  </dict>\n</dict>\n</plist>\n"
+}
+
+/// Starts the LaunchAgent's daemon now: launchd otherwise waits up to 10 s
+/// before it starts a job that just exited again.
+pub fn launchd_kickstart(os: Os) uses proc {
+  match launchd_domain(os) {
+    Ok(d) => { let _ = os.proc.cmd("launchctl", ["kickstart", "${d}/${LAUNCHD_LABEL}"]).output().ignore_err("kickstart agent") }
+    Err(_) => {}
+  }
 }
 
 fn launchd_domain(os: Os) -> Str ! Str uses proc {
@@ -88,7 +139,11 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     return 2
   }
   let home = os.env.get("HOME") ?? ""
-  let exe = own_executable(os)
+  // The agent runs ~/.local/bin/hxo, where updates land: copy this one there first.
+  let exe = install_self(os) ?? e => {
+    os.stdio.eprintln("hxo daemon install: ${e}")
+    return 1
+  }
   if home == "" || exe == "" {
     os.stdio.eprintln("hxo daemon install: cannot tell HOME or this hxo's path")
     return 1
