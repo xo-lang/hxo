@@ -21,3 +21,11 @@ test "absolute paths: / everywhere, drive letters only on Windows" {
   expect(is_abs_path("C:/code")) == is_windows()
   expect(is_abs_path("C:code")) == false
 }
+
+test "Git Bash paths read as Windows ones" {
+  expect(msys_drive_path("/c/hxo-t/ws/sub")) == "C:/hxo-t/ws/sub"
+  expect(msys_drive_path("/d")) == "D:/"
+  expect(msys_drive_path("/usr/bin")) == "/usr/bin"
+  expect(msys_drive_path("/tmp")) == "/tmp"
+  expect(msys_drive_path("C:/x")) == "C:/x"
+}

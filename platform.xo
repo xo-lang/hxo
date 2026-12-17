@@ -188,3 +188,22 @@ pub fn windows_shell_note(shell: Str) -> Str {
 pub fn windows_prompt_shell(fs: Fs, env: Env) -> Str uses (env, fs.read) {
   if is_windows() { shell_kind(fs, env) } else { "" }
 }
+
+/// Windows: a Git Bash (MSYS) path as Windows writes it: /c/code -> C:/code,
+/// /c -> C:/. Any other path, and every path elsewhere, is kept.
+pub fn msys_to_windows_path(p: Str) -> Str {
+  if !is_windows() { return p }
+  msys_drive_path(p)
+}
+
+/// The conversion msys_to_windows_path does, on every system (tested on any).
+pub fn msys_drive_path(p: Str) -> Str {
+  let b = p.bytes()
+  if b.len() < 2 || b[0] != 47 { return p }
+  let c = b[1]
+  let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  if !letter { return p }
+  if b.len() == 2 { return p[1..2].to_upper() + ":/" }
+  if b[2] != 47 { return p }
+  p[1..2].to_upper() + ":" + p[2..p.len()]
+}

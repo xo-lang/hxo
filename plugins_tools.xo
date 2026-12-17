@@ -2360,7 +2360,7 @@ fn exec_bash_cmd_ex(
   }
   let (rc, combined) = res_ch.recv() ?? (1, "")
   let captured_cwd = if cwd_path != "" {
-    (os.fs.read_text(cwd_path) ?? _ => "").trim()
+    msys_to_windows_path((os.fs.read_text(cwd_path) ?? _ => "").trim())
   } else {
     ""
   }
@@ -2941,7 +2941,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               Err(_) => 1
                             }
                             let done_ms = os.clock.now().unix_millis()
-                            let cap_cwd = (os.fs.read_text(fg_cwd_p) ?? _ => "").trim()
+                            let cap_cwd = msys_to_windows_path((os.fs.read_text(fg_cwd_p) ?? _ => "").trim())
                             let _ = os.fs.remove(fg_cwd_p).ignore_err("cleanup fg cwd")
                             let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
                             let _ = b.fg_refs.with(fn(var m: Map[Str, FgBashRef]) -> Int { let _ = m.remove(fg_key); 0 })
