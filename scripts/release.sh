@@ -72,18 +72,39 @@ MAN="$OUT/manifest-$CHANNEL.json"
 "$HOST_BIN" release sign "$MAN" > "$MAN.sig"
 "$HOST_BIN" release verify "$MAN"
 
+# Release notes: HXO_RELEASE_NOTES (a Markdown file) if given, else every
+# commit since the last stable release, one line each, then how it was built.
+PREV="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)"
+[ "$CHANNEL" = "stable" ] && [ "$PREV" = "$TAG" ] && PREV="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)"
+NOTES_FILE="$OUT/notes.md"
+if [ -n "${HXO_RELEASE_NOTES:-}" ]; then
+  cat "$HXO_RELEASE_NOTES" > "$NOTES_FILE"
+else
+  {
+    echo "## Changes"
+    echo
+    if [ -n "$PREV" ]; then git log --no-merges --format='- %s' "$PREV..HEAD"; else git log --no-merges --format='- %s' -20; fi
+  } > "$NOTES_FILE"
+fi
+{
+  echo
+  echo "---"
+  echo "Built from $(git rev-parse --short HEAD)${PREV:+ (changes since $PREV)} with $XO_VER at $BUILD_ID UTC."
+  echo "Computers and hubs install it by themselves (update = auto), or run: hxo update"
+} >> "$NOTES_FILE"
+[ -n "$DRY" ] && { echo "--- notes:"; cat "$NOTES_FILE"; }
+
 if [ -n "$DRY" ]; then
   echo "Dry run: built and signed into $OUT (nothing published)"
   exit 0
 fi
 
-NOTES="Built from $(git rev-parse --short HEAD) with $XO_VER at $BUILD_ID (UTC). Update with: hxo update"
 if [ "$CHANNEL" = "stable" ]; then
   git tag -a "$TAG" -m "hxo $TAG"
   git push -q origin "$TAG"
-  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes "$NOTES" --latest "$OUT"/*
+  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes-file "$NOTES_FILE" --latest "$OUT"/hxo-* "$OUT"/manifest-*
 else
   gh release delete dev --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
-  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes "$NOTES" "$OUT"/*
+  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes-file "$NOTES_FILE" "$OUT"/hxo-* "$OUT"/manifest-*
 fi
 echo "Published hxo $HXO_VERSION ($CHANNEL): https://github.com/$REPO/releases/tag/$TAG"

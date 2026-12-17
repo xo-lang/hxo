@@ -1,7 +1,7 @@
 # hxo hub on Fly.io
 
 A Remote Control hub: terminals publish their sessions to it and its Web UI shows them all.
-Fly's edge ends TLS with a real certificate, so the daemon listens on plain HTTP inside the machine.
+Fly's edge ends TLS with a real certificate, so the hub (`hxo hub`) listens on plain HTTP inside the machine.
 The hub's state (sessions, config) lives on the `hxo_data` volume at `/data`.
 
 ```sh

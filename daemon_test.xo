@@ -273,3 +273,23 @@ test "hxo daemon install takes --workspace out of the daemon flags" {
   expect(install_workspace_arg(["--workspace=/w", "--tls"])) == ("/w", ["--tls"])
   expect(install_workspace_arg(["--hub", "U"])) == ("", ["--hub", "U"])
 }
+
+test "only a hub takes computers: a daemon refuses device sign-up and credentials" uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_role_${o.clock.now().unix_millis()}"
+    let ws = "${base}/w"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let st = new_session_store("${base}/home/projects/${encode_workspace_slug(ws)}", "${base}/home")
+    let cfg = HxoConfig{workspace: ws, model: "qwen4", models: ["qwen4"]}
+    let start = http.new_request("POST", "http://127.0.0.1/device/start", {"Host": "127.0.0.1", "Content-Type": "application/json"}, "{\"name\":\"laptop\"}".bytes())
+    let daemon = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, Some(new_tunnel_hub()), None, None, None, false)
+    expect(daemon.call(start).status) == 401
+    let hub = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, Some(new_tunnel_hub()), None, None, None, true)
+    expect(hub.call(start).status != 401) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

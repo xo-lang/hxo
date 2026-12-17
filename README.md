@@ -91,11 +91,11 @@ hxo daemon stop [--force]               # --force cancels running turns
 hxo daemon install --workspace DIR [--hub URL]   # macOS: start at login in DIR and keep running (a LaunchAgent; not your home folder)
 hxo daemon uninstall                    # remove it (and stop the daemon)
 hxo daemon token [--rotate]             # print or rotate the access token
-hxo daemon --tls --addr 0.0.0.0:7781    # hub reachable from other machines (self-signed, pinned)
+hxo hub --tls --addr 0.0.0.0:7781       # a hub: computers connect to it (hxo daemon --hub URL); self-signed, pinned
 hxo remote add cloud https://host:7781 --token T [--pin SHA256]
 ```
 
-After an upgrade, the next `hxo` restarts an idle daemon of an older build. One daemon runs per computer (per `~/.hxo`), and one hub per Fly.io app: a second refuses to start.
+After an upgrade, the next `hxo` restarts an idle daemon of an older build. Only `hxo hub` takes computers (approved in a browser) and connects to no other hub; `hxo daemon` serves this machine and may publish to one hub. One daemon runs per computer (per `~/.hxo`), and one hub per Fly.io app: a second refuses to start.
 
 `--workspace DIR` sets the default folder for new sessions and acts exactly like starting in `DIR`: relative paths in other flags, and MCP and plugin servers, resolve inside it.
 

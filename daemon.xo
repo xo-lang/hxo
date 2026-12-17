@@ -365,6 +365,10 @@ pub fn build_daemon_router(
   rc_target: Mutex[Str]? = None,
   /// Set to end the tunnel's wait before it reconnects (a new hub).
   rc_kick: Atomic[Bool]? = None,
+  /// A hub (`hxo hub`): computers connect with their own credentials
+  /// (device.xo: approval pages, signed requests). False for a daemon, which
+  /// serves only this machine's own terminals and browsers.
+  is_hub: Bool = true,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -372,7 +376,7 @@ pub fn build_daemon_router(
   // Computers connected with `hxo daemon --hub` (device.xo): the sign-in
   // checks their credential, the tunnel ends a removed one's connection.
   let devices = new_device_state(devices_file(os.env.get("HOME") ?? ""))
-  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(os.env.get("HOME") ?? ""), Some(devices)))
+  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(os.env.get("HOME") ?? ""), if is_hub { Some(devices) } else { None }))
   // Sessions someone is watching here (an open event stream): with the ones
   // running a turn, what this process claims when a hub asks (?live=1).
   let watched: Mutex[Map[Str, Int]] = Mutex.new({})
@@ -431,7 +435,7 @@ pub fn build_daemon_router(
     relay_request(os.net, req, owner)
   })
   match tunnels {
-    Some(h) => mount_tunnel_routes(os, r, h, server_alive, Some(devices))
+    Some(h) => mount_tunnel_routes(os, r, h, server_alive, if is_hub { Some(devices) } else { None })
     None => {}
   }
 

@@ -9,4 +9,4 @@ umask 077
 printf %s "$HXO_TOKEN" > "$HOME/.hxo/token"
 BIN="$(/usr/local/bin/hxo update pick 2>/dev/null || true)"
 [ -x "$BIN" ] || BIN=/usr/local/bin/hxo
-exec "$BIN" daemon --no-tls --addr 0.0.0.0:7781
+exec "$BIN" hub --no-tls --addr 0.0.0.0:7781
