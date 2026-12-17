@@ -4751,7 +4751,8 @@ async function updateAction(kind) {
 // only to the Home Screen app (16.4 and later).
 async function pushRegistration() {
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return null;
-  try { return await navigator.serviceWorker.register('/sw.js', { scope: '/' }); } catch (_) { return null; }
+  const timeout = new Promise((res) => setTimeout(() => res(null), 5000));
+  try { return await Promise.race([navigator.serviceWorker.register('/sw.js', { scope: '/' }), timeout]); } catch (_) { return null; }
 }
 function pushDeviceName() {
   const ua = navigator.userAgent;
@@ -4766,10 +4767,18 @@ async function currentPushSub() {
   return reg.pushManager.getSubscription().catch(() => null);
 }
 async function loadPushSettings(msg) {
+  try {
+    await renderPushSettings(msg);
+  } catch (e) {
+    const host = el('set-push');
+    if (host) host.innerHTML = `<p class="set-sub">${esc(`Notifications: ${e && e.message ? e.message : e}`)}</p>`;
+  }
+}
+async function renderPushSettings(msg) {
+  // The page puts this card in after this starts: wait, then look for it.
+  const st = await api('/push/state');
   const host = el('set-push');
   if (!host || settingsPage !== 'notifications') return;
-  const st = await api('/push/state');
-  if (!el('set-push') || settingsPage !== 'notifications') return;
   if (!st.ok) { host.innerHTML = '<p class="set-sub">This server has no notification support (an older hxo).</p>'; return; }
   const d = st.data;
   const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
