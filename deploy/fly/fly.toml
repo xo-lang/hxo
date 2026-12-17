@@ -7,6 +7,12 @@ primary_region = "iad"
 
 [env]
   HOME = "/data"
+  # Updates install on the volume; the entrypoint runs the newest verified build.
+  HXO_UPDATE_STAGE = "/data/.hxo/bin"
+
+# A restart after an update is the daemon exiting: start it again.
+[[restart]]
+  policy = "always"
 
 [http_service]
   internal_port = 7781

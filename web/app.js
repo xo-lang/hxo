@@ -4538,6 +4538,7 @@ const SETTINGS_PAGES = [
   { id: 'appearance', label: 'Appearance', sub: 'Colors of the Web UI.' },
   { id: 'plugins', label: 'Plugins', sub: 'Ambient plugins of this server. A change applies at once, with no restart.' },
   { id: 'access', label: 'Access', sub: 'How this browser is signed in to the server.' },
+  { id: 'updates', label: 'Updates', sub: 'The hxo this server runs, and newer builds from GitHub releases.' },
   { id: 'conversation', label: 'This conversation', sub: 'Actions for the open conversation.', needsSession: true },
 ];
 // Words for the stored values, per setting.
@@ -4646,6 +4647,9 @@ function renderSettings() {
     loadDevices();
     body += settingsGroup('This browser', settingsRow('Sign out', 'Forget the access token in this browser. To come back, sign in with the token again (hxo daemon token on the machine running the server).',
       '<button class="btn btn-sm btn-danger" onclick="signOut()">Sign out</button>'));
+  } else if (settingsPage === 'updates') {
+    body += '<div id="set-updates"><p class="set-sub">Loading…</p></div>';
+    loadUpdates();
   } else if (settingsPage === 'conversation') {
     body += settingsGroup('Export', settingsRow('Markdown', 'Download this conversation as a .md file.',
       '<button class="btn btn-sm" onclick="exportSession()">Export .md</button>'));
@@ -4697,6 +4701,43 @@ async function loadPasskeys() {
     : settingsRow('Not available here', 'Browsers offer passkeys only on a secure page: open this server over HTTPS on its domain name (a Fly.io hub at its .fly.dev address), or on localhost.', '');
   host.innerHTML = settingsGroup('Passkeys', rows, 'The access token keeps working either way.');
 }
+// Updates (update.xo): this server's version, what the last check found,
+// and buttons to check, install, and restart on the installed build.
+async function loadUpdates(msg) {
+  const r = await api('/update');
+  const host = el('set-updates');
+  if (!host || settingsPage !== 'updates') return;
+  if (!r.ok) { host.innerHTML = '<p class="set-sub">This server has no update support (an older hxo).</p>'; return; }
+  const u = r.data;
+  const when = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'never';
+  const modeHelp = { notify: 'Notify: says when a newer build is out; installs nothing.', auto: 'Auto: installs newer builds and restarts when no turn runs.', off: 'Off: never checks.' };
+  let rows = settingsRow('Running', `${esc(u.version)} · ${esc(u.platform)}`, '');
+  rows += settingsRow('Channel and mode', `${esc(u.channel || 'stable')} · ${esc(modeHelp[u.mode] || u.mode)} Set "update" and "update_channel" in ~/.hxo/config.json.`, '');
+  let status = `Last checked ${esc(when(u.checked_ms))}.`;
+  if (u.error) status += ` ${esc(u.error)}`;
+  else if (u.available) status += ` ${esc(u.latest_version)} is available.`;
+  else if (u.latest_version) status += ` The newest is ${esc(u.latest_version)}.`;
+  rows += settingsRow('Latest', status, '<button class="btn btn-sm" onclick="updateAction(\'check\')">Check now</button>');
+  if (u.available) rows += settingsRow(`Install ${esc(u.latest_version)}`, 'Downloads it, checks its signature and checksum, and installs it. Running conversations keep going.', '<button class="btn btn-sm btn-accent" onclick="updateAction(\'apply\')">Install</button>');
+  if (u.installed_version && u.installed_version !== u.version.replace(/^hxo /, '')) rows += settingsRow(`Restart on ${esc(u.installed_version)}`, 'Installed and waiting for a restart. It happens now if no turn runs, else when the running turns end. This page reconnects by itself.', '<button class="btn btn-sm btn-accent" onclick="updateAction(\'restart\')">Restart</button>');
+  host.innerHTML = (msg ? `<p class="set-sub">${esc(msg)}</p>` : '') + settingsGroup('This server', rows, '');
+}
+async function updateAction(kind) {
+  const host = el('set-updates');
+  if (host) host.insertAdjacentHTML('afterbegin', `<p class="set-sub">${kind === 'check' ? 'Checking…' : kind === 'apply' ? 'Downloading and installing…' : 'Restarting…'}</p>`);
+  const r = await api(`/update/${kind}`, { method: 'POST' });
+  if (kind === 'restart' && r.ok) {
+    if (!r.data.now) return loadUpdates('It restarts when the running turns end.');
+    // Wait for the new build to answer, then show it.
+    for (let i = 0; i < 60; i++) {
+      await new Promise((res) => setTimeout(res, 2000));
+      const h = await api('/update').catch(() => null);
+      if (h && h.ok) return loadUpdates(`Restarted on ${h.data.version}.`);
+    }
+    return loadUpdates('The server has not come back yet; reload this page in a moment.');
+  }
+  loadUpdates(r.ok ? '' : ((r.data && r.data.error) || 'The server refused.'));
+}
 // Computers connected with `hxo daemon --hub URL` (device.xo): each may
 // publish its sessions here; removing one refuses it at once.
 async function loadDevices() {
@@ -4707,7 +4748,7 @@ async function loadDevices() {
   const when = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'never';
   const list = r.data.devices || [];
   const rows = list.map((d) => settingsRow(esc(d.name),
-    `Connected ${esc(when(d.created_ms))} · last seen ${esc(when(d.last_ms))}`,
+    `Connected ${esc(when(d.created_ms))} · last seen ${esc(when(d.last_ms))}${d.version ? ` · ${esc(d.version)}` : ''}`,
     `<button class="btn btn-sm btn-danger" onclick="removeDevice('${esc(d.id)}','${esc(d.name)}')">Remove</button>`)).join('') ||
     settingsRow('None yet', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code> and approve it here.`, '');
   host.innerHTML = settingsGroup('Connected computers', rows, 'Computers that publish their sessions to this server. They can do nothing else here.');

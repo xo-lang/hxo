@@ -1005,6 +1005,43 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
   })
 
+  // Updates (update.xo): what the last check found, check now, install, restart.
+  r.handle("GET /update", fn(_req: http.Request) -> http.Response ! Str {
+    let (mode, _) = update_settings(os)
+    Ok(json_resp(200, update_state_json(load_update_state(os), mode).encode()))
+  })
+  r.handle("POST /update/check", fn(_req: http.Request) -> http.Response ! Str {
+    let (mode, ch) = update_settings(os)
+    let s = run_update(os, ch, false)
+    Ok(json_resp(if s.error == "" { 200 } else { 502 }, update_state_json(s, mode).encode()))
+  })
+  r.handle("POST /update/apply", fn(_req: http.Request) -> http.Response ! Str {
+    let (mode, ch) = update_settings(os)
+    if own_build_id() == "" { return Ok(json_err(409, "this hxo was built without a build time, so it cannot tell which build is newer")) }
+    let s = run_update(os, ch, true)
+    Ok(json_resp(if s.error == "" { 200 } else { 502 }, update_state_json(s, mode).encode()))
+  })
+  // Restart on the installed build: now when no turn runs, else once they end.
+  r.handle("POST /update/restart", fn(_req: http.Request) -> http.Response ! Str {
+    let sp = match stopper {
+      Some(x) => x
+      None => return Ok(json_err(404, "this server does not restart on request"))
+    }
+    var s = load_update_state(os)
+    if running_session_count(st) > 0 {
+      s.restart_when_idle = true
+      save_update_state(os, s)
+      return Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("now", ambient.jbool(false))]).encode()))
+    }
+    if !relaunch_daemon(os) { return Ok(json_err(500, "could not start the new daemon")) }
+    match server_alive {
+      Some(a) => a.set(false)
+      None => {}
+    }
+    sp.stop()
+    Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("now", ambient.jbool(true))]).encode()))
+  })
+
   r.handle("GET /plugins", fn(_req: http.Request) -> http.Response ! Str {
     Ok(json_resp(200, json.encode_str(rt.status())))
   })

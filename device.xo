@@ -82,10 +82,12 @@ pub struct DeviceState {
   removed: Mutex[List[Str]]
   /// Nonces of signed requests seen in the last window ("ID NONCE" -> time).
   nonces: Mutex[Map[Str, Int]]
+  /// The hxo version each connected computer runs (id -> version), as it said when it dialed in.
+  versions: Mutex[Map[Str, Str]]
 }
 
 pub fn new_device_state(file: Str) -> DeviceState {
-  DeviceState{file: file, codes: Mutex.new([]), seq: Atomic.new(0), store: Mutex.new(0), removed: Mutex.new([]), nonces: Mutex.new({})}
+  DeviceState{file: file, codes: Mutex.new([]), seq: Atomic.new(0), store: Mutex.new(0), removed: Mutex.new([]), nonces: Mutex.new({}), versions: Mutex.new({})}
 }
 
 /// Whether the computer `id` was removed while this server runs.
@@ -257,6 +259,16 @@ pub fn (s: DeviceState) check(fs: Fs, token: Str, now_ms: Int) -> Device? uses (
   let d = found ?? return None
   s.note_seen(fs, d, now_ms)
   Some(d)
+}
+
+/// Notes the hxo version computer `id` runs (it dialed in saying so).
+pub fn (s: DeviceState) note_version(id: Str, version: Str) uses sync {
+  if id == "" || version == "" { return }
+  let _ = s.versions.with(fn(var m: Map[Str, Str]) -> Int { m.put(id, version); 0 })
+}
+
+pub fn (s: DeviceState) version_of(id: Str) -> Str uses sync {
+  s.versions.with(fn(m: Map[Str, Str]) -> Str { m.get(id) ?? "" })
 }
 
 /// Notes that `d` was just seen, at most once a minute (every tunnel reply comes here).
@@ -504,7 +516,7 @@ pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str) -> 
   if req.method == "GET" && req.path == "/device/list" {
     var items: List[json.Value] = []
     for d in load_devices(os.fs, s.file) {
-      items.push(ambient.jobj([("id", ambient.jstr(d.id)), ("name", ambient.jstr(d.name)), ("created_ms", ambient.jint(d.created_ms)), ("last_ms", ambient.jint(d.last_ms))]))
+      items.push(ambient.jobj([("id", ambient.jstr(d.id)), ("name", ambient.jstr(d.name)), ("created_ms", ambient.jint(d.created_ms)), ("last_ms", ambient.jint(d.last_ms)), ("version", ambient.jstr(s.version_of(d.id)))]))
     }
     return passkey_json(200, ambient.jobj([("devices", ambient.jlist(items))]))
   }

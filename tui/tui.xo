@@ -1572,6 +1572,8 @@ pub fn render_tui_banner(
   plugins_count: Int,
   web_url: Str = "",
   version: Str = "",
+  /// A line under the hints (a newer hxo is out), "" for none.
+  notice: Str = "",
 ) -> Str {
   let ver = if version.trim() != "" { " ${pal.muted}${version.trim()}${pal.reset}" } else { "" }
   // Lines: name, version and model; session, tools, plugins; folder; Web link.
@@ -1581,7 +1583,8 @@ pub fn render_tui_banner(
   let ws_ln = "               ${pal.muted}${workspace}${pal.reset}"
   let web_ln = if web_url.trim() != "" { "\n               ${pal.accent}${web_url.trim()}${pal.reset}" } else { "" }
   let cmds = "  ${pal.muted}Type / for commands · Shift+Tab to cycle ask/edit/plan${pal.reset}"
-  "${logo1}\n${logo2}\n${ws_ln}${web_ln}\n\n${cmds}\n"
+  let notice_ln = if notice.trim() != "" { "\n  ${pal.accent}↑${pal.reset} ${notice.trim()}" } else { "" }
+  "${logo1}\n${logo2}\n${ws_ln}${web_ln}\n\n${cmds}${notice_ln}\n"
 }
 
 pub struct PickerItem {

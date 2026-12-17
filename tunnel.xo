@@ -241,6 +241,10 @@ pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomi
   r.handle("GET /tunnel/connect", fn(req: http.Request) -> http.Response ! Str {
     let name = req.query("name") ?? "terminal"
     let computer = req.header(DEVICE_HEADER) ?? ""
+    match devices {
+      Some(d) => d.note_version(computer, req.query("version") ?? "")
+      None => {}
+    }
     let t = h.add(name)
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
@@ -377,7 +381,7 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
   // connections to the hub open between replies (a new one per reply costs
   // a TCP and a TLS handshake: about two round trips over the internet).
   let reply_c = hxo_client(os.net, 30s, hub)
-  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}", {"Accept": "text/event-stream"}, b""))
+  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}&version=${url_escape_q(hxo_version())}", {"Accept": "text/event-stream"}, b""))
   var stream = c.open(req) ?? _ => return false
   var tid = ""
   defer { stream.close() }

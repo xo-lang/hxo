@@ -1,0 +1,241 @@
+// `hxo update`, `hxo release`, and the daemon's side of updates: the
+// background check, installing in auto mode, and restarting when no turn runs.
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/path
+
+fn update_usage(os: Os) uses stdio {
+  os.stdio.println("usage: hxo update [--check] [--channel stable|dev] [--rollback]")
+  os.stdio.println("  (no flag)         install the newest build of your channel, then restart the daemon when no turn runs")
+  os.stdio.println("  --check           only say whether a newer build is out")
+  os.stdio.println("  --channel C       use channel C this time (set it for good: \"update_channel\" in ~/.hxo/config.json)")
+  os.stdio.println("  --rollback        go back to the hxo this update replaced")
+  os.stdio.println("Settings (~/.hxo/config.json): \"update\": \"notify\" (default) | \"auto\" | \"off\"; \"update_channel\": \"stable\" (default) | \"dev\"")
+}
+
+pub fn cmd_update(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  if !args.is_empty() && args[0] == "pick" {
+    // The hub's entrypoint: which binary to run.
+    let dir = if args.len() > 1 { args[1] } else { update_stage_dir(os) }
+    os.stdio.println(pick_binary(os.fs, dir, own_executable(os)))
+    return 0
+  }
+  var check_only = false
+  var rollback = false
+  var channel = ""
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--check" {
+      check_only = true
+    } else if a == "--rollback" {
+      rollback = true
+    } else if a == "--channel" && i + 1 < args.len() {
+      channel = args[i + 1]
+      i = i + 1
+    } else if a.starts_with("--channel=") {
+      channel = a["--channel=".len()..]
+    } else if a == "-h" || a == "--help" {
+      update_usage(os)
+      return 0
+    } else {
+      os.stdio.eprintln("hxo update: unknown argument ${a}")
+      update_usage(os)
+      return 2
+    }
+    i = i + 1
+  }
+  if channel != "" && channel != "stable" && channel != "dev" {
+    os.stdio.eprintln("hxo update: the channel is stable or dev")
+    return 2
+  }
+  let (_, ch0) = update_settings(os)
+  let ch = if channel != "" { channel } else { ch0 }
+  if rollback {
+    let exe = own_executable(os)
+    match rollback_binary(os.fs, exe) {
+      Ok(_) => {
+        var s = load_update_state(os)
+        s.installed_version = ""
+        save_update_state(os, s)
+        os.stdio.println("Went back to the earlier hxo at ${exe}.")
+        restart_daemon_when_idle(os)
+        return 0
+      }
+      Err(e) => {
+        os.stdio.eprintln("hxo update --rollback: ${e}")
+        return 1
+      }
+    }
+  }
+  if own_build_id() == "" && !check_only {
+    os.stdio.eprintln("hxo update: this hxo was built without a build time (a plain xo build), so it cannot tell which build is newer; install with scripts/install.sh or a release")
+    return 1
+  }
+  os.stdio.println("hxo ${hxo_version()} (${update_platform()}), channel ${ch}: checking ${update_base(os)}...")
+  let s = run_update(os, ch, !check_only)
+  if s.error != "" {
+    os.stdio.eprintln("hxo update: ${s.error}")
+    return 1
+  }
+  if s.installed_version != "" && !check_only && s.installed_version == s.latest_version {
+    let where = if update_stage_dir(os) != "" { "into ${update_stage_dir(os)}" } else { "at ${own_executable(os)} (the old one is kept as hxo.prev)" }
+    os.stdio.println("Installed hxo ${s.latest_version} ${where}. New terminals run it; restart open ones to use it.")
+    restart_daemon_when_idle(os)
+    return 0
+  }
+  if s.available {
+    os.stdio.println("hxo ${s.latest_version} is available on ${ch}. Run hxo update to install it.")
+    return 0
+  }
+  os.stdio.println("Up to date: the newest ${ch} build is ${if s.latest_version == "" { "unknown" } else { s.latest_version }}.")
+  0
+}
+
+/// Asks this user's daemon to restart on the new binary once no turn runs.
+fn restart_daemon_when_idle(os: Os) uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let cfg = match resolve_cli_and_profiles(os, parse_cli(os.fs, [])) {
+    Ok((c, _, _, _, _)) => c
+    Err(_) => return
+  }
+  match discover_live_daemon(os.net, os.fs, cfg.bus_dir) {
+    Some((url, _)) => {
+      match daemon_http_json(os.net, "POST", "${url}/update/restart", "{}", 5000) {
+        Ok((200, v)) => os.stdio.println(if ambient.get_bool(v, "now", false) { "The daemon is restarting on the new build." } else { "The daemon restarts on the new build when its running turns end." })
+        _ => os.stdio.println("The daemon runs the old build until it restarts: hxo daemon stop, then hxo.")
+      }
+    }
+    None => {}
+  }
+}
+
+fn release_usage(os: Os) uses stdio {
+  os.stdio.println("usage (scripts/release.sh runs these):")
+  os.stdio.println("  hxo release keygen                       make the release signing key (~/.hxo/release-key)")
+  os.stdio.println("  hxo release pubkey                       print its public half (for release_pubkeys in update.xo)")
+  os.stdio.println("  hxo release manifest CHANNEL VERSION TAG BUILD_ID PLATFORM=FILE...   print a manifest")
+  os.stdio.println("  hxo release sign FILE                    print FILE's signature")
+  os.stdio.println("  hxo release verify FILE                  check FILE.sig against the release keys built into hxo")
+}
+
+fn read_release_seed(os: Os) -> Bytes ! Str uses (env, fs.read) {
+  let p = release_key_path(os.env.get("HOME") ?? "")
+  let t = os.fs.read_text(p) ?? e => return Err("no release key at ${p}: ${e} (hxo release keygen)")
+  let seed = base64.decode(t.trim(), base64.Base64.RawUrl) ?? _ => return Err("${p} is not a release key")
+  if seed.len() != 32 { return Err("${p} is not a release key") }
+  Ok(seed)
+}
+
+pub fn cmd_release(os: Os, args: List[Str]) -> Int uses (env, fs, rand, stdio) {
+  if args.is_empty() { release_usage(os); return 2 }
+  let sub = args[0]
+  if sub == "keygen" {
+    let p = release_key_path(os.env.get("HOME") ?? "")
+    if os.fs.exists(p) ?? _ => false {
+      os.stdio.eprintln("hxo release keygen: ${p} exists; not replacing it")
+      return 1
+    }
+    let seed = os.rand.bytes(32)
+    let _ = os.fs.create_dir_all(path.dir(p)).ignore_err("mkdir")
+    match os.fs.write(p, base64.encode(seed, base64.Base64.RawUrl).bytes()) {
+      Ok(_) => {}
+      Err(e) => { os.stdio.eprintln("write ${p}: ${e}"); return 1 }
+    }
+    let _ = os.fs.set_mode(p, 0o600).ignore_err("chmod key")
+    os.stdio.println("Wrote ${p} (keep a copy somewhere safe). Public key:")
+    os.stdio.println(base64.encode(crypto.ed25519_public_key(seed), base64.Base64.RawUrl))
+    return 0
+  }
+  if sub == "pubkey" {
+    match read_release_seed(os) {
+      Ok(seed) => { os.stdio.println(base64.encode(crypto.ed25519_public_key(seed), base64.Base64.RawUrl)); return 0 }
+      Err(e) => { os.stdio.eprintln(e); return 1 }
+    }
+  }
+  if sub == "sign" && args.len() == 2 {
+    let seed = read_release_seed(os) ?? e => { os.stdio.eprintln(e); return 1 }
+    let body = os.fs.read(args[1]) ?? e => { os.stdio.eprintln("read ${args[1]}: ${e}"); return 1 }
+    os.stdio.println(sign_manifest(seed, body))
+    return 0
+  }
+  if sub == "verify" && args.len() == 2 {
+    let body = os.fs.read(args[1]) ?? e => { os.stdio.eprintln("read ${args[1]}: ${e}"); return 1 }
+    let sig = os.fs.read_text("${args[1]}.sig") ?? e => { os.stdio.eprintln("read ${args[1]}.sig: ${e}"); return 1 }
+    match verify_manifest(body, sig, release_pubkeys()) {
+      Ok(m) => { os.stdio.println("Signed manifest: ${m.channel} ${m.version} (${m.files.len()} platforms)"); return 0 }
+      Err(e) => { os.stdio.eprintln("hxo release verify: ${e}"); return 1 }
+    }
+  }
+  if sub == "manifest" && args.len() >= 6 {
+    var files: Map[Str, UpdateFile] = {}
+    for spec in args[5..] {
+      let eq = spec.find("=") ?? { os.stdio.eprintln("expected PLATFORM=FILE, got ${spec}"); return 2 }
+      let plat = spec[0..eq]
+      let f = spec[eq + 1..]
+      let bin = os.fs.read(f) ?? e => { os.stdio.eprintln("read ${f}: ${e}"); return 1 }
+      files.put(plat, UpdateFile{name: path.base(f), sha256: crypto.sha256(bin).to_hex(), size: bin.len()})
+    }
+    let m = UpdateManifest{channel: args[1], version: args[2], tag: args[3], build_id: args[4], published: args[4], files: files}
+    os.stdio.println(encode_manifest(m))
+    return 0
+  }
+  release_usage(os)
+  2
+}
+
+// ---- The daemon ----
+
+/// Relaunches this daemon on the binary now at its path, after a short
+/// wait for this one to exit. On a hub (HXO_UPDATE_STAGE) exiting is enough:
+/// the platform starts it again and its entrypoint picks the staged binary.
+pub fn relaunch_daemon(os: Os) -> Bool uses (env, fs, proc) {
+  if update_stage_dir(os) != "" { return true }
+  let exe = own_executable(os)
+  if exe == "" { return false }
+  let home = os.env.get("HOME") ?? "/"
+  let log = path.join(path.join(home, ".hxo"), "daemon.log")
+  let script = "b=\"$0\"; l=\"$1\"; shift; (sleep 2; nohup \"$b\" \"$@\" </dev/null >>\"$l\" 2>&1) >/dev/null 2>&1 &"
+  var argv: List[Str] = [script, exe, log]
+  for a in os.env.args() { argv.push(a) }
+  os.proc.cmd("sh", ["-c"] + argv).dir(home).new_group().output().is_ok()
+}
+
+/// The daemon's update loop: checks every UPDATE_CHECK_EVERY_MS (installing
+/// in auto mode), and restarts on a newly installed build once no turn runs
+/// (auto mode, or after POST /update/restart).
+pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], restart: fn() -> () uses sync) uses (clock, env, fs, net.dial, proc, sync) {
+  // This process just started, so any restart asked for has happened.
+  var s0 = load_update_state(os)
+  if s0.restart_when_idle {
+    s0.restart_when_idle = false
+    save_update_state(os, s0)
+  }
+  var next_check = os.clock.now().unix_millis() + 60000
+  var tick = 0
+  while alive.get() {
+    // One-second steps, so a stopping daemon is not held up.
+    os.clock.sleep(1s)
+    tick = tick + 1
+    if tick % 15 != 0 { continue }
+    if !alive.get() { return }
+    let now = os.clock.now().unix_millis()
+    let (mode, ch) = update_settings(os)
+    if mode != "off" && now >= next_check && own_build_id() != "" {
+      next_check = now + UPDATE_CHECK_EVERY_MS
+      let s = run_update(os, ch, mode == "auto")
+      if mode == "auto" && s.installed_version == s.latest_version && s.installed_version != hxo_version() && s.error == "" {
+        var s2 = s
+        s2.restart_when_idle = true
+        save_update_state(os, s2)
+      }
+    }
+    let cur = load_update_state(os)
+    if cur.restart_when_idle && running_session_count(st) == 0 {
+      if relaunch_daemon(os) {
+        restart()
+        return
+      }
+    }
+  }
+}

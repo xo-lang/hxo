@@ -1,0 +1,141 @@
+// Tests for update.xo: signed manifests, newer-build checks, installing,
+// rolling back, the hub's staged binary, and a full check-and-install
+// against a mock release server.
+use std/base64
+use std/crypto
+use std/http
+use std/path
+use std/testing
+
+fn useed() -> Bytes { "hxo-update-test-seed-32-bytes-ok".bytes() }
+
+fn upub() -> Str { base64.encode(crypto.ed25519_public_key(useed()), base64.Base64.RawUrl) }
+
+fn umanifest(channel: Str, build_id: Str, bin: Bytes) -> UpdateManifest {
+  var files: Map[Str, UpdateFile] = {}
+  files.put(update_platform(), UpdateFile{name: "hxo-${update_platform()}", sha256: crypto.sha256(bin).to_hex(), size: bin.len()})
+  UpdateManifest{channel: channel, version: "v9.9.9", tag: "v9.9.9", build_id: build_id, files: files}
+}
+
+test "a newer build sorts later; an unstamped one never updates" {
+  expect(build_is_newer("20261218000000", "20261217235959")) == true
+  expect(build_is_newer("20261217000000", "20261217000000")) == false
+  expect(build_is_newer("20261216000000", "20261217000000")) == false
+  expect(build_is_newer("20261218000000", "")) == false
+  expect(build_is_newer("bad", "20261217000000")) == false
+}
+
+test "manifests: only a release key's signature is accepted" {
+  let body = encode_manifest(umanifest("stable", "20261218000000", "BIN".bytes())).bytes()
+  let sig = sign_manifest(useed(), body)
+  let m = verify_manifest(body, sig, [upub()]) ?? e => fault(e)
+  expect(m.channel) == "stable"
+  expect(m.files.contains(update_platform())) == true
+  // Changed after signing, another key, a junk signature: refused.
+  let tampered = body.to_str_lossy().replace("v9.9.9", "v9.9.8").bytes()
+  expect(verify_manifest(tampered, sig, [upub()]).is_err()) == true
+  expect(verify_manifest(body, sig, release_pubkeys()).is_err()) == true
+  expect(verify_manifest(body, "AAAA", [upub()]).is_err()) == true
+  // Channel URLs.
+  expect(manifest_url("https://x/releases", "stable")) == "https://x/releases/latest/download/manifest-stable.json"
+  expect(manifest_url("https://x/releases", "dev")) == "https://x/releases/download/dev/manifest-dev.json"
+}
+
+test "install keeps the old binary, and rollback swaps it back" uses (clock, fs) {
+  let dir = "/tmp/hxo_update_inst_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(dir)?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let exe = path.join(dir, "hxo")
+  os.fs.write(exe, "OLD".bytes())?
+  install_binary(os.fs, exe, "NEW".bytes()) ?? e => fault(e)
+  expect(os.fs.read_text(exe)?) == "NEW"
+  expect(os.fs.read_text("${exe}.prev")?) == "OLD"
+  expect((os.fs.mode(exe)? & 0o111) != 0) == true
+  rollback_binary(os.fs, exe) ?? e => fault(e)
+  expect(os.fs.read_text(exe)?) == "OLD"
+  expect(os.fs.read_text("${exe}.prev")?) == "NEW"
+  expect(rollback_binary(os.fs, path.join(dir, "none")).is_err()) == true
+}
+
+test "a hub runs the staged build only when it is signed, intact and newer" uses (clock, fs) {
+  let dir = "/tmp/hxo_update_stage_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let bin = "STAGED".bytes()
+  let body = encode_manifest(umanifest("stable", "20261218000000", bin)).bytes()
+  let sig = sign_manifest(useed(), body)
+  stage_binary(os.fs, dir, body, sig, bin) ?? e => fault(e)
+  let staged = path.join(dir, "hxo")
+  expect(pick_binary(os.fs, dir, "/image/hxo", [upub()], "20261217000000")) == staged
+  // The image is newer (redeployed since): the image.
+  expect(pick_binary(os.fs, dir, "/image/hxo", [upub()], "20261219000000")) == "/image/hxo"
+  // Not a release key: the image.
+  expect(pick_binary(os.fs, dir, "/image/hxo", release_pubkeys(), "20261217000000")) == "/image/hxo"
+  // The binary changed on the volume: the image.
+  os.fs.write(staged, "EVIL".bytes())?
+  expect(pick_binary(os.fs, dir, "/image/hxo", [upub()], "20261217000000")) == "/image/hxo"
+  expect(pick_binary(os.fs, "", "/image/hxo", [upub()], "20261217000000")) == "/image/hxo"
+}
+
+test "check and install from a release server" uses (clock, fs, net.listen, net.dial, sync) {
+  let dir = "/tmp/hxo_update_e2e_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(dir)?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let exe = path.join(dir, "hxo")
+  os.fs.write(exe, "OLD".bytes())?
+  let state = path.join(dir, "update.json")
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let bin = "NEWBUILD".bytes()
+    let body = encode_manifest(umanifest("stable", "20261218000000", bin))
+    let sig = sign_manifest(useed(), body.bytes())
+    let served = Mutex.new(bin)
+    var mr = http.router()
+    mr.handle("GET /releases/latest/download/manifest-stable.json", fn(_r: http.Request) -> http.Response ! Str { Ok(http.text(200, body)) })
+    mr.handle("GET /releases/latest/download/manifest-stable.json.sig", fn(_r: http.Request) -> http.Response ! Str { Ok(http.text(200, sig)) })
+    mr.handle("GET /releases/download/v9.9.9/{name}", fn(_r: http.Request) -> http.Response ! Str {
+      Ok(http.Response{status: 200, headers: {"Content-Type": "application/octet-stream"}, body: served.with(fn(b: Bytes) -> Bytes { b })})
+    })
+    mr.handle("GET /releases/download/dev/manifest-dev.json", fn(_r: http.Request) -> http.Response ! Str { Ok(http.text(404, "no")) })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base = "http://${ln.addr()}/releases"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock releases stop") })
+      let t = UpdateTarget{exe: exe, own: "20261217000000", base: base, keys: [upub()], state: state}
+      // A check finds it and installs nothing.
+      let s1 = run_update(o, "stable", false, t)
+      expect(s1.error) == ""
+      expect(s1.available) == true
+      expect(s1.latest_version) == "v9.9.9"
+      expect(o.fs.read_text(exe)?) == "OLD"
+      expect(update_notice(s1, "notify", "20261217000000").contains("v9.9.9 is available")) == true
+      expect(update_notice(s1, "off")) == ""
+      // A corrupted download is refused; nothing changes.
+      let _ = served.with(fn(var b: Bytes) -> Int { b = "TAMPERED".bytes(); 0 })
+      let s2 = run_update(o, "stable", true, t)
+      expect(s2.error.contains("SHA-256")) == true
+      expect(o.fs.read_text(exe)?) == "OLD"
+      // The real one installs.
+      let _ = served.with(fn(var b: Bytes) -> Int { b = "NEWBUILD".bytes(); 0 })
+      let s3 = run_update(o, "stable", true, t)
+      expect(s3.error) == ""
+      expect(s3.installed_version) == "v9.9.9"
+      expect(o.fs.read_text(exe)?) == "NEWBUILD"
+      expect(o.fs.read_text("${exe}.prev")?) == "OLD"
+      expect(load_update_state_at(o.fs, state).installed_version) == "v9.9.9"
+      // Already the newest: nothing to do.
+      let s4 = run_update(o, "stable", false, UpdateTarget{exe: exe, own: "20261218000000", base: base, keys: [upub()], state: state})
+      expect(s4.available) == false
+      // A hub installs into its stage folder, leaving the image alone.
+      let stage = path.join(dir, "stage")
+      let s5 = run_update(o, "stable", true, UpdateTarget{exe: "/nonexistent/hxo", own: "20261217000000", base: base, keys: [upub()], state: path.join(dir, "u2.json"), stage: stage})
+      expect(s5.error) == ""
+      expect(pick_binary(o.fs, stage, "/image/hxo", [upub()], "20261217000000")) == path.join(stage, "hxo")
+      // No dev release: an error, nothing installed.
+      let s6 = run_update(o, "dev", true, UpdateTarget{exe: exe, own: "20261217000000", base: base, keys: [upub()], state: path.join(dir, "u3.json")})
+      expect(s6.error.contains("not found")) == true
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

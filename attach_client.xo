@@ -1910,6 +1910,8 @@ fn run_attached_tui(
   let web_label = if web_base == "" { "" } else if self_hosted { hub_link(web_base, "/s/${sid}") } else { "${web_link(base_url, "/s/${sid}")} (attached)" }
   // The workspace as a full path (`~/...`), never the "." it may be given as.
   let ws_label = home_short(os.env, canonicalize_path(os.fs, cfg.workspace))
+  // Updates (update.xo): the banner names a newer build the last check found.
+  let (upd_mode, upd_channel) = update_settings(os)
   let banner = tui.render_tui_banner(
     pal,
     if model != "" { model } else { cfg.model },
@@ -1920,6 +1922,7 @@ fn run_attached_tui(
     plugins_n,
     web_label,
     hxo_version(),
+    update_notice(load_update_state(os), upd_mode),
   )
   scr.start(os.stdio, pal, banner)
   // Files named in replies, resolved once: the replay below fills it first.
@@ -1996,6 +1999,11 @@ fn run_attached_tui(
   scope asc {
     asc.spawn(fn() { att_ticker(os, scr, pal, sh, tui_alive) })
     asc.spawn(fn() { att_event_loop(os, scr, pal, sh, tui_alive) })
+    // Without a daemon (which checks every 6 hours), the terminal checks for
+    // updates itself, at most once a day; the banner shows it next start.
+    if self_hosted && upd_mode != "off" && own_build_id() != "" && os.clock.now().unix_millis() - load_update_state(os).checked_ms > UPDATE_CLI_CHECK_EVERY_MS {
+      asc.spawn(fn() { let _ = run_update(os, upd_channel, upd_mode == "auto") })
+    }
     // The server lists the folder's files now, so the first reply's file names link.
     if pal.ansi && att_daemon_is_local(base_url) && cfg.file_links {
       asc.spawn(fn() {

@@ -1,0 +1,89 @@
+#!/bin/sh
+# Publish an hxo release to GitHub: every platform's binary, a manifest naming
+# each with its SHA-256, and the manifest's signature made with the release
+# key. Computers and hubs update from these (update.xo, hxo update).
+#
+#   scripts/release.sh stable v0.3.0   tag v0.3.0 at HEAD and publish it as the latest release
+#   scripts/release.sh dev             publish HEAD as the `dev` prerelease (it replaces the last one)
+#   RELEASE_DRY_RUN=1 scripts/release.sh ...   build and sign into a folder, publish nothing
+#
+# HEAD must be clean and on origin/main. Needs gh (logged in), the xo
+# toolchain (XO_BIN or xo on PATH), and the release key (~/.hxo/release-key,
+# from hxo release keygen; its public half is in update.xo release_pubkeys).
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO="${HXO_RELEASE_REPO:-xo-lang/hxo}"
+PLATFORMS="${HXO_RELEASE_PLATFORMS:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64}"
+XO_BIN="${XO_BIN:-$(command -v xo || true)}"
+CHANNEL="${1:-}"
+VERSION="${2:-}"
+DRY="${RELEASE_DRY_RUN:-}"
+
+usage() { echo "usage: scripts/release.sh stable vX.Y.Z | scripts/release.sh dev" >&2; exit 2; }
+[ -n "$XO_BIN" ] || { echo "error: 'xo' not found (set XO_BIN)" >&2; exit 1; }
+[ -s "$HOME/.hxo/release-key" ] || { echo "error: no release key at ~/.hxo/release-key (hxo release keygen)" >&2; exit 1; }
+[ -n "$DRY" ] || command -v gh >/dev/null 2>&1 || { echo "error: gh not found" >&2; exit 1; }
+
+cd "$ROOT"
+if [ -z "$DRY" ]; then
+  git diff --quiet && git diff --cached --quiet || { echo "error: the tree has uncommitted changes" >&2; exit 1; }
+  git fetch -q origin
+  git merge-base --is-ancestor HEAD origin/main || { echo "error: HEAD is not on origin/main (push it first)" >&2; exit 1; }
+fi
+
+case "$CHANNEL" in
+  stable)
+    echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || usage
+    if [ -z "$DRY" ] && git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then echo "error: tag $VERSION exists" >&2; exit 1; fi
+    TAG="$VERSION"
+    HXO_VERSION="$VERSION"
+    ;;
+  dev)
+    [ -z "$VERSION" ] || usage
+    TAG="dev"
+    HXO_VERSION="$(git describe --tags --always)"
+    ;;
+  *) usage ;;
+esac
+
+BUILD_ID="$(date -u +%Y%m%d%H%M%S)"
+XO_VER="$("$XO_BIN" version | head -1)"
+OUT="$(mktemp -d "${TMPDIR:-/tmp}/hxo-release.XXXXXX")"
+[ -n "$DRY" ] || trap 'rm -rf "$OUT"' EXIT
+
+SPECS=""
+HOST_BIN=""
+HOST_OS="$(uname -s | tr 'A-Z' 'a-z')"
+HOST_ARCH="$(uname -m)"; [ "$HOST_ARCH" = "x86_64" ] && HOST_ARCH="amd64"; [ "$HOST_ARCH" = "aarch64" ] && HOST_ARCH="arm64"
+for P in $PLATFORMS; do
+  OS="${P%/*}"; ARCH="${P#*/}"
+  NAME="hxo-$OS-$ARCH"
+  echo "Building $NAME ($HXO_VERSION, $BUILD_ID)..."
+  "$XO_BIN" build --targets="$P" --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$BUILD_ID" -o "$OUT/$NAME" .
+  SPECS="$SPECS $OS-$ARCH=$OUT/$NAME"
+  [ "$OS" = "$HOST_OS" ] && [ "$ARCH" = "$HOST_ARCH" ] && HOST_BIN="$OUT/$NAME"
+done
+[ -n "$HOST_BIN" ] || { echo "error: no build for this machine ($HOST_OS/$HOST_ARCH) to sign with" >&2; exit 1; }
+
+MAN="$OUT/manifest-$CHANNEL.json"
+# shellcheck disable=SC2086
+"$HOST_BIN" release manifest "$CHANNEL" "$HXO_VERSION" "$TAG" "$BUILD_ID" $SPECS > "$MAN"
+"$HOST_BIN" release sign "$MAN" > "$MAN.sig"
+"$HOST_BIN" release verify "$MAN"
+
+if [ -n "$DRY" ]; then
+  echo "Dry run: built and signed into $OUT (nothing published)"
+  exit 0
+fi
+
+NOTES="Built from $(git rev-parse --short HEAD) with $XO_VER at $BUILD_ID (UTC). Update with: hxo update"
+if [ "$CHANNEL" = "stable" ]; then
+  git tag -a "$TAG" -m "hxo $TAG"
+  git push -q origin "$TAG"
+  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes "$NOTES" --latest "$OUT"/*
+else
+  gh release delete dev --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes "$NOTES" "$OUT"/*
+fi
+echo "Published hxo $HXO_VERSION ($CHANNEL): https://github.com/$REPO/releases/tag/$TAG"

@@ -4218,6 +4218,8 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
       let rc_name = computer_name(os)
       wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick)) })
+      // Updates: checks, installs in auto mode, restarts on a new build when idle.
+      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { stopper.stop() }) })
       if hub_remote != "" {
         os.stdio.println("Hub: publishing this computer's sessions to ${hub_base(hub_url)} (remote \"${hub_remote}\")")
       }
@@ -4989,6 +4991,10 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
     cmd_daemon(os, rest)
   } else if sub == "remote" {
     cmd_remote(os, path.join(os.env.get("HOME") ?? ".", ".hxo"), rest)
+  } else if sub == "update" {
+    return cmd_update(os, args[1..])
+  } else if sub == "release" {
+    return cmd_release(os, args[1..])
   } else if sub == "init" {
     cmd_init(os, rest)
   } else if sub == "setup" {

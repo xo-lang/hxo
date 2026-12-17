@@ -12,6 +12,7 @@ The terminal and Markdown/Mermaid rendering library is also published on its own
 - [Configuration](#configuration)
 - [Terminal reference](#terminal-reference)
 - [Plugins](#plugins)
+- [Updates](#updates)
 - [Development](#development)
 
 ## Install
@@ -243,6 +244,47 @@ Every subsystem is an Ambient plugin that can be toggled live with `/profile ena
 
 - **Language servers** start on demand: `xo lsp`, `gopls`, `rust-analyzer`, `typescript-language-server`, `pyright`, `clangd`, `sourcekit-lsp`.
 - **Plugin bundles** (`.hxo-plugin/manifest.json` or `.claude-plugin/plugin.json`) package skills, rules, MCP servers, hooks, and language servers for reuse.
+
+## Updates
+
+hxo updates itself from this repository's GitHub releases. Each release has a
+binary per platform and a manifest naming each one's SHA-256, signed with the
+release key (Ed25519); hxo installs a build only when the signature, the
+checksum, and a newer build time all hold.
+
+```sh
+hxo update --check            # what is out, installs nothing
+hxo update                    # install the newest build (the old one is kept as hxo.prev)
+hxo update --rollback         # back to the build before
+hxo update --channel dev      # the latest commit's build instead of the latest release
+```
+
+Each computer chooses in `~/.hxo/config.json` (or `HXO_UPDATE`, `HXO_UPDATE_CHANNEL`):
+
+| Key | Values |
+| --- | --- |
+| `update` | `notify` (default): the terminal's banner says when a newer build is out. `auto`: the daemon installs it and restarts when no turn runs. `off`: never checks. |
+| `update_channel` | `stable` (default): tagged releases. `dev`: the build of the latest commit on main. |
+
+The daemon checks every 6 hours; a terminal with no daemon checks at most once
+a day. After an install the running daemon restarts on the new build once it is
+idle (attached terminals reconnect by themselves). Web UI, Settings, Updates
+shows the version, checks, installs, and restarts; on a hub, Settings, Access
+also shows each connected computer's version.
+
+A Fly.io hub installs updates on its volume (`HXO_UPDATE_STAGE`); its entrypoint
+runs the newest verified build there (`hxo update pick`), else the image's, and a
+restart applies it. A redeploy with a newer image wins over an older staged build.
+
+Releases are made on the maintainer's Mac with the release key in
+`~/.hxo/release-key` (`hxo release keygen` made it; its public half is in
+`update.xo`):
+
+```sh
+scripts/release.sh stable v0.3.0   # tag and publish the latest release
+scripts/release.sh dev             # replace the dev prerelease with HEAD's build
+RELEASE_DRY_RUN=1 scripts/release.sh stable v0.3.0   # build and sign only
+```
 
 ## Development
 

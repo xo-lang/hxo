@@ -1,0 +1,417 @@
+// Software updates. The CLI, the daemon and the hub are one binary, so one
+// update covers all three on a computer.
+//
+// Releases are on GitHub (scripts/release.sh): each carries a manifest that
+// names every platform's binary and its SHA-256, signed with the release
+// key (Ed25519; its public half is in release_pubkeys below). Two channels:
+// "stable" (tagged releases, the latest non-prerelease) and "dev" (builds of
+// main, the moving `dev` prerelease).
+//
+// A computer's `update` setting: "notify" (the default: say a newer build is
+// out, change nothing), "auto" (install it, and restart the daemon when no
+// turn runs), or "off". `update_channel`: "stable" (default) or "dev".
+//
+// Installing swaps the binary in place (the old one kept as hxo.prev for
+// `hxo update --rollback`). A hub on a read-only image (HXO_UPDATE_STAGE set,
+// as on Fly) installs into that folder instead, on its volume, and its
+// entrypoint runs the newer of the two (`hxo update pick`).
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+pub const UPDATE_BASE_URL: Str = "https://github.com/xo-lang/hxo/releases"
+/// The daemon checks this often (6 hours).
+pub const UPDATE_CHECK_EVERY_MS: Int = 21600000
+/// The CLI checks itself (no daemon) at most this often (24 hours).
+pub const UPDATE_CLI_CHECK_EVERY_MS: Int = 86400000
+
+/// The keys release manifests are signed with (Ed25519, base64url). A new
+/// key is added here in a release signed by an old one, before the old one
+/// is dropped.
+pub fn release_pubkeys() -> List[Str] {
+  ["2vLdELsOvHZJdU2sAqG1vLr0at0x-xez4D0pdfEZx9I"]
+}
+
+pub struct UpdateFile {
+  pub name: Str
+  pub sha256: Str
+  pub size: Int = 0
+}
+
+pub struct UpdateManifest {
+  pub channel: Str
+  /// The release's version, as `hxo --version` names it.
+  pub version: Str
+  /// The GitHub release (tag) holding the files.
+  pub tag: Str
+  /// When it was built (UTC, yyyymmddHHMMSS): newer builds sort later.
+  pub build_id: Str
+  pub published: Str = ""
+  /// Platform ("darwin-arm64") -> its binary.
+  pub files: Map[Str, UpdateFile] = {}
+}
+
+/// This binary's platform as release files name it ("darwin-arm64").
+pub fn update_platform() -> Str {
+  let o = if target.os == TargetOs.Darwin {
+    "darwin"
+  } else if target.os == TargetOs.Linux {
+    "linux"
+  } else if target.os == TargetOs.Windows {
+    "windows"
+  } else if target.os == TargetOs.FreeBSD {
+    "freebsd"
+  } else {
+    "other"
+  }
+  let a = if target.arch == TargetArch.Arm64 {
+    "arm64"
+  } else if target.arch == TargetArch.Amd64 {
+    "amd64"
+  } else if target.arch == TargetArch.Riscv64 {
+    "riscv64"
+  } else {
+    "other"
+  }
+  "${o}-${a}"
+}
+
+/// When this binary was built (BUILD_ID), "" for a plain `xo build`.
+pub fn own_build_id() -> Str { BUILD_ID }
+
+/// Whether a build made at `candidate` is newer than one made at `current`
+/// (both yyyymmddHHMMSS). A build without a time is never older.
+pub fn build_is_newer(candidate: Str, current: Str) -> Bool {
+  if candidate.len() != 14 { return false }
+  if current == "" { return false }
+  candidate > current
+}
+
+pub fn manifest_file_name(channel: Str) -> Str { "manifest-${channel}.json" }
+
+/// Where a channel's manifest is: the latest stable release, or the `dev` prerelease.
+pub fn manifest_url(base: Str, channel: Str) -> Str {
+  if channel == "dev" {
+    "${base}/download/dev/${manifest_file_name(channel)}"
+  } else {
+    "${base}/latest/download/${manifest_file_name(channel)}"
+  }
+}
+
+pub fn asset_url(base: Str, m: UpdateManifest, f: UpdateFile) -> Str {
+  "${base}/download/${m.tag}/${f.name}"
+}
+
+pub fn encode_manifest(m: UpdateManifest) -> Str {
+  var fs: List[(Str, json.Value)] = []
+  var keys: List[Str] = []
+  for (k, _) in m.files { keys.push(k) }
+  keys = keys.sort()
+  for k in keys {
+    let f = m.files.get(k) ?? UpdateFile{name: "", sha256: ""}
+    fs.push((k, ambient.jobj([("name", ambient.jstr(f.name)), ("sha256", ambient.jstr(f.sha256)), ("size", ambient.jint(f.size))])))
+  }
+  ambient.jobj([
+    ("schema", ambient.jint(1)),
+    ("channel", ambient.jstr(m.channel)),
+    ("version", ambient.jstr(m.version)),
+    ("tag", ambient.jstr(m.tag)),
+    ("build_id", ambient.jstr(m.build_id)),
+    ("published", ambient.jstr(m.published)),
+    ("files", ambient.jobj(fs)),
+  ]).encode()
+}
+
+pub fn parse_manifest(text: Str) -> UpdateManifest ! Str {
+  let v = json.parse_value(text) ?? e => return Err("the manifest is not JSON: ${e}")
+  if ambient.get_int(v, "schema", 0) != 1 { return Err("unknown manifest schema") }
+  var files: Map[Str, UpdateFile] = {}
+  match v.get("files") {
+    Some(json.Value.Object(fs)) => {
+      for (k, fv) in fs {
+        files.put(k, UpdateFile{name: ambient.get_str(fv, "name"), sha256: ambient.get_str(fv, "sha256"), size: ambient.get_int(fv, "size", 0)})
+      }
+    }
+    _ => {}
+  }
+  let m = UpdateManifest{
+    channel: ambient.get_str(v, "channel"),
+    version: ambient.get_str(v, "version"),
+    tag: ambient.get_str(v, "tag"),
+    build_id: ambient.get_str(v, "build_id"),
+    published: ambient.get_str(v, "published"),
+    files: files,
+  }
+  if m.channel == "" || m.tag == "" || m.build_id.len() != 14 { return Err("the manifest is missing its channel, tag or build time") }
+  Ok(m)
+}
+
+/// The manifest in `body` if one of `keys` signed it (sig: base64url).
+pub fn verify_manifest(body: Bytes, sig: Str, keys: List[Str]) -> UpdateManifest ! Str {
+  let sb = base64.decode(sig.trim(), base64.Base64.RawUrl) ?? _ => return Err("the manifest's signature is malformed")
+  var ok = false
+  for k in keys {
+    match base64.decode(k, base64.Base64.RawUrl) {
+      Ok(pk) => if pk.len() == 32 && crypto.ed25519_verify(pk, body, sb) { ok = true }
+      Err(_) => {}
+    }
+  }
+  if !ok { return Err("the manifest is not signed by a hxo release key") }
+  parse_manifest(body.to_str_lossy())
+}
+
+/// The release key's signature of a manifest (base64url).
+pub fn sign_manifest(seed: Bytes, body: Bytes) -> Str {
+  base64.encode(crypto.ed25519_sign(seed, body), base64.Base64.RawUrl)
+}
+
+pub fn release_key_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "release-key") }
+
+/// The update settings: (mode, channel), from the global config with an
+/// environment override (HXO_UPDATE, HXO_UPDATE_CHANNEL; for the hub).
+pub fn update_settings(os: Os) -> (Str, Str) uses (env, fs.read) {
+  let root = global_cfg_root(os)
+  var mode = os.env.get("HXO_UPDATE") ?? ambient.get_str(root, "update")
+  var ch = os.env.get("HXO_UPDATE_CHANNEL") ?? ambient.get_str(root, "update_channel")
+  mode = mode.trim()
+  ch = ch.trim()
+  if mode != "auto" && mode != "off" { mode = "notify" }
+  if ch != "dev" { ch = "stable" }
+  (mode, ch)
+}
+
+pub fn update_base(os: Os) -> Str uses env {
+  let b = (os.env.get("HXO_UPDATE_URL") ?? "").trim()
+  if b != "" { b.trim_suffix("/") } else { UPDATE_BASE_URL }
+}
+
+fn update_get(os: Os, url: Str, max_bytes: Int) -> Bytes ! Str uses net.dial {
+  let c = http.client(os.net, 300s)
+  let resp = c.send(http.new_request("GET", url, {"User-Agent": "hxo-updater"}, b"")) ?? e => return Err("GET ${url}: ${e}")
+  if resp.status == 404 { return Err("not found: ${url}") }
+  if resp.status < 200 || resp.status >= 300 { return Err("HTTP ${resp.status} from ${url}") }
+  let body = resp.body
+  if body.len() > max_bytes { return Err("${url} is larger than expected") }
+  Ok(body)
+}
+
+/// This binary's path.
+pub fn own_executable(os: Os) -> Str uses (env, fs.read) {
+  let prog = os.env.program()
+  if prog.contains("/") { canonicalize_path(os.fs, prog) } else { look_path(os.env, os.fs, prog) ?? _ => "" }
+}
+
+/// Downloads `m`'s binary for this platform and checks its SHA-256: the bytes.
+pub fn download_update(os: Os, m: UpdateManifest, base: Str) -> Bytes ! Str uses net.dial {
+  let f = m.files.get(update_platform()) ?? return Err("release ${m.version} has no build for ${update_platform()}")
+  let body = update_get(os, asset_url(base, m, f), 512 << 20)?
+  let got = crypto.sha256(body).to_hex()
+  if got != f.sha256.to_lower() { return Err("the downloaded binary's SHA-256 does not match the signed manifest") }
+  Ok(body)
+}
+
+/// Puts `bin` in place of the binary at `exe`, keeping the old one as
+/// `exe.prev`; the running process keeps its own copy until it exits.
+pub fn install_binary(fs: Fs, exe: Str, bin: Bytes) -> () ! Str uses fs {
+  if exe == "" { return Err("cannot find this hxo's binary") }
+  let tmp = "${exe}.new"
+  fs.write(tmp, bin) ?? e => return Err("cannot write ${tmp}: ${e} (is ${path.dir(exe)} writable? reinstall with scripts/install.sh)")
+  fs.set_mode(tmp, 0o755) ?? e => return Err("chmod ${tmp}: ${e}")
+  let prev = "${exe}.prev"
+  if fs.exists(exe) ?? _ => false {
+    let _ = fs.remove(prev).ignore_err("old prev")
+    fs.rename(exe, prev) ?? e => return Err("cannot move ${exe} aside: ${e}")
+  }
+  match fs.rename(tmp, exe) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let _ = fs.rename(prev, exe).ignore_err("put back")
+      Err("cannot put the new binary at ${exe}: ${e}")
+    }
+  }
+}
+
+/// Swaps `exe` and `exe.prev` back.
+pub fn rollback_binary(fs: Fs, exe: Str) -> () ! Str uses fs {
+  let prev = "${exe}.prev"
+  if !(fs.exists(prev) ?? _ => false) { return Err("no earlier hxo to go back to (${prev})") }
+  let tmp = "${exe}.rollback"
+  fs.rename(exe, tmp) ?? e => return Err("cannot move ${exe} aside: ${e}")
+  fs.rename(prev, exe) ?? e => {
+    let _ = fs.rename(tmp, exe).ignore_err("put back")
+    return Err("cannot restore ${prev}: ${e}")
+  }
+  fs.rename(tmp, prev) ?? e => return Err("restored, but cannot keep the newer one as ${prev}: ${e}")
+  Ok(())
+}
+
+// ---- A hub on a read-only image: installs go to a folder on its volume ----
+
+/// The folder a hub installs updates into (HXO_UPDATE_STAGE), "" for in place.
+pub fn update_stage_dir(os: Os) -> Str uses env { (os.env.get("HXO_UPDATE_STAGE") ?? "").trim() }
+
+/// Installs a verified update into the stage folder: the binary, and the
+/// signed manifest beside it, so `pick` can check both again before running it.
+pub fn stage_binary(fs: Fs, dir: Str, m_body: Bytes, m_sig: Str, bin: Bytes) -> () ! Str uses fs {
+  fs.create_dir_all(dir) ?? e => return Err("mkdir ${dir}: ${e}")
+  let tmp = path.join(dir, "hxo.new")
+  fs.write(tmp, bin) ?? e => return Err("write ${tmp}: ${e}")
+  fs.set_mode(tmp, 0o755) ?? e => return Err("chmod ${tmp}: ${e}")
+  fs.write(path.join(dir, "manifest.json"), m_body) ?? e => return Err("write manifest: ${e}")
+  fs.write(path.join(dir, "manifest.json.sig"), m_sig.bytes()) ?? e => return Err("write signature: ${e}")
+  fs.rename(tmp, path.join(dir, "hxo")) ?? e => return Err("put the binary in place: ${e}")
+  Ok(())
+}
+
+/// Which binary a hub's entrypoint runs: the staged one when its manifest is
+/// signed, its SHA-256 matches, and it is newer than this one; else this one.
+pub fn pick_binary(fs: Fs, dir: Str, self_exe: Str, keys: List[Str] = release_pubkeys(), own: Str = own_build_id()) -> Str uses fs.read {
+  let staged = path.join(dir, "hxo")
+  if dir == "" || !(fs.exists(staged) ?? _ => false) { return self_exe }
+  let body = fs.read(path.join(dir, "manifest.json")) ?? _ => return self_exe
+  let sig = fs.read_text(path.join(dir, "manifest.json.sig")) ?? _ => return self_exe
+  let m = verify_manifest(body, sig, keys) ?? _ => return self_exe
+  let f = m.files.get(update_platform()) ?? return self_exe
+  let bin = fs.read(staged) ?? _ => return self_exe
+  if crypto.sha256(bin).to_hex() != f.sha256.to_lower() { return self_exe }
+  if !build_is_newer(m.build_id, own) { return self_exe }
+  staged
+}
+
+// ---- What the last check found, for notices and the Web UI ----
+
+pub struct UpdateState {
+  pub checked_ms: Int = 0
+  pub channel: Str = ""
+  pub latest_version: Str = ""
+  pub latest_build_id: Str = ""
+  pub available: Bool = false
+  pub error: Str = ""
+  /// An update installed here and not yet running (a restart applies it).
+  pub installed_version: Str = ""
+  /// Restart the daemon once no turn runs (auto mode, POST /update/restart).
+  pub restart_when_idle: Bool = false
+} derive Json
+
+pub fn update_state_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "update.json") }
+
+pub fn load_update_state(os: Os) -> UpdateState uses (env, fs.read) {
+  load_update_state_at(os.fs, update_state_path(os.env.get("HOME") ?? ""))
+}
+
+pub fn save_update_state(os: Os, s: UpdateState) uses (env, fs) {
+  save_update_state_at(os.fs, update_state_path(os.env.get("HOME") ?? ""), s)
+}
+
+pub fn load_update_state_at(fs: Fs, p: Str) -> UpdateState uses fs.read {
+  let t = fs.read_text(p) ?? _ => return UpdateState{}
+  json.decode_str[UpdateState](t) ?? _ => UpdateState{}
+}
+
+pub fn save_update_state_at(fs: Fs, p: Str, s: UpdateState) uses fs {
+  let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir hxo dir")
+  let _ = fs.write(p, json.encode_str(s).bytes()).ignore_err("save update state")
+}
+
+/// Where an update goes and what it is compared with; tests set them.
+pub struct UpdateTarget {
+  /// The binary to replace ("" for this one).
+  pub exe: Str = ""
+  /// This binary's build time.
+  pub own: Str = own_build_id()
+  /// The releases URL ("" for update_base).
+  pub base: Str = ""
+  pub keys: List[Str] = release_pubkeys()
+  /// The state file ("" for ~/.hxo/update.json).
+  pub state: Str = ""
+  /// Install into this folder as a hub does ("" for HXO_UPDATE_STAGE).
+  pub stage: Str = ""
+}
+
+/// The update for this computer: checked, and installed when `install`
+/// (in place, or into the stage folder on a hub). Returns the state saved.
+pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateTarget{}) -> UpdateState uses (clock, env, fs, net.dial) {
+  let sp = if t.state != "" { t.state } else { update_state_path(os.env.get("HOME") ?? "") }
+  var s = load_update_state_at(os.fs, sp)
+  s.checked_ms = os.clock.now().unix_millis()
+  s.channel = channel
+  let base = if t.base != "" { t.base } else { update_base(os) }
+  let keys = t.keys
+  let u = manifest_url(base, channel)
+  let fetched = match update_get(os, u, 1 << 20) {
+    Ok(body) => match update_get(os, "${u}.sig", 4096) {
+      Ok(sig) => Ok((body, sig.to_str_lossy()))
+      Err(e) => Err(e)
+    }
+    Err(e) => Err(e)
+  }
+  let (body, sig) = match fetched {
+    Ok(bs) => bs
+    Err(e) => {
+      s.error = e
+      save_update_state_at(os.fs, sp, s)
+      return s
+    }
+  }
+  let m = match verify_manifest(body, sig, keys) {
+    Ok(m) => m
+    Err(e) => {
+      s.error = e
+      save_update_state_at(os.fs, sp, s)
+      return s
+    }
+  }
+  s.error = if m.channel != channel { "the ${channel} manifest names channel ${m.channel}" } else { "" }
+  s.latest_version = m.version
+  s.latest_build_id = m.build_id
+  s.available = s.error == "" && build_is_newer(m.build_id, t.own) && m.files.contains(update_platform())
+  if s.installed_version == m.version { s.available = false }
+  if install && s.available {
+    match download_update(os, m, base) {
+      Ok(bin) => {
+        let stage = if t.stage != "" { t.stage } else { update_stage_dir(os) }
+        let res = if stage != "" { stage_binary(os.fs, stage, body, sig, bin) } else { install_binary(os.fs, if t.exe != "" { t.exe } else { own_executable(os) }, bin) }
+        match res {
+          Ok(_) => {
+            s.installed_version = m.version
+            s.available = false
+          }
+          Err(e) => s.error = e
+        }
+      }
+      Err(e) => s.error = e
+    }
+  }
+  save_update_state_at(os.fs, sp, s)
+  s
+}
+
+/// The one-line notice a terminal shows at start, "" for none.
+pub fn update_notice(s: UpdateState, mode: Str, own: Str = own_build_id()) -> Str {
+  if mode == "off" { return "" }
+  if s.installed_version != "" && s.installed_version != hxo_version() {
+    return "hxo ${s.installed_version} is installed: restart hxo to use it"
+  }
+  if s.available && s.latest_version != "" && s.latest_build_id != "" && build_is_newer(s.latest_build_id, own) {
+    return "hxo ${s.latest_version} is available (${s.channel}): run hxo update"
+  }
+  ""
+}
+
+pub fn update_state_json(s: UpdateState, mode: Str) -> json.Value {
+  ambient.jobj([
+    ("version", ambient.jstr(hxo_version())),
+    ("build_id", ambient.jstr(own_build_id())),
+    ("platform", ambient.jstr(update_platform())),
+    ("mode", ambient.jstr(mode)),
+    ("channel", ambient.jstr(s.channel)),
+    ("checked_ms", ambient.jint(s.checked_ms)),
+    ("latest_version", ambient.jstr(s.latest_version)),
+    ("available", ambient.jbool(s.available)),
+    ("installed_version", ambient.jstr(s.installed_version)),
+    ("error", ambient.jstr(s.error)),
+  ])
+}
