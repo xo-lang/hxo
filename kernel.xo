@@ -947,6 +947,7 @@ fn keep_compacted(st: SessionStore, sid: Str, s: Session, new_msgs: List[ChatMsg
   }
   var plain = s
   plain.messages = new_msgs
+  plain.unpruned = {}
   plain.last_response_id = ""
   plain.synced_msg_count = 0
   plain
@@ -1114,6 +1115,7 @@ fn run_hxo_turn_held(
     if cfg.compact_budget_chars > 0 && cur_chars > cfg.compact_budget_chars {
       let (pruned_ms, n_comp) = run_stage1_compactor(rt, s.messages, cfg.compact_budget_chars, false)
       if n_comp > 0 {
+        s.unpruned = keep_unpruned(s.unpruned, s.messages, pruned_ms)
         s.messages = pruned_ms
         s.last_response_id = ""
         s.synced_msg_count = 0
@@ -1261,6 +1263,7 @@ fn run_hxo_turn_held(
             if overflow_retries == 1 {
               let (aggr_ms, n_ag) = run_stage1_compactor(rt, s.messages, 1024, true)
               if n_ag > 0 && messages_char_len(aggr_ms) < (before_ov * 85) / 100 {
+                s.unpruned = keep_unpruned(s.unpruned, s.messages, aggr_ms)
                 s.messages = aggr_ms
                 reduced = true
               }
@@ -1275,6 +1278,7 @@ fn run_hxo_turn_held(
                 // Even if too few messages to fold cleanly, aggressively prune any giant tool results.
                 let (aggr2, n_ag2) = run_stage1_compactor(rt, s.messages, 1024, true)
                 if n_ag2 > 0 {
+                  s.unpruned = keep_unpruned(s.unpruned, s.messages, aggr2)
                   s.messages = aggr2
                   reduced = true
                 }

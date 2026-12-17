@@ -105,6 +105,62 @@ pub fn decode_compact_segments(v: json.Value?) -> List[CompactSegment] {
   out
 }
 
+/// The original content of messages whose tool results the size-budget trim
+/// cut (run_stage1_compactor in kernel.xo), by position in msgs: positions
+/// whose content changed and have no original kept yet.
+pub fn keep_unpruned(kept: Map[Int, json.Value], before: List[ChatMsg], after: List[ChatMsg]) -> Map[Int, json.Value] {
+  var out = kept
+  if before.len() != after.len() { return out }
+  var i = 0
+  while i < before.len() {
+    if before[i].role == "user" && !out.contains(i) {
+      match (before[i].content, after[i].content) {
+        (json.Value.List(_), json.Value.List(_)) => {
+          if before[i].content.encode() != after[i].content.encode() { out.put(i, before[i].content) }
+        }
+        _ => {}
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// msgs with their trimmed tool results put back (keep_unpruned).
+pub fn full_messages(msgs: List[ChatMsg], unpruned: Map[Int, json.Value]) -> List[ChatMsg] {
+  if unpruned.is_empty() { return msgs }
+  var out: List[ChatMsg] = []
+  for (i, m) in msgs.indexed() {
+    match unpruned.get(i) {
+      Some(c) => out.push(ChatMsg{role: m.role, content: c})
+      None => out.push(m)
+    }
+  }
+  out
+}
+
+pub fn encode_unpruned(u: Map[Int, json.Value]) -> json.Value {
+  var f: List[(Str, json.Value)] = []
+  for (k, v) in u { f.push(("${k}", v)) }
+  ambient.jobj(f)
+}
+
+pub fn decode_unpruned(v: json.Value?) -> Map[Int, json.Value] {
+  var out: Map[Int, json.Value] = {}
+  match v {
+    Some(json.Value.Object(fs)) => {
+      for (k, fv) in fs {
+        match Int.parse(k) {
+          Some(i) => out.put(i, fv)
+          None => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
 /// How many messages the segments hold: where the current history starts in
 /// the display history.
 pub fn archived_len(segs: List[CompactSegment]) -> Int {
@@ -142,9 +198,16 @@ pub fn with_compaction(s: Session, new_msgs: List[ChatMsg], split: Int, by: Str)
     if e.at > base + split { e2.at = e.at + head_len }
     evs.push(e2)
   }
+  // The segment keeps the full text of trimmed tool results; later trims
+  // move past the head.
+  var unpruned: Map[Int, json.Value] = {}
+  for (k, v) in s.unpruned {
+    if k >= split { unpruned.put(k - split + head_len, v) }
+  }
   var out = s
-  out.compacted.push(CompactSegment{messages: old[0..split], head_len: head_len, offsets: seg_offs, at_turn: s.turns, by: by})
+  out.compacted.push(CompactSegment{messages: full_messages(old, s.unpruned)[0..split], head_len: head_len, offsets: seg_offs, at_turn: s.turns, by: by})
   out.messages = new_msgs
+  out.unpruned = unpruned
   out.turn_msg_offsets = cur_offs
   out.display_events = evs
   out.last_response_id = ""
@@ -154,7 +217,7 @@ pub fn with_compaction(s: Session, new_msgs: List[ChatMsg], split: Int, by: Str)
 
 /// Every message shown for the session: each segment's, then the current ones.
 pub fn display_history(s: Session) -> List[ChatMsg] {
-  display_history_of(s.compacted, s.messages)
+  display_history_of(s.compacted, full_messages(s.messages, s.unpruned))
 }
 
 pub fn display_history_of(segs: List[CompactSegment], msgs: List[ChatMsg]) -> List[ChatMsg] {
@@ -263,6 +326,8 @@ pub struct RewindPlan {
   pub offsets: Map[Int, Int]
   pub compacted: List[CompactSegment]
   pub snapshots: List[FileSnapshot]
+  /// Trimmed tool results' full text for the messages it keeps.
+  pub unpruned: Map[Int, json.Value] = {}
   /// The files it puts back (relative paths, each once).
   pub files: List[Str]
   /// Messages the conversation loses (counted in the display history).
@@ -348,6 +413,13 @@ pub fn rewind_plan(s: Session, turn: Int) -> RewindPlan ! Str {
     }
   }
   let new_msgs = msgs[0..off]
+  // A restored compacted span already holds the full text.
+  var unpruned: Map[Int, json.Value] = {}
+  if !from_compacted {
+    for (k, v) in s.unpruned {
+      if k < off { unpruned.put(k, v) }
+    }
+  }
   let new_display = archived_len(segs) + new_msgs.len()
   let old_display = archived_len(s.compacted) + s.messages.len()
   Ok(RewindPlan{
@@ -356,6 +428,7 @@ pub fn rewind_plan(s: Session, turn: Int) -> RewindPlan ! Str {
     offsets: kept,
     compacted: segs,
     snapshots: snaps,
+    unpruned: unpruned,
     files: files,
     dropped: if old_display > new_display { old_display - new_display } else { 0 },
     from_compacted: from_compacted,

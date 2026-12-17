@@ -60,6 +60,8 @@ pub struct Session {
   pub turn_msg_offsets: Map[Int, Int] = {}
   /// What each compaction replaced, oldest first (compaction_history.xo).
   pub compacted: List[CompactSegment] = []
+  /// Full text of tool results the size-budget trim cut, by message position.
+  pub unpruned: Map[Int, json.Value] = {}
   pub snapshots: List[FileSnapshot] = []
   pub todos: List[TodoStep] = []
   /// Screen-only lines replayed by /resume (DisplayEvent).
@@ -525,6 +527,7 @@ pub fn (st: SessionStore) apply_rewind_plan(sid: Str, p: RewindPlan) -> Session?
         var s = s0
         s.messages = p.messages
         s.compacted = p.compacted
+        s.unpruned = p.unpruned
         s.snapshots = p.snapshots
         s.turns = p.turn - 1
         s.turn_msg_offsets = p.offsets
@@ -1491,6 +1494,7 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("messages", ambient.jlist(msg_vals)),
     ("turn_msg_offsets", ambient.jobj(off_fields)),
     ("compacted", encode_compact_segments(s.compacted)),
+    ("unpruned", encode_unpruned(s.unpruned)),
     ("snapshots", ambient.jlist(snap_vals)),
     ("todos", ambient.jlist(todo_vals)),
     ("display_events", ambient.jlist(display_event_values(s.display_events))),
@@ -1841,7 +1845,8 @@ pub fn decode_session_value(v: json.Value) -> Session {
   }
   let upd_ms = ambient.get_int(v, "updated_ms", 0)
   let compacted = decode_compact_segments(v.get("compacted"))
-  var replay_evs = synthesize_events_from_messages(display_history_of(compacted, msgs), upd_ms, display_turn_keys_of(compacted, msgs, offs))
+  let unpruned = decode_unpruned(v.get("unpruned"))
+  var replay_evs = synthesize_events_from_messages(display_history_of(compacted, full_messages(msgs, unpruned)), upd_ms, display_turn_keys_of(compacted, msgs, offs))
   if !todos.is_empty() {
     replay_evs.push(TurnEvent{
       seq: replay_evs.len() + 1,
@@ -1874,6 +1879,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     messages: msgs,
     turn_msg_offsets: offs,
     compacted: compacted,
+    unpruned: unpruned,
     snapshots: snaps,
     todos: todos,
     display_events: display_events,

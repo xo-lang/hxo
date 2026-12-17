@@ -1476,7 +1476,7 @@ pub fn default_slash_commands() -> List[SlashCommand] {
     SlashCommand{name: "/quit", description: "Save session and exit Hxo (prints --resume command)"},
     SlashCommand{name: "/rename", description: "Rename this session for /resume and peer agent messaging (/rename <name>)", needs_arg: true},
     SlashCommand{name: "/resume", description: "List or switch to a saved session (/resume [name|id|#])"},
-    SlashCommand{name: "/rewind", description: "Restore conversation and files to an earlier turn (/rewind <turn>)", needs_arg: true},
+    SlashCommand{name: "/rewind", description: "Rewind to an earlier turn: /rewind lists them, /rewind <turn> shows what changes"},
     SlashCommand{name: "/status", description: "Show session ID, name, mode, turns, snapshots, and tool calls"},
     SlashCommand{name: "/tasks", description: "Inspect or stop running background shells (or press ↓ on an empty prompt)"},
     SlashCommand{name: "/connect", description: "Publish this session to a Remote Control hub, e.g. a cloud daemon, to use it from a phone (/connect [URL|remote|local|off])"},

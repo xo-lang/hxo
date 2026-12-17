@@ -403,6 +403,12 @@ test "LineEditor editing keys, TuiScreen lifecycle, and prompt/spinner formattin
     let _ = scr.apply_key(o.stdio, pal, KeyEvent.Esc)
     expect(scr.slash_menu_open()) == false
     let _ = scr.apply_key(o.stdio, pal, KeyEvent.Enter)
+    // `/rewind` takes an optional turn: one Enter runs it (it lists the turns).
+    scr.clear_editor(o.stdio, pal)
+    for ch in ["/", "r", "e", "w", "i", "n", "d"] { let _ = scr.apply_key(o.stdio, pal, KeyEvent.Char(s: ch)) }
+    expect(scr.slash_menu_open()) == true
+    let rsub = scr.apply_key(o.stdio, pal, KeyEvent.Enter)
+    expect((rsub ?? fault("expected /rewind to submit on the first Enter")).expanded) == "/rewind"
     // Claude-style arrow picker lifecycle: open, move down/up with wrap, jump by index, close.
     let pm = PickerMenu{
       title: "Select provider",

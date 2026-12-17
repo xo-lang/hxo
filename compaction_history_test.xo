@@ -182,3 +182,75 @@ test "compaction records survive the session file" {
   }
   expect(prompts.join(",")) == "1:first,3:second,6:third"
 }
+
+fn htool_result_text(t: Str) -> ChatMsg {
+  ChatMsg{role: "user", content: ambient.jlist([
+    ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("t1")), ("content", ambient.jstr(t))]),
+  ])}
+}
+
+fn tool_text(m: ChatMsg) -> Str {
+  match m.content {
+    json.Value.List(blocks) => ambient.get_str(blocks[0], "content")
+    _ => ""
+  }
+}
+
+test "trimmed tool results keep their full text for the history" {
+  var s = hsession()
+  let before = s.messages
+  var after = before
+  after[4] = htool_result_text("[trimmed]")
+  s.unpruned = keep_unpruned(s.unpruned, before, after)
+  s.messages = after
+  expect(s.unpruned.len()) == 1
+  expect(tool_text(display_history(s)[4])) == "out"
+  // A second trim keeps the first original.
+  var after2 = after
+  after2[4] = htool_result_text("[trimmed more]")
+  s.unpruned = keep_unpruned(s.unpruned, after, after2)
+  s.messages = after2
+  expect(tool_text(display_history(s)[4])) == "out"
+  expect(tool_text(s.messages[4])) == "[trimmed more]"
+
+  // It survives the session file.
+  let back = decode_session_value(encode_session_value(s))
+  expect(tool_text(display_history(back)[4])) == "out"
+
+  // A compaction stores the full text in its segment; a rewind back into it
+  // gives the model the full text again.
+  let full = with_compaction(s, [hblock()], 7, "by Anthropic")
+  expect(tool_text(full.compacted[0].messages[4])) == "out"
+  expect(full.unpruned.is_empty()) == true
+  var fl = full
+  fl.messages.push(hu("fourth"))
+  fl.turn_msg_offsets.put(8, 1)
+  let p = rewind_plan(fl, 6) ?? e => { expect(e) == ""; return }
+  expect(p.from_compacted) == true
+  expect(tool_text(p.messages[4])) == "out"
+  expect(p.unpruned.is_empty()) == true
+
+  let s2 = with_compaction(s, [hblock(), hu("third"), ha("three")], 5, "by Anthropic")
+  var s3 = s2
+  s3.messages.push(hu("fourth"))
+  s3.turn_msg_offsets.put(8, 3)
+
+  // A trim after the compaction moves with the next one.
+  var s4 = s3
+  s4.unpruned.put(2, ambient.jstr("orig"))
+  let s5 = with_compaction(s4, [hblock(), hu("fourth")], 3, "by Anthropic")
+  expect(s5.unpruned.is_empty()) == true
+  expect(s5.compacted[1].messages[2].content) == ambient.jstr("orig")
+  var s6 = s3
+  s6.unpruned.put(3, ambient.jstr("orig"))
+  let s7 = with_compaction(s6, [hblock(), hblock(), hu("fourth")], 3, "x")
+  expect(s7.unpruned.get(2) ?? ambient.jstr("")) == ambient.jstr("orig")
+
+  // A rewind inside the current history keeps the originals before the cut.
+  var c = hsession()
+  c.unpruned.put(4, ambient.jstr("full"))
+  let pc = rewind_plan(c, 6) ?? e => { expect(e) == ""; return }
+  expect(pc.unpruned.contains(4)) == true
+  let pc3 = rewind_plan(c, 3) ?? e => { expect(e) == ""; return }
+  expect(pc3.unpruned.is_empty()) == true
+}

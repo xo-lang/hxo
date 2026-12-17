@@ -1625,6 +1625,7 @@ pub fn build_daemon_router(
         s.messages = []
         s.turn_msg_offsets = {}
         s.compacted = []
+        s.unpruned = {}
         s.turns = 0
         s.last_response_id = ""
         s.synced_msg_count = 0
