@@ -1,0 +1,326 @@
+// First-run setup and trusted folders, kept in ~/.hxo/config.json.
+//
+//   "setup_version": 1          setup has run (a later version asks only what is new)
+//   "connection": "connected"   or "solo": terminals share this computer's
+//                               daemon, or each stands alone (--solo for one run)
+//   "hub": "https://APP.fly.dev"  the daemon also publishes to this hub
+//   "mode": "edit"              or "ask": the default for new sessions
+//   provider keys               as /login saves them
+//   "trusted_folders": [...]    where sessions may start; a folder covers
+//                               everything under it
+//
+// A trusted folder is a reminder of where hxo is starting, and the list of
+// places sessions may start (a terminal, the Web UI, a hub). It does not
+// confine what an agent's commands can reach.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+/// Bump when setup gains a question: earlier setups are asked only the new ones.
+pub const SETUP_VERSION: Int = 1
+
+fn home_hxo_dir(os: Os) -> Str uses env { path.join(os.env.get("HOME") ?? ".", ".hxo") }
+
+fn global_cfg_root(os: Os) -> json.Value uses (env, fs.read) {
+  match global_config_path(os.env.get("HOME") ?? "") {
+    Ok(p) => read_or_empty_config_obj(os.fs, p)
+    Err(_) => ambient.jobj([])
+  }
+}
+
+fn save_cfg_value(os: Os, key: Str, val: json.Value) -> Bool uses (env, fs, proc) {
+  match save_global_config_value(os.fs, os.proc, os.env.get("HOME") ?? "", key, val) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+/// The folders sessions may start in (absolute, as saved).
+pub fn trusted_folders(os: Os) -> List[Str] uses (env, fs.read) {
+  var out: List[Str] = []
+  match global_cfg_root(os).get("trusted_folders") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { out.push(s.trim()) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Whether `dir` (absolute) is one of `trusted` or inside one.
+pub fn folder_is_trusted(trusted: List[Str], dir: Str) -> Bool {
+  let d = path.clean(dir)
+  for t0 in trusted {
+    let t = path.clean(t0)
+    if d == t || t == "/" || d.starts_with("${t}/") { return true }
+  }
+  false
+}
+
+/// `dir` and its subfolders become trusted (folders already under it are
+/// folded in). The saved list.
+pub fn trust_folder(os: Os, dir: Str) -> List[Str] ! Str uses (env, fs, proc) {
+  let d = canonicalize_path(os.fs, dir)
+  if d == "" { return Err("no folder given") }
+  match os.fs.read_dir(d) {
+    Ok(_) => {}
+    Err(_) => return Err("not a folder: ${d}")
+  }
+  var keep: List[Str] = []
+  for t in trusted_folders(os) {
+    if !folder_is_trusted([d], t) { keep.push(t) }
+  }
+  keep.push(d)
+  keep = keep.sort()
+  var vals: List[json.Value] = []
+  for t in keep { vals.push(ambient.jstr(t)) }
+  if !save_cfg_value(os, "trusted_folders", ambient.jlist(vals)) { return Err("could not write ~/.hxo/config.json") }
+  Ok(keep)
+}
+
+/// Removes `dir` from the list (exactly that entry). False when it is not there.
+pub fn untrust_folder(os: Os, dir: Str) -> Bool uses (env, fs, proc) {
+  let cur = trusted_folders(os)
+  var keep: List[Str] = []
+  for t in cur { if t != dir { keep.push(t) } }
+  if keep.len() == cur.len() { return false }
+  var vals: List[json.Value] = []
+  for t in keep { vals.push(ambient.jstr(t)) }
+  save_cfg_value(os, "trusted_folders", ambient.jlist(vals))
+}
+
+/// A numbered menu on the terminal: the index chosen, or None at end of
+/// input (Ctrl-D).
+fn ask_choice(os: Os, title: Str, options: List[Str], default_i: Int = 0) -> Int? uses stdio {
+  os.stdio.println("")
+  os.stdio.println(title)
+  for (i, o) in options.indexed() {
+    os.stdio.println("  ${i + 1}) ${o}${if i == default_i { "  (default)" } else { "" }}")
+  }
+  while true {
+    os.stdio.print("Choice [${default_i + 1}]: ")
+    let line = match os.stdio.read_line() {
+      Ok(Some(s)) => s.trim()
+      _ => return None
+    }
+    if line == "" { return Some(default_i) }
+    match Int.parse(line) {
+      Some(n) => if n >= 1 && n <= options.len() { return Some(n - 1) }
+      None => {}
+    }
+    os.stdio.println("Type a number from 1 to ${options.len()}.")
+  }
+  None
+}
+
+fn ask_line(os: Os, prompt: Str) -> Str? uses stdio {
+  os.stdio.print(prompt)
+  match os.stdio.read_line() {
+    Ok(Some(s)) => Some(s.trim())
+    _ => None
+  }
+}
+
+/// Whether setup still has questions for this computer.
+pub fn setup_needed(os: Os) -> Bool uses (env, fs.read) {
+  ambient.get_int(global_cfg_root(os), "setup_version", 0) < SETUP_VERSION
+}
+
+/// The walkthrough: connection (and a hub), default mode, providers. With
+/// `all` false only the questions this computer has no answer to yet.
+/// False when cancelled (Ctrl-D).
+pub fn run_setup(os: Os, all: Bool) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let root = global_cfg_root(os)
+  let hxo_dir = home_hxo_dir(os)
+  os.stdio.println("")
+  os.stdio.println("Setting up hxo on this computer. Answers go to ~/.hxo/config.json; run `hxo setup` to change them.")
+
+  // 1. Solo or connected (and a hub).
+  if all || ambient.get_str(root, "connection") == "" {
+    let old_rc = ambient.get_str(root, "remote_control").trim()
+    let default_i = if old_rc == "off" { 1 } else { 0 }
+    let c = ask_choice(os, "How should hxo run on this computer?", [
+      "Connected: terminals share this computer's hxo daemon, so one Web UI (and your phone) sees every session. Optionally also a hub.",
+      "Solo: each terminal stands alone and never connects to a daemon or a hub.",
+    ], default_i) ?? return false
+    let conn = if c == 0 { "connected" } else { "solo" }
+    let _ = save_cfg_value(os, "connection", ambient.jstr(conn))
+    // `connection` replaces `remote_control`; a hub named there moves to `hub`.
+    if old_rc != "" && old_rc != "off" && old_rc != "local" && ambient.get_str(root, "hub") == "" {
+      for r in load_remotes(os.fs, hxo_dir) {
+        if r.name == old_rc || hub_base(r.url) == hub_base(old_rc) { let _ = save_cfg_value(os, "hub", ambient.jstr(hub_base(r.url))) }
+      }
+    }
+    if old_rc != "" {
+      match global_config_path(os.env.get("HOME") ?? "") {
+        Ok(p) => { let _ = write_global_config_obj(os.fs, os.proc, p, json_obj_remove(read_or_empty_config_obj(os.fs, p), "remote_control")).ignore_err("drop remote_control") }
+        Err(_) => {}
+      }
+    }
+    if conn == "connected" {
+      let cur_hub = ambient.get_str(global_cfg_root(os), "hub")
+      os.stdio.println("")
+      os.stdio.println("A hub shows this computer's sessions from anywhere (for example one you deployed to Fly.io).")
+      let hub_in = ask_line(os, "Hub URL${if cur_hub != "" { " [${cur_hub}]" } else { "" }} (Enter to skip${if cur_hub != "" { ", - to remove" } else { "" }}): ") ?? return false
+      let hub = if hub_in == "" { cur_hub } else if hub_in == "-" { "" } else { hub_base(hub_in) }
+      if hub == "" {
+        let _ = save_cfg_value(os, "hub", ambient.jstr(""))
+      } else if hub != cur_hub || hub_in != "" {
+        match hub_login(os, hxo_dir, hub, fn(line: Str) uses stdio { os.stdio.println(line) }) {
+          Ok(_) => { let _ = save_cfg_value(os, "hub", ambient.jstr(hub)) }
+          Err(e) => os.stdio.println("Hub not connected: ${e}. Try again later with `hxo setup` or `hxo daemon --hub URL`.")
+        }
+      }
+    }
+  }
+
+  // 2. The default mode.
+  if all || ambient.get_str(global_cfg_root(os), "mode") == "" {
+    let cur = ambient.get_str(global_cfg_root(os), "mode")
+    let m = ask_choice(os, "Default mode for new sessions?", [
+      "Edit: agents change files and run commands, asking only for risky ones.",
+      "Ask: agents ask before each change.",
+    ], if cur == "ask" { 1 } else { 0 }) ?? return false
+    let _ = save_cfg_value(os, "mode", ambient.jstr(if m == 0 { "edit" } else { "ask" }))
+  }
+
+  // 3. Providers: one or more.
+  if !setup_providers(os, all) { return false }
+
+  let _ = save_cfg_value(os, "setup_version", ambient.jint(SETUP_VERSION))
+  os.stdio.println("")
+  os.stdio.println("Setup saved.")
+  true
+}
+
+/// Asks for providers until the user is done. False when cancelled.
+fn setup_providers(os: Os, all: Bool) -> Bool uses (env, fs, proc, stdio, sync) {
+  let rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(rt)
+  defer { rt.shutdown() }
+  let presets = list_llm_presets(rt)
+  if presets.is_empty() { return true }
+  let have = fn(pr: LlmPreset) -> Bool uses (env, fs.read) {
+    if pr.api_key_env == "" { return false }
+    if (os.env.get(pr.api_key_env) ?? "") != "" { return true }
+    match global_cfg_root(os).get("env") {
+      Some(e) => ambient.get_str(e, pr.api_key_env) != ""
+      None => false
+    }
+  }
+  var any = false
+  for pr in presets { if have(pr) { any = true } }
+  if any && !all && ambient.get_str(global_cfg_root(os), "provider") != "" { return true }
+  var chosen: List[Str] = []
+  while true {
+    os.stdio.println("")
+    os.stdio.println(if chosen.is_empty() { "Sign in to one or more AI providers:" } else { "Add another provider, or press Enter when done:" })
+    for (i, pr) in presets.indexed() {
+      let mark = if have(pr) || chosen.contains(pr.name) { "  [set up]" } else { "" }
+      os.stdio.println("  ${i + 1}) ${pr.name}: ${pr.description}${mark}")
+    }
+    let line = ask_line(os, if chosen.is_empty() && !any { "Provider [1]: " } else { "Provider (Enter when done): " }) ?? return false
+    if line == "" && (any || !chosen.is_empty()) { break }
+    let n = if line == "" { 1 } else { Int.parse(line) ?? 0 }
+    if n < 1 || n > presets.len() {
+      os.stdio.println("Type a number from 1 to ${presets.len()}.")
+      continue
+    }
+    let pr = presets[n - 1]
+    var key = ""
+    if pr.api_key_env != "" {
+      let in_env = os.env.get(pr.api_key_env) ?? ""
+      var use_env = false
+      if in_env != "" {
+        let yn = ask_line(os, "Use ${pr.api_key_env} from your shell? [Y/n]: ") ?? return false
+        use_env = yn == "" || yn.to_lower().starts_with("y")
+      }
+      if !use_env {
+        key = match os.stdio.read_secret("API key for ${pr.name} (${pr.api_key_env}, hidden): ") {
+          Ok(Some(s)) => s.trim()
+          _ => return false
+        }
+        if key == "" {
+          os.stdio.println("No key entered; ${pr.name} skipped.")
+          continue
+        }
+      }
+    }
+    let first = chosen.is_empty() && !any
+    match save_global_login_config(os.fs, os.proc, os.env.get("HOME") ?? "", pr, key, [], first) {
+      Ok(_) => {
+        chosen.push(pr.name)
+        any = true
+        os.stdio.println("${pr.name} saved.")
+      }
+      Err(e) => os.stdio.println("Could not save ${pr.name}: ${e}")
+    }
+  }
+  // Several: which one new sessions use.
+  if chosen.len() > 1 {
+    let d = ask_choice(os, "Which provider should new sessions use?", chosen, 0) ?? return false
+    for pr in presets {
+      if pr.name == chosen[d] { let _ = save_global_login_config(os.fs, os.proc, os.env.get("HOME") ?? "", pr, "", [], true).ignore_err("default provider") }
+    }
+  }
+  true
+}
+
+/// Asks before a terminal starts in a folder no trusted folder covers. True
+/// to go on; false to exit (declined, or nobody to ask).
+pub fn confirm_folder(os: Os, dir: Str) -> Bool uses (env, fs, proc, stdio) {
+  let d = canonicalize_path(os.fs, dir)
+  if folder_is_trusted(trusted_folders(os), d) { return true }
+  if !os.stdio.stdin_is_tty() {
+    os.stdio.eprintln("hxo: ${d} is not a trusted folder. Run `hxo` there once to trust it.")
+    return false
+  }
+  let parent = path.dir(d)
+  let home = os.env.get("HOME") ?? ""
+  // The parent is offered unless it is the home folder or the root (too broad).
+  let offer_parent = parent != "" && parent != "/" && parent != home && parent != d
+  var opts = ["Work here"]
+  if offer_parent { opts.push("Work here and in everything under ${parent}") }
+  opts.push("Cancel (exit)")
+  let c = ask_choice(os, "You're starting hxo in ${d}.", opts, 0) ?? return false
+  let target = if c == 0 { d } else if offer_parent && c == 1 { parent } else { "" }
+  if target == "" { return false }
+  match trust_folder(os, target) {
+    Ok(_) => true
+    Err(e) => {
+      os.stdio.eprintln("hxo: ${e}")
+      false
+    }
+  }
+}
+
+/// Before a terminal (`interactive`) or `hxo run` starts in `dir`: setup the
+/// first time, then the folder check. False to exit.
+pub fn start_gate(os: Os, dir: Str, trust: Bool, interactive: Bool) -> Bool uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let tty = os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty()
+  if interactive && tty && setup_needed(os) {
+    if !run_setup(os, false) {
+      os.stdio.eprintln("Setup cancelled. Run `hxo setup` to finish it.")
+      return false
+    }
+  }
+  if trust {
+    match trust_folder(os, dir) {
+      Ok(_) => return true
+      Err(e) => {
+        os.stdio.eprintln("hxo: ${e}")
+        return false
+      }
+    }
+  }
+  if !interactive && !folder_is_trusted(trusted_folders(os), canonicalize_path(os.fs, dir)) {
+    os.stdio.eprintln("hxo: ${canonicalize_path(os.fs, dir)} is not a trusted folder. Run `hxo` there once to trust it, or pass --trust.")
+    return false
+  }
+  confirm_folder(os, dir)
+}

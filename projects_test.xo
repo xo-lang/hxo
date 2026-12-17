@@ -805,10 +805,21 @@ test "remote_control: off by default, set only by the global config, overridden 
   os.fs.write("${ws}/.hxo.json", "{\"remote_control\":false}\n".bytes())?
   expect(apply(HxoConfig{workspace: ws})?.remote_control) == "cloud"
 
-  // /config set, with a remote's name or a choice.
-  expect(config_with(HxoConfig{}, "remote_control", "local")?.remote_control) == "local"
-  expect(config_with(HxoConfig{}, "remote_control", "cloud")?.remote_control) == "cloud"
-  expect(config_value(HxoConfig{remote_control: "local"}, "remote_control")) == "local"
+  // `connection` (hxo setup) wins over remote_control; a project file cannot set it.
+  os.fs.write("${home}/.hxo/config.json", "{\"remote_control\":\"cloud\",\"connection\":\"solo\"}\n".bytes())?
+  expect(apply(HxoConfig{workspace: ws})?.remote_control) == "off"
+  os.fs.write("${home}/.hxo/config.json", "{\"connection\":\"connected\"}\n".bytes())?
+  expect(apply(HxoConfig{workspace: ws})?.remote_control) == "local"
+  os.fs.write("${ws}/.hxo.json", "{\"connection\":\"solo\"}\n".bytes())?
+  expect(apply(HxoConfig{workspace: ws})?.remote_control) == "local"
+
+  // /config: Connection is connected or solo.
+  expect(config_with(HxoConfig{}, "connection", "connected")?.remote_control) == "local"
+  expect(config_with(HxoConfig{remote_control: "local"}, "connection", "solo")?.remote_control) == "off"
+  expect(config_with(HxoConfig{}, "connection", "cloud").is_err()) == true
+  expect(config_with(HxoConfig{}, "remote_control", "local").is_err()) == true
+  expect(config_value(HxoConfig{remote_control: "local"}, "connection")) == "connected"
+  expect(config_value(HxoConfig{remote_control: "off"}, "connection")) == "solo"
 
   // Command line: --no-remote-control and --remote-control win for the run.
   expect(parse_cli_flags(["--no-remote-control"]).remote_control) == "off"

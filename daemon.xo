@@ -369,7 +369,10 @@ pub fn build_daemon_router(
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
   let owners = new_owner_cache()
-  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(os.env.get("HOME") ?? "")))
+  // Computers connected with `hxo daemon --hub` (device.xo): the sign-in
+  // checks their credential, the tunnel ends a removed one's connection.
+  let devices = new_device_state(devices_file(os.env.get("HOME") ?? ""))
+  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(os.env.get("HOME") ?? ""), Some(devices)))
   // Sessions someone is watching here (an open event stream): with the ones
   // running a turn, what this process claims when a hub asks (?live=1).
   let watched: Mutex[Map[Str, Int]] = Mutex.new({})
@@ -428,7 +431,7 @@ pub fn build_daemon_router(
     relay_request(os.net, req, owner)
   })
   match tunnels {
-    Some(h) => mount_tunnel_routes(r, h, server_alive)
+    Some(h) => mount_tunnel_routes(r, h, server_alive, Some(devices))
     None => {}
   }
 
@@ -622,7 +625,8 @@ pub fn build_daemon_router(
       ("target", ambient.jstr(target)),
       ("connected", ambient.jbool(hub != "")),
       ("hub", ambient.jstr(plain_url(hub))),
-      ("web_url", ambient.jstr(if hub != "" { web_link(hub, if sid != "" { "/s/${sid}" } else { "/" }) } else { "" })),
+      // A computer's credential (device.xo) opens only the tunnel: never in a link.
+      ("web_url", ambient.jstr(if hub == "" { "" } else { hub_link(hub, if sid != "" { "/s/${sid}" } else { "/" }) })),
     ])
   }
   r.handle("GET /remote-control", fn(req: http.Request) -> http.Response ! Str {
@@ -1080,6 +1084,41 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("projects", ambient.jlist(vals))]).encode()))
   })
 
+  // The machine's daemon starts sessions only in trusted folders (setup.xo).
+  let untrusted = fn(dir: Str) -> http.Response? uses (env, fs.read) {
+    if stopper.is_none() { return None }
+    let d = canonicalize_path(os.fs, dir)
+    if folder_is_trusted(trusted_folders(os), d) { return None }
+    Some(json_resp(403, ambient.jobj([
+      ("error", ambient.jstr("${d} is not a trusted folder")),
+      ("untrusted", ambient.jstr(d)),
+    ]).encode()))
+  }
+
+  // Trust a folder (and everything under it): {path}.
+  r.handle("POST /trusted", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let raw = ambient.get_str(v, "path").trim()
+    if raw == "" { return Ok(json_err(400, "missing 'path'")) }
+    let list = trust_folder(os, anchor_path(cfg.workspace, raw)) ?? e => return Ok(json_err(400, e))
+    var vals: List[json.Value] = []
+    for t in list { vals.push(ambient.jstr(t)) }
+    Ok(json_resp(200, ambient.jobj([("trusted_folders", ambient.jlist(vals))]).encode()))
+  })
+
+  r.handle("GET /trusted", fn(req: http.Request) -> http.Response ! Str {
+    var vals: List[json.Value] = []
+    for t in trusted_folders(os) { vals.push(ambient.jstr(t)) }
+    Ok(json_resp(200, ambient.jobj([("trusted_folders", ambient.jlist(vals))]).encode()))
+  })
+
+  // Stop trusting a folder: {path}, exactly as listed.
+  r.handle("POST /trusted/remove", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let _ = untrust_folder(os, ambient.get_str(v, "path").trim())
+    Ok(json_resp(200, "{\"ok\":true}"))
+  })
+
   // Create (or find) the project of a folder: {path, name?}.
   r.handle("POST /projects", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
@@ -1091,6 +1130,10 @@ pub fn build_daemon_router(
     if raw == "" { return Ok(json_err(400, "missing 'path'")) }
     raw = anchor_path(cfg.workspace, raw)
     if os.fs.read_dir(raw).is_err() { return Ok(json_err(400, "not a folder: ${raw}")) }
+    match untrusted(raw) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let p0 = ensure_project(os.fs, reg, raw, os.clock.now().unix_millis()) ?? e => return Ok(json_err(500, e))
     let name = ambient.get_str(v, "name").trim()
     let p = if name != "" {
@@ -1324,6 +1367,12 @@ pub fn build_daemon_router(
     // ?owned=1: only the sessions of this server's own folder (what another
     // server asks for when it lists every folder's sessions).
     if (req.query("live") ?? "") != "" {
+      // The machine's daemon (`hxo daemon --hub`) serves every session it
+      // has, so the hub shows them all; a terminal only its live ones.
+      match stopper {
+        Some(_) => return Ok(json_resp(200, ambient.jlist(merged_session_list(os, st, owners, false)).encode()))
+        None => {}
+      }
       let w = watched.with(fn(m: Map[Str, Int]) -> Map[Str, Int] { m })
       var live: List[json.Value] = []
       for sm in st.list_sessions() {
@@ -1347,6 +1396,10 @@ pub fn build_daemon_router(
     let ws0 = ambient.get_str(v, "workspace").trim()
     // A relative folder is inside the server's folder, not wherever the process started.
     let ws = if ws0 != "" { anchor_path(cfg.workspace, ws0) } else { cfg.workspace }
+    match untrusted(ws) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let m0 = ambient.get_str(v, "mode").trim()
     let mode = if m0 == "plan" { "plan" } else if m0 == "ask" { "ask" } else { "edit" }
     let init_name = ambient.get_str(v, "name").trim()

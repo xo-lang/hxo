@@ -56,6 +56,5 @@ echo "Deploying $APP..."
 URL="https://$APP.fly.dev"
 echo
 echo "Hub: $URL (sign in there with the token in $TOKEN_FILE)"
-echo "Publish a terminal's sessions to it:"
-echo "  hxo remote add fly $URL --token \"\$(cat $TOKEN_FILE)\""
-echo "  hxo --remote-control fly"
+echo "Connect a computer to it (approve it in the browser that opens):"
+echo "  hxo daemon --hub $URL"

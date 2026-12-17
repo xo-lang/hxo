@@ -4,4 +4,4 @@ set -e
 mkdir -p "$HOME/.hxo"
 umask 077
 printf %s "$HXO_TOKEN" > "$HOME/.hxo/token"
-exec hxo daemon --user --no-tls --addr 0.0.0.0:7781
+exec hxo daemon --no-tls --addr 0.0.0.0:7781

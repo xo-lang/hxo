@@ -34,7 +34,9 @@ Providers: `anthropic`, `openai`, `subconscious`, `local`.
 | `hxo sessions` | List recent sessions |
 | `hxo trace [NAME]` | Per-turn and per-tool timeline (`--jsonl`, `--export FILE`) |
 | `hxo render FILE.md` | Render Markdown and Mermaid in the terminal |
-| `hxo daemon [status\|stop\|token]` | Background server and Web UI |
+| `hxo setup` | First-run questions again: solo or connected (and a hub), default mode, providers |
+| `hxo daemon [--hub URL]` | This computer's server and Web UI (one per machine); `--hub` also publishes its sessions to a hub |
+| `hxo daemon [status\|stop\|token]` | Manage it |
 | `hxo remote [list\|add\|rm]` | Saved remote hubs |
 | `hxo mcp [list\|get\|add\|remove]` | MCP servers |
 | `hxo plugin install PATH\|URL` | Install a plugin bundle |
@@ -62,11 +64,17 @@ Every `hxo` terminal runs its sessions in its own process and needs nothing else
 
 | `remote_control` | Behavior |
 |---|---|
-| `"off"` (default) | Each terminal serves its own Web UI (link shown in the banner) |
-| `"local"` | Publish to the user daemon on this machine; `hxo` starts it if needed and reconnects if it restarts |
+| `"off"` | Each terminal serves its own Web UI (link shown in the banner) |
+| `"local"` | Publish to the daemon on this machine; `hxo` starts it if needed and reconnects if it restarts |
 | Remote name or URL | Publish to a saved remote, such as a cloud hub; works behind NAT |
 
-Set it in `~/.hxo/config.json` or with `/config`. Project configuration cannot change it.
+`hxo setup` sets it through `"connection"`: `"connected"` is `"local"`, `"solo"` is `"off"` (`--solo` for one run). Change it with `/config` or `hxo setup`; `--remote-control` overrides it for one run. Project configuration cannot change it.
+
+### First run and trusted folders
+
+The first `hxo` on a computer asks three things and saves them in `~/.hxo/config.json`: solo or connected (and an optional hub, approved in a browser), the default mode (edit or ask), and one or more providers. `hxo setup` asks again.
+
+Sessions start only in **trusted folders** (`"trusted_folders"`; a folder covers everything under it). The first `hxo` in a new folder asks whether to work there, or in its parent and everything under it; Cancel exits. `hxo run` in an untrusted folder exits unless given `--trust`. The daemon refuses new sessions and projects outside the list, and the Web UI offers to trust the folder. This is a record of where you work, not a sandbox: an agent's commands can still reach other folders.
 
 - A terminal owns the session it has open and any session running a turn. The hub serves idle sessions and those started from its own Web UI.
 - Before opening a session, a terminal asks the hub to release it. This is refused while the hub is running a turn of it.
@@ -75,6 +83,8 @@ Set it in `~/.hxo/config.json` or with `/config`. Project configuration cannot c
 ### Daemon commands
 
 ```sh
+hxo daemon                              # this computer's server: one per machine, sessions in any folder
+hxo daemon --hub https://APP.fly.dev    # also show its sessions on a hub (first time: approve in a browser)
 hxo daemon status                       # address, build, sessions, connected terminals
 hxo daemon stop [--force]               # --force cancels running turns
 hxo daemon token [--rotate]             # print or rotate the access token
@@ -85,12 +95,18 @@ hxo --remote-control cloud
 
 After an upgrade, the next `hxo` restarts an idle daemon of an older build.
 
+`--workspace DIR` sets the default folder for new sessions and acts exactly like starting in `DIR`: relative paths in other flags, and MCP and plugin servers, resolve inside it.
+
+**Connecting a computer to a hub.** The first `hxo daemon --hub URL` shows a link and a code, and opens the link in a browser (`HXO_NO_BROWSER=1` only prints it). Sign in to the hub there (token or passkey), check the code, and approve. The computer gets a credential of its own, saved as a remote in `~/.hxo/remote.json`; later runs connect without asking. That credential only lets the computer publish its sessions: it cannot read or drive anything else on the hub, and the hub keeps only its hash. Remove a computer under Settings → Access → Connected computers: its connection ends at once.
+
 ### Access
 
 | Mechanism | Details |
 |---|---|
 | Access token | Required on every request: `Authorization: Bearer`, Basic auth, cookie, or a `?token=` link |
 | Browser sign-in | A valid token sets an HttpOnly, SameSite=Strict cookie for 30 days. Sign out under Settings → Access |
+| Passkeys | Over HTTPS (or on localhost), Settings → Access sets up Face ID, Touch ID or a security key; the sign-in page then offers it. Keys are kept in `~/.hxo/passkeys.json` |
+| Connected computers | `hxo daemon --hub` credentials open only the tunnel; listed and removed under Settings → Access |
 | Rate limit | 5 wrong tokens per client per minute (30 overall) lock the form for a minute; clients sending the token are unaffected |
 | Host checks | Non-local host names are refused unless the server listens publicly; cross-site writes are refused |
 | TLS | Public listeners use TLS by default, with a self-signed certificate verified by its pin |

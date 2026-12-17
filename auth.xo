@@ -168,11 +168,18 @@ fn query_without_token(req: http.Request) -> Str {
 /// `public`: the server listens beyond this machine, so any Host name is
 /// served (DNS rebinding finds no token there: the cookie is the real name's).
 /// `passkeys`: the file of the server's passkeys (passkey.xo), "" for none.
-pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkeys: Str = "") -> fn(http.Request, http.Next) -> http.Response uses (clock, fs, sync) {
+/// `devices`: the file of the computers connected to this hub (device.xo), "" for none.
+pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkeys: Str = "", devices: DeviceState? = None) -> fn(http.Request, http.Next) -> http.Response uses (clock, fs, sync) {
   let limiter = new_signin_limiter()
   let pk = new_passkey_state(match os { Some(_) => passkeys
     None => "" })
-  fn(req: http.Request, next: http.Next) -> http.Response {
+  let dv = match (os, devices) {
+    (Some(_), Some(d)) => d
+    _ => new_device_state("")
+  }
+  fn(req0: http.Request, next: http.Next) -> http.Response {
+    // Only the hub says which computer a request is from.
+    let req = if (req0.header(DEVICE_HEADER) ?? "") != "" { req0.with_header(DEVICE_HEADER, "") } else { req0 }
     if token == "" { return next(req) }
     let pk_on = fn() -> Bool {
       match os {
@@ -238,6 +245,23 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
       }
       None => {}
     }
+    // Connecting a computer (device.xo): asking for a code and for its
+    // approval needs no sign-in; a computer's credential opens the tunnel only.
+    match os {
+      Some(o) => {
+        if dv.file != "" && req.path.starts_with("/device/") {
+          match device_public_route(o, dv, req, token, host) {
+            Some(resp) => return resp
+            None => {}
+          }
+        }
+        match device_credential_route(o, dv, req, next) {
+          Some(resp) => return resp
+          None => {}
+        }
+      }
+      None => {}
+    }
     if req.method == "POST" && req.path == "/signin" {
       let form = req.form() ?? _ => return signin_page(401, "/", "The form could not be read. Try again.", pk_on())
       let next_path = safe_next_path(form.get("next") ?? "/")
@@ -257,8 +281,12 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
       return http.empty(303).with_header("Location", next_path).with_cookie(token_cookie(req, host, token, SIGNIN_COOKIE_DAYS * 86400))
     }
     if !request_has_token(req, token) {
-      if req.method == "GET" && (req.path == "/" || req.path.starts_with("/s/") || req.path == "/signin") {
-        let next_path = if req.path == "/signin" { safe_next_path(req.query("next") ?? "/") } else { req.path }
+      if req.method == "GET" && (req.path == "/" || req.path.starts_with("/s/") || req.path == "/signin" || req.path == "/device") {
+        let next_path = if req.path == "/signin" {
+          safe_next_path(req.query("next") ?? "/")
+        } else if req.path == "/device" {
+          "/device?code=${url_escape_q(req.query("code") ?? "")}"
+        } else { req.path }
         return signin_page(401, next_path, "", pk_on())
       }
       return http.text(401, ambient.jobj([("error", ambient.jstr("missing or wrong access token"))]).encode())
@@ -267,6 +295,13 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
     // Already signed in: the sign-in page has nothing to ask.
     if req.method == "GET" && req.path == "/signin" {
       return http.empty(303).with_header("Location", safe_next_path(req.query("next") ?? "/"))
+    }
+    // Approving computers and listing them: signed-in browsers only.
+    match os {
+      Some(o) => if dv.file != "" && (req.path == "/device" || req.path.starts_with("/device/")) {
+        return device_manage(o, dv, req, token)
+      }
+      None => {}
     }
     // Setting up and managing passkeys: signed-in browsers only.
     match os {

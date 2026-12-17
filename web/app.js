@@ -3227,16 +3227,34 @@ function pickFolder(start = '~/') {
   });
 }
 
+// A 403 for a folder the server does not trust yet: ask, trust it, and
+// say whether to retry.
+async function trustFolderAfter(r) {
+  if (!r || r.status !== 403 || !r.data || !r.data.untrusted) return false;
+  const dir = r.data.untrusted;
+  const ok = await uiConfirm('Work in this folder?', `${dir} is not a trusted folder on this computer yet. Trust it, and every folder inside it, so sessions can start there?`, { okLabel: 'Trust folder' });
+  if (!ok) return false;
+  const t = await api('/trusted', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: dir }),
+  });
+  if (!t.ok) { uiAlert('Could not trust the folder', (t.data && t.data.error) || ''); return false; }
+  return true;
+}
+
 // New project: pick its folder; the project takes the folder's name
 // (rename it later from the projects menu).
 async function openNewProjectDrawer() {
   const p = await pickFolder('~/');
   if (!p) return;
-  const r = await api('/projects', {
+  const create = () => api('/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path: p, name: '' }),
   });
+  let r = await create();
+  if (await trustFolderAfter(r)) r = await create();
   if (!r.ok) { uiAlert('Could not create the project', (r.data && r.data.error) || ''); return; }
   await loadProjects();
   setProjectFilter(r.data.id);
@@ -3318,11 +3336,13 @@ async function ensureSession(pushUrl) {
     } else if (state.draftWorkspace && state.draftWorkspace !== '.') {
       payload.workspace = state.draftWorkspace;
     }
-    const r = await api('/sessions', {
+    const create = () => api('/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    let r = await create();
+    if (await trustFolderAfter(r)) r = await create();
     state.creatingSession = null;
     if (!r.ok) return null;
     const sid = r.data.id;
@@ -4603,8 +4623,9 @@ function renderSettings() {
     body += '<div id="set-plugins"><p class="set-sub">Loading…</p></div>';
     loadSettingsPlugins();
   } else if (settingsPage === 'access') {
-    body += '<div id="set-passkeys"></div>';
+    body += '<div id="set-passkeys"></div><div id="set-devices"></div>';
     loadPasskeys();
+    loadDevices();
     body += settingsGroup('This browser', settingsRow('Sign out', 'Forget the access token in this browser. To come back, sign in with the token again (hxo daemon token on the machine running the server).',
       '<button class="btn btn-sm btn-danger" onclick="signOut()">Sign out</button>'));
   } else if (settingsPage === 'conversation') {
@@ -4657,6 +4678,26 @@ async function loadPasskeys() {
       '<button class="btn btn-sm btn-accent" onclick="addPasskey()">Set up</button>')
     : settingsRow('Not available here', 'Browsers offer passkeys only on a secure page: open this server over HTTPS on its domain name (a Fly.io hub at its .fly.dev address), or on localhost.', '');
   host.innerHTML = settingsGroup('Passkeys', rows, 'The access token keeps working either way.');
+}
+// Computers connected with `hxo daemon --hub URL` (device.xo): each may
+// publish its sessions here; removing one refuses it at once.
+async function loadDevices() {
+  const r = await api('/device/list');
+  const host = el('set-devices');
+  if (!host || settingsPage !== 'access') return;
+  if (!r.ok) { host.innerHTML = ''; return; }
+  const when = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'never';
+  const list = r.data.devices || [];
+  const rows = list.map((d) => settingsRow(esc(d.name),
+    `Connected ${esc(when(d.created_ms))} · last seen ${esc(when(d.last_ms))}`,
+    `<button class="btn btn-sm btn-danger" onclick="removeDevice('${esc(d.id)}','${esc(d.name)}')">Remove</button>`)).join('') ||
+    settingsRow('None yet', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code> and approve it here.`, '');
+  host.innerHTML = settingsGroup('Connected computers', rows, 'Computers that publish their sessions to this server. They can do nothing else here.');
+}
+async function removeDevice(id, name) {
+  if (!(await uiConfirm(`Remove ${name}?`, 'It can no longer publish its sessions here. To connect it again, run hxo daemon --hub on it and approve it.', { okLabel: 'Remove', danger: true }))) return;
+  await api('/device/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+  loadDevices();
 }
 async function addPasskey() {
   // The challenge first: Safari starts Face ID only straight from a tap, so

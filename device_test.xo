@@ -1,0 +1,66 @@
+test "connecting a computer: a code is approved once, its credential works until removed; denied and expired codes give nothing" uses (clock, fs, sync) {
+  let dir = "/tmp/xo_hxo_device_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup device test") }
+  let s = new_device_state("${dir}/.hxo/devices.json")
+  let secret = "hub-token-for-test"
+  let now = 5000000
+
+  let (code, dsecret) = s.start(secret, "Laptop", now)
+  expect(code.len()) == 9
+  expect(code[4..5]) == "-"
+  expect(s.poll(dsecret, now)) == ("pending", "")
+  // A wrong secret learns nothing.
+  expect(s.poll("not-the-secret", now)) == ("expired", "")
+  // Codes are matched without regard to case.
+  match s.pending(code.to_lower(), now) {
+    Some(c) => expect(c.name) == "Laptop"
+    None => expect("pending code") == "found"
+  }
+  expect(s.decide(os.fs, secret, code, true, now + 1000)) == Some("Laptop")
+  // Approved once: a second approval finds nothing.
+  expect(s.decide(os.fs, secret, code, true, now + 1000)) == None
+  let (st, tok) = s.poll(dsecret, now + 2000)
+  expect(st) == "approved"
+  expect(tok.starts_with(DEVICE_TOKEN_PREFIX)) == true
+  // Handed out once.
+  expect(s.poll(dsecret, now + 3000)) == ("expired", "")
+
+  // The credential: only its hash is kept.
+  let ds = load_devices(os.fs, s.file)
+  expect(ds.len()) == 1
+  expect(ds[0].name) == "Laptop"
+  expect(os.fs.read_text(s.file)?.contains(tok)) == false
+  match s.check(os.fs, tok, now + 120000) {
+    Some(d) => expect(d.name) == "Laptop"
+    None => expect("credential") == "accepted"
+  }
+  expect(load_devices(os.fs, s.file)[0].last_ms) == now + 120000
+  expect(s.check(os.fs, tok + "x", now) == None) == true
+  expect(s.check(os.fs, "not-a-device-token", now) == None) == true
+  // Removed: refused.
+  expect(s.remove(os.fs, ds[0].id)) == true
+  expect(s.check(os.fs, tok, now) == None) == true
+  expect(s.remove(os.fs, ds[0].id)) == false
+
+  // Denied.
+  let (code2, sec2) = s.start(secret, "Other", now)
+  expect(s.decide(os.fs, secret, code2, false, now)) == Some("Other")
+  expect(s.poll(sec2, now)) == ("denied", "")
+  expect(load_devices(os.fs, s.file).len()) == 0
+  // Expired.
+  let (code3, sec3) = s.start(secret, "Late", now)
+  expect(s.decide(os.fs, secret, code3, true, now + DEVICE_CODE_MS + 1)) == None
+  expect(s.poll(sec3, now + DEVICE_CODE_MS + 1)) == ("expired", "")
+  // Two codes at once differ.
+  let (a, _) = s.start(secret, "A", now)
+  let (b, _) = s.start(secret, "B", now)
+  expect(a == b) == false
+}
+
+test "a hub's saved remote is named after its first label, uniquely" {
+  expect(hub_remote_name("https://my-hub.fly.dev", [])) == "my-hub"
+  expect(hub_remote_name("https://my-hub.fly.dev/", ["my-hub"])) == "my-hub-2"
+  expect(hub_remote_name("http://127.0.0.1:7781", [])) == "127-0-0-1"
+  expect(hub_remote_name("http://localhost:7781", [])) == "localhost"
+  expect(hub_base("https://hxo:secret@hub.example/ ")) == "https://hub.example"
+}

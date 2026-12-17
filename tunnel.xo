@@ -235,9 +235,12 @@ pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Respon
 }
 
 /// The hub's routes: `GET /tunnel/connect` (a CLI dials in) and `POST /tunnel/{tid}/reply/{rid}`.
-pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomic[Bool]?) uses (clock, sync) {
+/// `devices`: a connection opened with a computer's credential ends as soon
+/// as that computer is removed (device.xo).
+pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomic[Bool]?, devices: DeviceState? = None) uses (clock, sync) {
   r.handle("GET /tunnel/connect", fn(req: http.Request) -> http.Response ! Str {
     let name = req.query("name") ?? "terminal"
+    let computer = req.header(DEVICE_HEADER) ?? ""
     let t = h.add(name)
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
@@ -256,6 +259,10 @@ pub fn mount_tunnel_routes(var r: http.Router, h: TunnelHub, server_alive: Atomi
       while true {
         match server_alive {
           Some(a) => if !a.get() { break }
+          None => {}
+        }
+        match devices {
+          Some(d) => if d.was_removed(computer) { break }
           None => {}
         }
         select {

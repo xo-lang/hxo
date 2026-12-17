@@ -131,7 +131,7 @@ pub fn config_settings() -> List[ConfigSetting] {
     ConfigSetting{key: "file_links", tab: "Display", label: "File links", help: "true: file names in replies link to their files (terminal and Web UI); false: plain text", choices: ["true", "false"]},
     ConfigSetting{key: "web_collapse", tab: "Web UI", label: "Collapse thinking and tool calls", help: "true: fold them under one \"Worked\" group per turn; false: show each inline", choices: ["true", "false"]},
     ConfigSetting{key: "web_palette", tab: "Web UI", label: "Palette", help: "dark or light colors for the Web UI", choices: ["dark", "light"]},
-    ConfigSetting{key: "remote_control", tab: "Web UI", label: "Remote Control", help: "off: each terminal serves its own Web UI; local: terminals publish their sessions to the daemon's Web UI; or a saved remote's name (hxo remote add)", choices: ["off", "local"], applies: "new terminals"},
+    ConfigSetting{key: "connection", tab: "Web UI", label: "Connection", help: "connected: terminals share this computer's daemon, so its Web UI (and a hub) sees every session; solo: each terminal stands alone (also --solo)", choices: ["connected", "solo"], applies: "new terminals"},
     ConfigSetting{key: "ask_user_mode", tab: "Tools", label: "AskUserQuestion", help: "block: the agent waits for your answer; async: it keeps working and gets the answer as a message", choices: ["block", "async"]},
     ConfigSetting{key: "bash_cwd", tab: "Tools", label: "Bash cd", help: "persist: a cd carries to later calls (never within a batch); reset: every call starts in the workspace root", choices: ["persist", "reset"], applies: "restart"},
     ConfigSetting{key: "bash_timeout_s", tab: "Tools", label: "Bash timeout (seconds)", help: "foreground limit before a command moves to the background", choices: ["60", "120", "300", "600"], applies: "restart"},
@@ -154,7 +154,7 @@ pub fn config_value(cfg: HxoConfig, key: Str) -> Str {
   if key == "ask_user_mode" { return cfg.ask_user_mode }
   if key == "bash_timeout_s" { return "${cfg.bash_timeout_s}" }
   if key == "bash_cwd" { return cfg.bash_cwd }
-  if key == "remote_control" { return cfg.remote_control }
+  if key == "connection" { return if cfg.remote_control == "off" || cfg.remote_control == "" { "solo" } else { "connected" } }
   if key == "web_palette" { return if cfg.web_palette == "" { "dark" } else { cfg.web_palette } }
 
   if key == "effort" { return effort_label(cfg.model, cfg.effort) }
@@ -170,15 +170,13 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
   let s = find_config_setting(key) ?? return Err("unknown setting '${key}' (see /config)")
   var ok = false
   for c in s.choices { if c == val { ok = true } }
-  // Remote Control also takes a saved remote's name or URL.
-  if key == "remote_control" && val.trim() != "" { ok = true }
   if !ok { return Err("${key} takes ${s.choices.join(", ")}, not '${val}'") }
   var c2 = cfg.clone_config()
   if key == "parallel_display" { c2.parallel_display = val }
   if key == "ask_user_mode" { c2.ask_user_mode = val }
   if key == "bash_timeout_s" { c2.bash_timeout_s = Int.parse(val) ?? c2.bash_timeout_s }
   if key == "bash_cwd" { c2.bash_cwd = val }
-  if key == "remote_control" { c2.remote_control = normalize_remote_control(val) }
+  if key == "connection" { c2.remote_control = if val == "solo" { "off" } else { "local" } }
   if key == "web_palette" { c2.web_palette = val }
 
   if key == "effort" { c2.effort = val }

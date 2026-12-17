@@ -1,0 +1,505 @@
+// Connecting a computer to a hub: `hxo daemon --hub URL`.
+//
+// The first time, the daemon asks the hub for a short code and shows a link
+// (and opens it in a browser). Whoever signs in to the hub there (token or
+// passkey) sees "Connect NAME to this hub?" with the code and approves it.
+// The daemon, asking every two seconds, then gets a credential for this
+// computer alone, saves it as a remote (~/.hxo/remote.json) and connects.
+//
+// A computer's credential opens only the hub's tunnel (`/tunnel/*`, where a
+// computer publishes its sessions): it cannot read or drive the hub's own
+// sessions. The hub keeps only its SHA-256, in ~/.hxo/devices.json; removing
+// the computer in Settings refuses it at once.
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+/// A computer allowed to publish its sessions to this hub.
+pub struct Device {
+  id: Str
+  name: Str
+  /// SHA-256 (hex) of its credential.
+  hash: Str
+  created_ms: Int
+  last_ms: Int = 0
+}
+
+/// A code shown to someone, waiting for approval.
+pub struct DeviceCode {
+  code: Str
+  /// SHA-256 (hex) of the daemon's secret for this code.
+  secret_hash: Str
+  name: Str
+  expires_ms: Int
+  /// "pending", "approved" or "denied".
+  state: Str = "pending"
+  /// The credential handed out once, on approval.
+  token: Str = ""
+}
+
+/// How long a code may be approved.
+pub const DEVICE_CODE_MS: Int = 10 * 60 * 1000
+
+/// Credentials of computers start with this, so a stray one is recognisable.
+pub const DEVICE_TOKEN_PREFIX: Str = "hxd_"
+
+pub struct DeviceState {
+  file: Str
+  codes: Mutex[List[DeviceCode]]
+  seq: Atomic[Int]
+  store: Mutex[Int]
+  /// Computers removed while this server runs: their open connections end.
+  removed: Mutex[List[Str]]
+}
+
+pub fn new_device_state(file: Str) -> DeviceState {
+  DeviceState{file: file, codes: Mutex.new([]), seq: Atomic.new(0), store: Mutex.new(0), removed: Mutex.new([])}
+}
+
+/// Whether the computer `id` was removed while this server runs.
+pub fn (s: DeviceState) was_removed(id: Str) -> Bool uses sync {
+  id != "" && s.removed.with(fn(r: List[Str]) -> Bool { r.contains(id) })
+}
+
+/// `<home>/.hxo/devices.json`, or "" with no home.
+pub fn devices_file(home: Str) -> Str {
+  if home == "" { "" } else { path.join(path.join(home, ".hxo"), "devices.json") }
+}
+
+fn sha_hex(s: Str) -> Str { crypto.sha256(s.bytes()).to_hex() }
+
+/// Fresh bytes no one can guess without the server's secret.
+fn (s: DeviceState) unguessable(secret: Str, kind: Str, now_ms: Int) -> Bytes uses sync {
+  let n = s.seq.add(1)
+  crypto.hmac_sha256(secret.bytes(), "hxo-device|${kind}|${n}|${now_ms}".bytes())
+}
+
+/// Set by the hub on a request a computer's credential let in: which computer.
+pub const DEVICE_HEADER: Str = "X-Hxo-Computer"
+
+/// Letters and digits that cannot be mistaken for each other when read aloud or typed.
+const CODE_ALPHABET: Str = "BCDFGHJKLMNPQRSTVWXZ23456789"
+
+fn code_from(b: Bytes) -> Str {
+  var out = ""
+  for i in 0..8 {
+    if i == 4 { out = out + "-" }
+    let at = Int(b[i]) % CODE_ALPHABET.len()
+    out = out + CODE_ALPHABET[at..at + 1]
+  }
+  out
+}
+
+pub fn load_devices(fs: Fs, file: Str) -> List[Device] uses fs {
+  if file == "" { return [] }
+  let raw = fs.read_text(file) ?? _ => return []
+  let v = json.parse_value(raw) ?? _ => return []
+  var out: List[Device] = []
+  match v.get("devices") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let id = ambient.get_str(it, "id")
+        let h = ambient.get_str(it, "hash")
+        if id == "" || h == "" { continue }
+        out.push(Device{id: id, name: ambient.get_str(it, "name"), hash: h, created_ms: ambient.get_int(it, "created_ms", 0), last_ms: ambient.get_int(it, "last_ms", 0)})
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn save_devices(fs: Fs, file: Str, ds: List[Device]) -> Bool uses fs {
+  if file == "" { return false }
+  var items: List[json.Value] = []
+  for d in ds {
+    items.push(ambient.jobj([
+      ("id", ambient.jstr(d.id)),
+      ("name", ambient.jstr(d.name)),
+      ("hash", ambient.jstr(d.hash)),
+      ("created_ms", ambient.jint(d.created_ms)),
+      ("last_ms", ambient.jint(d.last_ms)),
+    ]))
+  }
+  let _ = fs.create_dir_all(path.dir(file)).ignore_err("mkdir hxo dir")
+  let tmp = file + ".tmp"
+  let _ = fs.write(tmp, "".bytes()).ignore_err("create devices")
+  let _ = fs.set_mode(tmp, 384).ignore_err("chmod devices")
+  match fs.write(tmp, ambient.jobj([("devices", ambient.jlist(items))]).encode().bytes()) {
+    Ok(_) => {}
+    Err(_) => return false
+  }
+  match fs.rename(tmp, file) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+/// A new code for a computer called `name`: (code, the daemon's secret).
+pub fn (s: DeviceState) start(secret: Str, name: Str, now_ms: Int) -> (Str, Str) uses sync {
+  let code = code_from(s.unguessable(secret, "code", now_ms))
+  let dsecret = base64.encode(s.unguessable(secret, "secret", now_ms), base64.Base64.RawUrl)
+  var nm = name.trim()
+  if nm == "" { nm = "A computer" }
+  if nm.len() > 60 { nm = nm[0..60] }
+  let entry = DeviceCode{code: code, secret_hash: sha_hex(dsecret), name: nm, expires_ms: now_ms + DEVICE_CODE_MS}
+  s.codes.with(fn(var cs: List[DeviceCode]) {
+    var keep: List[DeviceCode] = []
+    for c in cs { if c.expires_ms > now_ms { keep.push(c) } }
+    // Anyone may ask for a code: past a bound the oldest go first.
+    while keep.len() >= 100 { keep = keep[1..keep.len()] }
+    keep.push(entry)
+    cs = keep
+  })
+  (code, dsecret)
+}
+
+/// The code `code` while it can still be approved.
+pub fn (s: DeviceState) pending(code: Str, now_ms: Int) -> DeviceCode? uses sync {
+  let want = code.trim().to_upper()
+  s.codes.with(fn(cs: List[DeviceCode]) -> DeviceCode? {
+    for c in cs { if c.code == want && c.state == "pending" && c.expires_ms > now_ms { return Some(c) } }
+    None
+  })
+}
+
+/// Approves (or denies) `code`: on approval the computer is added and its
+/// credential waits for its next poll. Its name, or None when the code is
+/// unknown, used or expired.
+pub fn (s: DeviceState) decide(fs: Fs, secret: Str, code: Str, approve: Bool, now_ms: Int) -> Str? uses (fs, sync) {
+  let want = code.trim().to_upper()
+  let found = s.pending(want, now_ms) ?? return None
+  if !approve {
+    s.codes.with(fn(var cs: List[DeviceCode]) {
+      cs = cs.map(fn(c: DeviceCode) -> DeviceCode { if c.code == want { var d = c; d.state = "denied"; d } else { c } })
+    })
+    return Some(found.name)
+  }
+  let token = DEVICE_TOKEN_PREFIX + base64.encode(s.unguessable(secret, "token", now_ms), base64.Base64.RawUrl)
+  let id = sha_hex(token)[0..12]
+  let dev = Device{id: id, name: found.name, hash: sha_hex(token), created_ms: now_ms}
+  let saved = s.store.with(fn(var _n: Int) -> Bool {
+    var cur = load_devices(fs, s.file)
+    cur.push(dev)
+    save_devices(fs, s.file, cur)
+  })
+  if !saved { return None }
+  s.codes.with(fn(var cs: List[DeviceCode]) {
+    cs = cs.map(fn(c: DeviceCode) -> DeviceCode { if c.code == want { var d = c; d.state = "approved"; d.token = token; d } else { c } })
+  })
+  Some(found.name)
+}
+
+/// What the daemon holding `dsecret` gets when it asks: ("pending", ""),
+/// ("approved", credential) once (the code is used up), ("denied", "") or
+/// ("expired", "").
+pub fn (s: DeviceState) poll(dsecret: Str, now_ms: Int) -> (Str, Str) uses sync {
+  let h = sha_hex(dsecret)
+  s.codes.with(fn(var cs: List[DeviceCode]) -> (Str, Str) {
+    var out = ("expired", "")
+    var keep: List[DeviceCode] = []
+    for c in cs {
+      if c.secret_hash == h && c.expires_ms > now_ms {
+        out = (c.state, c.token)
+        // Handed out or refused: the code is done.
+        if c.state != "pending" { continue }
+      }
+      keep.push(c)
+    }
+    cs = keep
+    out
+  })
+}
+
+/// The computer whose credential is `token`, noting that it was just used.
+pub fn (s: DeviceState) check(fs: Fs, token: Str, now_ms: Int) -> Device? uses (fs, sync) {
+  if !token.starts_with(DEVICE_TOKEN_PREFIX) || s.file == "" { return None }
+  let h = sha_hex(token)
+  let ds = load_devices(fs, s.file)
+  var found: Device? = None
+  for d in ds { if crypto.equal(d.hash.bytes(), h.bytes()) { found = Some(d) } }
+  let d = found ?? return None
+  // Note the time, at most once a minute (every tunnel reply comes here).
+  if now_ms - d.last_ms > 60000 {
+    s.store.with(fn(var _n: Int) {
+      var cur = load_devices(fs, s.file)
+      for (i, x) in cur.indexed() { if x.id == d.id { var u = x; u.last_ms = now_ms; cur[i] = u } }
+      let _ = save_devices(fs, s.file, cur)
+    })
+  }
+  Some(d)
+}
+
+/// Forgets the computer `id`; false when there is none.
+pub fn (s: DeviceState) remove(fs: Fs, id: Str) -> Bool uses (fs, sync) {
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur: List[Device] = []
+    var hit = false
+    for d in load_devices(fs, s.file) { if d.id == id { hit = true } else { cur.push(d) } }
+    if hit {
+      let _ = save_devices(fs, s.file, cur)
+      s.removed.with(fn(var r: List[Str]) { r.push(id) })
+    }
+    hit
+  })
+}
+
+/// The credential a request presents: basic auth's password, a bearer token,
+/// or `?token=`.
+pub fn presented_token(req: http.Request) -> Str {
+  match req.basic_auth() {
+    Some((_, p)) => if p != "" { return p }
+    None => {}
+  }
+  match req.header("Authorization") {
+    Some(h) => if h.starts_with("Bearer ") { return h[7..h.len()].trim() }
+    None => {}
+  }
+  req.query("token") ?? ""
+}
+
+// ---- The hub's routes ----
+
+/// The routes that need no sign-in: a daemon asking for a code and asking
+/// whether it was approved, and checking its credential. None for any other path.
+pub fn device_public_route(os: Os, s: DeviceState, req: http.Request, secret: Str, host: Str) -> http.Response? uses (clock, fs, sync) {
+  let now = os.clock.now().unix_millis()
+  if req.method == "POST" && req.path == "/device/start" {
+    if s.file == "" { return Some(passkey_err(503, "This hub has no home folder to keep computers in.")) }
+    let body = json.parse_value(req.body.to_str_lossy()) ?? _ => ambient.jobj([])
+    let (code, dsecret) = s.start(secret, ambient.get_str(body, "name"), now)
+    let scheme = if req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https" { "https" } else { "http" }
+    return Some(passkey_json(200, ambient.jobj([
+      ("code", ambient.jstr(code)),
+      ("secret", ambient.jstr(dsecret)),
+      ("url", ambient.jstr("${scheme}://${host}/device?code=${code}")),
+      ("interval", ambient.jint(2)),
+      ("expires_in", ambient.jint(DEVICE_CODE_MS / 1000)),
+    ])))
+  }
+  if req.method == "POST" && req.path == "/device/poll" {
+    let body = json.parse_value(req.body.to_str_lossy()) ?? _ => ambient.jobj([])
+    let (state, token) = s.poll(ambient.get_str(body, "secret"), now)
+    var f = [("status", ambient.jstr(state))]
+    if token != "" { f.push(("token", ambient.jstr(token))) }
+    return Some(passkey_json(if state == "expired" { 404 } else { 200 }, ambient.jobj(f)))
+  }
+  None
+}
+
+/// A computer's credential at the routes it may use: the tunnel, and
+/// `/device/check` (which answers who it is). None when the request is not one.
+pub fn device_credential_route(os: Os, s: DeviceState, req: http.Request, next: http.Next) -> http.Response? uses (clock, fs, sync) {
+  let tunnel = req.path.starts_with("/tunnel/")
+  if !tunnel && req.path != "/device/check" { return None }
+  let t = presented_token(req)
+  if !t.starts_with(DEVICE_TOKEN_PREFIX) { return None }
+  match s.check(os.fs, t, os.clock.now().unix_millis()) {
+    Some(d) => if tunnel {
+      // The tunnel ends its connection when this computer is removed.
+      Some(next(req.with_header(DEVICE_HEADER, d.id)))
+    } else {
+      Some(passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("computer", ambient.jstr(d.name))])))
+    }
+    None => Some(passkey_err(401, "This computer is not connected to the hub (it was removed, or never approved). Connect it again: hxo daemon --hub URL"))
+  }
+}
+
+/// The signed-in routes: the approval page and Settings' list.
+///   GET  /device?code=C        "Connect NAME to this hub?"
+///   POST /device/approve       form: code, approve=1 or 0
+///   GET  /device/check         (with the token) {ok}
+///   GET  /device/list          {devices: [{id, name, created_ms, last_ms}]}
+///   POST /device/remove        {id}
+pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str) -> http.Response uses (clock, fs, sync) {
+  let now = os.clock.now().unix_millis()
+  if req.method == "GET" && req.path == "/device" {
+    let code = (req.query("code") ?? "").trim().to_upper()
+    return match s.pending(code, now) {
+      Some(c) => device_page(200, "Connect ${c.name}?",
+        "<p>A computer called <b>${html_esc(c.name)}</b> asks to publish its sessions to this hub. Approve only if you just started it, and its terminal shows this code:</p>" +
+        "<div class=\"code\">${html_esc(c.code)}</div>" +
+        "<form method=\"post\" action=\"/device/approve\"><input type=\"hidden\" name=\"code\" value=\"${html_esc(c.code)}\">" +
+        "<button type=\"submit\" name=\"approve\" value=\"1\">Approve</button>" +
+        "<button type=\"submit\" name=\"approve\" value=\"0\" class=\"deny\">Deny</button></form>" +
+        "<p class=\"hint\">It can publish sessions here, nothing more. Remove it any time in Settings › Access.</p>")
+      None => device_page(404, "Code not found", "<p>This code is unknown, already used, or more than 10 minutes old. Start again on the computer: <code>hxo daemon --hub URL</code></p>")
+    }
+  }
+  if req.method == "POST" && req.path == "/device/approve" {
+    let form = req.form() ?? _ => return device_page(400, "Try again", "<p>The form could not be read.</p>")
+    let approve = (form.get("approve") ?? "") == "1"
+    return match s.decide(os.fs, secret, form.get("code") ?? "", approve, now) {
+      Some(name) => if approve {
+        device_page(200, "Connected", "<p><b>${html_esc(name)}</b> is connected. Its sessions show up here in a few seconds. You can close this page.</p>")
+      } else {
+        device_page(200, "Denied", "<p><b>${html_esc(name)}</b> was not connected.</p>")
+      }
+      None => device_page(404, "Code not found", "<p>This code is unknown, already used, or expired. Start again on the computer.</p>")
+    }
+  }
+  if req.method == "GET" && req.path == "/device/check" {
+    return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true))]))
+  }
+  if req.method == "GET" && req.path == "/device/list" {
+    var items: List[json.Value] = []
+    for d in load_devices(os.fs, s.file) {
+      items.push(ambient.jobj([("id", ambient.jstr(d.id)), ("name", ambient.jstr(d.name)), ("created_ms", ambient.jint(d.created_ms)), ("last_ms", ambient.jint(d.last_ms))]))
+    }
+    return passkey_json(200, ambient.jobj([("devices", ambient.jlist(items))]))
+  }
+  if req.method == "POST" && req.path == "/device/remove" {
+    let body = json.parse_value(req.body.to_str_lossy()) ?? _ => return passkey_err(400, "The request is not JSON.")
+    if !s.remove(os.fs, ambient.get_str(body, "id")) { return passkey_err(404, "No such computer.") }
+    return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true))]))
+  }
+  passkey_err(404, "Unknown request.")
+}
+
+fn device_page(status: Int, title: Str, body_html: Str) -> http.Response {
+  let head = match SIGNIN_HTML.find("<body>") {
+    Some(i) => SIGNIN_HTML[0..i]
+    None => "<!doctype html><html><head>"
+  }
+  let page = head.replace("<title>Sign in to Hxo</title>", "<title>${html_esc(title)} · Hxo</title>")
+    .replace("</style>", "  .code { font: 600 28px ui-monospace, Menlo, monospace; letter-spacing: 3px; text-align:center; padding:14px; border:1px dashed var(--border); border-radius:12px; margin:0 0 6px; }\n  .deny { background:transparent; color:var(--text); border:1px solid var(--border); margin-top:10px; }\n  b { color: var(--text); }\n</style>") +
+    "<body><main class=\"card\"><h1>${html_esc(title)}</h1>${body_html}</main></body></html>\n"
+  http.text(status, page).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+}
+
+// ---- The computer's side: `hxo daemon --hub URL` ----
+
+/// This computer's name as the hub shows it.
+pub fn computer_name(os: Os) -> Str uses (env, proc) {
+  // macOS: the name in System Settings ("Joe's MacBook Pro"), else the host name.
+  match os.proc.cmd("scutil", ["--get", "ComputerName"]).output() {
+    Ok(o) => if o.code == 0 && o.stdout.to_str_lossy().trim() != "" { return o.stdout.to_str_lossy().trim() }
+    Err(_) => {}
+  }
+  match os.proc.cmd("hostname", ["-s"]).output() {
+    Ok(o) => if o.code == 0 && o.stdout.to_str_lossy().trim() != "" { return o.stdout.to_str_lossy().trim() }
+    Err(_) => {}
+  }
+  os.env.get("HOSTNAME") ?? "A computer"
+}
+
+/// A name for a saved remote from the hub's address: its first label
+/// ("my-hub" for my-hub.fly.dev), unique among `taken`.
+pub fn hub_remote_name(hub: Str, taken: List[Str]) -> Str {
+  let plain = plain_url(hub)
+  let host0 = match plain.find("://") {
+    Some(i) => plain[i + 3..plain.len()]
+    None => plain
+  }
+  let host = match host0.find("/") {
+    Some(i) => host0[0..i]
+    None => host0
+  }
+  let name0 = match host.find(".") {
+    Some(i) => if i > 0 { host[0..i] } else { host }
+    None => match host.find(":") {
+      Some(j) => host[0..j]
+      None => host
+    }
+  }
+  // An IP address: all of it ("127-0-0-1"), its first number says nothing.
+  let numeric = name0 != "" && name0.bytes().indexed().all(fn(p: (Int, UInt8)) -> Bool { let (_, c) = p; c >= 48 && c <= 57 })
+  let hostname_only = match host.find(":") {
+    Some(j) => host[0..j]
+    None => host
+  }
+  let base = if name0 == "" { "hub" } else if numeric { hostname_only.replace(".", "-") } else { name0 }
+  var name = base
+  var n = 2
+  while taken.contains(name) {
+    name = "${base}-${n}"
+    n = n + 1
+  }
+  name
+}
+
+/// The hub's address without a trailing slash, credentials or path.
+pub fn hub_base(hub: Str) -> Str {
+  var p = plain_url(hub.trim())
+  while p.ends_with("/") { p = p[0..p.len() - 1] }
+  p
+}
+
+/// The saved remote that connects this computer to `hub`: one that already
+/// works, else a new one approved in a browser (token or passkey) while this
+/// waits. Its name, or why it failed.
+pub fn hub_login(os: Os, hxo_dir: Str, hub: Str, say: fn(Str) uses stdio) -> Str ! Str uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let base = hub_base(hub)
+  if !base.starts_with("https://") && !base.starts_with("http://") { return Err("--hub needs a URL such as https://APP.fly.dev") }
+  let rs = load_remotes(os.fs, hxo_dir)
+  var existing = ""
+  for r in rs {
+    if hub_base(r.url) != base { continue }
+    existing = r.name
+    if r.token == "" { continue }
+    match daemon_http_json(os.net, "GET", "${url_with_access(base, r.token, r.pin)}/device/check", "", 10000) {
+      // Works; or the hub cannot be reached now (the connection keeps trying).
+      Ok((code, _)) => if code != 401 { return Ok(r.name) }
+      Err(_) => return Ok(r.name)
+    }
+    say("[hxo] the hub no longer accepts this computer's saved credential; approving it again.")
+  }
+  let me = computer_name(os)
+  let (code0, sv) = daemon_http_json(os.net, "POST", "${base}/device/start", ambient.jobj([("name", ambient.jstr(me))]).encode(), 15000) ?? e => return Err("could not reach the hub: ${e}")
+  if code0 == 404 { return Err("this hub does not support connecting computers yet: update it (scripts/deploy_fly.sh)") }
+  if code0 != 200 { return Err("the hub refused (${code0}): ${ambient.get_str(sv, "error")}") }
+  let code = ambient.get_str(sv, "code")
+  let dsecret = ambient.get_str(sv, "secret")
+  let link = ambient.get_str(sv, "url")
+  let interval = ambient.get_int(sv, "interval", 2)
+  let expires_s = ambient.get_int(sv, "expires_in", 600)
+  say("")
+  say("Connect this computer (${me}) to ${base}:")
+  say("  1. Open ${link}")
+  say("  2. Sign in (token or Face ID) and check the code: ${code}")
+  say("  3. Approve")
+  say("")
+  // HXO_NO_BROWSER=1: only show the link (a server, a script).
+  let may_open = (os.env.get("HXO_NO_BROWSER") ?? "") == ""
+  if may_open && open_url_in_browser(os.proc, link) { say("(Opened in your browser.) Waiting for approval...") } else { say("Waiting for approval...") }
+  var waited = 0
+  while waited < expires_s * 1000 {
+    os.clock.sleep(Duration.from_millis(interval * 1000))
+    waited = waited + interval * 1000
+    let (pc, pv) = match daemon_http_json(os.net, "POST", "${base}/device/poll", ambient.jobj([("secret", ambient.jstr(dsecret))]).encode(), 15000) {
+      Ok(r) => r
+      Err(_) => continue
+    }
+    let status = ambient.get_str(pv, "status")
+    if status == "pending" { continue }
+    if status == "denied" { return Err("the hub's owner denied this computer") }
+    if status == "approved" {
+      let tok = ambient.get_str(pv, "token")
+      if tok == "" { return Err("the hub approved but sent no credential") }
+      var names: List[Str] = []
+      var kept: List[Remote] = []
+      for r in load_remotes(os.fs, hxo_dir) {
+        if r.name == existing { continue }
+        names.push(r.name)
+        kept.push(r)
+      }
+      let name = if existing != "" { existing } else { hub_remote_name(base, names) }
+      kept.push(Remote{name: name, url: base, token: tok})
+      save_remotes(os.fs, hxo_dir, kept) ?? e => return Err("could not save the credential: ${e}")
+      say("Approved. Saved as remote \"${name}\" (~/.hxo/remote.json).")
+      return Ok(name)
+    }
+    if pc == 404 || status == "expired" { return Err("the code expired before it was approved; run the command again") }
+  }
+  Err("the code expired before it was approved; run the command again")
+}
+
+/// A link into the hub at `hub` (a saved remote's URL): with its access token
+/// so the browser signs in, but never a computer's credential, which opens
+/// only the tunnel.
+pub fn hub_link(hub: Str, p: Str) -> Str {
+  if url_token(hub).starts_with(DEVICE_TOKEN_PREFIX) { web_link(plain_url(hub), p) } else { web_link(hub, p) }
+}

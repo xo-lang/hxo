@@ -260,6 +260,13 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
     Some(json.Value.Str(s)) => { doc.remote_control = normalize_remote_control(s) }
     _ => {}
   }
+  // `connection` (set by hxo setup) replaces `remote_control`: connected
+  // terminals publish to this computer's daemon, solo ones never connect.
+  match ambient.get_str(v, "connection").trim() {
+    "connected" => { doc.remote_control = "local" }
+    "solo" => { doc.remote_control = "off" }
+    _ => {}
+  }
   if ambient.get_str(v, "web_addr").trim() != "" {
     doc.has_web_addr = true
     doc.web_addr = ambient.get_str(v, "web_addr").trim()

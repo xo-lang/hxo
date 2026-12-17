@@ -1,0 +1,12 @@
+test "trusted folders: a folder covers everything under it, nothing beside it" {
+  let t = ["/Users/a/godev", "/srv/app"]
+  expect(folder_is_trusted(t, "/Users/a/godev")) == true
+  expect(folder_is_trusted(t, "/Users/a/godev/hxo/web")) == true
+  expect(folder_is_trusted(t, "/Users/a/godev/")) == true
+  expect(folder_is_trusted(t, "/Users/a/godev2")) == false
+  expect(folder_is_trusted(t, "/Users/a")) == false
+  expect(folder_is_trusted(t, "/Users/a/godev/../secrets")) == false
+  expect(folder_is_trusted(t, "/srv/app/x")) == true
+  expect(folder_is_trusted([], "/anything")) == false
+  expect(folder_is_trusted(["/"], "/anything")) == true
+}

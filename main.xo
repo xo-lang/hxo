@@ -15,10 +15,10 @@ use std/time
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness (${hxo_version_line()})")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--remote-control local|NAME|URL|off] [--standalone] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--remote-control local|NAME|URL|off] [--solo] [--trust] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
-  os.stdio.println("  hxo daemon [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
-  os.stdio.println("  hxo daemon --user            the hub terminals publish to (Remote Control; ~/.hxo/daemon.json)")
+  os.stdio.println("  hxo daemon [--hub URL] [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
+  os.stdio.println("  hxo daemon --hub URL         also publish this computer's sessions to a hub (first time: approve it in a browser)")
   os.stdio.println("  hxo daemon status | stop [--force]")
   os.stdio.println("  hxo daemon token [--rotate]")
   os.stdio.println("  hxo remote [list | add NAME URL --token T [--pin SHA256] | rm NAME]")
@@ -99,9 +99,12 @@ struct CliParsed {
   /// --remote-control local|NAME|URL (or --no-remote-control: "off"): this run's
   /// Remote Control, over the global `remote_control` setting.
   remote_control: Str = ""
-  standalone: Bool = false
-  /// `hxo daemon --user`: the one server for every folder (~/.hxo/daemon.json).
-  user_daemon: Bool = false
+  /// --solo: this run never connects to a daemon or a hub.
+  solo: Bool = false
+  /// --trust: trust the folder without asking (scripts, CI).
+  trust: Bool = false
+  /// `hxo daemon --hub URL`: also publish this computer's sessions to that hub.
+  hub: Str = ""
   use_worktree: Bool = false
   worktree_name: Str = ""
   no_tui: Bool = false
@@ -174,12 +177,15 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
     } else if a == "--attach" {
       p.attach_url = flag_val(args, i).trim()
       i = i + 2
-    } else if a == "--standalone" {
-      p.standalone = true
+    } else if a == "--solo" {
+      p.solo = true
       i = i + 1
-    } else if a == "--user" {
-      p.user_daemon = true
+    } else if a == "--trust" {
+      p.trust = true
       i = i + 1
+    } else if a == "--hub" {
+      p.hub = flag_val(args, i).trim()
+      i = i + 2
     } else if a == "--worktree" || a == "-w" {
       p.use_worktree = true
       i = i + 1
@@ -966,6 +972,7 @@ fn finish_session_worktree(os: Os, wt_opt: WorktreeHandle?) uses (proc, stdio) {
 
 fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
   let cli = parse_cli(os.fs, args)
+  if !start_gate(os, cli.cfg.workspace, cli.trust, false) { return 1 }
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -3522,6 +3529,7 @@ fn cli_default_palette() -> tui.CliPalette {
 
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   let cli = parse_cli(os.fs, args)
+  if !start_gate(os, cli.cfg.workspace, cli.trust, true) { return 1 }
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -3530,7 +3538,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   let rest = cli.rest
   var cfg = cfg0.clone_config()
   var wt_opt: WorktreeHandle? = None
-  var force_standalone = cli.standalone
+  var force_standalone = cli.solo
   if cli.use_worktree {
     match create_git_worktree(os, cfg.workspace, cli.worktree_name, "hxo") {
       Ok(wt) => {
@@ -3552,7 +3560,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   let init_prompt = rest.join(" ").trim()
   let tty_ok = !cli.no_tui && os.stdio.stdin_is_tty() && os.stdio.stdout_is_tty()
 
-  // Auto-attach to an explicit `--attach URL` or a live workspace daemon (`daemon.json`) unless `--standalone`.
+  // Auto-attach to an explicit `--attach URL` or a live workspace daemon (`daemon.json`) unless `--solo`.
   if cli.attach_url != "" {
     // A saved remote by name (hxo remote add), or a URL; its token and pin come along.
     let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
@@ -3673,7 +3681,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
       Some(ln) => {
         let base_url = "http://${ln.addr()}"
         let token = embedded_token
-        let web_url = if hub0 != "" { web_link(hub0, "/s/${sid}") } else { web_link(url_with_token(base_url, token), "/s/${sid}") }
+        let web_url = if hub0 != "" { hub_link(hub0, "/s/${sid}") } else { web_link(url_with_token(base_url, token), "/s/${sid}") }
         // Published to a hub, it is reached through the tunnel alone.
         if cfg.web_enabled && hub0 == "" {
           warn_other_hxo_in_folder(os, cfg.state_dir)
@@ -3970,7 +3978,7 @@ fn user_daemon_applies(cli: CliParsed) -> Bool {
 }
 
 /// The user's daemon at `bus_dir/daemon.json`: the live one, else one
-/// started now in the background (`hxo daemon --user`, its log in
+/// started now in the background (`hxo daemon`, its log in
 /// `bus_dir/daemon.log`). None when there is no bus dir or it did not start.
 fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, env, fs, net.dial, proc, stdio, sync) {
   if bus_dir == "" || bus_dir == ":memory:" { return None }
@@ -3985,7 +3993,7 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
         return Some((url, hv))
       }
       if !stop_user_daemon(os, bus_dir, url, false) {
-        os.stdio.eprintln("[hxo] the background daemon runs another build and did not stop; using it. Stop it with: pkill -f \"hxo daemon --user\"")
+        os.stdio.eprintln("[hxo] the background daemon runs another build and did not stop; using it. Stop it with: pkill -f \"hxo daemon\"")
         return Some((url, hv))
       }
     }
@@ -3999,7 +4007,7 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
   let log = path.join(bus_dir, "daemon.log")
   let home = os.env.get("HOME") ?? bus_dir
   // Detached: nohup, its own process group, stdin closed; it outlives this terminal.
-  let script = "b=\"$0\"; [ -n \"$b\" ] || b=$(readlink /proc/$PPID/exe 2>/dev/null) || true; [ -n \"$b\" ] || b=$(lsof -a -p $PPID -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1); [ -x \"$b\" ] || exit 1; nohup \"$b\" daemon --user </dev/null >>\"$1\" 2>&1 &"
+  let script = "b=\"$0\"; [ -n \"$b\" ] || b=$(readlink /proc/$PPID/exe 2>/dev/null) || true; [ -n \"$b\" ] || b=$(lsof -a -p $PPID -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1); [ -x \"$b\" ] || exit 1; nohup \"$b\" daemon </dev/null >>\"$1\" 2>&1 &"
   let started = os.proc.cmd("sh", ["-c", script, bin, log]).dir(home).new_group().output()
   if started.is_err() { return None }
   var waited = 0
@@ -4072,7 +4080,7 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
     os.stdio.println("hxo daemon: stopped")
     0
   } else {
-    os.stdio.eprintln("hxo daemon: did not stop (an older build has no /shutdown: pkill -f \"hxo daemon --user\")")
+    os.stdio.eprintln("hxo daemon: did not stop (an older build has no /shutdown: pkill -f \"hxo daemon\")")
     1
   }
 }
@@ -4096,11 +4104,45 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
   }
   let addr = cli.addr
-  let user_mode = cli.user_daemon
   let public = is_public_addr(addr)
   let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(os.env.get("HOME") ?? ".", ".hxo") }
-  // The user's daemon and a public one keep their token across restarts.
-  let token = if user_mode || public { load_or_create_token(os, hxo_dir) } else { new_server_token(os) }
+  // The machine's one daemon: its token lasts across restarts (hxo daemon token).
+  let token = load_or_create_token(os, hxo_dir)
+  // --hub: this computer's sessions also show on that hub. The first time,
+  // someone signed in to the hub approves the computer in a browser.
+  var hub_remote = ""
+  // Without --hub, the hub saved by hxo setup (or an earlier --hub); --hub off for none.
+  let cfg_root = global_cfg_root(os)
+  var hub_url = if cli.hub == "off" { "" } else if cli.hub != "" { cli.hub } else if ambient.get_str(cfg_root, "connection") == "solo" { "" } else { ambient.get_str(cfg_root, "hub").trim() }
+  if hub_url != "" && cli.hub == "" && !os.stdio.stdin_is_tty() {
+    // Started in the background (by a terminal): approval needs someone at
+    // a browser, so only a credential saved earlier is used.
+    for r in load_remotes(os.fs, hxo_dir) {
+      if hub_remote == "" && hub_base(r.url) == hub_base(hub_url) && r.token.starts_with(DEVICE_TOKEN_PREFIX) { hub_remote = r.name }
+    }
+    if hub_remote == "" {
+      os.stdio.eprintln("hxo daemon: not connected to ${hub_base(hub_url)}: run hxo daemon --hub ${hub_base(hub_url)} in a terminal to approve this computer")
+      hub_url = ""
+    }
+  } else if hub_url != "" {
+    hub_remote = hub_login(os, hxo_dir, hub_url, fn(line: Str) uses stdio { os.stdio.println(line) }) ?? e => {
+      os.stdio.eprintln("error: --hub ${hub_base(hub_url)}: ${e}")
+      return 1
+    }
+    // Later runs (and a daemon a terminal starts) connect to it too.
+    if cli.hub != "" { let _ = save_cfg_value(os, "hub", ambient.jstr(hub_base(hub_url))) }
+  }
+  // Remote Control: the hub (a saved remote) this daemon publishes to;
+  // /connect and the Web UI's setting change it while it runs.
+  let rc_target_box: Mutex[Str] = Mutex.new(if hub_remote != "" { hub_remote } else { "off" })
+  let rc_connected: Mutex[(Str, Str)] = Mutex.new(("", ""))
+  let rc_kick = Atomic.new(false)
+  let hub_of = fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) {
+    let t = rc_target_box.with(fn(t: Str) -> Str { t })
+    // "local" is this daemon itself: nothing to publish to.
+    if t == "off" || t == "" || t == "local" { return "" }
+    resolve_attach_target(os.fs, os.env, hxo_dir, t)
+  }
   let use_tls = cli.tls_mode == "on" || (public && cli.tls_mode != "off")
   let dtls = if use_tls {
     match daemon_tls(os, hxo_dir, cli.tls_cert, cli.tls_key, cli.public_hosts) {
@@ -4119,11 +4161,12 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
   let watch_flag = Atomic.new(cli.watch_inbox)
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
     let waker_alive = Atomic.new(true)
-    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, if user_mode { Some(stopper) } else { None }, public, Some(new_tunnel_hub()))
-    // The user's daemon takes the usual port when it is free, else any.
+    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(new_tunnel_hub()), Some(rc_connected), Some(rc_target_box), Some(rc_kick))
+    // The usual port when it is free; else any, on this machine (a port
+    // asked for with --addr must be the one).
     let ln = match os.net.listen(addr) {
       Ok(l) => l
-      Err(e) => if user_mode {
+      Err(e) => if !cli.set_addr {
         os.net.listen("127.0.0.1:0") ?? e2 => {
           os.stdio.eprintln("listen 127.0.0.1:0: ${e2}")
           return 1
@@ -4139,7 +4182,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
     // Clients on this machine reach a public listener through loopback.
     let local_addr = if public { loopback_base_url(ln.addr()).replace("http://", "") } else { "${ln.addr()}" }
     let base_url = "${scheme}://${local_addr}"
-    let info_dir = if user_mode && st.bus_dir != "" { st.bus_dir } else { cfg.state_dir }
+    let info_dir = if st.bus_dir != "" { st.bus_dir } else { cfg.state_dir }
     write_daemon_info(os.fs, info_dir, base_url, "", cfg.workspace, token, dtls.pin, os.proc.pid())
     defer { remove_daemon_info_if_owner(os.fs, info_dir, base_url, os.proc.pid()) }
     os.stdio.println("hxo daemon listening on ${scheme}://${ln.addr()} (mode=${mode}, plugins=${rt.status().len()}, tools=${active_tool_defs(rt).len()})")
@@ -4169,6 +4212,13 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       wsc.spawn(fn() {
         run_daemon_inbox_waker(os, st, jobs, waker_alive, None, Some(watch_flag))
       })
+      // Publishing to a hub (--hub, /connect): reconnects on its own.
+      let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
+      let rc_name = computer_name(os)
+      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick)) })
+      if hub_remote != "" {
+        os.stdio.println("Hub: publishing this computer's sessions to ${hub_base(hub_url)} (remote \"${hub_remote}\")")
+      }
       var srv = http.server(ln, r).with_stopper(stopper)
       match dtls.cert {
         Some(c) => { srv = srv.with_tls([c]) }
@@ -4176,6 +4226,7 @@ fn cmd_daemon(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, ne
       }
       let _ = srv.serve().ignore_err("hxo daemon stop")
       waker_alive.set(false)
+      tunnel_goodbye(os, rc_connected)
       jobs.close()
     }
     0
@@ -4938,6 +4989,12 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
     cmd_remote(os, path.join(os.env.get("HOME") ?? ".", ".hxo"), rest)
   } else if sub == "init" {
     cmd_init(os, rest)
+  } else if sub == "setup" {
+    if !os.stdio.stdin_is_tty() {
+      os.stdio.eprintln("hxo setup asks questions: run it in a terminal")
+      return 2
+    }
+    if run_setup(os, true) { 0 } else { 1 }
   } else if sub == "mcp" {
     cmd_mcp(os, rest)
   } else if sub == "plugin" {

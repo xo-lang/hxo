@@ -1265,7 +1265,7 @@ fn att_start_new_session(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: At
     scr.set_todos(io, pal, [])
     // The header again, at the top of a fresh view: version, model, folder.
     let (api_f, tools_n, plugins_n, web_b, hosted, ws_l) = sh.banner_ctx.with(fn(c: (Str, Int, Int, Str, Bool, Str)) -> (Str, Int, Int, Str, Bool, Str) { c })
-    let web_l = if web_b == "" { "" } else if hosted { web_link(web_b, "/s/${new_id}") } else { "${web_link(web_b, "/s/${new_id}")} (attached)" }
+    let web_l = if web_b == "" { "" } else if hosted { hub_link(web_b, "/s/${new_id}") } else { "${hub_link(web_b, "/s/${new_id}")} (attached)" }
     scr.fresh_view(io, pal, tui.render_tui_banner(pal, ambient.get_str(v, "model"), api_f, ws_l, new_id, tools_n, plugins_n, web_l, hxo_version()))
     emit_tui_cmd_output(io, scr, pal, "Started new session ${pal.bold}${new_id}${pal.reset} ${pal.muted}(previous session: /resume ${prev_sid})${note}${pal.reset}")
   } else {
@@ -1907,7 +1907,7 @@ fn run_attached_tui(
   // With the Web UI off (`--no-web`), the own server listens on a private port:
   // no banner line and no `/web` URL for it.
   let web_base = if web_hub != "" { web_hub } else if self_hosted && !cfg.web_enabled { "" } else { base_url }
-  let web_label = if web_base == "" { "" } else if self_hosted { web_link(web_base, "/s/${sid}") } else { "${web_link(base_url, "/s/${sid}")} (attached)" }
+  let web_label = if web_base == "" { "" } else if self_hosted { hub_link(web_base, "/s/${sid}") } else { "${web_link(base_url, "/s/${sid}")} (attached)" }
   // The workspace as a full path (`~/...`), never the "." it may be given as.
   let ws_label = home_short(os.env, canonicalize_path(os.fs, cfg.workspace))
   let banner = tui.render_tui_banner(

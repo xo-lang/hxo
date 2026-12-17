@@ -1699,10 +1699,13 @@ test "embedded web config flags, daemon.json discovery, active_sid health, and m
   expect(cfg0.web_enabled) == false
   expect(cfg0.web_addr) == "127.0.0.1:8899"
 
-  let cli_noweb = parse_cli_flags(["--no-web", "--standalone"])
+  let cli_noweb = parse_cli_flags(["--no-web", "--solo", "--trust"])
   expect(cli_noweb.set_web) == true
   expect(cli_noweb.cfg.web_enabled) == false
-  expect(cli_noweb.standalone) == true
+  expect(cli_noweb.solo) == true
+  expect(cli_noweb.trust) == true
+  // --standalone is gone (an unknown flag does nothing).
+  expect(parse_cli_flags(["--standalone"]).solo) == false
   let cli_attach = parse_cli_flags(["--attach", "http://127.0.0.1:7781"])
   expect(cli_attach.attach_url) == "http://127.0.0.1:7781"
 
