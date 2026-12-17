@@ -511,6 +511,12 @@ fn handle_lsp_server_msg(child: Child, var inst: LspInstance, msg: json.Value) -
       Some(p) => {
         let (uri, diags) = parse_published_diagnostics(p)
         if uri != "" {
+          // A server that names the document version (LSP 3.17) tells us
+          // when its diagnostics are of an older text: keep the newer ones.
+          match (p.get("version"), inst.open_docs.get(uri)) {
+            (Some(json.Value.Int(pv)), Some(cur)) => if pv < cur { return "" }
+            _ => {}
+          }
           inst.diagnostics.put(uri, diags)
           return uri
         }
@@ -1030,6 +1036,78 @@ fn sync_lsp_document(fs: Fs, var inst: LspInstance, abs_path: Str, send_save: Bo
   Ok((uri, changed))
 }
 
+/// After a change: asks the server something that needs its check of the
+/// new text (a hover at the file's start) without waiting for the answer.
+/// A server that checks a document before answering such a request (xo lsp
+/// publishes a check's diagnostics, then answers the requests that waited
+/// for it) has published the new text's diagnostics by the time the answer
+/// comes, so `wait_for_lsp_diagnostics` waits for that answer, not for the
+/// first diagnostics, which can be an older text's still in flight. None
+/// when the server offers no hover.
+fn send_lsp_barrier(var inst: LspInstance, uri: Str) -> Int? uses proc {
+  let child = inst.child ?? return None
+  if !lsp_supports(inst.caps, "hoverProvider") { return None }
+  let rid = inst.next_id
+  inst.next_id = inst.next_id + 1
+  let msg = ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("id", ambient.jint(rid)),
+    ("method", ambient.jstr("textDocument/hover")),
+    ("params", ambient.jobj([
+      ("textDocument", ambient.jobj([("uri", ambient.jstr(uri))])),
+      ("position", ambient.jobj([("line", ambient.jint(0)), ("character", ambient.jint(0))])),
+    ])),
+  ])
+  lsp_write_msg(child, msg) ?? _ => return None
+  Some(rid)
+}
+
+/// True when `v` is the server's answer to request `rid`.
+pub fn is_lsp_answer_to(v: json.Value, rid: Int) -> Bool {
+  if ambient.get_str(v, "method").trim() != "" { return false }
+  match v.get("id") {
+    Some(json.Value.Int(n)) => n == rid
+    _ => false
+  }
+}
+
+/// How long a check of an edited file may take before its diagnostics are
+/// reported as not ready. `xo lsp` took 1.2 to 1.8 s and more for a one-file module
+/// (xo 0.63.2, 2026-12-17); the old 1.8 s budget cut the slow ones short
+/// (knowledgebase/gotchas/lsp-test-stale-diagnostics-flake.md).
+pub const LSP_CHECK_BUDGET: Duration = 6s
+
+/// The diagnostics of `target_uri` after a change, once the server answers
+/// the barrier request `rid` (`send_lsp_barrier`): the last ones published
+/// before that answer are the new text's. None when no answer comes within
+/// `max_wait`: what is stored then may be an older text's, so it is not
+/// reported as current.
+fn wait_for_lsp_barrier(var inst: LspInstance, clock: Clock, target_uri: Str, rid: Int, max_wait: Duration = LSP_CHECK_BUDGET) -> List[LspDiag]? uses (clock, proc) {
+  let child = inst.child ?? return None
+  let deadline = clock.now() + max_wait
+  while clock.now() < deadline {
+    match lsp_read_msg(child, clock, inst.buf, deadline - clock.now()) {
+      Ok(Some(v)) => {
+        if is_lsp_answer_to(v, rid) { return Some(inst.diagnostics.get(target_uri) ?? []) }
+        let _ = handle_lsp_server_msg(child, inst, v)
+      }
+      Ok(None) => return None
+      Err(e) => {
+        lsp_stop_instance(inst)
+        inst.status = "failed"
+        inst.last_error = e
+        return None
+      }
+    }
+  }
+  None
+}
+
+/// The line said when an edited file's check did not finish in time.
+pub fn lsp_not_ready_note(rel_path: Str) -> Str {
+  "[LSP diagnostics: ${rel_path}] not ready: the language server was still checking after ${LSP_CHECK_BUDGET.millis() / 1000} s (ask with the Lsp tool, op diagnostics)"
+}
+
 fn wait_for_lsp_diagnostics(var inst: LspInstance, clock: Clock, target_uri: Str, max_wait: Duration = 1800ms) -> List[LspDiag] uses (clock, proc) {
   let child = match inst.child {
     Some(c) => c
@@ -1363,7 +1441,13 @@ fn exec_lsp_query_on_inst(
   let rel = lsp_rel_path(abs_path, workspace)
 
   if is_diag {
-    let diags = if did_change || (inst.diagnostics.get(uri) ?? []).is_empty() {
+    let barrier = if did_change { send_lsp_barrier(inst, uri) } else { None }
+    let diags = if barrier.is_some() {
+      match wait_for_lsp_barrier(inst, os.clock, uri, barrier ?? 0) {
+        Some(ds) => ds
+        None => return Ok(lsp_not_ready_note(abs_path))
+      }
+    } else if did_change || (inst.diagnostics.get(uri) ?? []).is_empty() {
       wait_for_lsp_diagnostics(inst, os.clock, uri, 2000ms)
     } else {
       wait_for_lsp_diagnostics(inst, os.clock, uri, 300ms)
@@ -1692,9 +1776,16 @@ pub fn run_lsp_bridge(
                 drain_pending_lsp_msgs(ins, os.clock, 20ms)
                 let abs_p = lsp_resolve_abs(os.fs, eff_ws, fp)
                 match sync_lsp_document(os.fs, ins, abs_p, true) {
-                  Ok((uri, _)) => {
-                    let diags = wait_for_lsp_diagnostics(ins, os.clock, uri, 1800ms)
-                    let fmt = format_lsp_diagnostics(lsp_rel_path(abs_p, eff_ws), diags, false, 15)
+                  Ok((uri, changed)) => {
+                    let rel_p = lsp_rel_path(abs_p, eff_ws)
+                    let barrier = if changed { send_lsp_barrier(ins, uri) } else { None }
+                    let fmt = match barrier {
+                      Some(rid) => match wait_for_lsp_barrier(ins, os.clock, uri, rid) {
+                        Some(ds) => format_lsp_diagnostics(rel_p, ds, false, 15)
+                        None => lsp_not_ready_note(rel_p)
+                      }
+                      None => format_lsp_diagnostics(rel_p, wait_for_lsp_diagnostics(ins, os.clock, uri, 1800ms), false, 15)
+                    }
                     if fmt != "" { blocks.push(fmt) }
                   }
                   Err(_) => {}

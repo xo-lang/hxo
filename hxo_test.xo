@@ -4545,6 +4545,105 @@ test "lsp helpers: framing, URI mapping, modified-file extraction, and spec merg
   expect(found_custom) == true
 }
 
+const FAKE_STALE_LSP_SH: Str = r#"#!/bin/bash
+# A fake language server: it publishes an older text's error at once after
+# each open or change (a check still in flight), and on hover publishes the
+# current text's (none), then a stale error tagged version 0, then answers.
+# With the argument "slow" it never answers a hover (a check that overruns).
+send() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+pub() { send "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$1\",$3\"diagnostics\":$2}}"; }
+BAD='[{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":3}},"severity":1,"source":"fake","message":"stale error"}]'
+while true; do
+  len=0
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    [ -z "$line" ] && break
+    case "$line" in Content-Length:*) len=${line#Content-Length: };; esac
+  done
+  [ "$len" -gt 0 ] 2>/dev/null || exit 0
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+  case "$body" in
+    *'"method":"initialize"'*) send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"hoverProvider\":true,\"textDocumentSync\":1}}}";;
+    *'"method":"textDocument/didOpen"'*|*'"method":"textDocument/didChange"'*) pub "$uri" "$BAD" "";;
+    *'"method":"textDocument/hover"'*) [ "$1" = slow ] && continue; sleep 0.2; pub "$uri" "[]" ""; pub "$uri" "$BAD" "\"version\":0,"; send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}";;
+    *'"method":"shutdown"'*) send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}";;
+  esac
+done
+"#
+
+test "post-edit LSP diagnostics are the edited text's, not an older text's still in flight" uses (clock, env, fs, proc) {
+  if !(os.fs.exists("/bin/bash") ?? _ => false) { return }
+  let ws = "/tmp/xo_hxo_lsp_stale_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup lsp stale ws") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    o.fs.write("${ws}/fake-lsp.sh", FAKE_STALE_LSP_SH.bytes())?
+    o.fs.write("${ws}/a.fk", "one\ntwo\n".bytes())?
+    let lb = new_lsp_bridge()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let specs = [LspServerSpec{lang: "fake", command: "/bin/bash", args: ["${ws}/fake-lsp.sh"], extensions: [".fk"]}]
+    scope sc {
+      sc.spawn(fn() { run_lsp_bridge(o, ws, specs, lb) })
+      let _ = rt.mount(lsp_plugin(lb, ws))?
+      let edited = fn() -> Str {
+        let v = rt.run_pipeline("after_tool", ambient.jobj([
+          ("session_id", ambient.jstr("s1")),
+          ("workspace", ambient.jstr(ws)),
+          ("tool", ambient.jstr("Edit")),
+          ("args", ambient.jobj([("file_path", ambient.jstr("a.fk"))])),
+          ("output", ambient.jstr("Edited a.fk")),
+          ("is_error", ambient.jbool(false)),
+        ])) ?? _ => ambient.jobj([])
+        ambient.get_str(v, "output")
+      }
+      // Opened, then changed: each time the error published first is an
+      // older text's, and the one after the current text's is version 0's.
+      expect(edited()) == "Edited a.fk"
+      o.fs.write("${ws}/a.fk", "one\nthree\n".bytes())?
+      expect(edited()) == "Edited a.fk"
+      rt.shutdown()
+      lb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "post-edit LSP diagnostics of a check that overruns are reported not ready, never an older text's" uses (clock, env, fs, proc) {
+  if !(os.fs.exists("/bin/bash") ?? _ => false) { return }
+  let ws = "/tmp/xo_hxo_lsp_slow_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(ws)?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup lsp slow ws") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    o.fs.write("${ws}/fake-lsp.sh", FAKE_STALE_LSP_SH.bytes())?
+    o.fs.write("${ws}/a.fk", "one\n".bytes())?
+    let lb = new_lsp_bridge()
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let specs = [LspServerSpec{lang: "fake", command: "/bin/bash", args: ["${ws}/fake-lsp.sh", "slow"], extensions: [".fk"]}]
+    scope sc {
+      sc.spawn(fn() { run_lsp_bridge(o, ws, specs, lb) })
+      let _ = rt.mount(lsp_plugin(lb, ws))?
+      let v = rt.run_pipeline("after_tool", ambient.jobj([
+        ("session_id", ambient.jstr("s1")),
+        ("workspace", ambient.jstr(ws)),
+        ("tool", ambient.jstr("Edit")),
+        ("args", ambient.jobj([("file_path", ambient.jstr("a.fk"))])),
+        ("output", ambient.jstr("Edited a.fk")),
+        ("is_error", ambient.jbool(false)),
+      ]))?
+      let out = ambient.get_str(v, "output")
+      expect(out.contains("not ready")) == true
+      expect(out.contains("stale error")) == false
+      rt.shutdown()
+      lb.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
 test "lsp plugin real xo lsp: symbols, hover, and post-edit auto-diagnostics" uses (clock, env, fs, proc) {
   let ws = "/tmp/xo_hxo_lsp_real_${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(ws)?
