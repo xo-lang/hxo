@@ -17,13 +17,78 @@ The terminal and Markdown/Mermaid rendering library is also published on its own
 
 ## Install
 
+macOS and Linux (arm64 and amd64):
+
 ```sh
-./scripts/install.sh                              # builds and installs to ~/xo/bin/hxo
+curl -fsSL https://github.com/xo-lang/hxo/releases/latest/download/install.sh | bash
+```
+
+The installer downloads the latest release's binary for this computer, checks
+its SHA-256 against the release manifest, and puts it in `~/.local/bin/hxo`, a
+folder you own, so hxo can update itself there (see [Updates](#updates)). When
+`~/.local/bin` is not in PATH it adds it in your login profile (`~/.zprofile`
+for zsh, `~/.bash_profile` or `~/.bashrc` for bash), under a `# hxo installer`
+line. On a computer with no `~/.hxo/config.json` it then asks the setup
+questions (`hxo setup` asks again later). It always installs to `~/.local/bin`:
+when another `hxo` comes first in PATH it says so, and removing that copy is
+up to you.
+
+```sh
+curl -fsSL .../install.sh | bash -s -- --channel dev       # the latest commit's build
+curl -fsSL .../install.sh | bash -s -- --version v0.4.0    # one release
+curl -fsSL .../install.sh | bash -s -- --no-setup          # skip the setup questions
+```
+
+Windows is not built yet.
+
+**From source** (needs the `xo` compiler on PATH, or `XO_BIN=/path/to/xo`):
+
+```sh
+./scripts/install.sh            # builds and installs to ~/.local/bin/hxo (same PATH handling)
+./scripts/install.sh ~/bin      # or to a folder you choose (put it in PATH yourself)
+```
+
+Without the setup questions:
+
+```sh
 hxo init --provider anthropic                     # writes ~/.hxo/config.json (--project for ./.hxo.json)
 hxo init --provider anthropic --api-key sk-...    # stores the key under "env" (mode 600)
 ```
 
 Providers: `anthropic`, `openai`, `subconscious`, `local`.
+
+### Start the daemon at login (macOS)
+
+```sh
+hxo daemon install --workspace ~/code [--hub https://APP.fly.dev]
+hxo daemon uninstall            # stops it and removes the LaunchAgent
+```
+
+This writes `~/Library/LaunchAgents/dev.xolang.hxo.daemon.plist`, which runs
+the installed `hxo` in that folder at login and restarts it if it stops; its
+log is `~/.hxo/daemon.log`. Pick the folder you work in, not your home folder
+(macOS would ask the daemon for Desktop, Documents and iCloud Drive). After
+moving hxo to another folder, uninstall and install again so the LaunchAgent
+runs the new binary (the installer reminds you).
+
+### Uninstall
+
+```sh
+hxo uninstall                   # asks first; --yes when not in a terminal
+hxo uninstall --purge           # also deletes ~/.hxo (type yes to confirm)
+```
+
+`hxo uninstall` runs `hxo daemon uninstall` (the daemon that starts at login),
+stops a daemon still running (cancelling running turns), removes the binary it
+runs from with the `hxo.prev` kept before an update, and takes the
+`# hxo installer` PATH lines out of your shell profiles. Other copies of hxo
+(`which -a hxo`) are yours to remove. On a hub, remove the computer under
+Settings → Access → Connected computers.
+
+It keeps `~/.hxo`: settings and API keys (`config.json`), sessions, the access
+token, passkeys and this computer's hub key, so a later install picks up where
+you left off. `--purge` deletes it, which cannot be undone. A project's own
+settings stay in its `.hxo.json` or `.hxo/` folder.
 
 ## Usage
 
@@ -302,6 +367,9 @@ scripts/release.sh stable v0.3.0   # tag and publish the latest release
 scripts/release.sh dev             # replace the dev prerelease with HEAD's build
 RELEASE_DRY_RUN=1 scripts/release.sh stable v0.3.0   # build and sign only
 ```
+
+Each release also carries `install.sh` from the repository root, so the
+install link always serves the latest release's installer.
 
 ## Development
 

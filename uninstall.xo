@@ -1,0 +1,159 @@
+// `hxo uninstall`: undoes what the installer and `hxo daemon install` did.
+// It runs `hxo daemon uninstall` (the daemon that starts at login), stops a
+// daemon still running, removes this binary with the build kept before an
+// update, and takes out the PATH lines the installer added to a shell profile.
+// ~/.hxo stays unless --purge.
+
+use std/path
+
+/// Where the installer is published: the latest release's own copy.
+pub const HXO_INSTALL_URL: Str = "https://github.com/xo-lang/hxo/releases/latest/download/install.sh"
+
+/// The comment the installer writes above the PATH line it adds (and the one
+/// scripts/install.sh wrote before).
+pub fn install_path_marks() -> List[Str] {
+  ["# hxo installer", "# hxo (scripts/install.sh)"]
+}
+
+/// The profile text without the installer's PATH lines: each marker comment,
+/// the export after it, and the blank line before it. True when any went.
+pub fn strip_install_path_lines(text: Str) -> (Str, Bool) {
+  let lines = text.split("\n")
+  let marks = install_path_marks()
+  var out: List[Str] = []
+  var removed = false
+  var i = 0
+  while i < lines.len() {
+    if marks.contains(lines[i].trim()) {
+      removed = true
+      if out.len() > 0 && out[out.len() - 1].trim() == "" { out = out[0..out.len() - 1] }
+      let next_is_path = i + 1 < lines.len() && lines[i + 1].trim().starts_with("export PATH=")
+      i = i + if next_is_path { 2 } else { 1 }
+      continue
+    }
+    out.push(lines[i])
+    i = i + 1
+  }
+  (out.join("\n"), removed)
+}
+
+/// The shell profiles the installer may have written to.
+pub fn install_profiles(home: Str) -> List[Str] {
+  [".zprofile", ".bash_profile", ".profile", ".zshrc", ".bashrc"].map(fn(f: Str) -> Str { path.join(home, f) })
+}
+
+/// `hxo uninstall [--purge] [--yes]`.
+pub fn cmd_uninstall(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  var purge = false
+  var yes = false
+  for a in args {
+    if a == "--purge" {
+      purge = true
+    } else if a == "--yes" || a == "-y" {
+      yes = true
+    } else {
+      os.stdio.eprintln("hxo uninstall: unknown flag ${a} (flags: --purge, --yes)")
+      return 2
+    }
+  }
+  let home = os.env.get("HOME") ?? ""
+  if home == "" {
+    os.stdio.eprintln("hxo uninstall: HOME is not set")
+    return 1
+  }
+  let hxo_dir = path.join(home, ".hxo")
+  let exe = own_executable(os)
+  let agent = launchd_installed(os)
+
+  os.stdio.println("hxo uninstall removes:")
+  if agent { os.stdio.println("  the daemon that starts at login (${launchd_plist_path(home)})") }
+  os.stdio.println("  a running daemon (stopped, running turns cancelled)")
+  if exe != "" { os.stdio.println("  ${exe} (and hxo.prev beside it)") }
+  os.stdio.println("  the PATH lines the hxo installer added to your shell profile")
+  if purge {
+    os.stdio.println("  ${hxo_dir}: settings, API keys, sessions, the access token, passkeys and the hub key. This cannot be undone.")
+  } else {
+    os.stdio.println("It keeps ${hxo_dir} (settings, API keys, sessions): hxo uninstall --purge deletes it too.")
+  }
+  if !yes {
+    if !os.stdio.stdin_is_tty() {
+      os.stdio.eprintln("hxo uninstall: not a terminal: add --yes to go ahead")
+      return 2
+    }
+    os.stdio.print(if purge { "Type yes to uninstall and delete ${hxo_dir}: " } else { "Uninstall hxo? [y/N] " })
+    let ans = match os.stdio.read_line() {
+      Ok(Some(l)) => l.trim().to_lower()
+      _ => ""
+    }
+    let ok = if purge { ans == "yes" } else { ans == "y" || ans == "yes" }
+    if !ok {
+      os.stdio.println("Nothing removed.")
+      return 1
+    }
+  }
+
+  var failed = false
+  // The daemon at login first (as hxo daemon uninstall), then any still running.
+  if agent && cmd_daemon_uninstall(os) != 0 { failed = true }
+  match discover_live_daemon(os.net, os.fs, hxo_dir) {
+    Some((url, _)) => {
+      if stop_user_daemon(os, hxo_dir, url, true) {
+        os.stdio.println("Stopped the daemon at ${plain_url(url)}.")
+      } else {
+        os.stdio.eprintln("Could not stop the daemon at ${plain_url(url)}: pkill -f \"hxo daemon\"")
+        failed = true
+      }
+    }
+    None => {}
+  }
+
+  if exe == "" {
+    os.stdio.eprintln("Could not find this hxo's binary: remove it yourself (which -a hxo)")
+    failed = true
+  } else {
+    for p in [exe, "${exe}.prev", "${exe}.new"] {
+      if !(os.fs.exists(p) ?? _ => false) { continue }
+      match os.fs.remove(p) {
+        Ok(_) => os.stdio.println("Removed ${p}")
+        Err(e) => {
+          os.stdio.eprintln("Could not remove ${p}: ${e}")
+          failed = true
+        }
+      }
+    }
+  }
+
+  for p in install_profiles(home) {
+    let text = match os.fs.read_text(p) {
+      Ok(t) => t
+      Err(_) => continue
+    }
+    let (rest, removed) = strip_install_path_lines(text)
+    if !removed { continue }
+    match os.fs.write(p, rest.bytes()) {
+      Ok(_) => os.stdio.println("Removed the hxo PATH lines from ${p}")
+      Err(e) => {
+        os.stdio.eprintln("Could not edit ${p}: ${e}")
+        failed = true
+      }
+    }
+  }
+
+  if purge && (os.fs.exists(hxo_dir) ?? _ => false) {
+    match os.fs.remove_all(hxo_dir) {
+      Ok(_) => os.stdio.println("Deleted ${hxo_dir}")
+      Err(e) => {
+        os.stdio.eprintln("Could not delete ${hxo_dir}: ${e}")
+        failed = true
+      }
+    }
+  }
+
+  if failed {
+    os.stdio.eprintln("hxo uninstall: done, except for the errors above.")
+    return 1
+  }
+  os.stdio.println("hxo is uninstalled. Any other copies (which -a hxo) are yours to remove.")
+  os.stdio.println("Install again: curl -fsSL ${HXO_INSTALL_URL} | bash")
+  0
+}

@@ -1,0 +1,10 @@
+test "hxo uninstall takes out only the installer's PATH lines" {
+  let before = "export A=1\n\n# hxo installer\nexport PATH=\"$HOME/.local/bin:$PATH\"\nalias x=y\n"
+  expect(strip_install_path_lines(before)) == ("export A=1\nalias x=y\n", true)
+  let old = "x\n\n# hxo (scripts/install.sh)\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+  expect(strip_install_path_lines(old)) == ("x\n", true)
+  let mine = "export PATH=\"$HOME/.local/bin:$PATH\" # Claude\n"
+  expect(strip_install_path_lines(mine)) == (mine, false)
+  let lone = "# hxo installer\nalias x=y"
+  expect(strip_install_path_lines(lone)) == ("alias x=y", true)
+}

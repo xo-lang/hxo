@@ -66,6 +66,9 @@ for P in $PLATFORMS; do
 done
 [ -n "$HOST_BIN" ] || { echo "error: no build for this machine ($HOST_OS/$HOST_ARCH) to sign with" >&2; exit 1; }
 
+# The installer rides along with each release (curl .../latest/download/install.sh | bash).
+cp "$ROOT/install.sh" "$OUT/install.sh"
+
 MAN="$OUT/manifest-$CHANNEL.json"
 # shellcheck disable=SC2086
 "$HOST_BIN" release manifest "$CHANNEL" "$HXO_VERSION" "$TAG" "$BUILD_ID" $SPECS > "$MAN"
@@ -102,9 +105,9 @@ fi
 if [ "$CHANNEL" = "stable" ]; then
   git tag -a "$TAG" -m "hxo $TAG"
   git push -q origin "$TAG"
-  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes-file "$NOTES_FILE" --latest "$OUT"/hxo-* "$OUT"/manifest-*
+  gh release create "$TAG" --repo "$REPO" --title "hxo $TAG" --notes-file "$NOTES_FILE" --latest "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh
 else
   gh release delete dev --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
-  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes-file "$NOTES_FILE" "$OUT"/hxo-* "$OUT"/manifest-*
+  gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes-file "$NOTES_FILE" "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh
 fi
 echo "Published hxo $HXO_VERSION ($CHANNEL): https://github.com/$REPO/releases/tag/$TAG"
