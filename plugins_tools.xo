@@ -78,6 +78,82 @@ pub struct OsBridge {
   /// Each folder's file list, shared by the tools (Glob, Grep, Lsp) and the
   /// Web UI's file lookups (daemon.xo).
   files: FileIndexCache
+  /// Rescans the skills folders and returns the loaded skills as (name, file); set by main.xo.
+  skills_reload: Mutex[(fn(Str) -> List[(Str, Str)] uses (fs.read, sync))?] = Mutex.new(None)
+}
+
+/// The skill files under a workspace's and the home folder's skills folders,
+/// with their change times: compared before and after a Bash command.
+pub fn skills_snapshot(fs: Fs, ws: Str, home: Str) -> Map[Str, Int] uses fs.read {
+  var out: Map[Str, Int] = {}
+  var roots: List[Str] = []
+  for base in [ws, home] {
+    if base.trim() == "" { continue }
+    for d in [".hxo/skills", ".claude/skills", ".agents/skills"] { roots.push(path.join(base, d)) }
+  }
+  for r in roots {
+    let ents = fs.read_dir(r) ?? _ => continue
+    for e in ents {
+      let f = if e.is_dir { path.join(path.join(r, e.name), "SKILL.md") } else if e.name.ends_with(".md") { path.join(r, e.name) } else { "" }
+      if f == "" { continue }
+      match fs.stat(f) {
+        Ok(Some(info)) => out.put(f, info.modified.unix_millis())
+        _ => {}
+      }
+    }
+  }
+  out
+}
+
+/// The skill files a command created, changed or removed.
+pub fn skills_snapshot_diff(before: Map[Str, Int], after: Map[Str, Int]) -> List[Str] {
+  var out: List[Str] = []
+  for (f, t) in after {
+    if (before.get(f) ?? -1) != t { out.push(f) }
+  }
+  for (f, _) in before {
+    if after.get(f).is_none() { out.push(f) }
+  }
+  out.sort()
+}
+
+/// A file in a skills folder (`.hxo/skills`, `.claude/skills`, `.agents/skills`).
+pub fn is_skill_path(p: Str) -> Bool {
+  if !p.ends_with(".md") { return false }
+  for d in ["/.hxo/skills/", "/.claude/skills/", "/.agents/skills/"] {
+    if p.contains(d) { return true }
+  }
+  false
+}
+
+/// After a tool changed files in a skills folder: reloads the skills and says,
+/// for the agent, which are ready (the note joins the conversation, so the
+/// system prompt and its cache stay as they are).
+pub fn skill_change_note(fs: Fs, b: OsBridge, paths: List[Str], sid: Str = "") -> Str uses (fs.read, sync) {
+  var hits: List[Str] = []
+  for p in paths { if is_skill_path(p) { hits.push(p) } }
+  if hits.is_empty() { return "" }
+  let reload = b.skills_reload.with(fn(f: (fn(Str) -> List[(Str, Str)] uses (fs.read, sync))?) -> (fn(Str) -> List[(Str, Str)] uses (fs.read, sync))? { f })
+  let found = match reload {
+    Some(f) => f(sid)
+    None => return ""
+  }
+  var notes: List[Str] = []
+  for p in hits {
+    let cp = canonicalize_path(fs, p)
+    var name = ""
+    for (n, fp) in found {
+      if fp != "" && canonicalize_path(fs, fp) == cp { name = n }
+    }
+    if name != "" {
+      notes.push("[skill `${name}` is ready: the user can run /${name}, and you can load it with the Skill tool (name \"${name}\")]")
+    } else if fs.exists(p) ?? _ => false {
+      notes.push("[no skill loaded from ${path.base(path.dir(p))}/${path.base(p)}: another skill already has its name (set `name:` in its front matter), it is turned off, or it is not <skills>/<name>/SKILL.md or <skills>/<name>.md]")
+    } else {
+      notes.push("[skills reloaded: ${path.base(path.dir(p))}/${path.base(p)} is gone]")
+    }
+  }
+  "\n${notes.join("\n")}"
 }
 
 pub fn new_os_bridge() -> OsBridge {
@@ -2830,6 +2906,8 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                       let fg_cwd_p = "${tmp_root()}/hxo-fg-${run_nonce}-${fgn}.cwd"
                       let wrapped_fg = "trap 'pwd -P > \"${fg_cwd_p}\" 2>/dev/null' EXIT\n${cmd_s}"
                       let git_before = if sid != "" { git_dirty(os, eff_cwd) } else { None }
+                      let home_sk = (os.env.get("HOME") ?? "").trim()
+                      let skills_before = skills_snapshot(os.fs, ws, home_sk)
                       let fg_cmd = with_session_env(os.env, os.proc.cmd("bash", ["-c", wrapped_fg]).dir(eff_cwd).merge_stderr().new_group(), st.session_env(sid), bash_env)
                       match fg_cmd.spawn() {
                         Err(e) => "error: bash failed: ${e}"
@@ -2948,7 +3026,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                               } else {
                                 body
                               }
-                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before, Some(b.files))}"
+                              result_str = "${result_str}${cd_note}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${running_bg_note(bg_tasks, sid, os.clock.now().unix_millis())}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before, Some(b.files))}${skill_change_note(os.fs, b, skills_snapshot_diff(skills_before, skills_snapshot(os.fs, ws, home_sk)), sid)}"
                               break
                             }
                             if cflag.get() {
@@ -3024,7 +3102,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
                                 } else {
                                   body2
                                 }
-                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before, Some(b.files))}"
+                                result_str = "${result_str}${bash_cwd_note(os.fs, os.env, ws, session_cwds, st, sid, eff_allowed, cfg.disallowed_dirs)}${bash_file_changes(os, fwatch, sid, ws, eff_cwd, git_before, Some(b.files))}${skill_change_note(os.fs, b, skills_snapshot_diff(skills_before, skills_snapshot(os.fs, ws, home_sk)), sid)}"
                                 break
                               }
                               let _ = fg_children.with(fn(var m: Map[Str, Child]) -> Int { let _ = m.remove(fg_key); 0 })
@@ -3066,21 +3144,25 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             "error: unknown tool '${kind}'"
           }
           // A file a tool wrote, created or removed joins (or leaves) the shared file lists now.
+          var wrote: List[Str] = []
           if !out_txt.starts_with("error") {
             if kind == "Write" || kind == "Edit" {
               match resolve_tool_path(os.fs, os.env, ws, ambient.get_str(args, "file_path"), eff_allowed, cfg.disallowed_dirs) {
-                Ok(abs_p) => file_index_touch(os.fs, b.files, abs_p)
+                Ok(abs_p) => wrote.push(abs_p)
                 Err(_) => {}
               }
             } else if kind == "ApplyPatch" {
               for rp in apply_patch_touched_paths(out_txt) {
                 match resolve_tool_path(os.fs, os.env, ws, rebase_rel_path(rel_base, rp), eff_allowed, cfg.disallowed_dirs) {
-                  Ok(abs_p) => file_index_touch(os.fs, b.files, abs_p)
+                  Ok(abs_p) => wrote.push(abs_p)
                   Err(_) => {}
                 }
               }
             }
           }
+          if !wrote.is_empty() { file_index_touch_many(os.fs, b.files, wrote) }
+          // A skill written or changed is ready at once.
+          let skill_note = skill_change_note(os.fs, b, wrote, sid)
           // Keep what the session read or wrote, so a later Bash command's change to it shows as a diff.
           if sid != "" && !out_txt.starts_with("error") {
             if kind == "Read" || kind == "Write" || kind == "Edit" {
@@ -3098,7 +3180,7 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             }
           }
           let out_short = if is_file_tool_kind(kind) { shorten_scratch_paths(out_txt, scratch_dir, (os.env.get("HOME") ?? "").trim()) } else { out_txt }
-          let _ = rch.send(Ok(ambient.jstr(out_short)))
+          let _ = rch.send(Ok(ambient.jstr(out_short + skill_note)))
           })
         }
         Some(OsToolOp.RewindFiles(workspace: ws, snaps: snaps, reply: rch)) => {

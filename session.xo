@@ -148,6 +148,9 @@ struct PendingQuestion {
 pub struct SessionStore {
   pub state_dir: Str
   pub bus_dir: Str = ""
+  /// Rescans the skills folders when files in them changed (another process,
+  /// an editor); the kernel calls it before each round. Set by main.xo.
+  pub skills_refresh: Mutex[(fn() uses (fs.read, sync))?] = Mutex.new(None)
   sessions: Mutex[Map[Str, Session]]
   approvals: Mutex[Map[Str, ApprovalRequest]]
   questions: Mutex[Map[Str, PendingQuestion]]

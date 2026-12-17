@@ -664,6 +664,45 @@ fn run_with_runtime(
   let home_dir = os.env.get("HOME") ?? ""
   let extra_bundle_paths = resolve_profile_bundle_paths(os.fs, cfg.workspace, [], home_dir)
   let installed_bundles = discover_plugin_bundles(os.fs, cfg.workspace, home_dir, extra_bundle_paths)
+  // A tool that writes in a skills folder reloads the skills (skill_change_note).
+  let skills_ws = cfg.workspace
+  // The skills folders as last loaded: a change seen before a round reloads them.
+  let skills_sig: Mutex[Map[Str, Int]] = Mutex.new(skills_snapshot(os.fs, skills_ws, home_dir))
+  st.skills_refresh.with(fn(var f: (fn() uses (fs.read, sync))?) {
+    f = Some(fn() uses (fs.read, sync) {
+      let now_sig = skills_snapshot(os.fs, skills_ws, home_dir)
+      let changed = skills_sig.with(fn(var m: Map[Str, Int]) -> Bool {
+        if m == now_sig { return false }
+        m = now_sig
+        true
+      })
+      if changed {
+        let _ = skills_holder.reload(os.fs, rt, skills_ws, home_dir, bundle_skill_dirs(discover_plugin_bundles(os.fs, skills_ws, home_dir, extra_bundle_paths)))
+      }
+    })
+  })
+  bridge.skills_reload.with(fn(var f: (fn(Str) -> List[(Str, Str)] uses (fs.read, sync))?) {
+    f = Some(fn(sid: Str) -> List[(Str, Str)] uses (fs.read, sync) {
+      let now_sig = skills_snapshot(os.fs, skills_ws, home_dir)
+      // xo:allow XO0804 a separate closure (a tool's reload), not the refresh check above; the stored snapshot only avoids a second rescan
+      let _ = skills_sig.with(fn(var m: Map[Str, Int]) -> Int { m = now_sig; 0 })
+      let _ = skills_holder.reload(os.fs, rt, skills_ws, home_dir, bundle_skill_dirs(discover_plugin_bundles(os.fs, skills_ws, home_dir, extra_bundle_paths)))
+      var out: List[(Str, Str)] = []
+      var names: List[Str] = []
+      match rt.get_service("skills:catalog") {
+        Some(json.Value.List(items)) => {
+          for it in items {
+            out.push((ambient.get_str(it, "name"), ambient.get_str(it, "file_path")))
+            if !ambient.get_bool(it, "disable_model_invocation", false) { names.push(ambient.get_str(it, "name")) }
+          }
+        }
+        _ => {}
+      }
+      // This session hears of the change in the tool result: no second note next turn.
+      skills_holder.mark_known(sid, names)
+      out
+    })
+  })
   let b_lsps = bundle_lsps(installed_bundles)
   var prof_lsps = resolve_profile_lsps(os.fs, cfg.workspace, [], home_dir)
   for bl in b_lsps { prof_lsps.push(bl) }

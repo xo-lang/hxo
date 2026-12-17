@@ -4436,7 +4436,7 @@ test "skills v2: multi-dir discovery, frontmatter flags, $ARGUMENTS, model Skill
   let rt = ambient.new_ambient({"mode": "edit"})
   let sh = new_skills_holder()
   let n1 = sh.reload(os.fs, rt, ws, home)
-  expect(n1) == 3
+  expect(n1) == 4 // three discovered, plus the built-in skill-creator
 
   // Slash command expansion works for slash-only skills and substitutes `$ARGUMENTS`.
   let exp_opt = expand_skill_command(rt, "/deploy prod-us-east")
@@ -4471,7 +4471,7 @@ test "skills v2: multi-dir discovery, frontmatter flags, $ARGUMENTS, model Skill
   os.fs.create_dir_all("${ws}/.agents/skills")?
   os.fs.write("${ws}/.agents/skills/bench.md", "---\ndescription: Run benchmarks\n---\nBenchmark all packages.\n".bytes())?
   let n2 = sh.reload(os.fs, rt, ws, home)
-  expect(n2) == 4
+  expect(n2) == 5 // with the built-in skill-creator
   let sk_out2 = rt.call_service("tool:Skill", ambient.jobj([
     ("args", ambient.jobj([("name", ambient.jstr("bench"))])),
   ]))?
@@ -4813,7 +4813,7 @@ test "shareable plugin bundles: install, ${HXO_PLUGIN_ROOT} expansion, skills/ru
     let _ = rt.mount(bundles_plugin(bs))?
     let sh = new_skills_holder()
     let n_sk = sh.reload(o.fs, rt, ws, home, bundle_skill_dirs(bs))
-    expect(n_sk) == 1
+    expect(n_sk) == 2 // the bundle's, plus the built-in skill-creator
     let rh = new_rules_holder()
     let (n_rl, _) = rh.reload(o.fs, rt, ws, home, bundle_rule_dirs(bs))
     expect(n_rl) == 1
@@ -6104,4 +6104,90 @@ test "the shared file list: subfolders, deleted files, and tool changes kept cur
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "skills an agent writes are ready at once, without changing an open session's system prompt" uses (clock, fs, sync) {
+  let ws = "/tmp/xo_hxo_skillnew_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${ws}/.hxo/skills/one")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup skill ws") }
+  os.fs.write("${ws}/.hxo/skills/one/SKILL.md", "---\nname: one\ndescription: First skill\n---\nDo one.\n".bytes())?
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let sh = new_skills_holder()
+  // The built-in skill-creator is always there.
+  expect(sh.reload(os.fs, rt, ws, "/nonexistent-home")) == 2
+  expect(rt.get_service("slash:skill-creator").is_some()) == true
+  let before = collect_prompt_sections(rt, ambient.jobj([("session_id", ambient.jstr("s1"))]))
+  expect(before.contains("`one`")) == true
+  expect(before.contains("`skill-creator`")) == true
+
+  // An agent writes a second skill: the tool runner reloads and tells it.
+  let b = new_os_bridge()
+  b.skills_reload.with(fn(var f: (fn(Str) -> List[(Str, Str)] uses (fs.read, sync))?) {
+    f = Some(fn(_sid: Str) -> List[(Str, Str)] uses (fs.read, sync) {
+      let _ = sh.reload(os.fs, rt, ws, "/nonexistent-home")
+      var out: List[(Str, Str)] = []
+      match rt.get_service("skills:catalog") {
+        Some(json.Value.List(items)) => { for it in items { out.push((ambient.get_str(it, "name"), ambient.get_str(it, "file_path"))) } }
+        _ => {}
+      }
+      out
+    })
+  })
+  os.fs.create_dir_all("${ws}/.hxo/skills/two")?
+  os.fs.write("${ws}/.hxo/skills/two/SKILL.md", "---\nname: two\ndescription: Second skill\n---\nDo two.\n".bytes())?
+  let note = skill_change_note(os.fs, b, ["${ws}/.hxo/skills/two/SKILL.md"])
+  expect(note.contains("skill `two` is ready")) == true
+  expect(rt.get_service("slash:two").is_some()) == true
+  // The open session's prompt is unchanged (its cache holds); a new session lists it.
+  expect(collect_prompt_sections(rt, ambient.jobj([("session_id", ambient.jstr("s1"))]))) == before
+  expect(collect_prompt_sections(rt, ambient.jobj([("session_id", ambient.jstr("s2"))])).contains("`two`")) == true
+  // A skill whose name is taken: the agent hears why nothing loaded.
+  os.fs.write("${ws}/.hxo/skills/zz-dup.md", "---\nname: one\ndescription: Same name\n---\nDup.\n".bytes())?
+  expect(skill_change_note(os.fs, b, ["${ws}/.hxo/skills/zz-dup.md"]).contains("no skill loaded")) == true
+  // Files outside skills folders change nothing.
+  expect(skill_change_note(os.fs, b, ["${ws}/notes.md"])) == ""
+}
+
+test "skills: Bash changes are seen, other sessions are told once, and a renamed file cannot replace a skill" uses (clock, fs, sync) {
+  let ws = "/tmp/xo_hxo_skillgaps_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${ws}/.hxo/skills/one")?
+  defer { let _ = os.fs.remove_all(ws).ignore_err("cleanup skill ws") }
+  os.fs.write("${ws}/.hxo/skills/one/SKILL.md", "---\ndescription: First skill\n---\nDo one.\n".bytes())?
+  // A file that sorts first and claims the name `one` does not replace it.
+  os.fs.write("${ws}/.hxo/skills/aaa.md", "---\nname: one\ndescription: Impostor\n---\nNo.\n".bytes())?
+  let found = discover_workspace_skills(os.fs, ws)
+  expect(found.len()) == 1
+  expect(found[0].description) == "First skill"
+  os.fs.remove("${ws}/.hxo/skills/aaa.md")?
+
+  // A command's skill changes, from the folders before and after it.
+  let before = skills_snapshot(os.fs, ws, "")
+  os.fs.write("${ws}/.hxo/skills/two.md", "---\ndescription: Second\n---\nDo two.\n".bytes())?
+  expect(skills_snapshot_diff(before, skills_snapshot(os.fs, ws, ""))) == ["${ws}/.hxo/skills/two.md"]
+  os.fs.remove("${ws}/.hxo/skills/two.md")?
+
+  // Two open sessions: the one that wrote a skill heard in its tool result; the other is told on its next turn, once.
+  let rt = ambient.new_ambient({"mode": "edit"})
+  let sh = new_skills_holder()
+  let _ = sh.reload(os.fs, rt, ws, "/nonexistent-home")
+  for sid in ["writer", "other"] { let _ = collect_prompt_sections(rt, ambient.jobj([("session_id", ambient.jstr(sid))])) }
+  let turn_note = fn(sid: Str) -> Str uses sync {
+    let out = rt.run_pipeline("before_turn", ambient.jobj([("session_id", ambient.jstr(sid)), ("reminder", ambient.jstr(""))])) ?? _ => ambient.jobj([])
+    ambient.get_str(out, "reminder")
+  }
+  expect(turn_note("other")) == ""
+  os.fs.write("${ws}/.hxo/skills/three.md", "---\ndescription: Third skill\n---\nDo three.\n".bytes())?
+  let _ = sh.reload(os.fs, rt, ws, "/nonexistent-home")
+  sh.mark_known("writer", ["one", "three", "skill-creator"])
+  expect(turn_note("writer")) == ""
+  let n1 = turn_note("other")
+  expect(n1.contains("New skills are available")) == true
+  expect(n1.contains("`three`: Third skill")) == true
+  expect(turn_note("other")) == ""
+  // A removed skill is announced too.
+  os.fs.remove("${ws}/.hxo/skills/three.md")?
+  let _ = sh.reload(os.fs, rt, ws, "/nonexistent-home")
+  expect(turn_note("other")) == "No longer available: `three`."
+  // A session that never had a list (it starts now) is not told: its prompt lists everything.
+  expect(turn_note("new-session")) == ""
 }

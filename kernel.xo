@@ -1068,6 +1068,12 @@ fn run_hxo_turn_held(
       ("reminder", ambient.jstr("")),
       ("hook_context", ambient.jstr("")),
     ])
+    // Skills written outside this process show up (and are announced) now.
+    let sk_refresh = st.skills_refresh.with(fn(f: (fn() uses (fs.read, sync))?) -> (fn() uses (fs.read, sync))? { f })
+    match sk_refresh {
+      Some(f) => f()
+      None => {}
+    }
     let bt_out = rt.run_pipeline("before_turn", bt_in) ?? _ => bt_in
     var reminder = ambient.get_str(bt_out, "reminder")
     // The mode may have changed since the last round (Shift+Tab, PlanReady, SuggestPlan).

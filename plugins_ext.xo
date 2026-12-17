@@ -176,6 +176,12 @@ pub fn discover_workspace_skills(
       names.push(ent.name)
       is_dirs.put(ent.name, ent.is_dir)
     }
+    // In one folder, a skill named for its own folder or file wins over one that
+    // takes that name in its front matter (a new file cannot quietly replace
+    // a skill by sorting first), and `<name>/SKILL.md` over `<name>.md`.
+    var own: List[SkillDef] = []
+    var own_files: List[SkillDef] = []
+    var renamed: List[SkillDef] = []
     for ename in names.sort() {
       let full = path.join(sdir, ename)
       if is_dirs.get(ename) ?? false {
@@ -183,10 +189,7 @@ pub fn discover_workspace_skills(
         match fs.read_text(smd) {
           Ok(raw) => {
             let sk = parse_skill_markdown(ename, raw, smd, src_lbl)
-            if sk.name != "" && !(seen.get(sk.name) ?? false) {
-              seen.put(sk.name, true)
-              out.push(sk)
-            }
+            if sk.name == ename { own.push(sk) } else { renamed.push(sk) }
           }
           Err(_) => {}
         }
@@ -195,13 +198,16 @@ pub fn discover_workspace_skills(
         match fs.read_text(full) {
           Ok(raw) => {
             let sk = parse_skill_markdown(stem, raw, full, src_lbl)
-            if sk.name != "" && !(seen.get(sk.name) ?? false) {
-              seen.put(sk.name, true)
-              out.push(sk)
-            }
+            if sk.name == stem { own_files.push(sk) } else { renamed.push(sk) }
           }
           Err(_) => {}
         }
+      }
+    }
+    for sk in List.concat([own, own_files, renamed]) {
+      if sk.name != "" && !(seen.get(sk.name) ?? false) {
+        seen.put(sk.name, true)
+        out.push(sk)
       }
     }
   }
@@ -212,7 +218,7 @@ pub fn discover_workspace_skills(
 /// - `/<name> [args]` slash commands (`slash:<name>` + `skill_body:<name>`)
 /// - `skills:catalog` metadata service (for `/skills`)
 /// - `prompt:section:skills` compact catalog + read-only `Skill` tool for model-triggered skills
-pub fn skills_plugin(skills: List[SkillDef]) -> ambient.PluginSpec {
+pub fn skills_plugin(skills: List[SkillDef], holder: SkillsHolder? = None) -> ambient.PluginSpec {
   ambient.PluginSpec{
     name: "skills",
     apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
@@ -254,11 +260,78 @@ pub fn skills_plugin(skills: List[SkillDef]) -> ambient.PluginSpec {
       let _ = ctx.provide("skills:catalog", ambient.jlist(cat_items), 10)
       if !model_lines.is_empty() {
         let sec_body = "## Available Skills\nCall the `Skill` tool with `name` when the user's task clearly matches one of these skills to load its full instructions on demand:\n${model_lines.join("\n")}"
-        let _ = ctx.provide("${PROMPT_SECTION_PREFIX}skills", ambient.jobj([
-          ("title", ambient.jstr("Skills")),
-          ("priority", ambient.jint(25)),
-          ("body", ambient.jstr(sec_body)),
-        ]), 10)
+        match holder {
+          Some(hh) => {
+            let cats = hh.catalogs
+            let known = hh.known
+            var names_now: List[Str] = []
+            var desc_of: Map[Str, Str] = {}
+            for (n, sk) in model_map {
+              names_now.push(n)
+              desc_of.put(n, sk.description)
+            }
+            // Other open sessions hear of skills added or removed since their list.
+            let _ = ctx.intercept("before_turn", 60, fn(v: json.Value) -> json.Value ! Str uses sync {
+              let sid = ambient.get_str(v, "session_id")
+              if sid == "" { return Ok(v) }
+              let note = known.with(fn(var m: Map[Str, Map[Str, Bool]]) -> Str {
+                let k0 = match m.get(sid) {
+                  Some(k) => k
+                  None => return ""
+                }
+                var k = k0
+                var added: List[Str] = []
+                for n in names_now.sort() {
+                  if !(k.get(n) ?? false) {
+                    added.push("- `${n}`: ${desc_of.get(n) ?? ""}")
+                    k.put(n, true)
+                  }
+                }
+                var removed: List[Str] = []
+                var keep: Map[Str, Bool] = {}
+                for (n, _) in k {
+                  if desc_of.get(n).is_some() { keep.put(n, true) } else { removed.push("`${n}`") }
+                }
+                m.put(sid, keep)
+                var parts: List[Str] = []
+                if !added.is_empty() { parts.push("New skills are available (load one with the Skill tool):\n${added.join("\n")}") }
+                if !removed.is_empty() { parts.push("No longer available: ${removed.sort().join(", ")}.") }
+                parts.join("\n")
+              })
+              if note == "" { return Ok(v) }
+              let prev = ambient.get_str(v, "reminder")
+              Ok(json_obj_set(v, "reminder", ambient.jstr(if prev == "" { note } else { "${prev}\n\n${note}" })))
+            })
+            // A session keeps the list it first saw; skills added since are
+            // announced in the conversation (and the Skill tool loads them).
+            let _ = ctx.provide_fn("${PROMPT_SECTION_PREFIX}skills", fn(inp: json.Value) -> json.Value ! Str uses sync {
+              let sid = ambient.get_str(inp, "session_id")
+              let body = if sid == "" { sec_body } else {
+                cats.with(fn(var m: Map[Str, Str]) -> Str {
+                  match m.get(sid) {
+                    Some(b) => b
+                    None => {
+                      m.put(sid, sec_body)
+                      var k: Map[Str, Bool] = {}
+                      for n in names_now { k.put(n, true) }
+                      // xo:allow XO0804 a new session's first list; recorded under the catalog lock, and the turn hook only reads its own session
+                      let _ = known.with(fn(var km: Map[Str, Map[Str, Bool]]) -> Int { km.put(sid, k); 0 })
+                      sec_body
+                    }
+                  }
+                })
+              }
+              Ok(ambient.jobj([("title", ambient.jstr("Skills")), ("priority", ambient.jint(25)), ("body", ambient.jstr(body))]))
+            })
+          }
+          None => {
+            let _ = ctx.provide("${PROMPT_SECTION_PREFIX}skills", ambient.jobj([
+              ("title", ambient.jstr("Skills")),
+              ("priority", ambient.jint(25)),
+              ("body", ambient.jstr(sec_body)),
+            ]), 10)
+          }
+        }
         let mm = model_map
         register_tool(ctx, ToolDef{
           name: "Skill",
@@ -331,9 +404,86 @@ pub fn expand_skill_command(rt: ambient.Ambient, raw_ln: Str) -> (Str, Str)? use
   }
 }
 
+/// The built-in `skill-creator` skill: how to write a skill hxo will load.
+pub fn skill_creator_body() -> Str {
+  r"""
+    # Creating a skill
+
+    A skill is a markdown file of instructions that hxo loads on demand. The user runs it as `/<name> [args]`, and you load it with the `Skill` tool when a task matches its description.
+
+    ## Where it goes
+    - This project only: `.hxo/skills/<name>/SKILL.md` in the workspace (`.claude/skills/` and `.agents/skills/` work too).
+    - Every project: `~/.hxo/skills/<name>/SKILL.md`.
+    - A single file also works: `.hxo/skills/<name>.md`. Use the folder form when the skill has scripts, templates or reference files beside it.
+
+    Ask the user which scope they want when it is not clear. Write the file with the Write tool: hxo reloads skills as soon as a file in a skills folder changes, and the result tells you whether the skill loaded.
+
+    ## The file
+    ```
+    ---
+    name: release-notes
+    description: Write release notes from the commits since the last tag. Use when the user asks for release notes, a changelog entry or a summary of what shipped.
+    allowed-tools: Bash, Read
+    disable-model-invocation: false
+    ---
+
+    # Release notes
+
+    1. Find the last tag: `git describe --tags --abbrev=0`.
+    2. ...
+    ```
+
+    - `name`: lowercase words joined by hyphens. It becomes the `/name` command. It defaults to the folder or file name.
+    - `description`: the most important line. Say what the skill does AND when to use it, in the words a user would use. It is all you see of the skill until you load it, so a vague description means the skill is never picked.
+    - `allowed-tools` (optional): the tools the skill expects to use.
+    - `disable-model-invocation: true` (optional): only the user can run it with `/name`; it is left out of your skill list.
+
+    ## The body
+    - Write steps the agent can follow without guessing: commands to run, files to read, what the result should look like.
+    - The placeholder ARGUMENTS with a dollar sign in front (written together, no space) is replaced with what the user typed after `/name`; with no placeholder, that text is added at the end.
+    - Files beside SKILL.md can be referred to by relative path; the loaded skill tells you its folder.
+    - Keep it focused on one job. Put long reference material in separate files the skill points to, so loading the skill stays cheap.
+
+    ## After writing
+    Read the result note. If the skill did not load, fix the front matter (it must start the file, between `---` lines, with a `description`). Then tell the user how to run it.
+
+    """
+}
+
+/// The built-in skills, used when no discovered skill has the same name.
+pub fn builtin_skills() -> List[SkillDef] {
+  [SkillDef{
+    name: "skill-creator",
+    description: "Create or improve a skill (a reusable /command of instructions). Use when the user asks to make, write, add, save or edit a skill, or to turn a workflow into a /command.",
+    body: skill_creator_body(),
+    file_path: "",
+    source: "builtin",
+  }]
+}
+
 /// Live reloadable controller for the `skills` Ambient plugin (used by startup and `/skills reload`).
 pub struct SkillsHolder {
   pub pid: Mutex[Int]
+  /// Each session's skill list as it first saw it: a skill added later does not
+  /// change that session's system prompt (its prompt cache stays valid).
+  pub catalogs: Mutex[Map[Str, Str]] = Mutex.new({})
+  /// The skills each session has been shown (its first list, then each one
+  /// announced since), so a later skill is announced once.
+  pub known: Mutex[Map[Str, Map[Str, Bool]]] = Mutex.new({})
+}
+
+/// The session was just told the skills loaded now (in a tool result).
+pub fn (sh: SkillsHolder) mark_known(sid: Str, names: List[Str]) uses sync {
+  if sid == "" { return }
+  let _ = sh.known.with(fn(var m: Map[Str, Map[Str, Bool]]) -> Int {
+    // Only a session that has a list; it now matches the skills loaded.
+    if m.get(sid).is_some() {
+      var k: Map[Str, Bool] = {}
+      for n in names { k.put(n, true) }
+      m.put(sid, k)
+    }
+    0
+  })
 }
 
 pub fn new_skills_holder() -> SkillsHolder {
@@ -355,9 +505,14 @@ pub fn (sh: SkillsHolder) reload(
   if old_pid != 0 {
     rt.dispose_plugin(old_pid)
   }
-  let skills = filter_skills(discover_workspace_skills(fs, workspace, home_dir, extra_skill_dirs), read_live_skills_exclude(fs, home_dir, workspace))
+  var skills = filter_skills(discover_workspace_skills(fs, workspace, home_dir, extra_skill_dirs), read_live_skills_exclude(fs, home_dir, workspace))
+  for bsk in builtin_skills() {
+    var taken = false
+    for sk in skills { if sk.name == bsk.name { taken = true } }
+    if !taken { skills.push(bsk) }
+  }
   if !skills.is_empty() {
-    match rt.mount(skills_plugin(skills)) {
+    match rt.mount(skills_plugin(skills, Some(sh))) {
       Ok(npid) => {
         // xo:allow XO0804 FS discovery and Ambient mount run intentionally outside the PID lock
         sh.pid.with(fn(var p: Int) { p = npid })
