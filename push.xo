@@ -1,0 +1,536 @@
+// Web Push: notifications and Home Screen badges for the Web UI (an iPhone
+// or iPad Home Screen app since iOS 16.4, and desktop browsers).
+//
+// A session that finishes a turn, stops on an error, or waits for an
+// approval or an answer makes a note (PushNote). The process running it
+// keeps the note as the session's "attention" (the badge counts those) and
+// sends it on: to the browsers subscribed to this server (a daemon or hub
+// delivers; RFC 8030 with the payload encrypted as RFC 8291 and the server
+// identified by VAPID, RFC 8292) and up its tunnel to the hub it publishes
+// to (`POST <hub>/tunnel/{tid}/notify`), which does the same. A session
+// someone has open in a visible Web UI page (`POST /push/watch`) sends
+// nothing; opening a session (`POST /push/seen`) clears its attention.
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+/// VAPID's contact (RFC 8292 `sub`): a push service may write to it about
+/// this server's traffic. Apple requires one.
+pub const PUSH_SUBJECT: Str = "https://github.com/xo-lang/hxo"
+/// A session watched this recently (ms) by a visible page sends no push.
+const PUSH_WATCH_MS: Int = 45000
+/// A turn shorter than this (ms) sends no "finished" push: someone who
+/// sent it is still there. Approvals, questions and errors always do.
+pub const PUSH_DONE_MIN_MS: Int = 15000
+const PUSH_MAX_SUBS: Int = 50
+const PUSH_MAX_QUEUE: Int = 100
+/// Hops a note may travel up tunnels (terminal, daemon, hub).
+const PUSH_MAX_HOPS: Int = 4
+
+/// Something a person should know about a session.
+pub struct PushNote {
+  /// done, error, approval, question, test, or clear (the session needs
+  /// nothing now: its attention ends, and nothing is shown).
+  pub kind: Str
+  pub sid: Str = ""
+  pub title: Str = ""
+  pub body: Str = ""
+  pub hops: Int = 0
+} derive Json
+
+/// A browser's subscription (PushSubscription.toJSON): where to post, and
+/// its keys, base64url.
+pub struct PushSub {
+  pub endpoint: Str
+  pub p256dh: Str
+  pub auth: Str
+  pub name: Str = ""
+  pub created_ms: Int = 0
+} derive Json
+
+pub struct PushHub {
+  /// The folder of this server's VAPID key and subscriptions, when this
+  /// process delivers pushes (a daemon or hub); "" otherwise.
+  dir: Mutex[Str]
+  /// This process publishes to a hub: notes go up its tunnel too.
+  forward: Atomic[Bool]
+  /// Notes to deliver here, and to send up.
+  queue: Mutex[List[PushNote]]
+  up: Mutex[List[PushNote]]
+  /// sid -> the last note that wants the person (the badge counts these).
+  attention: Mutex[Map[Str, PushNote]]
+  /// sid -> when a visible page last said it shows the session (ms).
+  watching: Mutex[Map[Str, Int]]
+  /// Serializes the subscription file and the key.
+  file_lock: Mutex[Int]
+}
+
+pub fn new_push_hub() -> PushHub {
+  PushHub{dir: Mutex.new(""), forward: Atomic.new(false), queue: Mutex.new([]), up: Mutex.new([]), attention: Mutex.new({}), watching: Mutex.new({}), file_lock: Mutex.new(0)}
+}
+
+/// Deliver pushes from `dir` (a daemon or hub calls this at start).
+pub fn (h: PushHub) set_dir(dir: Str) uses sync {
+  let _ = h.dir.with(fn(var d: Str) -> Int { d = dir; 0 })
+}
+
+pub fn (h: PushHub) delivers_dir() -> Str uses sync {
+  h.dir.with(fn(d: Str) -> Str { d })
+}
+
+/// Send notes up this process's tunnel to its hub.
+pub fn (h: PushHub) set_forward(on: Bool) uses sync { h.forward.set(on) }
+
+/// Takes a note: records the session's attention, then queues it for
+/// delivery here and for the hub.
+pub fn (h: PushHub) notify(note: PushNote) uses sync {
+  if note.sid != "" && note.kind != "test" {
+    let _ = h.attention.with(fn(var m: Map[Str, PushNote]) -> Int {
+      if note.kind == "clear" { m.remove(note.sid) } else { m.put(note.sid, note) }
+      0
+    })
+  }
+  if note.kind != "clear" && h.delivers_dir() != "" {
+    let _ = h.queue.with(fn(var q: List[PushNote]) -> Int {
+      if q.len() < PUSH_MAX_QUEUE { q.push(note) }
+      0
+    })
+  }
+  if h.forward.get() && note.hops < PUSH_MAX_HOPS && note.kind != "test" {
+    let fwd = PushNote{kind: note.kind, sid: note.sid, title: note.title, body: note.body, hops: note.hops + 1}
+    let _ = h.up.with(fn(var q: List[PushNote]) -> Int {
+      if q.len() < PUSH_MAX_QUEUE { q.push(fwd) }
+      0
+    })
+  }
+}
+
+pub fn (h: PushHub) take_queue() -> List[PushNote] uses sync {
+  h.queue.with(fn(var q: List[PushNote]) -> List[PushNote] {
+    let out = q
+    q = []
+    out
+  })
+}
+
+pub fn (h: PushHub) take_up() -> List[PushNote] uses sync {
+  h.up.with(fn(var q: List[PushNote]) -> List[PushNote] {
+    let out = q
+    q = []
+    out
+  })
+}
+
+/// The number on the app's icon: sessions that want the person.
+pub fn (h: PushHub) badge() -> Int uses sync {
+  h.attention.with(fn(m: Map[Str, PushNote]) -> Int { m.len() })
+}
+
+pub fn (h: PushHub) attention_sids() -> List[Str] uses sync {
+  h.attention.with(fn(m: Map[Str, PushNote]) -> List[Str] { m.keys() })
+}
+
+/// The person opened the session: it wants nothing now.
+pub fn (h: PushHub) seen(sid: Str) uses sync {
+  let _ = h.attention.with(fn(var m: Map[Str, PushNote]) -> Int { m.remove(sid); 0 })
+}
+
+/// A visible page shows the session (now, ms).
+pub fn (h: PushHub) watch(sid: Str, now: Int) uses sync {
+  let _ = h.watching.with(fn(var m: Map[Str, Int]) -> Int {
+    m.put(sid, now)
+    // Forget pages long gone.
+    var old: List[Str] = []
+    for (k, t) in m { if now - t > PUSH_WATCH_MS * 4 { old.push(k) } }
+    for k in old { m.remove(k) }
+    0
+  })
+  h.seen(sid)
+}
+
+pub fn (h: PushHub) watched(sid: Str, now: Int) -> Bool uses sync {
+  if sid == "" { return false }
+  h.watching.with(fn(m: Map[Str, Int]) -> Bool {
+    match m.get(sid) {
+      Some(t) => now - t < PUSH_WATCH_MS
+      None => false
+    }
+  })
+}
+
+// ---- notes from sessions ----
+
+/// A session's note, titled with its name.
+pub fn (st: SessionStore) push_note(sid: Str, kind: Str, body: Str) uses sync {
+  let name = st.sessions.with(fn(m: Map[Str, Session]) -> Str {
+    match m.get(sid) {
+      Some(s) => s.name
+      None => ""
+    }
+  })
+  st.push.notify(PushNote{kind: kind, sid: sid, title: if name.trim() != "" { name.trim() } else { "Hxo" }, body: push_clip(body, 180)})
+}
+
+/// The session wants nothing now (a turn started, an answer came).
+pub fn (st: SessionStore) push_clear(sid: Str) uses sync {
+  st.push.notify(PushNote{kind: "clear", sid: sid})
+}
+
+/// The note for a turn that ended, or None: a canceled turn, one that
+/// waits on an approval (its own note went out), and a short one.
+pub fn push_turn_note(stopped_by: Str, err: Str, waiting_approval: Bool, elapsed_ms: Int, final_text: Str) -> (Str, Str)? {
+  if stopped_by == "canceled" || waiting_approval { return None }
+  if err != "" { return Some(("error", "Stopped with an error: ${err}")) }
+  if elapsed_ms < PUSH_DONE_MIN_MS { return None }
+  let t = final_text.trim()
+  Some(("done", if t == "" { "Finished." } else { "Finished: ${t}" }))
+}
+
+/// s cut to n characters on one line.
+pub fn push_clip(s: Str, n: Int) -> Str {
+  let one = s.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+  let cs = one.runes()
+  if cs.len() <= n { return one }
+  var out = ""
+  for c in cs[0..n - 1] { out = "${out}${c}" }
+  out.trim() + "…"
+}
+
+// ---- VAPID (RFC 8292) ----
+
+pub fn push_key_path(dir: Str) -> Str { path.join(dir, "push-vapid.key") }
+pub fn push_subs_path(dir: Str) -> Str { path.join(dir, "push-subscriptions.json") }
+
+/// This server's VAPID key (a P-256 scalar, base64url in `dir`), made on
+/// first use.
+pub fn load_or_create_vapid(os: Os, h: PushHub, dir: Str) -> crypto.PrivateKey ! Str uses (fs, rand, sync) {
+  let res: Result[crypto.PrivateKey, Str] = h.file_lock.with(fn(_l: Int) -> Result[crypto.PrivateKey, Str] {
+    let p = push_key_path(dir)
+    match os.fs.read_text(p) {
+      Ok(t) => {
+        let d = base64.decode(t.trim(), base64.Base64.RawUrl) ?? e => return Err("${p}: ${e}")
+        return crypto.ecdsa_private_key(crypto.KeyAlg.EcdsaP256, d).map_err(fn(e) { "${p}: ${e}" })
+      }
+      Err(_) => {}
+    }
+    let k = crypto.generate_key(os.rand, crypto.KeyAlg.EcdsaP256) ?? e => return Err("make the push key: ${e}")
+    let d = k.bytes() ?? e => return Err("${e}")
+    let _ = os.fs.create_dir_all(dir).ignore_err("mkdir hxo dir")
+    os.fs.write(p, base64.encode(d, base64.Base64.RawUrl).bytes()) ?? e => return Err("write ${p}: ${e}")
+    let _ = os.fs.set_mode(p, 0o600).ignore_err("chmod push key")
+    Ok(k)
+  })
+  res
+}
+
+/// The key browsers subscribe with (applicationServerKey): the public
+/// point, uncompressed, base64url.
+pub fn vapid_public_b64(k: crypto.PrivateKey) -> Str {
+  let pt = k.public_key().bytes() ?? _ => b""
+  base64.encode(pt, base64.Base64.RawUrl)
+}
+
+/// The push service's origin, which the VAPID token names (`aud`).
+pub fn push_audience(endpoint: Str) -> Str {
+  let i = match endpoint.find("://") {
+    Some(x) => x + 3
+    None => return ""
+  }
+  let rest = endpoint[i..endpoint.len()]
+  let host = match rest.find("/") {
+    Some(j) => rest[0..j]
+    None => rest
+  }
+  endpoint[0..i] + host
+}
+
+/// `Authorization: vapid t=JWT, k=KEY` for a push to `endpoint`, good for 12 hours.
+pub fn vapid_header(os: Os, k: crypto.PrivateKey, endpoint: Str, now_ms: Int) -> Str ! Str uses rand {
+  let hdr = base64.encode("{\"typ\":\"JWT\",\"alg\":\"ES256\"}".bytes(), base64.Base64.RawUrl)
+  let claims = ambient.jobj([
+    ("aud", ambient.jstr(push_audience(endpoint))),
+    ("exp", ambient.jint(now_ms / 1000 + 12 * 3600)),
+    ("sub", ambient.jstr(PUSH_SUBJECT)),
+  ]).encode()
+  let input = "${hdr}.${base64.encode(claims.bytes(), base64.Base64.RawUrl)}"
+  let sig = crypto.sign_raw_ecdsa(os.rand, k, crypto.Hash.Sha256, input.bytes()) ?? e => return Err("${e}")
+  Ok("vapid t=${input}.${base64.encode(sig, base64.Base64.RawUrl)}, k=${vapid_public_b64(k)}")
+}
+
+// ---- payload encryption (RFC 8291, aes128gcm of RFC 8188) ----
+
+/// The message body for a browser of public key `ua_public` (65 bytes)
+/// and secret `auth` (16): one record, from this server's ephemeral key
+/// `as_key` and a random 16 byte `salt`.
+pub fn push_encrypt(as_key: crypto.EcdhPrivateKey, salt: Bytes, ua_public: Bytes, auth: Bytes, plaintext: Bytes) -> Bytes ! Str {
+  if salt.len() != 16 { return Err("salt must be 16 bytes") }
+  if auth.len() != 16 { return Err("auth secret must be 16 bytes") }
+  let ua = crypto.ecdh_public_key(crypto.EcdhCurve.P256, ua_public) ?? e => return Err("browser key: ${e}")
+  let secret = as_key.ecdh(ua) ?? e => return Err("${e}")
+  let as_public = as_key.public_key().bytes()
+  let key_info = Bytes.join(["WebPush: info".bytes(), b"\x00", ua_public, as_public], b"")
+  let ikm = crypto.hkdf(crypto.Hash.Sha256, secret, auth, key_info, 32)
+  let prk = crypto.hkdf_extract(crypto.Hash.Sha256, ikm, salt)
+  let cek = crypto.hkdf_expand(crypto.Hash.Sha256, prk, "Content-Encoding: aes128gcm\x00".bytes(), 16)
+  let nonce = crypto.hkdf_expand(crypto.Hash.Sha256, prk, "Content-Encoding: nonce\x00".bytes(), 12)
+  let aead = crypto.aead_key(crypto.Aead.AesGcm, cek) ?? e => return Err("${e}")
+  let sealed = aead.seal(nonce, Bytes.join([plaintext, b"\x02"], b""))
+  // Header: salt, record size 4096 (big endian), the key's length, the key.
+  Ok(Bytes.join([salt, b"\x00\x00\x10\x00", b"\x41", as_public, sealed], b""))
+}
+
+// ---- subscriptions ----
+
+/// Push services hxo posts to: a subscription elsewhere is refused (the
+/// server would post wherever an endpoint said).
+pub fn push_endpoint_ok(endpoint: Str) -> Bool {
+  if !endpoint.starts_with("https://") || endpoint.len() > 2048 { return false }
+  let host = push_audience(endpoint)["https://".len()..push_audience(endpoint).len()]
+  let h = match host.find(":") {
+    Some(i) => host[0..i]
+    None => host
+  }
+  for suf in ["push.apple.com", "fcm.googleapis.com", "push.services.mozilla.com", "notify.windows.com", "googleapis.com"] {
+    if h == suf || h.ends_with(".${suf}") { return true }
+  }
+  false
+}
+
+pub fn load_push_subs(os: Os, dir: Str) -> List[PushSub] uses fs.read {
+  let t = os.fs.read_text(push_subs_path(dir)) ?? _ => return []
+  json.decode_str[List[PushSub]](t) ?? _ => []
+}
+
+fn save_push_subs(os: Os, dir: Str, subs: List[PushSub]) uses fs {
+  let p = push_subs_path(dir)
+  let _ = os.fs.create_dir_all(dir).ignore_err("mkdir hxo dir")
+  let _ = os.fs.write(p, json.encode_str(subs).bytes()).ignore_err("save push subscriptions")
+  let _ = os.fs.set_mode(p, 0o600).ignore_err("chmod push subscriptions")
+}
+
+/// Adds or replaces (same endpoint) a subscription.
+pub fn add_push_sub(os: Os, h: PushHub, dir: Str, sub: PushSub) -> Str uses (fs, sync) {
+  if !push_endpoint_ok(sub.endpoint) { return "That push service is not one hxo sends to." }
+  let ua = base64.decode(sub.p256dh, base64.Base64.RawUrl) ?? _ => return "The subscription's key is not base64url."
+  let au = base64.decode(sub.auth, base64.Base64.RawUrl) ?? _ => return "The subscription's secret is not base64url."
+  if ua.len() != 65 || au.len() != 16 { return "The subscription's keys have the wrong length." }
+  h.file_lock.with(fn(_l: Int) -> Str {
+    var subs: List[PushSub] = []
+    for s in load_push_subs(os, dir) { if s.endpoint != sub.endpoint { subs.push(s) } }
+    subs.push(sub)
+    while subs.len() > PUSH_MAX_SUBS { let _ = subs.remove_at(0) }
+    save_push_subs(os, dir, subs)
+    ""
+  })
+}
+
+/// Removes subscriptions by endpoint; how many went.
+pub fn remove_push_subs(os: Os, h: PushHub, dir: Str, endpoints: List[Str]) -> Int uses (fs, sync) {
+  h.file_lock.with(fn(_l: Int) -> Int {
+    let all = load_push_subs(os, dir)
+    var keep: List[PushSub] = []
+    for s in all { if !endpoints.contains(s.endpoint) { keep.push(s) } }
+    if keep.len() != all.len() { save_push_subs(os, dir, keep) }
+    all.len() - keep.len()
+  })
+}
+
+// ---- delivery ----
+
+/// The JSON the service worker reads (web/sw.js).
+pub fn push_payload(note: PushNote, badge: Int) -> Str {
+  ambient.jobj([
+    ("kind", ambient.jstr(note.kind)),
+    ("sid", ambient.jstr(note.sid)),
+    ("title", ambient.jstr(note.title)),
+    ("body", ambient.jstr(note.body)),
+    ("badge", ambient.jint(badge)),
+    ("url", ambient.jstr(if note.sid != "" { "/s/${note.sid}" } else { "/" })),
+  ]).encode()
+}
+
+/// Posts one message to one browser: the push service's HTTP status, or Err.
+pub fn send_push(os: Os, c: http.Client, k: crypto.PrivateKey, sub: PushSub, payload: Str, urgent: Bool, now_ms: Int) -> Int ! Str uses (net.dial, rand) {
+  let ua = base64.decode(sub.p256dh, base64.Base64.RawUrl) ?? e => return Err("${e}")
+  let au = base64.decode(sub.auth, base64.Base64.RawUrl) ?? e => return Err("${e}")
+  let eph = crypto.ecdh_generate_key(os.rand, crypto.EcdhCurve.P256)
+  let body = push_encrypt(eph, os.rand.bytes(16), ua, au, payload.bytes())?
+  let auth = vapid_header(os, k, sub.endpoint, now_ms)?
+  let req = http.new_request("POST", sub.endpoint, {
+    "Authorization": auth,
+    "Content-Encoding": "aes128gcm",
+    "Content-Type": "application/octet-stream",
+    "TTL": "86400",
+    "Urgency": if urgent { "high" } else { "normal" },
+  }, body)
+  let resp = c.send(req) ?? e => return Err("${e}")
+  Ok(resp.status)
+}
+
+/// Sends one note to every subscription here; drops those the push service
+/// says are gone (404, 410). The number sent, and the errors.
+pub fn deliver_push(os: Os, h: PushHub, dir: Str, note: PushNote, only: Str = "") -> (Int, List[Str]) uses (clock, fs, net.dial, rand, sync) {
+  let subs = load_push_subs(os, dir)
+  if subs.is_empty() { return (0, []) }
+  let k = load_or_create_vapid(os, h, dir) ?? e => return (0, [e])
+  let c = http.client(os.net, 15s)
+  let payload = push_payload(note, h.badge())
+  let urgent = note.kind == "approval" || note.kind == "question" || note.kind == "test"
+  let now = os.clock.now().unix_millis()
+  var sent = 0
+  var errs: List[Str] = []
+  var gone: List[Str] = []
+  for s in subs {
+    if only != "" && s.endpoint != only { continue }
+    match send_push(os, c, k, s, payload, urgent, now) {
+      Ok(code) => {
+        if code >= 200 && code < 300 {
+          sent += 1
+        } else if code == 404 || code == 410 {
+          gone.push(s.endpoint)
+        } else {
+          errs.push("${push_audience(s.endpoint)}: HTTP ${code}")
+        }
+      }
+      Err(e) => errs.push("${push_audience(s.endpoint)}: ${e}")
+    }
+  }
+  if !gone.is_empty() { let _ = remove_push_subs(os, h, dir, gone) }
+  (sent, errs)
+}
+
+/// Delivers queued notes while `alive` (a daemon or hub runs it).
+pub fn run_push_loop(os: Os, h: PushHub, alive: Atomic[Bool]) uses (clock, fs, net.dial, rand, stdio, sync) {
+  let dir = h.delivers_dir()
+  if dir == "" { return }
+  while alive.get() {
+    let now = os.clock.now().unix_millis()
+    for n in h.take_queue() {
+      // Someone has it open: they see it, and it wants nothing more.
+      if h.watched(n.sid, now) {
+        h.seen(n.sid)
+        continue
+      }
+      let (_, errs) = deliver_push(os, h, dir, n)
+      for e in errs { os.stdio.println("push: ${e}") }
+    }
+    os.clock.sleep(300ms)
+  }
+}
+
+// ---- the Web UI's side ----
+
+const WEB_SW_JS: Str = embed("web/sw.js")
+const ICON_180: Bytes = embed("web/icon-180.png")
+const ICON_192: Bytes = embed("web/icon-192.png")
+const ICON_512: Bytes = embed("web/icon-512.png")
+
+/// Files a browser fetches without the sign-in cookie (a Home Screen
+/// app's manifest, icons and service worker): served to anyone.
+pub fn push_public_path(p: Str) -> Bool {
+  p == "/manifest.webmanifest" || p == "/sw.js" || p == "/apple-touch-icon.png" || p == "/assets/icon-180.png" || p == "/assets/icon-192.png" || p == "/assets/icon-512.png"
+}
+
+/// The web app manifest: a Home Screen app, standalone (iOS sends push
+/// only to one).
+pub fn web_manifest(title: Str) -> Str {
+  let icon = fn(n: Int, purpose: Str) -> json.Value {
+    ambient.jobj([("src", ambient.jstr("/assets/icon-${n}.png")), ("sizes", ambient.jstr("${n}x${n}")), ("type", ambient.jstr("image/png")), ("purpose", ambient.jstr(purpose))])
+  }
+  ambient.jobj([
+    ("id", ambient.jstr("/")),
+    ("name", ambient.jstr(title)),
+    ("short_name", ambient.jstr(title)),
+    ("start_url", ambient.jstr("/")),
+    ("scope", ambient.jstr("/")),
+    ("display", ambient.jstr("standalone")),
+    ("background_color", ambient.jstr("#1F1C18")),
+    ("theme_color", ambient.jstr("#1F1C18")),
+    ("icons", ambient.jlist([icon(192, "any"), icon(512, "any"), icon(512, "maskable")])),
+  ]).encode()
+}
+
+fn png_resp(bs: Bytes) -> http.Response {
+  http.Response{status: 200, headers: {"Content-Type": "image/png", "Cache-Control": "public, max-age=86400"}, body: bs}
+}
+
+/// `/push/*` (signed in), the manifest, icons and service worker.
+pub fn mount_push_routes(os: Os, var r: http.Router, h: PushHub, title: Str) uses (clock, fs, net.dial, rand, sync) {
+  r.handle("GET /manifest.webmanifest", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.text(200, web_manifest(title)).with_header("Content-Type", "application/manifest+json").with_header("Cache-Control", "no-cache"))
+  })
+  r.handle("GET /sw.js", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.text(200, WEB_SW_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", "no-cache").with_header("Service-Worker-Allowed", "/"))
+  })
+  r.handle("GET /apple-touch-icon.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_180)) })
+  r.handle("GET /assets/icon-180.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_180)) })
+  r.handle("GET /assets/icon-192.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_192)) })
+  r.handle("GET /assets/icon-512.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_512)) })
+
+  // The key to subscribe with; 404 where this process sends no pushes.
+  r.handle("GET /push/key", fn(_req: http.Request) -> http.Response ! Str {
+    let dir = h.delivers_dir()
+    if dir == "" { return Ok(json_err(404, "This server sends no notifications: open the Web UI of hxo daemon or hxo hub.")) }
+    let k = load_or_create_vapid(os, h, dir) ?? e => return Ok(json_err(500, e))
+    Ok(json_resp(200, ambient.jobj([("key", ambient.jstr(vapid_public_b64(k)))]).encode()))
+  })
+  r.handle("GET /push/state", fn(_req: http.Request) -> http.Response ! Str {
+    let dir = h.delivers_dir()
+    var subs: List[json.Value] = []
+    if dir != "" {
+      for s in load_push_subs(os, dir) {
+        subs.push(ambient.jobj([("endpoint", ambient.jstr(s.endpoint)), ("name", ambient.jstr(s.name)), ("created_ms", ambient.jint(s.created_ms)), ("service", ambient.jstr(push_audience(s.endpoint)))]))
+      }
+    }
+    var att: List[json.Value] = []
+    for sid in h.attention_sids() { att.push(ambient.jstr(sid)) }
+    Ok(json_resp(200, ambient.jobj([
+      ("available", ambient.jbool(dir != "")),
+      ("badge", ambient.jint(h.badge())),
+      ("attention", ambient.jlist(att)),
+      ("subscriptions", ambient.jlist(subs)),
+    ]).encode()))
+  })
+  r.handle("POST /push/subscribe", fn(req: http.Request) -> http.Response ! Str {
+    let dir = h.delivers_dir()
+    if dir == "" { return Ok(json_err(404, "This server sends no notifications.")) }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let sub = PushSub{endpoint: ambient.get_str(v, "endpoint"), p256dh: ambient.get_str(v, "p256dh"), auth: ambient.get_str(v, "auth"), name: push_clip(ambient.get_str(v, "name"), 60), created_ms: os.clock.now().unix_millis()}
+    let bad = add_push_sub(os, h, dir, sub)
+    if bad != "" { return Ok(json_err(400, bad)) }
+    Ok(json_resp(200, "{\"ok\":true}"))
+  })
+  r.handle("POST /push/unsubscribe", fn(req: http.Request) -> http.Response ! Str {
+    let dir = h.delivers_dir()
+    if dir == "" { return Ok(json_resp(200, "{\"removed\":0}")) }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let n = remove_push_subs(os, h, dir, [ambient.get_str(v, "endpoint")])
+    Ok(json_resp(200, ambient.jobj([("removed", ambient.jint(n))]).encode()))
+  })
+  r.handle("POST /push/test", fn(req: http.Request) -> http.Response ! Str {
+    let dir = h.delivers_dir()
+    if dir == "" { return Ok(json_err(404, "This server sends no notifications.")) }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let note = PushNote{kind: "test", title: "Hxo", body: "Notifications work on this device."}
+    let (sent, errs) = deliver_push(os, h, dir, note, ambient.get_str(v, "endpoint"))
+    if sent == 0 {
+      return Ok(json_err(502, if errs.is_empty() { "No subscription of this device is on the server; turn notifications on again." } else { errs.join("; ") }))
+    }
+    Ok(json_resp(200, ambient.jobj([("sent", ambient.jint(sent))]).encode()))
+  })
+  // The person opened a session; a visible page shows one.
+  r.handle("POST /push/seen", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    h.seen(ambient.get_str(v, "sid"))
+    Ok(json_resp(200, ambient.jobj([("badge", ambient.jint(h.badge()))]).encode()))
+  })
+  r.handle("POST /push/watch", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let sid = ambient.get_str(v, "sid")
+    if sid != "" { h.watch(sid, os.clock.now().unix_millis()) }
+    Ok(json_resp(200, ambient.jobj([("badge", ambient.jint(h.badge()))]).encode()))
+  })
+}

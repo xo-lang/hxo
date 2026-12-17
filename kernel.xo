@@ -1072,6 +1072,8 @@ fn run_hxo_turn_held(
   var pending_apr: ApprovalRequest? = None
   var turn_i = 0
   let run_t0_ms = os.clock.now().unix_millis()
+  // A turn runs: the session wants nothing from the person now (push.xo).
+  st.push_clear(sid)
 
   while cfg.max_turns <= 0 || turn_i < cfg.max_turns {
     if s.cancel_flag.get() {
@@ -1842,6 +1844,10 @@ fn run_hxo_turn_held(
     ("stopped_by", ambient.jstr(if run_err != "" { "error" } else { stopped_by })),
   ]).encode(), final_s.messages.len())
   let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist hxo session")
+  match push_turn_note(stopped_by, run_err, pending_apr.is_some(), s.updated_ms - run_t0_ms, final_text) {
+    Some((pk, pbody)) => st.push_note(sid, pk, pbody)
+    None => {}
+  }
   rt.emit("turn_finished", ambient.jobj([
     ("ts_ms", ambient.jint(s.updated_ms)),
     ("session_id", ambient.jstr(sid)),

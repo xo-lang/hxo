@@ -3434,6 +3434,7 @@ async function selectSession(sid, pushUrl, keepDraft, resync) {
     stickToBottom(sid);
   }
   connectStream(sid);
+  pushWatch('watch');
 }
 
 function connectStream(sid) {
@@ -4538,6 +4539,7 @@ const SETTINGS_PAGES = [
   { id: 'appearance', label: 'Appearance', sub: 'Colors of the Web UI.' },
   { id: 'plugins', label: 'Plugins', sub: 'Ambient plugins of this server. A change applies at once, with no restart.' },
   { id: 'access', label: 'Access', sub: 'How this browser is signed in to the server.' },
+  { id: 'notifications', label: 'Notifications', sub: 'Alerts on this device when a conversation finishes or waits for you, and the count on the app icon.' },
   { id: 'updates', label: 'Updates', sub: 'The hxo this server runs, and newer builds from GitHub releases.' },
   { id: 'conversation', label: 'This conversation', sub: 'Actions for the open conversation.', needsSession: true },
 ];
@@ -4647,6 +4649,9 @@ function renderSettings() {
     loadDevices();
     body += settingsGroup('This browser', settingsRow('Sign out', 'Forget the access token in this browser. To come back, sign in with the token again (hxo daemon token on the machine running the server).',
       '<button class="btn btn-sm btn-danger" onclick="signOut()">Sign out</button>'));
+  } else if (settingsPage === 'notifications') {
+    body += '<div id="set-push"><p class="set-sub">Loading…</p></div>';
+    loadPushSettings();
   } else if (settingsPage === 'updates') {
     body += '<div id="set-updates"><p class="set-sub">Loading…</p></div>';
     loadUpdates();
@@ -4739,6 +4744,147 @@ async function updateAction(kind) {
   }
   loadUpdates(r.ok ? '' : ((r.data && r.data.error) || 'The server refused.'));
 }
+// Notifications (push.xo, web/sw.js): this device subscribes to the
+// server's Web Push messages; a conversation that finishes, stops on an
+// error, or waits for an approval or an answer sends one, and the Home
+// Screen icon counts the conversations waiting. iOS and iPadOS send them
+// only to the Home Screen app (16.4 and later).
+async function pushRegistration() {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return null;
+  try { return await navigator.serviceWorker.register('/sw.js', { scope: '/' }); } catch (_) { return null; }
+}
+function pushDeviceName() {
+  const ua = navigator.userAgent;
+  const kind = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 'iPad'
+    : /Android/.test(ua) ? 'Android' : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : 'Browser';
+  const app = isHomeScreenApp() ? 'Home Screen app' : /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'browser';
+  return `${kind} · ${app}`;
+}
+async function currentPushSub() {
+  const reg = await pushRegistration();
+  if (!reg || !reg.pushManager) return null;
+  return reg.pushManager.getSubscription().catch(() => null);
+}
+async function loadPushSettings(msg) {
+  const host = el('set-push');
+  if (!host || settingsPage !== 'notifications') return;
+  const st = await api('/push/state');
+  if (!el('set-push') || settingsPage !== 'notifications') return;
+  if (!st.ok) { host.innerHTML = '<p class="set-sub">This server has no notification support (an older hxo).</p>'; return; }
+  const d = st.data;
+  const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+  let rows = '';
+  if (!d.available) {
+    rows = settingsRow('Not sent by this server', 'Notifications come from hxo daemon or hxo hub; open the Web UI of one of those.', '');
+  } else if (!supported && isIOS() && !isHomeScreenApp()) {
+    rows = settingsRow('Add Hxo to your Home Screen first', 'On iPhone and iPad, notifications and the icon badge work in the Home Screen app (iOS 16.4 or later). Add it, open it from the Home Screen, sign in, then turn them on here.',
+      '<button class="btn btn-sm btn-accent" onclick="showInstallHelp()">How</button>');
+  } else if (!supported) {
+    rows = settingsRow('Not available here', window.isSecureContext ? 'This browser has no Web Push.' : 'Browsers allow notifications only on a secure page: open this server over HTTPS (a Fly.io hub at its .fly.dev address) or on localhost.', '');
+  } else {
+    const sub = await currentPushSub();
+    const mine = sub && (d.subscriptions || []).some((x) => x.endpoint === sub.endpoint);
+    if (Notification.permission === 'denied') {
+      rows = settingsRow('Blocked', isIOS() ? 'Turn them on in the Settings app: Notifications, then Hxo.' : 'This browser blocks notifications for this site; allow them in its site settings.', '');
+    } else if (mine) {
+      rows = settingsRow('On for this device', 'Alerts when a conversation finishes a turn of 15 seconds or more, stops on an error, or waits for your approval or answer; none for a conversation you have open.',
+        '<button class="btn btn-sm" onclick="pushTest()">Send a test</button> <button class="btn btn-sm btn-danger" onclick="pushOff()">Turn off</button>');
+    } else {
+      rows = settingsRow('Off for this device', 'Alerts when a conversation finishes, stops on an error, or waits for your approval or answer, and the number of those on the app icon.',
+        '<button class="btn btn-sm btn-accent" onclick="pushOn()">Turn on</button>');
+    }
+  }
+  let html = (msg ? `<p class="set-sub">${esc(msg)}</p>` : '') + settingsGroup('This device', rows, '');
+  const subs = d.subscriptions || [];
+  if (subs.length) {
+    const when = (ms) => ms ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+    html += settingsGroup(`Devices <span class="set-count">${subs.length}</span>`, subs.map((x, i) => settingsRow(esc(x.name || 'Device'),
+      `Since ${esc(when(x.created_ms))} · ${esc(x.service)}`,
+      `<button class="btn btn-sm btn-danger" onclick="pushRemove(${i})">Remove</button>`)).join(''), '');
+    window._pushSubs = subs;
+  }
+  host.innerHTML = html;
+}
+async function pushOn() {
+  try {
+    // iOS asks only from a tap, and before anything else awaits.
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') return loadPushSettings('Notifications were not allowed.');
+    const reg = await pushRegistration();
+    if (!reg) return loadPushSettings('The service worker did not start.');
+    await navigator.serviceWorker.ready;
+    const k = await api('/push/key');
+    if (!k.ok) return loadPushSettings((k.data && k.data.error) || 'The server has no push key.');
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pkB64(k.data.key) });
+    const j = sub.toJSON();
+    const r = await api('/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, name: pushDeviceName() }) });
+    loadPushSettings(r.ok ? 'Notifications are on.' : ((r.data && r.data.error) || 'The server refused the subscription.'));
+    syncBadge();
+  } catch (e) {
+    loadPushSettings(`Could not turn them on: ${e && e.message ? e.message : e}`);
+  }
+}
+async function pushOff() {
+  const sub = await currentPushSub();
+  if (sub) {
+    await api('/push/unsubscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+    await sub.unsubscribe().catch(() => null);
+  }
+  loadPushSettings('Notifications are off for this device.');
+}
+async function pushTest() {
+  const sub = await currentPushSub();
+  if (!sub) return loadPushSettings('This device has no subscription; turn notifications on.');
+  const r = await api('/push/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+  loadPushSettings(r.ok ? 'Sent. It shows when this app is in the background or closed, as well.' : ((r.data && r.data.error) || 'The test was not sent.'));
+}
+async function pushRemove(i) {
+  const x = (window._pushSubs || [])[i];
+  if (!x) return;
+  await api('/push/unsubscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: x.endpoint }) });
+  const sub = await currentPushSub();
+  if (sub && sub.endpoint === x.endpoint) await sub.unsubscribe().catch(() => null);
+  loadPushSettings();
+}
+// The app icon's badge: conversations that finished or wait for the person.
+function setBadge(n) {
+  if (!navigator.setAppBadge) return;
+  (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
+}
+async function syncBadge() {
+  const r = await api('/push/state').catch(() => null);
+  if (r && r.ok) setBadge(r.data.badge || 0);
+}
+// A session shown in a visible, focused page: the server sends no push for
+// it, clears its badge count, and its notifications go away.
+function pageShowsSession() {
+  return !!state.sid && document.visibilityState === 'visible' && (document.hasFocus() || isHomeScreenApp());
+}
+async function pushWatch(kind) {
+  if (!pageShowsSession()) return;
+  const sid = state.sid;
+  const r = await api(`/push/${kind}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sid }) }).catch(() => null);
+  if (r && r.ok && typeof r.data.badge === 'number') setBadge(r.data.badge);
+  const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration().catch(() => null);
+  if (reg && reg.getNotifications) {
+    const ns = await reg.getNotifications({ tag: sid }).catch(() => []);
+    for (const n of ns) n.close();
+  }
+}
+setInterval(() => pushWatch('watch'), 20000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { pushWatch('watch'); syncBadge(); } });
+window.addEventListener('focus', () => pushWatch('watch'));
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  pushRegistration();
+  // A tapped notification opens its conversation in this window.
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    const d = e.data || {};
+    if (d.type === 'open' && d.sid) selectSession(d.sid, true);
+  });
+}
+syncBadge();
+
 // Computers connected with `hxo daemon --hub URL` (device.xo): each may
 // publish its sessions here; removing one refuses it at once.
 async function loadDevices() {

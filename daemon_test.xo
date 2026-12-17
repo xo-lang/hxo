@@ -293,3 +293,37 @@ test "only a hub takes computers: a daemon refuses device sign-up and credential
   }, os)
   expect(rc) == 0
 }
+
+test "a Home Screen app's files need no sign-in; push routes do; a computer's note reaches the hub" uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_push_${o.clock.now().unix_millis()}"
+    let ws = "${base}/w"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let st = new_session_store("${base}/home/projects/${encode_workspace_slug(ws)}", "${base}/home")
+    st.push.set_dir("${base}/home")
+    let cfg = HxoConfig{workspace: ws, model: "qwen4", models: ["qwen4"]}
+    let th = new_tunnel_hub()
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, Some(th), None, None, None, true)
+    let get = fn(p: Str, h: Map[Str, Str]) -> http.Response { r.call(http.new_request("GET", "http://127.0.0.1${p}", h, b"")) }
+    let anon = {"Host": "127.0.0.1"}
+    let authed = {"Host": "127.0.0.1", "Authorization": "Bearer tok"}
+    for p in ["/manifest.webmanifest", "/sw.js", "/assets/icon-192.png", "/apple-touch-icon.png"] {
+      expect(get(p, anon).status) == 200
+    }
+    expect(get("/manifest.webmanifest", anon).body.to_str_lossy().contains("\"display\":\"standalone\"")) == true
+    expect(get("/push/state", anon).status) == 401
+    expect(get("/push/key", authed).status) == 200
+    // A computer's note: the hub's badge counts it; opening the session clears it.
+    let t = th.add("laptop")
+    let note = http.new_request("POST", "http://127.0.0.1/tunnel/${t.id}/notify", {"Host": "127.0.0.1", "Authorization": "Bearer tok", "Content-Type": "application/json"}, "{\"kind\":\"question\",\"sid\":\"s9\",\"title\":\"T\",\"body\":\"B\",\"hops\":1}".bytes())
+    expect(r.call(note).status) == 200
+    expect(get("/push/state", authed).body.to_str_lossy().contains("\"badge\":1")) == true
+    let seen = http.new_request("POST", "http://127.0.0.1/push/seen", {"Host": "127.0.0.1", "Authorization": "Bearer tok", "Content-Type": "application/json"}, "{\"sid\":\"s9\"}".bytes())
+    expect(r.call(seen).body.to_str_lossy()) == "{\"badge\":0}"
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

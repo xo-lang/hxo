@@ -281,6 +281,8 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
       }
       return http.empty(303).with_header("Location", next_path).with_cookie(token_cookie(req, host, token, SIGNIN_COOKIE_DAYS * 86400))
     }
+    // A Home Screen app's manifest, icons and service worker come without the cookie.
+    if req.method == "GET" && push_public_path(req.path) { return next(req) }
     if !request_has_token(req, token) {
       if req.method == "GET" && (req.path == "/" || req.path.starts_with("/s/") || req.path == "/signin" || req.path == "/device") {
         let next_path = if req.path == "/signin" {

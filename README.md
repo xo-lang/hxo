@@ -122,6 +122,14 @@ scripts/deploy_fly.sh                   # first run creates the app, volume, and
 
 The token is kept in `~/.hxo/fly-hub-token`. See [`deploy/fly/README.md`](deploy/fly/README.md).
 
+### Notifications and badges
+
+The Web UI sends notifications when a conversation finishes a turn of 15 seconds or more, stops on an error, or waits for your approval or an answer. The app icon's badge counts the conversations waiting for you. Nothing is sent for a conversation open in a visible page, and opening a conversation clears it from the badge.
+
+Turn them on per device in Settings, Notifications. On iPhone and iPad (iOS 16.4 or later) they work only in the Home Screen app: add the Web UI to your Home Screen, open it from there, sign in, then turn them on. Browsers allow them only over HTTPS or on localhost, so a phone uses a hub (for example on Fly.io).
+
+A session's note travels the same way its requests do: a terminal hands it to its daemon, and a daemon to its hub. Each `hxo daemon` and `hxo hub` sends Web Push (RFC 8291 encryption, VAPID signing) to the browsers subscribed to it. Its key is `~/.hxo/push-vapid.key` and its subscriptions are in `~/.hxo/push-subscriptions.json`. It posts only to the browser push services (Apple, Google, Mozilla, Microsoft).
+
 ### Web UI features
 
 Live streaming, Markdown and Mermaid rendering, image attachments, slash commands, token and cost meters, projects with a folder browser, plugin toggles, light and dark palettes, a **Team** panel for peer messaging, and Markdown export.

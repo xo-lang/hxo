@@ -3721,7 +3721,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
           if rc_wanted || self_attach {
             let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
             let rc_name = "${path.base(canonicalize_path(os.fs, cfg.workspace))} (pid ${os.proc.pid()})"
-            wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick)) })
+            wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), None, Some(st.push)) })
           }
           if self_attach {
             let cur_c = read_cfg_box(cfg_box)
@@ -4251,7 +4251,10 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       // Publishing to a hub (--hub, /connect): reconnects on its own.
       let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
       let rc_name = computer_name(os)
-      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel)) })
+      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push)) })
+      // Notifications and badges for the browsers subscribed here (push.xo).
+      st.push.set_dir(hxo_dir)
+      wsc.spawn(fn() { run_push_loop(os, st.push, waker_alive) })
       // Updates: checks, installs in auto mode, restarts on a new build when
       // idle; as a hub it tells its computers when to follow, as a computer
       // it waits for its hub (hubs update first).

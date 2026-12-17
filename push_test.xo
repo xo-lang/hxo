@@ -1,0 +1,145 @@
+// Tests for push.xo: RFC 8291's example, the VAPID token, notes and
+// badges, and delivery to a mock push service that decrypts what it gets.
+use std/base64
+use std/crypto
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+fn b64u(s: Str) -> Bytes { base64.decode(s.replace(" ", ""), base64.Base64.RawUrl) ?? _ => b"" }
+
+test "payload encryption matches RFC 8291's example" {
+  let as_key = crypto.ecdh_private_key(crypto.EcdhCurve.P256, b64u("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")) ?? _ => fault("as key")
+  let ua_public = b64u("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
+  let got = push_encrypt(as_key, b64u("DGv6ra1nlYgDCS1FRnbzlw"), ua_public, b64u("BTBZMqHH6r4Tts7J_aSIgg"), "When I grow up, I want to be a watermelon".bytes()) ?? e => fault(e)
+  let header = b64u("DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z 9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml mlMoZIIgDll6e3vCYLocInmYWAmS6Tlz AC8wEqKK6PBru3jl7A8")
+  let ct = b64u("8pfeW0KbunFT06SuDKoJH9Ql87S1QUrd irN6GcG7sFz1y1sqLgVi1VhjVkHsUoEs bI_0LpXMuGvnzQ")
+  expect(got.len()) == header.len() + ct.len()
+  expect(base64.encode(got, base64.Base64.RawUrl)) == base64.encode(Bytes.join([header, ct], b""), base64.Base64.RawUrl)
+}
+
+test "notes: attention counts for the badge; a turn's note" {
+  let h = new_push_hub()
+  h.notify(PushNote{kind: "done", sid: "a"})
+  h.notify(PushNote{kind: "approval", sid: "b"})
+  h.notify(PushNote{kind: "question", sid: "b"})
+  expect(h.badge()) == 2
+  // Nothing delivers here, nothing goes up: queues stay empty.
+  expect(h.take_queue().len()) == 0
+  expect(h.take_up().len()) == 0
+  h.notify(PushNote{kind: "clear", sid: "a"})
+  expect(h.badge()) == 1
+  h.set_dir("/nonexistent")
+  h.set_forward(true)
+  h.notify(PushNote{kind: "done", sid: "c", hops: 1})
+  h.notify(PushNote{kind: "clear", sid: "c"})
+  expect(h.take_queue().len()) == 1
+  let up = h.take_up()
+  expect(up.len()) == 2
+  expect(up[0].hops) == 2
+  h.notify(PushNote{kind: "done", sid: "d", hops: 4})
+  expect(h.take_up().len()) == 0
+  h.watch("b", 1000)
+  expect(h.badge()) == 1
+  expect(h.watched("b", 30000)) == true
+  expect(h.watched("b", 60000)) == false
+  expect(push_turn_note("canceled", "", false, 60000, "x").is_none()) == true
+  expect(push_turn_note("done", "", true, 60000, "x").is_none()) == true
+  expect(push_turn_note("done", "", false, 2000, "x").is_none()) == true
+  expect(push_turn_note("done", "boom", false, 10, "").or_fault("test").0) == "error"
+  expect(push_turn_note("max_turns", "", false, 60000, " All set. ").or_fault("test").1) == "Finished: All set."
+  expect(push_clip("a\nb   ", 10)) == "a b"
+  expect(push_clip("abcdefghijkl", 5)) == "abcd…"
+}
+
+test "push services: only known ones, https" {
+  expect(push_endpoint_ok("https://web.push.apple.com/QGx")) == true
+  expect(push_endpoint_ok("https://fcm.googleapis.com/fcm/send/x")) == true
+  expect(push_endpoint_ok("https://updates.push.services.mozilla.com/wpush/v2/x")) == true
+  expect(push_endpoint_ok("http://web.push.apple.com/x")) == false
+  expect(push_endpoint_ok("https://evil.example/web.push.apple.com")) == false
+  expect(push_endpoint_ok("https://push.apple.com.evil.example/x")) == false
+  expect(push_audience("https://web.push.apple.com/QGx/y")) == "https://web.push.apple.com"
+}
+
+/// What a browser does with a message: RFC 8291 decryption with its key.
+fn ua_decrypt(ua: crypto.EcdhPrivateKey, auth: Bytes, body: Bytes) -> Str ! Str {
+  let salt = body[0..16]
+  let idlen = Int(body[20])
+  let as_public = body[21..21 + idlen]
+  let sealed = body[21 + idlen..body.len()]
+  let asp = crypto.ecdh_public_key(crypto.EcdhCurve.P256, as_public) ?? e => return Err("${e}")
+  let secret = ua.ecdh(asp) ?? e => return Err("${e}")
+  let key_info = Bytes.join(["WebPush: info".bytes(), b"\x00", ua.public_key().bytes(), as_public], b"")
+  let ikm = crypto.hkdf(crypto.Hash.Sha256, secret, auth, key_info, 32)
+  let prk = crypto.hkdf_extract(crypto.Hash.Sha256, ikm, salt)
+  let cek = crypto.hkdf_expand(crypto.Hash.Sha256, prk, "Content-Encoding: aes128gcm\x00".bytes(), 16)
+  let nonce = crypto.hkdf_expand(crypto.Hash.Sha256, prk, "Content-Encoding: nonce\x00".bytes(), 12)
+  let aead = crypto.aead_key(crypto.Aead.AesGcm, cek) ?? e => return Err("${e}")
+  let plain = aead.open(nonce, sealed) ?? e => return Err("${e}")
+  if plain.len() == 0 || Int(plain[plain.len() - 1]) != 2 { return Err("no padding delimiter") }
+  Ok(plain[0..plain.len() - 1].to_str_lossy())
+}
+
+test "delivery: encrypted, VAPID signed; a gone subscription is dropped" uses (clock, fs, net.listen, net.dial, rand, sync) {
+  let dir = "/tmp/hxo_push_e2e_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(dir)?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ua = crypto.ecdh_generate_key(o.rand, crypto.EcdhCurve.P256)
+    let auth = o.rand.bytes(16)
+    let got: Mutex[List[(Str, Str)]] = Mutex.new([])
+    var mr = http.router()
+    mr.handle("POST /push/{id}", fn(r: http.Request) -> http.Response ! Str {
+      if r.param("id") == "gone" { return Ok(http.text(410, "gone")) }
+      let text = ua_decrypt(ua, auth, r.body) ?? e => "ERR ${e}"
+      let az = r.header("Authorization") ?? ""
+      let _ = got.with(fn(var l: List[(Str, Str)]) -> Int { l.push((text, az)); 0 })
+      Ok(http.text(201, ""))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base = "http://${ln.addr()}/push"
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock push stop") })
+      let h = new_push_hub()
+      h.set_dir(dir)
+      // A subscription is checked before it is kept.
+      expect(add_push_sub(o, h, dir, PushSub{endpoint: "${base}/x", p256dh: "", auth: ""}).contains("push service")) == true
+      // Written directly: the mock service is not a real one.
+      let subs = [
+        PushSub{endpoint: "${base}/ok", p256dh: base64.encode(ua.public_key().bytes(), base64.Base64.RawUrl), auth: base64.encode(auth, base64.Base64.RawUrl)},
+        PushSub{endpoint: "${base}/gone", p256dh: base64.encode(ua.public_key().bytes(), base64.Base64.RawUrl), auth: base64.encode(auth, base64.Base64.RawUrl)},
+      ]
+      o.fs.write(push_subs_path(dir), json.encode_str(subs).bytes())?
+      h.notify(PushNote{kind: "approval", sid: "s1", title: "Fix the build", body: "Needs your OK: Bash"})
+      let (sent, errs) = deliver_push(o, h, dir, PushNote{kind: "approval", sid: "s1", title: "Fix the build", body: "Needs your OK: Bash"})
+      expect(sent) == 1
+      expect(errs.len()) == 0
+      expect(load_push_subs(o, dir).len()) == 1
+      let l = got.with(fn(l: List[(Str, Str)]) -> List[(Str, Str)] { l })
+      expect(l.len()) == 1
+      let v = json.parse_value(l[0].0) ?? _ => ambient.jobj([])
+      expect(ambient.get_str(v, "title")) == "Fix the build"
+      expect(ambient.get_str(v, "url")) == "/s/s1"
+      expect(ambient.get_int(v, "badge", 0)) == 1
+      // The token verifies with the key browsers subscribed with.
+      let az = l[0].1
+      expect(az.starts_with("vapid t=")) == true
+      let k = load_or_create_vapid(o, h, dir) ?? e => fault(e)
+      let tok = az["vapid t=".len()..az.find(", k=").or_fault("test")]
+      expect(az.ends_with(", k=${vapid_public_b64(k)}")) == true
+      let dot = tok.rfind(".").or_fault("test")
+      let sig = base64.decode(tok[dot + 1..tok.len()], base64.Base64.RawUrl) ?? _ => b""
+      expect(crypto.verify_raw_ecdsa(k.public_key(), crypto.Hash.Sha256, tok[0..dot].bytes(), sig)) == true
+      let claims = base64.decode(tok[tok.find(".").or_fault("test") + 1..dot], base64.Base64.RawUrl) ?? _ => b""
+      expect(claims.to_str_lossy().contains("\"aud\":\"http://${ln.addr()}\"")) == true
+      // The key is kept: the same one next time.
+      expect(vapid_public_b64(load_or_create_vapid(o, h, dir) ?? e => fault(e))) == vapid_public_b64(k)
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

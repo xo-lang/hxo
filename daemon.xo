@@ -435,7 +435,7 @@ pub fn build_daemon_router(
     relay_request(os.net, req, owner)
   })
   match tunnels {
-    Some(h) => mount_tunnel_routes(os, r, h, server_alive, if is_hub { Some(devices) } else { None })
+    Some(h) => mount_tunnel_routes(os, r, h, server_alive, if is_hub { Some(devices) } else { None }, Some(st.push))
     None => {}
   }
 
@@ -761,6 +761,8 @@ pub fn build_daemon_router(
   r.handle("GET /assets/app.js", fn(_req: http.Request) -> http.Response ! Str {
     Ok(http.text(200, WEB_APP_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", asset_cache(_req)))
   })
+
+  mount_push_routes(os, r, st.push, "Hxo")
 
   r.handle("GET /ui/manifest", fn(_req: http.Request) -> http.Response ! Str {
     Ok(json_resp(200, compose_ui_manifest(rt, cfg).encode()))

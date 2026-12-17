@@ -155,6 +155,9 @@ pub struct SessionStore {
   /// Rescans the skills folders when files in them changed (another process,
   /// an editor); the kernel calls it before each round. Set by main.xo.
   pub skills_refresh: Mutex[(fn() uses (fs.read, sync))?] = Mutex.new(None)
+  /// Notifications and badges (push.xo): a session that finishes or waits
+  /// on the person makes a note here.
+  pub push: PushHub = new_push_hub()
   sessions: Mutex[Map[Str, Session]]
   approvals: Mutex[Map[Str, ApprovalRequest]]
   questions: Mutex[Map[Str, PendingQuestion]]
@@ -1285,26 +1288,29 @@ pub fn (st: SessionStore) request_approval(sid: Str, tool: Str, summary: Str) ->
     m.put(aid, req)
     0
   })
+  st.push_note(sid, "approval", "Needs your OK: ${summary}")
   req
 }
 
 pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool, note: Str = "") -> Str {
-  st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Str {
+  let (status, owner) = st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> (Str, Str) {
     match m.get(aid) {
       Some(r0) => {
         if sid != "" && r0.session_id != sid {
-          return "forbidden"
+          return ("forbidden", "")
         }
         var r = r0
         r.decided = true
         r.allowed = allow
         r.note = note
         m.put(aid, r)
-        "ok"
+        ("ok", r0.session_id)
       }
-      None => "not_found"
+      None => ("not_found", "")
     }
   })
+  if owner != "" { st.push_clear(owner) }
+  status
 }
 
 /// Wait for the user's answer: (allowed, the note given with a denial).
@@ -1356,6 +1362,8 @@ pub fn (st: SessionStore) request_question(sid: Str, questions: List[AskQuestion
     m.put(qid, PendingQuestion{req: req, reply: ch, decided: false, async_mode: async_mode})
     0
   })
+  let first = if questions.is_empty() { "" } else { questions[0].question }
+  st.push_note(sid, "question", if first != "" { "Asks: ${first}" } else { "Has a question for you." })
   (req, ch)
 }
 
@@ -1381,6 +1389,13 @@ pub fn (st: SessionStore) resolve_question(sid: Str, qid: Str, ans: QuestionAnsw
       None => ("not_found", None, None)
     }
   })
+  if status == "ok" {
+    let owner = match async_req {
+      Some(rq) => rq.session_id
+      None => sid
+    }
+    if owner != "" { st.push_clear(owner) }
+  }
   match ch_opt {
     Some(ch) => { let _ = ch.try_send(ans) }
     None => {}
