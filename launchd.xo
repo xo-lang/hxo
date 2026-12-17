@@ -139,11 +139,7 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     return 2
   }
   let home = os.env.get("HOME") ?? ""
-  // The agent runs ~/.local/bin/hxo, where updates land: copy this one there first.
-  let exe = install_self(os) ?? e => {
-    os.stdio.eprintln("hxo daemon install: ${e}")
-    return 1
-  }
+  let exe = own_executable(os)
   if home == "" || exe == "" {
     os.stdio.eprintln("hxo daemon install: cannot tell HOME or this hxo's path")
     return 1

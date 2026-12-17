@@ -62,7 +62,7 @@ pub fn cmd_uninstall(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
     return 1
   }
   let hxo_dir = path.join(home, ".hxo")
-  let exe = install_target(os)
+  let exe = own_executable(os)
   let agent = launchd_installed(os)
 
   os.stdio.println("hxo uninstall removes:")
