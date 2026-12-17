@@ -159,8 +159,13 @@ pub fn build_claude_payload(
   msgs: List[ChatMsg],
   tools: List[ToolDef],
   stream: Bool,
+  compaction: json.Value? = None,
 ) -> Str {
   var fields = anthropic_messages_fields(cfg, system_prompt, turn_reminder, drop_unsigned_thinking(msgs), tools, stream)
+  match compaction {
+    Some(c) => fields.push(("compaction", c))
+    None => {}
+  }
   let want = effective_effort(cfg.model, cfg.effort)
   let eff = claude_effort_for(cfg.model, want)
   match claude_thinking_for(cfg.model, want) {

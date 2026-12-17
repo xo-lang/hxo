@@ -178,7 +178,8 @@ fn mark_msg_cacheable(msg_v: json.Value) -> json.Value {
       ]),
     ])
     json.Value.List(blocks) => {
-      if blocks.is_empty() {
+      // A compaction block goes back exactly as returned.
+      if blocks.is_empty() || ambient.get_str(blocks[blocks.len() - 1], "type") == "compaction" {
         content
       } else {
         var out: List[json.Value] = []
@@ -445,7 +446,14 @@ pub fn responses_fields(
           var img_parts: List[json.Value] = []
           for b in blocks {
             let bt = ambient.get_str(b, "type")
-            if bt == "tool_result" {
+            if bt == OPENAI_WINDOW_BLOCK {
+              match b.get("items") {
+                Some(json.Value.List(items)) => {
+                  for it in items { input_items.push(it) }
+                }
+                _ => {}
+              }
+            } else if bt == "tool_result" {
               input_items.push(ambient.jobj([
                 ("type", ambient.jstr("function_call_output")),
                 ("call_id", ambient.jstr(ambient.get_str(b, "tool_use_id"))),
@@ -1270,7 +1278,7 @@ pub fn call_llm[fx: Effects](
   cfg: HxoConfig,
   system_prompt: Str,
   turn_reminder: Str,
-  msgs: List[ChatMsg],
+  msgs0: List[ChatMsg],
   tools: List[ToolDef],
   seed: Int,
   on_delta: fn(Str, Str) uses fx,
@@ -1280,7 +1288,16 @@ pub fn call_llm[fx: Effects](
   let fmt = wire_format(cfg)
   let is_resp = is_responses_protocol(fmt)
   let is_oa = fmt == "openai"
-  let url = if is_resp {
+  // A native compaction request (compaction.xo): Anthropic's goes to /messages
+  // with a `compaction` field, OpenAI's to /responses/compact; never streamed.
+  let compact_kind = if cfg.compact_request { native_compaction_kind(cfg) } else { "" }
+  if cfg.compact_request && compact_kind == "" {
+    return Err("native compaction is not available for format ${fmt} and model ${cfg.model}")
+  }
+  let msgs = adapt_compaction_blocks(fmt, cfg.model, msgs0)
+  let url = if compact_kind == "gpt" {
+    "${base}/responses/compact"
+  } else if is_resp {
     "${base}/responses"
   } else if is_oa {
     "${base}/chat/completions"
@@ -1290,7 +1307,14 @@ pub fn call_llm[fx: Effects](
   // `auto` effort becomes the model's own starting level before any wire format sees it.
   var ecfg = cfg.clone_config()
   ecfg.effort = effective_effort(cfg.model, cfg.effort)
-  let body = if fmt == "gpt" {
+  if compact_kind != "" { ecfg.stream = false }
+  let body = if compact_kind == "gpt" {
+    build_gpt_compact_payload(ecfg, system_prompt, msgs)
+  } else if compact_kind == "claude" {
+    var cobj: List[(Str, json.Value)] = [("type", ambient.jstr("summarize"))]
+    if cfg.compact_instructions.trim() != "" { cobj.push(("instructions", ambient.jstr(cfg.compact_instructions))) }
+    build_claude_payload(ecfg, system_prompt, turn_reminder, msgs, tools, false, Some(ambient.jobj(cobj)))
+  } else if fmt == "gpt" {
     build_gpt_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
   } else if is_resp {
     build_responses_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
@@ -1303,10 +1327,13 @@ pub fn call_llm[fx: Effects](
   }
   var headers: Map[Str, Str] = {
     "Content-Type": "application/json",
-    "Accept": if cfg.stream { "text/event-stream" } else { "application/json" },
+    "Accept": if ecfg.stream { "text/event-stream" } else { "application/json" },
   }
   if !is_resp && !is_oa {
     headers.put("anthropic-version", "2023-06-01")
+    if compact_kind == "claude" || (fmt == "claude" && msgs_have_compaction_block(msgs)) {
+      headers.put("anthropic-beta", ANTHROPIC_COMPACT_BETA)
+    }
     if cfg.api_key != "" {
       headers.put("x-api-key", cfg.api_key)
     }
@@ -1321,7 +1348,7 @@ pub fn call_llm[fx: Effects](
   let (send_bytes, send_headers, was_compressed) = encode_http_request_body(raw_bytes, headers, coding)
   let req = http.new_request("POST", url, send_headers, send_bytes)
   let cli = http.client(net, 600s)
-  if !cfg.stream {
+  if !ecfg.stream {
     var resp = cli.send(req) ?? e => return Err("HTTP call to ${url} failed: ${e}")
     var raw = resp.body.to_str_lossy()
     var comp_fallback = false
@@ -1336,7 +1363,9 @@ pub fn call_llm[fx: Effects](
       let ra_note = if ra != "" && !raw.contains("retry_after") { " (retry-after: ${ra})" } else { "" }
       return Err("LLM HTTP ${resp.status}${ra_note}: ${truncate_head_tail(raw, 400)}")
     }
-    var parsed = if is_resp {
+    var parsed = if compact_kind == "gpt" {
+      parse_gpt_compact_response(raw)?
+    } else if is_resp {
       parse_responses_response(raw)?
     } else if is_oa {
       parse_openai_response(raw)?

@@ -1,0 +1,259 @@
+// Context compaction: the provider's own compaction where it has one, a
+// summary written by the model from hxo's prompt otherwise.
+//   - Anthropic (format "claude", models that support it): on-demand
+//     compaction, a request with a top-level `compaction` field under beta
+//     compact-2026-09-04. The reply is one signed `compaction` block; it goes
+//     first in the history as an assistant message of its own, in place of the
+//     messages it summarizes, and every later request that carries it sends
+//     the beta header.
+//   - OpenAI (format "gpt"): POST /responses/compact. Its output is the next
+//     context window (encrypted items), kept whole in one hxo message and sent
+//     back as-is.
+//   - Any other provider, or a native call that fails: the model writes a
+//     summary from hxo's checkpoint prompt (kernel.xo).
+// A provider that cannot read another's block gets its summary as text.
+use github.com/xo-lang/ambient
+use std/json
+
+pub const ANTHROPIC_COMPACT_BETA = "compact-2026-09-04"
+/// The hxo block that holds an OpenAI compacted window (its `items`).
+pub const OPENAI_WINDOW_BLOCK = "openai_compacted_window"
+/// The assistant reply after a summary message (summary_text_msg).
+pub const COMPACT_ACK = "Understood. Continuing from the checkpoint."
+/// The user turn after a compaction that summarized a turn still in progress.
+pub const COMPACT_CONTINUE_NOTE = "Continue the task from where the summary above leaves off."
+
+/// Claude models with on-demand compaction (Anthropic's docs, 2026-12-16).
+pub fn claude_compaction_model(model: Str) -> Bool {
+  let prefixes = [
+    "claude-fable-5", "claude-mythos-", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+    "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6",
+  ]
+  for p in prefixes {
+    if model.starts_with(p) { return true }
+  }
+  false
+}
+
+/// The native compaction cfg's provider offers: "claude", "gpt" or "" (none).
+pub fn native_compaction_kind(cfg: HxoConfig) -> Str {
+  let fmt = wire_format(cfg)
+  if fmt == "claude" && claude_compaction_model(cfg.model) { return "claude" }
+  if fmt == "gpt" { return "gpt" }
+  ""
+}
+
+/// The provider's name for messages: "Anthropic", "OpenAI" or "".
+pub fn native_compaction_label(kind: Str) -> Str {
+  if kind == "claude" { "Anthropic" } else if kind == "gpt" { "OpenAI" } else { "" }
+}
+
+fn block_of_type(m: ChatMsg, bt: Str) -> json.Value? {
+  match m.content {
+    json.Value.List(blocks) => {
+      for b in blocks {
+        if ambient.get_str(b, "type") == bt { return Some(b) }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// Whether msgs carry an Anthropic compaction block.
+pub fn msgs_have_compaction_block(msgs: List[ChatMsg]) -> Bool {
+  for m in msgs {
+    match block_of_type(m, "compaction") {
+      Some(_) => return true
+      None => {}
+    }
+  }
+  false
+}
+
+/// A compaction block's summary text ("" when it has none).
+pub fn compaction_block_text(b: json.Value) -> Str {
+  match b.get("content") {
+    Some(json.Value.Str(s)) => s
+    _ => ""
+  }
+}
+
+/// The readable text of an OpenAI window: the messages it kept in the clear.
+fn openai_window_text(b: json.Value) -> Str {
+  var parts: List[Str] = []
+  match b.get("items") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        if ambient.get_str(it, "type") != "message" { continue }
+        match it.get("content") {
+          Some(json.Value.List(cs)) => {
+            for c in cs {
+              let t = ambient.get_str(c, "text")
+              if t.trim() != "" { parts.push("${ambient.get_str(it, "role")}: ${t.trim()}") }
+            }
+          }
+          Some(json.Value.Str(t)) => if t.trim() != "" { parts.push("${ambient.get_str(it, "role")}: ${t.trim()}") }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  parts.join("\n")
+}
+
+/// The summary message a provider reads when it cannot read the native block.
+pub fn summary_text_msg(summary_text: Str) -> ChatMsg {
+  let preamble = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint."
+  ChatMsg{role: "user", content: ambient.jstr("${preamble}\n\n<compacted-summary>\n${summary_text.trim()}\n</compacted-summary>")}
+}
+
+/// msgs for wire format fmt and model: a native block the provider cannot read
+/// becomes its summary as text (a user message and a short assistant reply).
+/// Anthropic blocks stay for format "claude" on a model that supports them;
+/// OpenAI windows stay for format "gpt".
+pub fn adapt_compaction_blocks(fmt: Str, model: Str, msgs: List[ChatMsg]) -> List[ChatMsg] {
+  let keep_anthropic = fmt == "claude" && claude_compaction_model(model)
+  let keep_openai = fmt == "gpt"
+  var changed = false
+  var out: List[ChatMsg] = []
+  for m in msgs {
+    var summary = ""
+    var found = false
+    match block_of_type(m, "compaction") {
+      Some(b) => if !keep_anthropic {
+        found = true
+        summary = compaction_block_text(b)
+      }
+      None => {}
+    }
+    match block_of_type(m, OPENAI_WINDOW_BLOCK) {
+      Some(b) => if !keep_openai {
+        found = true
+        let kept = openai_window_text(b)
+        summary = "Earlier context was compacted by OpenAI; that summary is encrypted, and only OpenAI models can read it."
+        if kept != "" { summary = "${summary}\nMessages it kept:\n${kept}" }
+      }
+      None => {}
+    }
+    if !found {
+      out.push(m)
+      continue
+    }
+    changed = true
+    if summary.trim() == "" { continue }
+    out.push(summary_text_msg(summary))
+    out.push(ChatMsg{role: "assistant", content: ambient.jstr(COMPACT_ACK)})
+  }
+  if changed { out } else { msgs }
+}
+
+fn is_plain_user_msg(m: ChatMsg) -> Bool {
+  if m.role != "user" { return false }
+  match m.content {
+    json.Value.List(blocks) => {
+      for b in blocks {
+        let bt = ambient.get_str(b, "type")
+        if bt == "tool_result" || bt == OPENAI_WINDOW_BLOCK { return false }
+      }
+      true
+    }
+    _ => true
+  }
+}
+
+/// Where native compaction splits msgs: it summarizes msgs[0..split] and keeps
+/// the rest. The kept part must start with a plain user message after an
+/// assistant one (Anthropic merges same-role neighbors into the block, and a
+/// tool result needs its call). keep_tail is the fewest messages to keep;
+/// when no boundary fits, or the kept part would hold more than half the
+/// history, it summarizes everything (msgs.len()).
+pub fn native_compact_split(msgs: List[ChatMsg], keep_tail: Int) -> Int {
+  if keep_tail <= 0 || msgs.len() <= keep_tail + 1 { return msgs.len() }
+  let total = messages_char_len(msgs)
+  var i = msgs.len() - keep_tail
+  while i >= 2 {
+    if is_plain_user_msg(msgs[i]) && msgs[i - 1].role == "assistant" {
+      let tail = messages_char_len(msgs[i..msgs.len()])
+      if tail * 2 <= total { return i }
+      return msgs.len()
+    }
+    i = i - 1
+  }
+  msgs.len()
+}
+
+/// The history after a native compaction of msgs[0..split]: the provider's
+/// block first, then the kept messages. When it summarized everything and the
+/// last message was the user's (a turn in progress), a user note asks the
+/// model to continue, since a request cannot end on the block.
+pub fn apply_native_compaction(kind: Str, reply_blocks: List[json.Value], msgs: List[ChatMsg], split: Int) -> List[ChatMsg]? {
+  var head: ChatMsg? = None
+  if kind == "claude" {
+    for b in reply_blocks {
+      if ambient.get_str(b, "type") == "compaction" && compaction_block_text(b).trim() != "" {
+        head = Some(ChatMsg{role: "assistant", content: ambient.jlist([b])})
+      }
+    }
+  } else if kind == "gpt" {
+    if !reply_blocks.is_empty() {
+      head = Some(ChatMsg{role: "user", content: ambient.jlist([ambient.jobj([
+        ("type", ambient.jstr(OPENAI_WINDOW_BLOCK)),
+        ("items", ambient.jlist(reply_blocks)),
+      ])])})
+    }
+  }
+  let h = head?
+  var out: List[ChatMsg] = [h]
+  var k = split
+  while k < msgs.len() {
+    out.push(msgs[k])
+    k = k + 1
+  }
+  if split >= msgs.len() && !msgs.is_empty() && msgs[msgs.len() - 1].role == "user" {
+    out.push(ChatMsg{role: "user", content: ambient.jstr(COMPACT_CONTINUE_NOTE)})
+  }
+  Some(out)
+}
+
+/// The /responses/compact body: the window to compact and the instructions.
+pub fn build_gpt_compact_payload(cfg: HxoConfig, system_prompt: Str, msgs: List[ChatMsg]) -> Str {
+  let fields = responses_fields(cfg, system_prompt, "", msgs, [], false, "")
+  var out: List[(Str, json.Value)] = []
+  for f in fields {
+    if f.0 == "model" || f.0 == "input" || f.0 == "instructions" { out.push(f) }
+  }
+  ambient.jobj(out).encode()
+}
+
+/// A /responses/compact reply: its output items, kept whole.
+pub fn parse_gpt_compact_response(raw: Str) -> LlmReply ! Str {
+  let v = json.parse_value(raw) ?? e => return Err("invalid compaction JSON: ${e}")
+  match v.get("error") {
+    Some(json.Value.Null) => {}
+    Some(ev) => return Err("LLM error: ${ev.encode()}")
+    None => {}
+  }
+  let items = match v.get("output") {
+    Some(json.Value.List(xs)) => xs
+    _ => return Err("compaction reply has no output")
+  }
+  let usage = v.get("usage") ?? ambient.jobj([])
+  Ok(LlmReply{
+    thinking: "",
+    text: "",
+    calls: [],
+    input_tokens: ambient.get_int(usage, "input_tokens", 0),
+    output_tokens: ambient.get_int(usage, "output_tokens", 0),
+    stop_reason: "compaction",
+    content_blocks: items,
+  })
+}
+
+/// The custom summary prompt for a focused compaction ("" keeps the
+/// provider's own prompt, which Anthropic's `instructions` would replace).
+pub fn compaction_focus_instructions(focus: Str) -> Str {
+  if focus.trim() == "" { return "" }
+  "Write a summary of this conversation so the work can continue from it alone. Include the current progress, the files changed and key decisions, constraints and user preferences, verified facts, the exact next steps and open issues, and any file paths, symbols, commands or error text needed to continue. Write text only; do not call tools.\n\nGive particular attention to: ${focus.trim()}"
+}

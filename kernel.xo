@@ -769,9 +769,7 @@ fn choose_compact_split_idx(msgs: List[ChatMsg], keep_tail: Int) -> Int {
 }
 
 fn format_checkpoint_summary_msg(summary_text: Str) -> ChatMsg {
-  let preamble = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint."
-  let wrapped = "${preamble}\n\n<compacted-summary>\n${summary_text.trim()}\n</compacted-summary>"
-  ChatMsg{role: "user", content: ambient.jstr(wrapped)}
+  summary_text_msg(summary_text)
 }
 
 fn apply_checkpoint_fold(msgs: List[ChatMsg], split_idx: Int, summary_text: Str) -> List[ChatMsg] {
@@ -779,7 +777,7 @@ fn apply_checkpoint_fold(msgs: List[ChatMsg], split_idx: Int, summary_text: Str)
   var out: List[ChatMsg] = [format_checkpoint_summary_msg(summary_text)]
   let first_tail = msgs[split_idx]
   if first_tail.role == "user" {
-    out.push(ChatMsg{role: "assistant", content: ambient.jstr("Understood. Continuing from the checkpoint.")})
+    out.push(ChatMsg{role: "assistant", content: ambient.jstr(COMPACT_ACK)})
   }
   var i = split_idx
   while i < msgs.len() {
@@ -859,10 +857,83 @@ fn run_stage1_compactor(
   (msgs, 0)
 }
 
-/// Stage-2 cache-reusing LLM checkpoint compaction:
-/// replays the exact same `sys_prompt`, `send_tools`, and `msgs[0..split_idx]` prefix
-/// with a trailing checkpoint instruction user message so the provider reuses the warm KV cache.
-/// Falls back to extractive summary if the LLM summary call fails or overflows.
+/// Compact msgs, keeping at least keep_tail messages at the end (0: summarize
+/// them all). The provider's own compaction first (compaction.xo), then a
+/// summary the model writes from hxo's checkpoint prompt, then a list of
+/// snippets when no model answers. call sends one LLM request. Returns the new
+/// history and how it was made: "native", "summary", "snippets", or "" (no change).
+pub fn checkpoint_compact[fx: Effects](
+  cfg: HxoConfig,
+  msgs: List[ChatMsg],
+  keep_tail: Int,
+  focus: Str,
+  call: fn(HxoConfig, List[ChatMsg]) -> LlmReply ! Str uses fx,
+) -> (List[ChatMsg], Str) uses fx {
+  if msgs.is_empty() { return (msgs, "") }
+  let kind = native_compaction_kind(cfg)
+  if kind != "" {
+    let split = native_compact_split(msgs, keep_tail)
+    var ncfg = cfg.clone_config()
+    ncfg.stream = false
+    ncfg.responses_stateful = false
+    ncfg.compact_request = true
+    ncfg.compact_instructions = compaction_focus_instructions(focus)
+    if ncfg.max_tokens < 8192 { ncfg.max_tokens = 8192 }
+    match call(ncfg, msgs[0..split]) {
+      Ok(rep) => {
+        match apply_native_compaction(kind, rep.content_blocks, msgs, split) {
+          Some(out) => return (out, "native")
+          None => {}
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  let split_idx = if keep_tail <= 0 { msgs.len() } else { choose_compact_split_idx(msgs, keep_tail) }
+  if split_idx <= 0 {
+    return (msgs, "")
+  }
+  var sum_msgs: List[ChatMsg] = []
+  var i = 0
+  while i < split_idx {
+    sum_msgs.push(msgs[i])
+    i = i + 1
+  }
+  var instr = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a concise handoff summary for continuing this task.\n\nInclude:\n- Current progress, files modified, and key decisions made\n- Important constraints, user preferences, and verified facts\n- Exact remaining next steps and open issues\n- Any critical file paths, symbols, commands, or error details needed to continue\n\nOutput ONLY the checkpoint summary text. Do NOT call any tools.\nIf the conversation already contains a <compacted-summary> block, merge still-valid facts with newer progress instead of duplicating it."
+  if focus.trim() != "" { instr = "${instr}\n\nGive particular attention to: ${focus.trim()}" }
+  sum_msgs.push(ChatMsg{role: "user", content: ambient.jstr(instr)})
+
+  var sum_cfg = cfg.clone_config()
+  sum_cfg.stream = false
+  sum_cfg.responses_stateful = false
+  if sum_cfg.max_tokens > 4096 { sum_cfg.max_tokens = 4096 }
+  let (sum_text, method) = match call(sum_cfg, sum_msgs) {
+    Ok(rep) => {
+      let t = rep.text.trim()
+      if t != "" { (t, "summary") } else { (fallback_extractive_summary(msgs, split_idx), "snippets") }
+    }
+    Err(_) => (fallback_extractive_summary(msgs, split_idx), "snippets")
+  }
+  if split_idx < msgs.len() {
+    return (apply_checkpoint_fold(msgs, split_idx, sum_text), method)
+  }
+  var out: List[ChatMsg] = [format_checkpoint_summary_msg(sum_text), ChatMsg{role: "assistant", content: ambient.jstr(COMPACT_ACK)}]
+  if msgs[msgs.len() - 1].role == "user" {
+    out.push(ChatMsg{role: "user", content: ambient.jstr(COMPACT_CONTINUE_NOTE)})
+  }
+  (out, method)
+}
+
+/// How a compaction was made, for its event line.
+pub fn compaction_method_label(cfg: HxoConfig, method: Str) -> Str {
+  if method == "native" { return "by ${native_compaction_label(native_compaction_kind(cfg))}" }
+  if method == "summary" { return "by a model summary" }
+  if method == "snippets" { return "to snippets (no model summary)" }
+  ""
+}
+
+/// Mid-turn checkpoint compaction (checkpoint_compact) on the session's own
+/// LLM route, with the conversation's system prompt and tools.
 fn compact_with_llm_checkpoint(
   os: Os,
   rt: ambient.Ambient,
@@ -875,33 +946,11 @@ fn compact_with_llm_checkpoint(
   send_tools: List[ToolDef],
   msgs: List[ChatMsg],
   keep_tail: Int = 4,
-) -> (List[ChatMsg], Bool) uses (clock, fs.read, net.dial, sync) {
-  let split_idx = choose_compact_split_idx(msgs, keep_tail)
-  if split_idx <= 0 {
-    return (msgs, false)
-  }
-  var sum_msgs: List[ChatMsg] = []
-  var i = 0
-  while i < split_idx {
-    sum_msgs.push(msgs[i])
-    i = i + 1
-  }
-  let instr = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a concise handoff summary for continuing this task.\n\nInclude:\n- Current progress, files modified, and key decisions made\n- Important constraints, user preferences, and verified facts\n- Exact remaining next steps and open issues\n- Any critical file paths, symbols, commands, or error details needed to continue\n\nOutput ONLY the checkpoint summary text — do NOT call any tools.\nIf the conversation already contains a <compacted-summary> block, merge still-valid facts with newer progress instead of duplicating it."
-  sum_msgs.push(ChatMsg{role: "user", content: ambient.jstr(instr)})
-
-  var sum_cfg = cfg.clone_config()
-  sum_cfg.stream = false
-  sum_cfg.responses_stateful = false
-  if sum_cfg.max_tokens > 4096 { sum_cfg.max_tokens = 4096 }
+) -> (List[ChatMsg], Str) uses (clock, fs.read, net.dial, sync) {
   let dummy_stream = Atomic.new(0)
-  let sum_text = match call_llm_via_ambient(os, rt, st, sid, turn, cancel_flag, dummy_stream, sum_cfg, sys_prompt, "", sum_msgs, send_tools, cfg.seed + turn, "") {
-    Ok(rep) => {
-      let t = rep.text.trim()
-      if t != "" { t } else { fallback_extractive_summary(msgs, split_idx) }
-    }
-    Err(_) => fallback_extractive_summary(msgs, split_idx)
-  }
-  (apply_checkpoint_fold(msgs, split_idx, sum_text), true)
+  checkpoint_compact(cfg, msgs, keep_tail, "", fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses (clock, net.dial, sync) {
+    call_llm_via_ambient(os, rt, st, sid, turn, cancel_flag, dummy_stream, c, sys_prompt, "", ms, send_tools, cfg.seed + turn, "")
+  })
 }
 
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
@@ -1140,14 +1189,14 @@ fn run_hxo_turn_held(
     // Stage-2 cache-reusing LLM checkpoint compaction if history still exceeds budget after Stage-1 pruning.
     let post_p1_chars = messages_char_len(s.messages)
     if cfg.compact_budget_chars > 0 && post_p1_chars > cfg.compact_budget_chars && s.messages.len() >= 6 {
-      let (folded_ms, did_fold) = compact_with_llm_checkpoint(os, rt, st, sid, s.turns, s.cancel_flag, call_cfg, sys_prompt, send_tools, s.messages, 4)
-      if did_fold {
+      let (folded_ms, fold_how) = compact_with_llm_checkpoint(os, rt, st, sid, s.turns, s.cancel_flag, call_cfg, sys_prompt, send_tools, s.messages, 4)
+      if fold_how != "" {
         let after_c = messages_char_len(folded_ms)
         s.messages = folded_ms
         s.last_response_id = ""
         s.synced_msg_count = 0
         let _ = st.save_session_preserving_live(sid, s)
-        st.push_event(os.clock, sid, "compacted", s.turns, "Checkpoint compacted (${post_p1_chars} -> ${after_c} chars, ${s.messages.len()} msgs)")
+        st.push_event(os.clock, sid, "compacted", s.turns, "Checkpoint compacted ${compaction_method_label(call_cfg, fold_how)} (${post_p1_chars} -> ${after_c} chars, ${s.messages.len()} msgs)")
       }
     }
 
@@ -1200,8 +1249,8 @@ fn run_hxo_turn_held(
             }
             if !reduced {
               let keep_n = if overflow_retries == 1 { 4 } else { 2 }
-              let (ov_ms, did_ov) = compact_with_llm_checkpoint(os, rt, st, sid, cur_turn, s.cancel_flag, req_cfg, sys_prompt, send_tools, s.messages, keep_n)
-              if did_ov {
+              let (ov_ms, ov_how) = compact_with_llm_checkpoint(os, rt, st, sid, cur_turn, s.cancel_flag, req_cfg, sys_prompt, send_tools, s.messages, keep_n)
+              if ov_how != "" {
                 s.messages = ov_ms
                 reduced = true
               } else {

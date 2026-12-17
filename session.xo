@@ -1593,7 +1593,9 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
       match m.content {
         json.Value.Str(txt) => {
           let tr = strip_hook_context_blocks(txt)
-          if tr != "" {
+          if tr.contains("<compacted-summary>") {
+            evs.push(TurnEvent{seq: evs.len() + 1, kind: "compacted", turn: if turn_num > 0 { turn_num } else { 1 }, message: "Earlier conversation compacted to a summary", ts_ms: ts_ms})
+          } else if tr != "" && tr != COMPACT_CONTINUE_NOTE {
             let kind = if tr.starts_with("[Incoming message from agent ") {
               "agent_msg"
             } else if tr.starts_with("[Background task completed") {
@@ -1608,7 +1610,9 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
         json.Value.List(blocks) => {
           for blk in blocks {
             let bt = ambient.get_str(blk, "type")
-            if bt == "tool_result" {
+            if bt == OPENAI_WINDOW_BLOCK {
+              evs.push(TurnEvent{seq: evs.len() + 1, kind: "compacted", turn: if turn_num > 0 { turn_num } else { 1 }, message: "Earlier conversation compacted by OpenAI", ts_ms: ts_ms})
+            } else if bt == "tool_result" {
               let tuid = ambient.get_str(blk, "tool_use_id")
               if tuid != "" && (paired_results.get(tuid) ?? false) {
                 continue
@@ -1655,14 +1659,16 @@ pub fn synthesize_events_from_messages(msgs: List[ChatMsg], ts_ms: Int) -> List[
       }
       match m.content {
         json.Value.Str(txt) => {
-          if txt.trim() != "" {
+          if txt.trim() != "" && txt != COMPACT_ACK {
             evs.push(TurnEvent{seq: evs.len() + 1, kind: "text", turn: turn_num, message: txt, ts_ms: ts_ms})
           }
         }
         json.Value.List(blocks) => {
           for blk in blocks {
             let bt = ambient.get_str(blk, "type")
-            if bt == "thinking" {
+            if bt == "compaction" {
+              evs.push(TurnEvent{seq: evs.len() + 1, kind: "compacted", turn: turn_num, message: "Earlier conversation compacted by Anthropic", ts_ms: ts_ms})
+            } else if bt == "thinking" {
               let th = ambient.get_str(blk, "thinking")
               if th.trim() != "" {
                 evs.push(TurnEvent{seq: evs.len() + 1, kind: "thinking", turn: turn_num, message: truncate_head_tail(th, 600), ts_ms: ts_ms})
@@ -2357,25 +2363,35 @@ pub struct CompactResult {
   pub compacted_items: Int
   pub messages_before: Int
   pub messages_after: Int
+  /// "native", "summary" or "snippets" (checkpoint_compact).
+  pub method: Str = ""
+  /// The method for people: "by Anthropic", "by a model summary".
+  pub by: Str = ""
 } derive Json
 
-/// Perform on-demand compaction (`/compact [instructions]`) on session `sid`.
-/// Calls the Ambient `compactor` service first; if messages still exceed the
-/// aggressive target or older turns remain verbose, folds older messages into a
-/// compact summary block while preserving the last 4 messages verbatim.
+/// Compact session `sid` now (`/compact [instructions]`, POST /sessions/{id}/compact):
+/// the whole conversation becomes one summary (checkpoint_compact in kernel.xo),
+/// the provider's own compaction where it has one (compaction.xo), else a
+/// summary the model writes, focused on focus_note when given. The request goes
+/// through the session's LLM provider service with the conversation's last
+/// system prompt and tools. Refused while a turn runs; not applied if the
+/// session changed meanwhile.
 pub fn compact_session_now(
   fs: Fs,
   rt: ambient.Ambient,
   st: SessionStore,
   sid: Str,
+  cfg: HxoConfig,
   focus_note: Str = "",
 ) -> CompactResult ! Str uses (fs, sync) {
   let s0 = match st.get_session(sid) {
     Some(s) => s
     None => return Err("session not found: ${sid}")
   }
-  let before_chars = messages_char_len(s0.messages)
-  let before_tok = (before_chars + 3) / 4
+  if s0.status == "running" {
+    return Err("a turn is running; run /compact after it ends")
+  }
+  let before_tok = (messages_char_len(s0.messages) + 3) / 4
   let msgs_before = s0.messages.len()
   if msgs_before == 0 {
     return Ok(CompactResult{
@@ -2386,96 +2402,30 @@ pub fn compact_session_now(
       messages_after: 0,
     })
   }
-
-  var cur_msgs = s0.messages
-  var compacted = 0
-
-  // 1. Run Ambient `compactor` service with tight budget (clip all older tool results).
-  var msg_json: List[json.Value] = []
-  for m in cur_msgs {
-    msg_json.push(ambient.jobj([("role", ambient.jstr(m.role)), ("content", m.content)]))
+  let tools = parse_cached_tools(s0.cached_tools_json)
+  let sys_prompt = s0.cached_system_prompt
+  let (out, how) = checkpoint_compact(cfg, s0.messages, 0, focus_note, fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
+    call_llm_service_only(rt, sid, s0.turns, c, sys_prompt, ms, tools)
+  })
+  if how == "" {
+    return Err("nothing to compact")
   }
-  match rt.call_service("compactor", ambient.jobj([
-    ("messages", ambient.jlist(msg_json)),
-    ("budget_chars", ambient.jint(1024)),
-  ])) {
-    Ok(res_v) => {
-      match res_v.get("messages") {
-        Some(json.Value.List(new_ms)) => {
-          var replaced: List[ChatMsg] = []
-          for nm in new_ms {
-            replaced.push(ChatMsg{role: ambient.get_str(nm, "role"), content: nm.get("content") ?? ambient.jstr("")})
-          }
-          let nc = ambient.get_int(res_v, "compacted", 0)
-          if nc > 0 {
-            cur_msgs = replaced
-            compacted = compacted + nc
-          }
-        }
-        _ => {}
-      }
+  match st.get_session(sid) {
+    Some(s1) => if s1.messages.len() != msgs_before || s1.status == "running" {
+      return Err("the session changed while compacting, so nothing was changed")
     }
-    Err(_) => {}
+    None => return Err("session not found: ${sid}")
   }
-
-  // 2. If more than 4 messages exist, fold earlier messages into a concise recap block
-  //    keeping the most recent 4 messages intact so continuity stays sharp.
-  if cur_msgs.len() > 4 {
-    let keep = 4
-    let fold_n = cur_msgs.len() - keep
-    var recap: List[Str] = ["[Compacted earlier context (${fold_n} messages summarized)]"]
-    if focus_note.trim() != "" {
-      recap.push("Focus: ${focus_note.trim()}")
-    }
-    var i = 0
-    while i < fold_n {
-      let m = cur_msgs[i]
-      let snippet = match m.content {
-        json.Value.Str(s) => truncate_head_tail(s.replace("\n", " ").trim(), 180)
-        json.Value.List(blks) => {
-          var parts: List[Str] = []
-          for b in blks {
-            let bt = ambient.get_str(b, "type")
-            if bt == "text" {
-              parts.push(truncate_head_tail(ambient.get_str(b, "text").replace("\n", " ").trim(), 120))
-            } else if bt == "tool_use" {
-              parts.push("tool:${ambient.get_str(b, "name")}")
-            } else if bt == "tool_result" {
-              parts.push("tool_result(${ambient.get_str(b, "content").len()}c)")
-            } else if bt == "image" {
-              parts.push("[image]")
-            }
-          }
-          parts.join("; ")
-        }
-        other => truncate_head_tail(other.encode(), 140)
-      }
-      if snippet != "" {
-        recap.push("- ${m.role}: ${snippet}")
-      }
-      i = i + 1
-    }
-    var folded: List[ChatMsg] = [ChatMsg{role: "user", content: ambient.jstr(recap.join("\n"))}]
-    var k = fold_n
-    while k < cur_msgs.len() {
-      folded.push(cur_msgs[k])
-      k = k + 1
-    }
-    cur_msgs = folded
-    compacted = compacted + fold_n
-  } else if focus_note.trim() != "" {
-    cur_msgs.push(ChatMsg{role: "user", content: ambient.jstr("[Compaction focus note]: ${focus_note.trim()}")})
-  }
-
-  let _ = st.apply_compacted_messages(sid, cur_msgs)
+  let _ = st.apply_compacted_messages(sid, out)
   let _ = st.persist_session_file(fs, sid).ignore_err("persist after compact")
-  let after_chars = messages_char_len(cur_msgs)
   Ok(CompactResult{
     before_tokens: before_tok,
-    after_tokens: (after_chars + 3) / 4,
-    compacted_items: compacted,
+    after_tokens: (messages_char_len(out) + 3) / 4,
+    compacted_items: msgs_before,
     messages_before: msgs_before,
-    messages_after: cur_msgs.len(),
+    messages_after: out.len(),
+    method: how,
+    by: compaction_method_label(cfg, how),
   })
 }
 

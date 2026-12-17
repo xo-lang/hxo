@@ -880,10 +880,12 @@ test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored 
       expect(bd.total_tokens > 0) == true
       expect(bd.message_count) == 16
 
-      let cr = compact_session_now(o.fs, rt, st, s.id, "keep architecture notes")?
+      let cr = compact_session_now(o.fs, rt, st, s.id, cfg, "keep architecture notes")?
       expect(cr.messages_before) == 16
-      expect(cr.messages_after) == 5
-      expect(cr.compacted_items > 0) == true
+      // No LLM provider in this runtime: the snippet fallback, one summary and its reply.
+      expect(cr.method) == "snippets"
+      expect(cr.messages_after) == 2
+      expect(cr.compacted_items) == 16
 
       rt.shutdown()
       bridge.stop()

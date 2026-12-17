@@ -174,6 +174,16 @@ Each tool has a level, set in `/config` (Permissions tab) globally or per projec
 
 Hooks, Bash, MCP servers, and language servers run with the environment of the terminal that started the session.
 
+### Compaction
+
+`/compact [focus]` replaces the conversation with a summary, and hxo compacts on its own in the middle of a turn when the history passes `compact_budget_tokens`. The summary comes from the provider's own compaction where it has one:
+
+- **Anthropic** (Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable, Opus 4.6 to 5, Sonnet 4.6 to 5): on-demand compaction (beta `compact-2026-09-04`). The signed `compaction` block replaces the summarized messages, and later requests send it back unchanged.
+- **OpenAI** (format `gpt`): `POST /responses/compact`. The returned window (encrypted items) is kept whole and sent back as-is.
+- **Any other provider**, or when the native call fails: the model writes a summary from hxo's checkpoint prompt; with no model answering, a list of message snippets.
+
+Text after `/compact` steers the summary. A provider that cannot read another's block (after `/model` switches) gets the summary as text; an OpenAI window's encrypted part is readable only by OpenAI models. A resumed session shows one "Earlier conversation compacted" line where the summary sits.
+
 ## Terminal reference
 
 | Key | Action |

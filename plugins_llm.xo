@@ -429,6 +429,8 @@ fn encode_llm_req_json(req: LlmRequestPayload) -> json.Value {
     ("responses_stateful", ambient.jbool(req.cfg.responses_stateful)),
     ("request_compression", ambient.jstr(req.cfg.request_compression)),
     ("repeat_breaker", ambient.jbool(req.cfg.repeat_breaker)),
+    ("compact_request", ambient.jbool(req.cfg.compact_request)),
+    ("compact_instructions", ambient.jstr(req.cfg.compact_instructions)),
     ("sys_prompt", ambient.jstr(req.sys_prompt)),
     ("reminder", ambient.jstr(req.reminder)),
     ("messages", ambient.jlist(msg_vals)),
@@ -482,6 +484,8 @@ fn decode_llm_req_json(api_fmt: Str, v: json.Value) -> LlmRequestPayload {
     responses_stateful: ambient.get_bool(v, "responses_stateful", false),
     request_compression: ambient.get_str(v, "request_compression"),
     repeat_breaker: ambient.get_bool(v, "repeat_breaker", false),
+    compact_request: ambient.get_bool(v, "compact_request", false),
+    compact_instructions: ambient.get_str(v, "compact_instructions"),
   }
   LlmRequestPayload{
     api_format: api_fmt,
@@ -698,6 +702,38 @@ pub fn call_llm_via_ambient(
     return Err("LLM provider '${fmt}' is not enabled (enable plugin 'llm.provider.${fmt}')")
   }
   call_llm_cancellable(os, st, sid, turn, cancel_flag, live_stream_chars, cfg, sys_prompt, reminder, messages, tools, seed, prev_rid)
+}
+
+/// One LLM request through the mounted `llm:provider:<format>` service only
+/// (for callers without network effects, such as slash commands); an error
+/// when no such provider is mounted.
+pub fn call_llm_service_only(
+  rt: ambient.Ambient,
+  sid: Str,
+  turn: Int,
+  cfg: HxoConfig,
+  sys_prompt: Str,
+  messages: List[ChatMsg],
+  tools: List[ToolDef],
+) -> LlmReply ! Str uses sync {
+  let fmt = wire_format(cfg)
+  let svc = "${LLM_PROVIDER_PREFIX}${fmt}"
+  if !rt_has_service(rt, svc) {
+    return Err("LLM provider '${fmt}' is not mounted")
+  }
+  let rep_v = rt.call_service(svc, encode_llm_req_json(LlmRequestPayload{
+    api_format: fmt,
+    sid: sid,
+    turn: turn,
+    cfg: cfg,
+    sys_prompt: sys_prompt,
+    reminder: "",
+    messages: messages,
+    tools: tools,
+    seed: cfg.seed + turn,
+    prev_rid: "",
+  }))?
+  Ok(decode_llm_reply_json(rep_v))
 }
 
 /// Built-in Anthropic Messages API provider plugin (`llm.provider.anthropic`).

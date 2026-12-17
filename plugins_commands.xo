@@ -155,6 +155,8 @@ fn project_command(fs: Fs, st: SessionStore, sid: Str, arg: Str) -> json.Value u
 }
 
 /// Actor loop executing built-in slash commands (`commands.core` and `commands.git`).
+/// `/compact` waits on the model, so its own worker runs it (run_compact_worker)
+/// and the other commands keep answering meanwhile.
 pub fn run_cmd_bridge(
   os: Os,
   rt: ambient.Ambient,
@@ -170,12 +172,57 @@ pub fn run_cmd_bridge(
   sched_bridge: ScheduleBridge? = None,
   title_bridge: TitleBridge? = None,
 ) uses (clock, env, fs, proc, sync) {
+  let compact_ch: Chan[CmdOp] = Chan.new(8)
+  scope csc {
+    csc.spawn(fn() uses (env, fs, sync) { run_compact_worker(os, rt, st, cfg_box, compact_ch) })
+    run_cmd_bridge_loop(os, rt, st, ctrl, cfg_box, wake_jobs, cb, compact_ch, mcp_mgr, lsp_bridge, skills_holder, rules_holder, sched_bridge, title_bridge)
+    compact_ch.send(CmdOp.Stop)
+  }
+}
+
+/// Runs `/compact` requests one at a time (compact_session_now).
+fn run_compact_worker(os: Os, rt: ambient.Ambient, st: SessionStore, cfg_box: Mutex[HxoConfig], ch: Chan[CmdOp]) uses (env, fs, sync) {
+  while true {
+    match ch.recv() {
+      Some(CmdOp.Exec(name: _, sid: sid, arg: arg, ansi: _, reply: rch)) => {
+        let cur_cfg = session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box))
+        let r = match compact_session_now(os.fs, rt, st, sid, cur_cfg, arg) {
+          Ok(cr) => cmd_ok("Compacted context ${cr.by}: ~${cr.before_tokens}t -> ~${cr.after_tokens}t (${cr.messages_before} -> ${cr.messages_after} msgs)")
+          Err(e) => cmd_err("[compact] ${e}")
+        }
+        rch.send(r)
+      }
+      _ => break
+    }
+  }
+}
+
+fn run_cmd_bridge_loop(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  ctrl: ProfileController,
+  cfg_box: Mutex[HxoConfig],
+  wake_jobs: Chan[WorkJob]?,
+  cb: CmdBridge,
+  compact_ch: Chan[CmdOp],
+  mcp_mgr: McpManager? = None,
+  lsp_bridge: LspBridge? = None,
+  skills_holder: SkillsHolder? = None,
+  rules_holder: RulesHolder? = None,
+  sched_bridge: ScheduleBridge? = None,
+  title_bridge: TitleBridge? = None,
+) uses (clock, env, fs, proc, sync) {
   let msg_seq = Atomic.new(0)
   while true {
     match cb.ch.recv() {
       Some(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch)) => {
         let pal = if ansi { active_cli_palette(rt) } else { tui.CliPalette{} }
         let cur_cfg = session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box))
+        if name == "compact" {
+          compact_ch.send(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch))
+          continue
+        }
         let res = if name == "plan" && arg.trim() == "show" {
           let ppath = plan_file_path(cur_cfg.state_dir, sid)
           match os.fs.read_text(ppath) {
@@ -210,11 +257,6 @@ pub fn run_cmd_bridge(
               if out_s.starts_with("error:") { cmd_err(out_s) } else { cmd_ok(out_s) }
             }
             None => cmd_err("Usage: /msg <session-name|id|*> <message>")
-          }
-        } else if name == "compact" {
-          match compact_session_now(os.fs, rt, st, sid, arg) {
-            Ok(cr) => cmd_ok("Compacted context: ${cr.before_tokens}t -> ${cr.after_tokens}t (${cr.messages_before} -> ${cr.messages_after} msgs, ${cr.compacted_items} items)")
-            Err(e) => cmd_err("[compact] ${e}")
           }
         } else if name == "context" {
           match st.get_session(sid) {

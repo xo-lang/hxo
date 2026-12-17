@@ -32,6 +32,10 @@ pub struct HxoConfig {
   /// The Web UI's palette: "dark", "light", or "" for the theme's own.
   pub web_palette: Str = ""
   pub repeat_breaker: Bool = false
+  /// Per request, never saved: ask the provider for a native compaction
+  /// (compaction.xo) instead of a reply, with these instructions ("": its own).
+  pub compact_request: Bool = false
+  pub compact_instructions: Str = ""
   pub bash_timeout_s: Int = 120
   pub llm_timeout_s: Int = 180
   pub mcp_timeout_s: Int = 60
@@ -119,6 +123,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     file_links: c.file_links,
     web_palette: c.web_palette,
     repeat_breaker: c.repeat_breaker,
+    compact_request: c.compact_request,
+    compact_instructions: c.compact_instructions,
     bash_timeout_s: c.bash_timeout_s,
     llm_timeout_s: c.llm_timeout_s,
     mcp_timeout_s: c.mcp_timeout_s,

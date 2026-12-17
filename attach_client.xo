@@ -269,9 +269,17 @@ fn att_switch_session(os: Os, sh: AttShared, sid: Str, cursor: Int) uses net.dia
 }
 
 /// Runs a slash command on the server: (ok, output, raw result).
+/// Whether cmd is `/compact` (with or without instructions).
+pub fn is_compact_command(cmd: Str) -> Bool {
+  let t = cmd.trim()
+  t == "/compact" || t.starts_with("/compact ")
+}
+
+/// `/compact` waits on the model (a long conversation takes minutes); the rest 15 s.
 fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str, ansi: Bool = false) -> (Bool, Str, json.Value) uses net.dial {
   let cb = ambient.jobj([("command", ambient.jstr(cmd)), ("ansi", ambient.jbool(ansi))]).encode()
-  match daemon_http_json(net, "POST", "${base_url}/sessions/${sid}/command", cb, 15000) {
+  let timeout_ms = if is_compact_command(cmd) { 600000 } else { 15000 }
+  match daemon_http_json(net, "POST", "${base_url}/sessions/${sid}/command", cb, timeout_ms) {
     Ok((200, v)) => {
       if !ambient.get_bool(v, "handled", false) {
         return (false, "", ambient.jobj([("handled", ambient.jbool(false))]))
@@ -2209,6 +2217,9 @@ fn run_attached_tui(
                     // Handled here (pickers, session switch).
                     att_sync_telemetry(os, scr, pal, sh)
                   } else if tr_exp.starts_with("/") && sp.image_paths.is_empty() {
+                    if is_compact_command(tr_exp) {
+                      emit_tui_cmd_output(os.stdio, scr, pal, "${pal.muted}Compacting the conversation…${pal.reset}")
+                    }
                     let (ok, out_s, rv) = attached_slash_command(os.net, base_url, kb_sid, tr_exp, pal.ansi)
                     if ambient.get_bool(rv, "handled", true) {
                       let nm = ambient.get_str(rv, "mode")

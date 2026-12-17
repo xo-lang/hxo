@@ -3295,6 +3295,12 @@ fn replay_display_events(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, evs
   }
 }
 
+/// The line a replay shows where the conversation was compacted (by: "by Anthropic", ...).
+fn emit_compacted_marker(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, by: Str) uses (stdio, sync) {
+  scr.print_gutter(io, pal, "${pal.muted}✻${pal.reset} ", "  ", 2, 2, "${pal.muted}Earlier conversation compacted ${by}${pal.reset}")
+  scr.println(io, pal, "")
+}
+
 fn replay_session_history_tui(
   io: Stdio,
   scr: tui.TuiScreen,
@@ -3347,12 +3353,18 @@ fn replay_session_history_tui(
             scr.println(io, pal, "")
             after_tool = false
           }
-          emit_replayed_user_text(io, scr, pal, txt)
+          if txt.contains("<compacted-summary>") {
+            emit_compacted_marker(io, scr, pal, "to a summary")
+          } else if txt != COMPACT_CONTINUE_NOTE {
+            emit_replayed_user_text(io, scr, pal, txt)
+          }
         }
         json.Value.List(blocks) => {
           for blk in blocks {
             let bt = ambient.get_str(blk, "type")
-            if bt == "tool_result" {
+            if bt == OPENAI_WINDOW_BLOCK {
+              emit_compacted_marker(io, scr, pal, "by OpenAI")
+            } else if bt == "tool_result" {
               let tuid = ambient.get_str(blk, "tool_use_id")
               if tuid != "" && (paired_results.get(tuid) ?? false) {
                 continue
@@ -3400,7 +3412,9 @@ fn replay_session_history_tui(
       }
       match m.content {
         json.Value.Str(txt) => {
-          if txt.trim() != "" {
+          if txt == COMPACT_ACK {
+            // the reply hxo adds after a summary
+          } else if txt.trim() != "" {
             if after_tool {
               scr.println(io, pal, "")
               after_tool = false
@@ -3415,7 +3429,9 @@ fn replay_session_history_tui(
         json.Value.List(blocks) => {
           for blk in blocks {
             let bt = ambient.get_str(blk, "type")
-            if bt == "text" {
+            if bt == "compaction" {
+              emit_compacted_marker(io, scr, pal, "by Anthropic")
+            } else if bt == "text" {
               let txt = ambient.get_str(blk, "text")
               if txt.trim() != "" {
                 if after_tool {

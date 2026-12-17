@@ -1674,7 +1674,11 @@ pub fn build_daemon_router(
     let raw = req.body.to_str_lossy().trim()
     let v = if raw == "" { ambient.jobj([]) } else { json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}")) }
     let focus = ambient.get_str(v, "instructions").trim()
-    match compact_session_now(os.fs, rt, st, sid, focus) {
+    let ccfg0 = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    match compact_session_now(os.fs, rt, st, sid, session_run_cfg(os.env, rt, st, sid, ccfg0), focus) {
       Ok(cr) => Ok(json_resp(200, json.encode_str(cr)))
       Err(e) => Ok(json_err(400, e))
     }
