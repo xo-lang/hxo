@@ -101,10 +101,35 @@ html, body {
 .app.left-hidden .resizer-left { display: none; }
 .left-nav { padding-top: 10px !important; }
 
+/* The wordmark: "Hxo" in Avenir Black as a PNG (no font to ship), used as a
+   mask so it takes the accent
+   (#00D2FF dark, #007C99 light); a link to the home page. A theme with its
+   own brand_title shows that name as text instead. */
+.brand-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 6px;
+  border-radius: 8px;
+  color: var(--accent);
+  text-decoration: none;
+}
+.brand-link:hover { background: var(--accent-soft); }
+.brand-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.brand-wordmark {
+  display: block;
+  height: 14px;
+  aspect-ratio: 436 / 173;
+  background: currentColor;
+  -webkit-mask: url(/assets/wordmark.png) center / contain no-repeat;
+  mask: url(/assets/wordmark.png) center / contain no-repeat;
+}
+.brand-wordmark[hidden], .brand[hidden] { display: none; }
 .brand {
-  font-weight: 600;
-  font-size: 16px;
+  font-weight: 800;
+  font-size: 17px;
+  line-height: 1;
   letter-spacing: -0.01em;
+  color: var(--accent);
 }
 
 .left-nav {

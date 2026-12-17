@@ -8,6 +8,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black"/>
   <title>{{.brand_title}}</title>
   <link rel="manifest" href="/manifest.webmanifest"/>
+  <link rel="icon" href="/favicon.ico" sizes="48x48"/>
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png"/>
   <link rel="apple-touch-icon" href="/assets/icon-180.png"/>
   <link rel="preconnect" href="https://fonts.googleapis.com"/>
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
@@ -19,7 +21,7 @@
   <div id="app-root" class="app">
     <header class="appbar">
       <div class="appbar-left">
-        <span id="brand-title" class="brand">{{.brand_title}}</span>
+        <a id="brand-link" class="brand-link" href="/" onclick="goHome(event)" title="Home" aria-label="{{.brand_title}} home"><span id="brand-wordmark" class="brand-wordmark" role="img" aria-label="Hxo"></span><span id="brand-title" class="brand" hidden>{{.brand_title}}</span></a>
         <button class="icon-btn" onclick="toggleSidebar()" title="Toggle sidebar" aria-label="Toggle sidebar"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.75" y="3.75" width="14.5" height="12.5" rx="2.5"/><path d="M7.75 3.75v12.5"/></svg></button>
       </div>
       <span id="sess-pill" class="sess-title"></span>

@@ -674,6 +674,10 @@ function applyTheme(m) {
   const title = th.brand_title || 'Hxo';
   const bt = el('brand-title');
   if (bt) bt.textContent = title;
+  // The drawn wordmark says Hxo; another brand_title shows as text.
+  const wm = el('brand-wordmark');
+  if (wm) wm.toggleAttribute('hidden', title !== 'Hxo');
+  if (bt) bt.toggleAttribute('hidden', title === 'Hxo');
   document.documentElement.setAttribute('data-palette', state.palette);
   document.body.setAttribute('data-palette', state.palette);
   setModeBadge((m && m.mode) || 'edit');
@@ -3351,6 +3355,14 @@ async function ensureSession(pushUrl) {
     return sid;
   })();
   return state.creatingSession;
+}
+
+// The wordmark: back to the home page (a new conversation) without a reload;
+// a modified click opens it in a new tab as a link would.
+function goHome(ev) {
+  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button > 0)) return;
+  if (ev) ev.preventDefault();
+  newSession();
 }
 
 async function newSession(pushUrl) {

@@ -424,6 +424,9 @@ pub fn run_push_loop(os: Os, h: PushHub, alive: Atomic[Bool]) uses (clock, fs, n
 // ---- the Web UI's side ----
 
 const WEB_SW_JS: Str = embed("web/sw.js")
+const ICON_32: Bytes = embed("web/icon-32.png")
+const WORDMARK_PNG: Bytes = embed("web/wordmark.png")
+const FAVICON_ICO: Bytes = embed("web/favicon.ico")
 const ICON_180: Bytes = embed("web/icon-180.png")
 const ICON_192: Bytes = embed("web/icon-192.png")
 const ICON_512: Bytes = embed("web/icon-512.png")
@@ -431,7 +434,7 @@ const ICON_512: Bytes = embed("web/icon-512.png")
 /// Files a browser fetches without the sign-in cookie (a Home Screen
 /// app's manifest, icons and service worker): served to anyone.
 pub fn push_public_path(p: Str) -> Bool {
-  p == "/manifest.webmanifest" || p == "/sw.js" || p == "/apple-touch-icon.png" || p == "/assets/icon-180.png" || p == "/assets/icon-192.png" || p == "/assets/icon-512.png"
+  p == "/manifest.webmanifest" || p == "/sw.js" || p == "/apple-touch-icon.png" || p == "/favicon.ico" || p == "/assets/icon-32.png" || p == "/assets/wordmark.png" || p == "/assets/icon-180.png" || p == "/assets/icon-192.png" || p == "/assets/icon-512.png"
 }
 
 /// The web app manifest: a Home Screen app, standalone (iOS sends push
@@ -465,6 +468,11 @@ pub fn mount_push_routes(os: Os, var r: http.Router, h: PushHub, title: Str) use
   r.handle("GET /sw.js", fn(_req: http.Request) -> http.Response ! Str {
     Ok(http.text(200, WEB_SW_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", "no-cache").with_header("Service-Worker-Allowed", "/"))
   })
+  r.handle("GET /favicon.ico", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.Response{status: 200, headers: {"Content-Type": "image/x-icon", "Cache-Control": "public, max-age=86400"}, body: FAVICON_ICO})
+  })
+  r.handle("GET /assets/icon-32.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_32)) })
+  r.handle("GET /assets/wordmark.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(WORDMARK_PNG)) })
   r.handle("GET /apple-touch-icon.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_180)) })
   r.handle("GET /assets/icon-180.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_180)) })
   r.handle("GET /assets/icon-192.png", fn(_req: http.Request) -> http.Response ! Str { Ok(png_resp(ICON_192)) })

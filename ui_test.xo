@@ -26,6 +26,8 @@ test "Web UI composes Hxo theme + file sidebar and hot-reverts when disabled via
     expect(body1.contains("<title>Hxo</title>")) == true
     expect(body1.contains("Claude Style")) == false
     expect(body1.contains("brand-icon")) == false
+    expect(body1.contains("id=\"brand-wordmark\"")) == true
+    expect(body1.contains("href=\"/favicon.ico\"")) == true
     expect(body1.contains("new-chat-btn")) == true
     expect(body1.contains("new-session-opts")) == true
     expect(body1.contains("#00D2FF")) == true

@@ -310,7 +310,7 @@ test "a Home Screen app's files need no sign-in; push routes do; a computer's no
     let get = fn(p: Str, h: Map[Str, Str]) -> http.Response { r.call(http.new_request("GET", "http://127.0.0.1${p}", h, b"")) }
     let anon = {"Host": "127.0.0.1"}
     let authed = {"Host": "127.0.0.1", "Authorization": "Bearer tok"}
-    for p in ["/manifest.webmanifest", "/sw.js", "/assets/icon-192.png", "/apple-touch-icon.png"] {
+    for p in ["/manifest.webmanifest", "/sw.js", "/assets/icon-192.png", "/apple-touch-icon.png", "/favicon.ico", "/assets/icon-32.png", "/assets/wordmark.png"] {
       expect(get(p, anon).status) == 200
     }
     expect(get("/manifest.webmanifest", anon).body.to_str_lossy().contains("\"display\":\"standalone\"")) == true
