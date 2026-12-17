@@ -1748,19 +1748,12 @@ span.file-ref:not(.file-link), a.file-ref, a.img-link { text-decoration: underli
 .fold-ic { display: inline-flex; flex: none; color: var(--muted); }
 .fold-ic svg { width: 15px; height: 15px; }
 .fold-body { font-family: inherit; font-size: 13px; }
-/* A darker chat area (dark palette); the side bars keep --bg */
-[data-palette='dark'] .main, :root:not([data-palette='light']) .main { background: #0d0d0d; }
-/* Neutral text (the theme's cream #ECE6DC read as yellow on the dark chat) */
-:root:not([data-palette='light']), :root:not([data-palette='light']) body { --text: #E6E6E4; --muted: #9B9B98; }
-/* Neutral grays for the dark backgrounds (the theme's were brown-tinted) */
-:root:not([data-palette='light']), :root:not([data-palette='light']) body { --bg: #181818; --surface: #202020; --surface-2: #282828; --border: #363636; }
 /* macOS draws light text on dark heavier without this: thinner, crisper glyphs */
 html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
 .msg-prose { font-weight: 400; }
 /* Match the reference: same mono stack, blue-lavender code text on a dark
    blue-gray chip without a border, whiter body text, a darker background. */
 :root { --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; }
-:root:not([data-palette='light']), :root:not([data-palette='light']) body { --text: #ECECEC; }
 [data-palette='dark'] .main, :root:not([data-palette='light']) .main { background: #0a0a0a; }
 .msg-prose { line-height: 1.7; }
 .msg-prose code { border: none; background: #16141f; color: var(--accent-2, #A78BFA); padding: 1px 6px; border-radius: 6px; }
