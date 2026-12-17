@@ -369,7 +369,7 @@ const SIGNIN_HTML: Str = r#"<!doctype html>
 <link rel="icon" href="/favicon.ico" sizes="48x48"><link rel="icon" type="image/png" sizes="32x32" href="/assets/icon-32.png"><link rel="apple-touch-icon" href="/assets/icon-180.png">
 <style>
   :root { color-scheme: dark light; --bg:#191817; --card:#22201e; --border:#3a3633; --text:#ece8e1; --muted:#a39d94; --accent:#00d2ff; --on-accent:#04141a; --err:#e5695a; }
-  @media (prefers-color-scheme: light) { :root { --bg:#f7f4ee; --card:#fff; --border:#e3dacb; --text:#1f1c18; --muted:#756e63; --accent:#007c99; --on-accent:#fff; --err:#c0392b; } }
+  @media (prefers-color-scheme: light) { :root { --bg:#f5f6f8; --card:#fff; --border:#dfe3e8; --text:#1a1d21; --muted:#626a73; --accent:#007c99; --on-accent:#fff; --err:#c0392b; } }
   * { box-sizing: border-box; }
   body { margin:0; min-height:100vh; min-height:100dvh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--text);
          font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; padding: 20px; }

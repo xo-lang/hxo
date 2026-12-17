@@ -685,12 +685,12 @@ function applyTheme(m) {
   updateDocTitle();
 }
 
+// The greeting on the home page, by the browser's own clock and time zone.
 function greetingForHour() {
   const hr = new Date().getHours();
-  if (hr >= 5 && hr < 12) return 'Morning thoughts';
-  if (hr >= 12 && hr < 17) return 'Afternoon thoughts';
-  if (hr >= 17 && hr < 22) return 'Evening thoughts';
-  return 'Late-night thoughts';
+  if (hr >= 5 && hr < 12) return 'Good morning';
+  if (hr >= 12 && hr < 17) return 'Good afternoon';
+  return 'Good evening';
 }
 
 function workspaceDisplayLabel(ws) {
