@@ -4806,7 +4806,6 @@ function ensureSettingsModal() {
   m.addEventListener('click', (e) => { if (e.target === m) closeSettings(); });
   m.innerHTML = '<div class="settings-card" role="dialog" aria-modal="true" aria-label="Settings">' +
     '<nav class="settings-nav" id="settings-nav"></nav>' +
-    '<div class="settings-role" id="settings-role" hidden></div>' +
     '<section class="settings-main"><button class="icon-btn settings-x" title="Close (Esc)" aria-label="Close" onclick="closeSettings()"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg></button><div id="settings-page"></div></section></div>';
   document.body.appendChild(m);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && m.classList.contains('open')) closeSettings(); });
@@ -4907,24 +4906,30 @@ function settingsGroup(title, rows, note) {
   return `<h3 class="set-group-title">${title}</h3>${note ? `<p class="set-group-note">${note}</p>` : ''}<div class="set-group">${rows}</div>`;
 }
 
+// The bottom of the page list: what serves this Web UI (hub, daemon or
+// terminal), and where settings are saved, with a button that copies the path.
+function settingsNavFoot() {
+  const d = settingsData || {};
+  const role = SERVER_ROLES[d.role];
+  const full = d.config_path || '';
+  const shown = d.config_path_short || '~/.hxo/config.json';
+  return '<div class="settings-nav-foot">' +
+    (role ? `<span class="settings-role settings-role-${esc(d.role)}" title="${esc(role.tip)}">${esc(role.label)}</span>` : '') +
+    `<div class="settings-saved"><span>Saved to <span class="settings-path" title="${esc(full || shown)}">${esc(shown)}</span></span>` +
+    `<button class="icon-btn settings-copy" onclick="copyText(${esc(JSON.stringify(full || shown))}, this)" data-tip="Copy path" aria-label="Copy path">${ICONS.copy}</button></div>` +
+    '</div>';
+}
+
 function renderSettings() {
   const pages = SETTINGS_PAGES.filter((p) => !p.needsSession || state.sid);
   if (!pages.find((p) => p.id === settingsPage)) settingsPage = 'general';
   el('settings-nav').innerHTML = '<div class="settings-nav-label">Settings</div>' +
     pages.map((p) => `<button class="${p.id === settingsPage ? 'on' : ''}" onclick="openSettings('${p.id}')">${esc(p.label)}</button>`).join('') +
-    '<div class="settings-nav-foot">Saved to ~/.hxo/config.json</div>';
+    settingsNavFoot();
   const pg = pages.find((p) => p.id === settingsPage);
   let body = `<h2 class="set-h">${esc(pg.label)}</h2><p class="set-sub">${esc(pg.sub)}</p>`;
   const byKey = {};
   for (const s of (settingsData && settingsData.settings) || []) byKey[s.key] = s;
-  const role = SERVER_ROLES[settingsData && settingsData.role];
-  const roleEl = el('settings-role');
-  roleEl.hidden = !role;
-  if (role) {
-    roleEl.className = `settings-role settings-role-${settingsData.role}`;
-    roleEl.textContent = role.label;
-    roleEl.title = role.tip;
-  }
   const row = (key) => {
     const s = byKey[key];
     if (!s) return '';

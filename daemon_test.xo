@@ -308,6 +308,9 @@ test "Settings on a hub: the role is hub, Connection is daemon only, disabled an
     let connection_of = fn(r: http.Router) -> (Str, json.Value?) {
       let body = r.call(http.new_request("GET", "http://127.0.0.1/web/settings", authed, b"")).body.to_str_lossy()
       let v = json.parse_value(body) ?? _ => return ("", None)
+      // Where settings are saved, for the dialog's copy button.
+      expect(ambient.get_str(v, "config_path").ends_with("/.hxo/config.json")) == true
+      expect(ambient.get_str(v, "config_path_short").ends_with(".hxo/config.json")) == true
       var found: json.Value? = None
       match v.get("settings") {
         Some(json.Value.List(xs)) => { for x in xs { if ambient.get_str(x, "key") == "connection" { found = Some(x) } } }

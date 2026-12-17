@@ -1354,10 +1354,12 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
 }
 .settings-nav button:hover { background: var(--surface-2); }
 .settings-nav button.on { background: var(--surface-2); font-weight: 600; }
-.settings-nav-foot { margin-top: auto; color: var(--muted); font-size: 11px; padding: 10px; }
-.settings-card { position: relative; }
+.settings-nav-foot { margin-top: auto; color: var(--muted); font-size: 13px; padding: 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.settings-saved { display: flex; align-items: center; gap: 4px; width: 100%; }
+.settings-saved > span { min-width: 0; overflow-wrap: anywhere; }
+.settings-path { color: var(--text); }
+.settings-copy { flex: none; width: 26px; height: 26px; }
 .settings-role {
-  position: absolute; right: 16px; bottom: 14px; z-index: 1;
   font-size: 11px; font-weight: 600; letter-spacing: 0.02em; padding: 3px 9px;
   border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
   color: var(--muted); cursor: default;

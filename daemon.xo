@@ -1300,7 +1300,11 @@ pub fn build_daemon_router(
         ("disabled", ambient.jbool(off_here)),
       ]))
     }
-    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links))]).encode()))
+    // Where POST /web/settings saves: shown, and copied, in the dialog.
+    let home_s = os.env.get("HOME") ?? ""
+    let cfg_path = global_config_path(home_s) ?? _ => ""
+    let cfg_short = if home_s != "" && cfg_path.starts_with(home_s + "/") { "~" + cfg_path[home_s.len()..cfg_path.len()] } else { cfg_path }
+    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("config_path", ambient.jstr(cfg_path)), ("config_path_short", ambient.jstr(cfg_short)), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links))]).encode()))
   })
 
   r.handle("POST /web/settings", fn(req: http.Request) -> http.Response ! Str {
