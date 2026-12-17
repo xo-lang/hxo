@@ -152,6 +152,7 @@ Sessions start only in **trusted folders** (`"trusted_folders"`; a folder covers
 ```sh
 hxo daemon                              # this computer's server: one per machine, sessions in any folder
 hxo daemon --hub https://APP.fly.dev    # also show its sessions on a hub (first time: approve in a browser)
+hxo daemon start                        # in the background (the login agent when installed)
 hxo daemon status                       # address, build, sessions, connected terminals
 hxo daemon stop [--force]               # --force cancels running turns
 hxo daemon install --workspace DIR [--hub URL]   # macOS: start at login in DIR and keep running (a LaunchAgent; not your home folder)
