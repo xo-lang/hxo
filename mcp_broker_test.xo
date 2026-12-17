@@ -21,8 +21,8 @@ while IFS= read -r line; do
 done
 "#
 
-fn count_starts(o: Os, log: Str) -> Int uses fs.read {
-  let txt = o.fs.read_text(log) ?? _ => return 0
+fn count_starts(fs: Fs, log: Str) -> Int uses fs.read {
+  let txt = fs.read_text(log) ?? _ => return 0
   var n = 0
   for l in txt.split("\n") { if l.trim() == "start" { n = n + 1 } }
   n
@@ -78,7 +78,7 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
     scope sc {
       sc.spawn(fn() { run_mcp_manager_actor(o, drt, {}, [spec], dmgr, dready, false) })
       let _ = dready.recv()
-      expect(count_starts(o, log)) == 1
+      expect(count_starts(o.fs, log)) == 1
       let r = build_daemon_router(o, drt, new_session_store(""), cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, None, None, None, None, false, Some(dmgr))
       let ln = o.net.listen("127.0.0.1:0")?
       let base = url_with_token("http://${ln.addr()}", "tok")
@@ -112,15 +112,15 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
       expect(call(t2)) == Ok(ambient.jstr("pong A=one"))
       // The daemon's copy, and one more for the sessions' environment (as
       // for the daemon's own sessions); neither terminal started one.
-      expect(count_starts(o, log)) == 2
+      expect(count_starts(o.fs, log)) == 2
 
       // Restarted in the daemon: both terminals reach the new copy, and
       // neither restarts anything.
       let _ = dmgr.restart("demo") ?? e => fault(e)
-      expect(count_starts(o, log)) == 3
+      expect(count_starts(o.fs, log)) == 3
       expect(call(t1)) == Ok(ambient.jstr("pong A=one"))
       expect(call(t2)) == Ok(ambient.jstr("pong A=one"))
-      expect(count_starts(o, log)) == 4
+      expect(count_starts(o.fs, log)) == 4
       expect(m1.list()[0].status) == "connected"
 
       // A server the daemon does not run is an error, not a hang.
@@ -136,4 +136,84 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+// A stdio MCP server whose `slow` tool answers after a second, in the
+// background, so it reads the next request meanwhile; its `die` tool exits
+// without answering the first time (a crash), and answers after that.
+const FAKE_SLOW_MCP_SH: Str = r#"#!/bin/sh
+echo start >> "$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}\n' "$id" ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"slow","inputSchema":{"type":"object"}},{"name":"fast","inputSchema":{"type":"object"}},{"name":"die","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"name":"slow"'*)
+      ( sleep 1; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"slow %s"}]}}\n' "$id" "$id" ) & ;;
+    *'"name":"fast"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"fast"}]}}\n' "$id" ;;
+    *'"name":"die"'*)
+      if [ ! -f "$1.died" ]; then touch "$1.died"; exit 0; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"back"}]}}\n' "$id" ;;
+  esac
+done
+"#
+
+fn mcp_call_text(req_ch: Chan[McpReq], tool: Str) -> Result[Str, Str] uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  req_ch.send(McpReq.CallTool(raw_name: tool, args: ambient.jobj([]), reply: rch, env: {}))
+  rch.recv() ?? Err("closed")
+}
+
+test "a stdio MCP server's calls overlap: one slow call holds up no other" uses (clock, env, fs, proc, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpconc_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup mcp conc test") }
+  os.fs.write("${tmp}/srv.sh", FAKE_SLOW_MCP_SH.bytes())?
+  let spec = McpSpec{name: "conc", command: "/bin/sh", args: ["${tmp}/srv.sh", "${tmp}/starts.log"]}
+  let (child, tools, req_ch) = start_mcp_stdio(os.proc, os.clock, spec)?
+  expect(tools.len()) == 3
+  let results: Mutex[List[Str]] = Mutex.new([])
+  let t0 = os.clock.now()
+  scope sc {
+    sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(spec)) })
+    scope calls {
+      for _ in 0..3 {
+        calls.spawn(fn() {
+          let r = mcp_call_text(req_ch, "slow")
+          results.with(fn(var xs: List[Str]) { xs.push(match r { Ok(t) => t.split(" ")[0]; Err(e) => e }) })
+        })
+      }
+      // Sent while the slow ones wait: answered at once.
+      os.clock.sleep(100ms)
+      let f0 = os.clock.now()
+      expect(mcp_call_text(req_ch, "fast")) == Ok("fast")
+      expect((os.clock.now() - f0).millis() < 600) == true
+    }
+    // Three one-second calls took about one second, not three.
+    let took = (os.clock.now() - t0).millis()
+    expect(took < 2000) == true
+    expect(results.with(fn(xs: List[Str]) -> List[Str] { xs })) == ["slow", "slow", "slow"]
+    req_ch.send(McpReq.Shutdown)
+  }
+}
+
+test "a stdio MCP server that exits during a call is started again and the call answered" uses (clock, env, fs, proc, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpdie_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup mcp die test") }
+  os.fs.write("${tmp}/srv.sh", FAKE_SLOW_MCP_SH.bytes())?
+  let spec = McpSpec{name: "die", command: "/bin/sh", args: ["${tmp}/srv.sh", "${tmp}/starts.log"]}
+  let (child, _, req_ch) = start_mcp_stdio(os.proc, os.clock, spec)?
+  scope sc {
+    sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(spec)) })
+    expect(mcp_call_text(req_ch, "die")) == Ok("back")
+    expect(count_starts(os.fs, "${tmp}/starts.log")) == 2
+    expect(mcp_call_text(req_ch, "fast")) == Ok("fast")
+    req_ch.send(McpReq.Shutdown)
+  }
 }

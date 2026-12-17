@@ -68,6 +68,8 @@ pub enum McpReq {
   ListResources(reply: Chan[Result[json.Value, Str]])
   ReadResource(uri: Str, reply: Chan[Result[Str, Str]])
   ListPrompts(reply: Chan[Result[json.Value, Str]])
+  /// A call whose process had ended, sent again once by its task (stdio).
+  RetryCall(raw_name: Str, args: json.Value, reply: Chan[Result[Str, Str]], env: Map[Str, Str])
   Shutdown
 }
 
@@ -572,8 +574,199 @@ pub fn start_mcp_stdio(
   Ok((child, tools, req_ch))
 }
 
-/// Actor loop owning the stdio MCP child process until `Shutdown`.
-/// When `restart_spec` is provided with `proc_opt`, automatically respawns once on pipe EOF/crash.
+/// A stdio MCP server's process, carrying many requests at once: JSON-RPC
+/// lets a client send a request before the answers to earlier ones come,
+/// and one reader task (`run_mcp_conn_reader`) hands each answer to the
+/// call that waits for it, by id. Calls from many sessions (and, through
+/// the daemon's broker, many terminals) no longer wait for each other.
+pub struct McpConn {
+  pub child: Child
+  wmu: Mutex[Int]
+  pending: Mutex[Map[Int, McpPending]]
+  next_id: Atomic[Int]
+  dead: Atomic[Bool]
+}
+
+struct McpPending {
+  reply: Chan[Result[json.Value, Str]]
+  method: Str
+  until_ms: Int
+}
+
+pub fn new_mcp_conn(child: Child) -> McpConn {
+  McpConn{child: child, wmu: Mutex.new(0), pending: Mutex.new({}), next_id: Atomic.new(10), dead: Atomic.new(false)}
+}
+
+/// Its process ended (or its pipe broke): every later call fails at once.
+pub fn (c: McpConn) is_dead() -> Bool { c.dead.get() }
+
+fn (c: McpConn) fail_all(why: fn(Str) -> Str) uses sync {
+  c.dead.set(true)
+  let ps = c.pending.with(fn(var m: Map[Int, McpPending]) -> List[McpPending] {
+    var out: List[McpPending] = []
+    for (_, p) in m { out.push(p) }
+    m = {}
+    out
+  })
+  for p in ps { let _ = p.reply.try_send(Err(why(p.method))) }
+}
+
+/// Sends one request and waits up to `wait` for its answer; other calls run
+/// meanwhile. Errors keep the words the restart check looks for ("EOF",
+/// "mcp write", "mcp read").
+pub fn (c: McpConn) call(clock: Clock, method: Str, params: json.Value, wait: Duration) -> json.Value ! Str uses (clock, proc, sync) {
+  if c.dead.get() { return Err("mcp EOF waiting for ${method}") }
+  let id = c.next_id.add(1)
+  let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+  let until = (clock.now() + wait).unix_millis()
+  c.pending.with(fn(var m: Map[Int, McpPending]) { m[id] = McpPending{reply: rch, method: method, until_ms: until} })
+  // fail_all marks the connection dead before it empties the waiting
+  // calls: a call registered after that sees it here.
+  if c.dead.get() {
+    let _ = c.pending.with(fn(var m: Map[Int, McpPending]) -> McpPending? { m.remove(id) })
+    return Err("mcp EOF waiting for ${method}")
+  }
+  let line = mcp_rpc_line(id, method, params)
+  let wrote = c.wmu.with(fn(var _n: Int) -> Str uses (proc, sync) {
+    match c.child.write(line.bytes()) {
+      Ok(_) => ""
+      Err(e) => e.display()
+    }
+  })
+  if wrote != "" {
+    c.dead.set(true)
+    let _ = c.pending.with(fn(var m: Map[Int, McpPending]) -> McpPending? { m.remove(id) })
+    return Err("mcp write (${method}): ${wrote}")
+  }
+  rch.recv() ?? Err("mcp EOF waiting for ${method}")
+}
+
+/// Reads a connection's answers until its process ends, handing each to its
+/// call; a call past its time gets a timeout (its late answer is dropped).
+pub fn run_mcp_conn_reader(c: McpConn, clock: Clock) uses (clock, proc, sync) {
+  while true {
+    c.child.set_read_deadline(clock, Some(clock.now() + 250ms))
+    match c.child.read_line() {
+      Ok(Some(ln0)) => {
+        let ln = ln0.trim()
+        if ln == "" { continue }
+        let v = json.parse_value(ln) ?? _ => continue
+        // A request from the server (sampling, roots): Hxo answers none.
+        if v.get("method").is_some() { continue }
+        match v.get("id") {
+          Some(json.Value.Int(rid)) => {
+            let p = c.pending.with(fn(var m: Map[Int, McpPending]) -> McpPending? { m.remove(rid) })
+            match p {
+              Some(pp) => {
+                let res = match v.get("error") {
+                  Some(ev) => Err("mcp error (${pp.method}): ${ev.encode()}")
+                  None => Ok(v.get("result") ?? ambient.jobj([]))
+                }
+                let _ = pp.reply.try_send(res)
+              }
+              None => {}
+            }
+          }
+          _ => {}
+        }
+      }
+      Ok(None) => {
+        c.fail_all(fn(m: Str) -> Str { "mcp EOF waiting for ${m}" })
+        return
+      }
+      Err(ProcErr.Timeout) => {
+        let now = clock.now().unix_millis()
+        let late = c.pending.with(fn(var m: Map[Int, McpPending]) -> List[McpPending] {
+          var out: List[McpPending] = []
+          var ids: List[Int] = []
+          for (k, p) in m { if p.until_ms <= now { out.push(p); ids.push(k) } }
+          for k in ids { let _ = m.remove(k) }
+          out
+        })
+        for p in late { let _ = p.reply.try_send(Err("mcp timeout waiting for ${p.method}")) }
+      }
+      Err(e) => {
+        let msg = e.display()
+        c.fail_all(fn(m: Str) -> Str { "mcp read (${m}): ${msg}" })
+        return
+      }
+    }
+  }
+}
+
+fn stop_mcp_conn(c: McpConn) uses proc {
+  c.child.kill()
+  let _ = c.child.wait().ignore_err("wait mcp child")
+}
+
+fn is_mcp_pipe_error(e: Str) -> Bool {
+  e.contains("EOF") || e.contains("mcp write") || e.contains("mcp read")
+}
+
+/// The connection a call in environment `cenv` uses: the server's own
+/// process, or the one for that environment, started (again) when it is
+/// missing or its process ended. Returns it, whether it is new (its reader
+/// is not running yet), and whether a call that finds it dead may be sent
+/// again.
+fn mcp_conn_for(
+  var main: McpConn,
+  var variants: List[McpEnvChild],
+  var tick: Int,
+  cenv: Map[Str, Str],
+  clock: Clock,
+  proc_opt: Proc?,
+  restart_spec: McpSpec?,
+  spawn_for_env: (fn(Map[Str, Str]) -> (Child, Str) ! Str uses (clock, env, proc))?,
+) -> (McpConn, Bool, Bool) ! Str uses (clock, env, proc) {
+  let key = mcp_env_key(cenv)
+  match spawn_for_env {
+    Some(spawn) => if key != "" {
+      tick = tick + 1
+      var idx = -1
+      for (i, v) in variants.indexed() { if v.key == key { idx = i } }
+      if idx >= 0 && !variants[idx].conn.is_dead() {
+        variants[idx].used = tick
+        return Ok((variants[idx].conn, false, true))
+      }
+      let (c, _) = spawn(cenv) ?? e => return Err(if idx >= 0 { "mcp EOF (auto-restart failed: ${e})" } else { "start in this session's environment: ${e}" })
+      let conn = new_mcp_conn(c)
+      if idx >= 0 {
+        stop_mcp_conn(variants[idx].conn)
+        variants[idx].conn = conn
+        variants[idx].used = tick
+      } else {
+        if variants.len() >= MCP_MAX_ENV_CHILDREN {
+          var lru = 0
+          for (i, v) in variants.indexed() { if v.used < variants[lru].used { lru = i } }
+          stop_mcp_conn(variants[lru].conn)
+          variants.remove_at(lru)
+        }
+        variants.push(McpEnvChild{key: key, conn: conn, used: tick})
+      }
+      return Ok((conn, true, true))
+    }
+    None => {}
+  }
+  let can_restart = proc_opt.is_some() && restart_spec.is_some()
+  if main.is_dead() && can_restart {
+    match (proc_opt, restart_spec) {
+      (Some(pr), Some(sp)) => {
+        stop_mcp_conn(main)
+        let (c, _) = spawn_and_init_mcp_stdio(pr, clock, sp) ?? e => return Err("mcp EOF (auto-restart failed: ${e})")
+        main = new_mcp_conn(c)
+        return Ok((main, true, true))
+      }
+      _ => {}
+    }
+  }
+  Ok((main, false, can_restart))
+}
+
+/// Actor owning a stdio MCP server's processes until `Shutdown`. Each
+/// request runs in its own task over its process's connection (McpConn),
+/// so calls overlap. A call that finds its process ended (pipe EOF or a
+/// crash) starts it again once and is sent again, when the server can be
+/// restarted: `restart_spec` with `proc_opt`, or `spawn_for_env`.
 pub fn run_mcp_stdio_actor(
   init_child: Child,
   clock: Clock,
@@ -582,123 +775,84 @@ pub fn run_mcp_stdio_actor(
   restart_spec: McpSpec? = None,
   /// Starts the server in a session's environment; None runs every call in init_child.
   spawn_for_env: (fn(Map[Str, Str]) -> (Child, Str) ! Str uses (clock, env, proc))? = None,
-) uses (clock, env, proc) {
-  var child = init_child
-  var rpc_id = 10
+) uses (clock, env, proc, sync) {
+  var main = new_mcp_conn(init_child)
   var variants: List[McpEnvChild] = []
   var tick = 0
-  defer {
-    child.kill()
-    let _ = child.wait().ignore_err("wait mcp child")
-  }
-  while true {
-    match req_ch.recv() {
-      Some(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv)) => {
-        rpc_id = rpc_id + 1
-        let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
-        let key = mcp_env_key(cenv)
-        match spawn_for_env {
-          Some(spawn) => if key != "" {
-            tick = tick + 1
-            var idx = -1
-            for (i, v) in variants.indexed() { if v.key == key { idx = i } }
-            if idx < 0 {
-              match spawn(cenv) {
-                Ok((c, _)) => {
-                  if variants.len() >= MCP_MAX_ENV_CHILDREN {
-                    var lru = 0
-                    for (i, v) in variants.indexed() { if v.used < variants[lru].used { lru = i } }
-                    variants[lru].child.kill()
-                    let _ = variants[lru].child.wait().ignore_err("wait evicted mcp child")
-                    variants.remove_at(lru)
-                  }
-                  variants.push(McpEnvChild{key: key, child: c, used: tick})
-                  idx = variants.len() - 1
-                }
-                Err(e) => {
-                  let _ = rch.send(Err("start in this session's environment: ${e}"))
-                  continue
-                }
-              }
-            }
-            variants[idx].used = tick
-            var res = mcp_stdio_exchange(variants[idx].child, clock, rpc_id, "tools/call", params)
-            match res {
-              Err(e) => if e.contains("EOF") || e.contains("mcp write") || e.contains("mcp read") {
-                // Its process ended: start it again once.
-                variants[idx].child.kill()
-                let _ = variants[idx].child.wait().ignore_err("wait crashed mcp child")
-                match spawn(cenv) {
-                  Ok((c2, _)) => {
-                    variants[idx].child = c2
-                    rpc_id = rpc_id + 1
-                    res = mcp_stdio_exchange(c2, clock, rpc_id, "tools/call", params)
-                  }
-                  Err(re) => { res = Err("${e} (auto-restart failed: ${re})") }
-                }
-              }
-              Ok(_) => {}
-            }
-            let _ = rch.send(match res {
-              Ok(v) => Ok(format_mcp_result(v))
-              Err(e) => Err(e)
-            })
-            continue
-          }
-          None => {}
+  let closing = Atomic.new(false)
+  scope sc {
+    let m0 = main
+    sc.spawn(fn() { run_mcp_conn_reader(m0, clock) })
+    while true {
+      let msg = req_ch.recv()
+      var call: (Str, json.Value, Chan[Result[Str, Str]], Map[Str, Str], Bool)? = None
+      var other: (Str, json.Value, Chan[Result[json.Value, Str]])? = None
+      var read_reply: Chan[Result[Str, Str]]? = None
+      match msg {
+        Some(McpReq.CallTool(raw_name: a, args: b, reply: c, env: d)) => { call = Some((a, b, c, d, false)) }
+        Some(McpReq.RetryCall(raw_name: a, args: b, reply: c, env: d)) => { call = Some((a, b, c, d, true)) }
+        Some(McpReq.ListResources(reply: rch)) => { other = Some(("resources/list", ambient.jobj([]), rch)) }
+        Some(McpReq.ListPrompts(reply: rch)) => { other = Some(("prompts/list", ambient.jobj([]), rch)) }
+        Some(McpReq.ReadResource(uri: u, reply: rch)) => {
+          let fwd: Chan[Result[json.Value, Str]] = Chan.new(1)
+          other = Some(("resources/read", ambient.jobj([("uri", ambient.jstr(u))]), fwd))
+          read_reply = Some(rch)
         }
-        let res = match mcp_stdio_exchange(child, clock, rpc_id, "tools/call", params) {
-          Ok(v) => Ok(format_mcp_result(v))
-          Err(e) => {
-            let can_retry = e.contains("EOF") || e.contains("mcp write") || e.contains("mcp read")
-            if can_retry {
-              match (proc_opt, restart_spec) {
-                (Some(pr), Some(sp)) => {
-                  child.kill()
-                  let _ = child.wait().ignore_err("wait crashed mcp child")
-                  match spawn_and_init_mcp_stdio(pr, clock, sp) {
-                    Ok((new_c, _)) => {
-                      child = new_c
-                      rpc_id = rpc_id + 1
-                      match mcp_stdio_exchange(child, clock, rpc_id, "tools/call", params) {
-                        Ok(v2) => Ok(format_mcp_result(v2))
-                        Err(e2) => Err(e2)
-                      }
-                    }
-                    Err(re) => Err("${e} (auto-restart failed: ${re})")
+        Some(McpReq.Shutdown) | None => break
+      }
+      match call {
+        Some((rname, args, rch, cenv, retried)) => {
+          match mcp_conn_for(main, variants, tick, cenv, clock, proc_opt, restart_spec, spawn_for_env) {
+            Ok((conn, fresh, can_retry)) => {
+              if fresh { sc.spawn(fn() { run_mcp_conn_reader(conn, clock) }) }
+              let params = ambient.jobj([("name", ambient.jstr(rname)), ("arguments", args)])
+              sc.spawn(fn() {
+                let res = conn.call(clock, "tools/call", params, 60s)
+                match res {
+                  Err(e) => if !retried && can_retry && !closing.get() && is_mcp_pipe_error(e) {
+                    // Its process ended: the actor starts it again for the retry.
+                    if req_ch.try_send(McpReq.RetryCall(raw_name: rname, args: args, reply: rch, env: cenv)) { return }
                   }
+                  Ok(_) => {}
                 }
-                _ => Err(e)
-              }
-            } else {
-              Err(e)
+                let _ = rch.send(match res {
+                  Ok(v) => Ok(format_mcp_result(v))
+                  Err(e) => Err(e)
+                })
+              })
+            }
+            Err(e) => { let _ = rch.send(Err(e)) }
+          }
+        }
+        None => {}
+      }
+      match other {
+        Some((method, params, rch)) => {
+          match mcp_conn_for(main, variants, tick, {}, clock, proc_opt, restart_spec, spawn_for_env) {
+            Ok((conn, fresh, _)) => {
+              if fresh { sc.spawn(fn() { run_mcp_conn_reader(conn, clock) }) }
+              let rr = read_reply
+              sc.spawn(fn() {
+                let res = conn.call(clock, method, params, 20s)
+                match rr {
+                  Some(r) => { let _ = r.send(match res { Ok(v) => Ok(v.encode()); Err(e) => Err(e) }) }
+                  None => { let _ = rch.send(res) }
+                }
+              })
+            }
+            Err(e) => match read_reply {
+              Some(r) => { let _ = r.send(Err(e)) }
+              None => { let _ = rch.send(Err(e)) }
             }
           }
         }
-        let _ = rch.send(res)
+        None => {}
       }
-      Some(McpReq.ListResources(reply: rch)) => {
-        rpc_id = rpc_id + 1
-        let _ = rch.send(mcp_stdio_exchange(child, clock, rpc_id, "resources/list", ambient.jobj([])))
-      }
-      Some(McpReq.ReadResource(uri: u, reply: rch)) => {
-        rpc_id = rpc_id + 1
-        let res = match mcp_stdio_exchange(child, clock, rpc_id, "resources/read", ambient.jobj([("uri", ambient.jstr(u))])) {
-          Ok(v) => Ok(v.encode())
-          Err(e) => Err(e)
-        }
-        let _ = rch.send(res)
-      }
-      Some(McpReq.ListPrompts(reply: rch)) => {
-        rpc_id = rpc_id + 1
-        let _ = rch.send(mcp_stdio_exchange(child, clock, rpc_id, "prompts/list", ambient.jobj([])))
-      }
-      Some(McpReq.Shutdown) | None => break
     }
-  }
-  for v in variants {
-    v.child.kill()
-    let _ = v.child.wait().ignore_err("wait mcp child")
+    // Ending the processes ends their readers, and every call still waiting.
+    closing.set(true)
+    stop_mcp_conn(main)
+    for v in variants { stop_mcp_conn(v.conn) }
   }
 }
 
@@ -708,7 +862,7 @@ const MCP_MAX_ENV_CHILDREN: Int = 4
 /// A stdio MCP server's process for one session environment.
 struct McpEnvChild {
   key: Str
-  child: Child
+  conn: McpConn
   used: Int
 }
 
@@ -804,6 +958,7 @@ pub fn run_mcp_http_actor(
         }
         let _ = rch.send(res)
       }
+      Some(McpReq.RetryCall(raw_name: _, args: _, reply: rch, env: _)) => { let _ = rch.send(Err("mcp: a retry is for stdio servers")) }
       Some(McpReq.Shutdown) | None => break
     }
   }

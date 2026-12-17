@@ -81,9 +81,12 @@ client and no id mapping is needed.
 - A tool result is the text the daemon's own sessions would get
   (`format_mcp_result`), sent as one text item.
 
+Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
+first fix the Consequences below name, so terminals sharing a server do not
+queue behind each other's slow calls.
+
 Not yet: an `https` daemon (its pinned certificate is not passed to the MCP
-client), the `hxo mcp` stdio shim for other harnesses, calls run at once
-over one connection, a terminal seeing a changed tool list after a restart
+client), the `hxo mcp` stdio shim for other harnesses, a terminal seeing a changed tool list after a restart
 (it keeps the list it read at start), a terminal falling back to its own
 copy when the daemon goes away mid-run, and a switch of the default to
 `daemon`. Test: mcp_broker_test.xo.

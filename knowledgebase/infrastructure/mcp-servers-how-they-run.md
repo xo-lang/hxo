@@ -40,9 +40,14 @@ their own copies.
   `TERM_SESSION_ID`), at most `MCP_MAX_ENV_CHILDREN` = 4 per server.
 - Sessions in one process share those children. Each tool call carries the
   caller's environment (`McpReq.CallTool`).
-- One call at a time: `run_mcp_stdio_actor` takes the next request only
-  after the last one finished.
-- A child that dies (pipe EOF or crash) is started again once (`run_mcp_stdio_actor` with `restart_spec`).
+- Calls overlap: each request runs in its own task over its process's
+  connection (`McpConn`); one reader task per process hands each answer to
+  its call by JSON-RPC id, and expires a call past its time (60 s for
+  `tools/call`, 20 s otherwise). A slow call holds up no other, from any
+  session or, through the daemon's broker, any terminal. Before 2026-12-17
+  `run_mcp_stdio_actor` ran one call at a time.
+- A child that dies (pipe EOF or crash) is started again once, by the
+  call that found it so, which is then sent again (`McpReq.RetryCall`).
 - Many tools from one server (more than `MCP_AUTO_DEFER_THRESHOLD` = 12, or
   `defer_tools: true`) are hidden behind `ToolSearch`.
 
