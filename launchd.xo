@@ -183,6 +183,7 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     }
     None => {}
   }
+  save_daemon_workspace(os, ws)
   let body = launchd_plist(exe, ["--workspace", ws] + rest_args, ws, path.join(hxo_dir, "daemon.log"), os.env.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin")
   os.fs.write(plist, body.bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
   let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => { os.stdio.eprintln("hxo daemon install: launchctl: ${e}"); return 1 }
@@ -225,3 +226,39 @@ pub fn cmd_daemon_uninstall(os: Os) -> Int uses (env, fs, proc, stdio) {
   os.stdio.println("Uninstalled: the daemon no longer starts at login, and it was stopped. A terminal starts one again when it needs it.")
   0
 }
+
+/// The folder this computer's daemon works in, saved by hxo daemon
+/// --workspace, hxo daemon start --workspace and hxo daemon install (config
+/// daemon_workspace): every later start uses it. "" until one is given.
+pub fn saved_daemon_workspace(os: Os) -> Str uses (env, fs.read) {
+  ambient.get_str(global_cfg_root(os), "daemon_workspace").trim()
+}
+
+/// `raw` as the daemon's folder: absolute (~/ is home), an existing folder,
+/// and not the home folder or the disk (macOS would ask the daemon for
+/// Desktop, Documents and iCloud Drive).
+pub fn check_daemon_workspace(os: Os, raw: Str) -> Str ! Str uses (env, fs.read) {
+  let home = os.env.get("HOME") ?? ""
+  let r = raw.trim()
+  if r == "" { return Err("give the folder its sessions start in: --workspace DIR") }
+  let ws = canonicalize_path(os.fs, if r == "~" { home } else if r.starts_with("~/") { path.join(home, r[2..r.len()]) } else { r })
+  if ws == "/" || (home != "" && ws == canonicalize_path(os.fs, home)) {
+    return Err("${ws} is your home folder (or the disk): pick the folder you work in, such as ~/code")
+  }
+  let is_dir = match os.fs.stat(ws) {
+    Ok(Some(fi)) => fi.is_dir
+    _ => false
+  }
+  if !is_dir { return Err("${ws} is not a folder") }
+  Ok(ws)
+}
+
+/// Saves `ws` as the daemon's folder when it changed.
+pub fn save_daemon_workspace(os: Os, ws: Str) uses (env, fs, proc) {
+  if saved_daemon_workspace(os) == ws { return }
+  let _ = save_global_config_value(os.fs, os.proc, os.env.get("HOME") ?? "", "daemon_workspace", ambient.jstr(ws)).ignore_err("save daemon_workspace")
+}
+
+/// The message when no folder is saved yet.
+pub const DAEMON_WORKSPACE_HINT: Str = "the daemon needs a folder to work in: hxo daemon start --workspace DIR (saved: later starts use it; not your home folder)"
+

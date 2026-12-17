@@ -1,0 +1,27 @@
+use std/path
+
+test "nested AGENTS.md are found breadth first within the folder budget" uses (clock, fs) {
+  let root = "/tmp/hxo_nested_${os.clock.now().unix_millis()}"
+  defer { let _ = os.fs.remove_all(root).ignore_err("cleanup") }
+  // a/AGENTS.md (shallow), z/deep/er/CLAUDE.md (deeper), and 20 empty folders.
+  os.fs.create_dir_all(path.join(root, "a"))?
+  os.fs.write(path.join(root, "a/AGENTS.md"), "shallow".bytes())?
+  os.fs.create_dir_all(path.join(root, "z/deep/er"))?
+  os.fs.write(path.join(root, "z/deep/er/CLAUDE.md"), "deep".bytes())?
+  os.fs.write(path.join(root, "AGENTS.md"), "root".bytes())?
+  var i = 0
+  while i < 20 {
+    os.fs.create_dir_all(path.join(root, "m${i}"))?
+    i = i + 1
+  }
+  // No budget limit: both, never the root's own.
+  let all = discover_nested_agents_docs(os.fs, root)
+  expect(all.len()) == 2
+  expect(all[0].rel_dir) == "a"
+  expect(all[1].rel_dir) == "z/deep/er"
+  // A budget that covers the first level only: the shallow one.
+  var some: List[NestedAgentsDoc] = []
+  scan_nested_agents(os.fs, root, 1000, 23, some)
+  expect(some.len()) == 1
+  expect(some[0].body) == "shallow"
+}

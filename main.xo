@@ -17,9 +17,9 @@ fn usage(os: Os) uses stdio {
   os.stdio.println("Usage:")
   os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--solo] [--trust] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
   os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
-  os.stdio.println("  hxo daemon [--hub URL] [--addr 127.0.0.1:7781] [--workspace DIR] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
+  os.stdio.println("  hxo daemon --workspace DIR [--hub URL] [--addr 127.0.0.1:7781] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo daemon --hub URL         also publish this computer's sessions to a hub (first time: approve it in a browser)")
-  os.stdio.println("  hxo daemon start | status | stop [--force]   start runs it in the background (the login agent when installed)")
+  os.stdio.println("  hxo daemon start [--workspace DIR] | status | stop [--force]   start runs it in the background (the login agent when installed); the folder is saved for later starts")
   os.stdio.println("  hxo hub [--addr HOST:PORT] [--tls|--no-tls]   a hub: computers connect with hxo daemon --hub URL")
   os.stdio.println("  hxo daemon install --workspace DIR [--hub URL] | uninstall   start the daemon at login (macOS LaunchAgent)")
   os.stdio.println("  hxo daemon token [--rotate]")
@@ -3600,7 +3600,11 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   }
   let hub0 = hub_of()
   if rc_wanted && hub0 == "" {
-    os.stdio.eprintln("[hxo] Remote Control: no hub reachable; this terminal runs on its own and keeps trying.")
+    if rc_target == "local" && saved_daemon_workspace(os) == "" && !launchd_installed(os) {
+      os.stdio.eprintln("[hxo] This terminal runs on its own: ${DAEMON_WORKSPACE_HINT}.")
+    } else {
+      os.stdio.eprintln("[hxo] Remote Control: no hub reachable; this terminal runs on its own and keeps trying.")
+    }
   }
 
   let jobs: Chan[WorkJob] = Chan.new(64)
@@ -3992,6 +3996,9 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
         None => None
       }
       if !should_replace_daemon(hxo_build_id(), theirs, agent_exe, own_exe) { return Some((url, hv)) }
+      // No login agent and no saved folder: a stopped daemon could not be
+      // started again, so it is kept.
+      if agent_bin.is_none() && saved_daemon_workspace(os) == "" { return Some((url, hv)) }
       let busy = ambient.get_int(hv, "busy", 0)
       if busy > 0 {
         os.stdio.eprintln("[hxo] the background daemon runs another build (${if theirs == "" { "older" } else { theirs }}); ${busy} session(s) busy, so it stays until idle. Restart it later with: hxo daemon stop")
@@ -4018,6 +4025,9 @@ fn ensure_user_daemon(os: Os, bus_dir: Str) -> (Str, json.Value)? uses (clock, e
     }
     return None
   }
+  // A daemon started here works in the saved folder; with none it would
+  // refuse to start, so none is started (the caller says how to set one).
+  if saved_daemon_workspace(os) == "" { return None }
   let prog = os.env.program()
   // This binary: argv[0], else (started by a name not on PATH) the shell
   // asks the system for its parent's executable.
@@ -4069,6 +4079,18 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
   }
   let bus = cfg.bus_dir
   if sub == "start" {
+    var given = ""
+    for (i, a) in args.indexed() { if a == "--workspace" && i + 1 < args.len() { given = args[i + 1] } }
+    if given != "" {
+      let ws = check_daemon_workspace(os, given) ?? e => {
+        os.stdio.eprintln("hxo daemon start: --workspace ${e}")
+        return 2
+      }
+      save_daemon_workspace(os, ws)
+    } else if saved_daemon_workspace(os) == "" && !launchd_installed(os) {
+      os.stdio.eprintln("hxo daemon start: ${DAEMON_WORKSPACE_HINT}")
+      return 2
+    }
     match discover_live_daemon(os.net, os.fs, bus) {
       Some((url, _)) => {
         os.stdio.println("hxo daemon: already running at ${plain_url(url)}")
@@ -4152,7 +4174,25 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   if args.len() > 0 && args[0] == "uninstall" {
     return cmd_daemon_uninstall(os)
   }
-  let cli = parse_cli(os.fs, args)
+  // This computer's daemon always runs in a chosen folder: --workspace, else
+  // the one saved by an earlier start; never the home folder.
+  var dargs = args
+  if !is_hub {
+    var given = ""
+    for (i, a) in args.indexed() { if a == "--workspace" && i + 1 < args.len() { given = args[i + 1] } }
+    let raw = if given != "" { given } else { saved_daemon_workspace(os) }
+    if raw == "" {
+      os.stdio.eprintln("hxo daemon: ${DAEMON_WORKSPACE_HINT}")
+      return 2
+    }
+    let ws = check_daemon_workspace(os, raw) ?? e => {
+      os.stdio.eprintln("hxo daemon: --workspace ${e}")
+      return 2
+    }
+    save_daemon_workspace(os, ws)
+    if given == "" { dargs = ["--workspace", ws] + args }
+  }
+  let cli = parse_cli(os.fs, dargs)
   // A word that is no subcommand (a typo such as "stats") is refused, not
   // taken as a plain hxo daemon.
   if !cli.rest.is_empty() {

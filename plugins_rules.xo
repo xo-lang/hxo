@@ -198,46 +198,54 @@ fn should_skip_agents_scan_dir(name: Str) -> Bool {
   name == ".git" || name == ".hxo" || name == "node_modules" || name == "target" || name == "vendor" || name == "dist" || name == "build" || name == ".venv" || name == "__pycache__"
 }
 
-fn scan_nested_agents_dir(
-  fs: Fs,
-  abs_dir: Str,
-  rel_dir: Str,
-  max_bytes: Int,
-  var out: List[NestedAgentsDoc],
-  depth: Int,
-) uses fs.read {
-  if depth > 6 || out.len() >= 64 { return }
-  let entries = fs.read_dir(abs_dir) ?? _ => return
-  var subdirs: List[Str] = []
-  for ent in entries {
-    if ent.is_dir {
-      if !ent.name.starts_with(".") && !should_skip_agents_scan_dir(ent.name) {
-        subdirs.push(ent.name)
+/// At most this many folders are looked in for nested AGENTS.md / CLAUDE.md:
+/// a workspace of many repositories (tens of thousands of folders) would
+/// otherwise hold up every start for seconds.
+pub const NESTED_AGENTS_MAX_DIRS: Int = 3000
+
+/// Breadth first, so the shallow (most relevant) folders are looked in
+/// before the budget runs out; never the root (prompt.agents_md loads it).
+fn scan_nested_agents(fs: Fs, root: Str, max_bytes: Int, max_dirs: Int, var out: List[NestedAgentsDoc]) uses fs.read {
+  var level: List[(Str, Str)] = [(root, "")]
+  var visited = 0
+  var depth = 0
+  while !level.is_empty() && depth <= 6 && out.len() < 64 && visited < max_dirs {
+    var next: List[(Str, Str)] = []
+    for (abs_dir, rel_dir) in level {
+      if visited >= max_dirs || out.len() >= 64 { break }
+      visited = visited + 1
+      let entries = fs.read_dir(abs_dir) ?? _ => continue
+      var subdirs: List[Str] = []
+      var has_doc: List[Str] = []
+      for ent in entries {
+        if ent.is_dir {
+          if !ent.name.starts_with(".") && !should_skip_agents_scan_dir(ent.name) { subdirs.push(ent.name) }
+        } else if ent.name == "AGENTS.md" || ent.name == "CLAUDE.md" {
+          has_doc.push(ent.name)
+        }
       }
-    }
-  }
-  // Check subdirectory AGENTS.md / CLAUDE.md (never root, which is already loaded by `prompt.agents_md`).
-  if rel_dir != "" {
-    for fname in ["AGENTS.md", "CLAUDE.md"] {
-      match fs.read_text(path.join(abs_dir, fname)) {
-        Ok(raw) => {
-          let tr = raw.trim()
-          if tr != "" {
-            out.push(NestedAgentsDoc{
-              rel_dir: rel_dir,
-              file_name: fname,
-              body: truncate_head_tail(tr, max_bytes),
-            })
-            break
+      // Read only a file the listing showed (no blind opens per folder).
+      if rel_dir != "" {
+        for fname in ["AGENTS.md", "CLAUDE.md"] {
+          if !has_doc.contains(fname) { continue }
+          match fs.read_text(path.join(abs_dir, fname)) {
+            Ok(raw) => {
+              let tr = raw.trim()
+              if tr != "" {
+                out.push(NestedAgentsDoc{rel_dir: rel_dir, file_name: fname, body: truncate_head_tail(tr, max_bytes)})
+                break
+              }
+            }
+            Err(_) => {}
           }
         }
-        Err(_) => {}
+      }
+      for sd in subdirs.sort() {
+        next.push((path.join(abs_dir, sd), if rel_dir == "" { sd } else { "${rel_dir}/${sd}" }))
       }
     }
-  }
-  for sd in subdirs.sort() {
-    let next_rel = if rel_dir == "" { sd } else { "${rel_dir}/${sd}" }
-    scan_nested_agents_dir(fs, path.join(abs_dir, sd), next_rel, max_bytes, out, depth + 1)
+    level = next
+    depth = depth + 1
   }
 }
 
@@ -245,7 +253,7 @@ fn scan_nested_agents_dir(
 pub fn discover_nested_agents_docs(fs: Fs, workspace: Str, max_bytes: Int = INSTRUCTIONS_MAX_BYTES) -> List[NestedAgentsDoc] uses fs.read {
   let ws = if workspace.trim() != "" { workspace.trim() } else { "." }
   var out: List[NestedAgentsDoc] = []
-  scan_nested_agents_dir(fs, ws, "", max_bytes, out, 0)
+  scan_nested_agents(fs, ws, max_bytes, NESTED_AGENTS_MAX_DIRS, out)
   out
 }
 

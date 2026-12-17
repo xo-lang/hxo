@@ -102,8 +102,8 @@ settings stay in its `.hxo.json` or `.hxo/` folder.
 | `hxo trace [NAME]` | Per-turn and per-tool timeline (`--jsonl`, `--export FILE`) |
 | `hxo render FILE.md` | Render Markdown and Mermaid in the terminal |
 | `hxo setup` | First-run questions again: solo or connected (and a hub), default mode, providers |
-| `hxo daemon [--hub URL]` | This computer's server and Web UI (one per machine); `--hub` also publishes its sessions to a hub |
-| `hxo daemon [status\|stop\|token]` | Manage it |
+| `hxo daemon --workspace DIR [--hub URL]` | This computer's server and Web UI in DIR (one per machine; DIR is saved for later starts); `--hub` also publishes its sessions to a hub |
+| `hxo daemon [start\|status\|stop\|token]` | Manage it |
 | `hxo remote [list\|add\|rm]` | Saved remote hubs |
 | `hxo mcp [list\|get\|add\|remove]` | MCP servers |
 | `hxo plugin install PATH\|URL` | Install a plugin bundle |
@@ -150,9 +150,9 @@ Sessions start only in **trusted folders** (`"trusted_folders"`; a folder covers
 ### Daemon commands
 
 ```sh
-hxo daemon                              # this computer's server: one per machine, sessions in any folder
+hxo daemon --workspace DIR              # this computer's server in DIR: one per machine (DIR is saved; not your home folder)
 hxo daemon --hub https://APP.fly.dev    # also show its sessions on a hub (first time: approve in a browser)
-hxo daemon start                        # in the background (the login agent when installed)
+hxo daemon start [--workspace DIR]      # in the background, in the saved folder (the login agent when installed)
 hxo daemon status                       # address, build, sessions, connected terminals
 hxo daemon stop [--force]               # --force cancels running turns
 hxo daemon install --workspace DIR [--hub URL]   # macOS: start at login in DIR and keep running (a LaunchAgent; not your home folder)
