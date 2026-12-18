@@ -77,6 +77,12 @@ In-page dialogs, never the browser's own:
 A larger form (the first setup) builds its own `.ui-dialog` form inside a
 `.ui-dialog-wrap`, with `.ui-dialog-title`, `.ui-dialog-msg`, labelled
 `.ui-dialog-input` fields, dropdowns and a `.ui-dialog-btns` row.
+A form with several labelled fields (the MCP catalog's server form,
+`mcpForm` in `app.js`) adds `.ui-dialog-wide` to the form, a
+`.ui-dialog-label` above each field, and `.ui-dialog-text` on a
+`<textarea class="ui-dialog-input">` for several lines (monospace,
+resizable). Its errors show in a `.ui-dialog-msg.set-err` line, and the form
+stays open.
 
 ## Buttons
 
