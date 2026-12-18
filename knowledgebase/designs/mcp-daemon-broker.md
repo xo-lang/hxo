@@ -91,13 +91,19 @@ client and no id mapping is needed.
   than at its start reloads that server (`McpManager.restart` on its side:
   an HTTP reconnect, nothing restarts), so a restart onto another version
   reaches terminals after their next call to it.
+- Other harnesses: `hxo mcp serve NAME` is the daemon's server NAME over
+  stdio (`run_mcp_shim`), for any MCP config (`"command": "hxo", "args":
+  ["mcp", "serve", "NAME"]`); `hxo mcp shared` lists the names with that
+  line. A `tools/call` carries the harness's environment, so the daemon
+  runs the server as that harness would. A request the daemon cannot take
+  for 15 s gets a JSON-RPC error (no own copy: the shim has no config).
 
 Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
 first fix the Consequences below name, so terminals sharing a server do not
 queue behind each other's slow calls.
 
 Not yet: an `https` daemon (its pinned certificate is not passed to the MCP
-client), the `hxo mcp` stdio shim for other harnesses, a terminal learning
+client), a terminal learning
 of changed tools before it calls the server (MCP's list-changed
 notification needs a stream the broker does not keep open), a terminal that
 fell back to its own copy moving back to the daemon's, a

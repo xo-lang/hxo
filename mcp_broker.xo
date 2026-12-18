@@ -17,6 +17,7 @@ use github.com/xo-lang/ambient
 use std/crypto
 use std/http
 use std/json
+use std/path
 
 /// How a server runs, as a digest: a terminal uses the daemon's copy only
 /// when its own spec would start the same process.
@@ -393,4 +394,115 @@ pub fn run_mcp_daemon_actor(
       None => {}
     }
   }
+}
+
+/// The stdio side of the broker for another harness: each JSON-RPC line
+/// from `next_line` goes to the daemon's `POST /mcp/{name}` and each answer
+/// to `emit`, one line each, in the order they come (calls overlap). A
+/// `tools/call` carries `env`, the harness's environment. A request the
+/// daemon cannot take for MCP_DAEMON_GRACE gets a JSON-RPC error.
+pub fn run_mcp_shim(
+  net: Net,
+  clock: Clock,
+  base: Str,
+  name: Str,
+  env: Map[Str, Str],
+  next_line: fn() -> Str? uses (stdio, sync),
+  emit: fn(Str) uses (stdio, sync),
+  grace: Duration = MCP_DAEMON_GRACE,
+) uses (clock, net.dial, stdio, sync) {
+  let plain = plain_url(base)
+  let root = if plain.ends_with("/") { plain[0..plain.len() - 1] } else { plain }
+  let url = "${root}/mcp/${name}"
+  var hdrs: Map[Str, Str] = {"Content-Type": "application/json", "Accept": "application/json"}
+  let token = url_token(base)
+  if token != "" { hdrs.put("Authorization", "Bearer ${token}") }
+  scope sc {
+    while true {
+      let line = next_line() ?? break
+      if line.trim() == "" { continue }
+      let msg = json.parse_value(line) ?? _ => {
+        emit(rpc_error(json.Value.Null, -32700, "parse error"))
+        continue
+      }
+      let id = msg.get("id") ?? json.Value.Null
+      // Notifications (initialized, cancelled) need no answer.
+      if id == json.Value.Null { continue }
+      var body = line
+      if ambient.get_str(msg, "method") == "tools/call" && !env.is_empty() {
+        var params = msg.get("params") ?? ambient.jobj([])
+        params = json_with(params, "_meta", ambient.jobj([(MCP_ENV_META, encode_env_map(env))]))
+        body = json_with(msg, "params", params).encode()
+      }
+      let b = body
+      sc.spawn(fn() {
+        let until = clock.now() + grace
+        while true {
+          match http.client(net, 70s).send(http.new_request("POST", url, hdrs, b.bytes())) {
+            Ok(resp) => if resp.status == 200 || resp.status == 404 {
+              emit(resp.body.to_str_lossy().trim())
+              return
+            }
+            Err(_) => {}
+          }
+          if clock.now() >= until {
+            emit(rpc_error(id, -32001, "this computer's hxo daemon did not answer for MCP server '${name}'"))
+            return
+          }
+          clock.sleep(500ms)
+        }
+      })
+    }
+  }
+}
+
+/// `v` (an object) with `key` set to `val`.
+fn json_with(v: json.Value, key: Str, val: json.Value) -> json.Value {
+  var out: List[(Str, json.Value)] = []
+  match v {
+    json.Value.Object(pairs) => {
+      for (k, x) in pairs { if k != key { out.push((k, x)) } }
+    }
+    _ => {}
+  }
+  out.push((key, val))
+  ambient.jobj(out)
+}
+
+/// `hxo mcp serve NAME`: the daemon's MCP server NAME over stdio, for
+/// another harness's MCP config (`"command": "hxo", "args": ["mcp", "serve", NAME]`).
+/// `hxo mcp shared`: the servers the daemon offers.
+pub fn cmd_mcp_broker(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env, fs, net.dial, stdio, sync) {
+  let hxo_dir = path.join(env_home(os.env) ?? ".", ".hxo")
+  let (base, _) = discover_live_daemon(os.net, os.fs, hxo_dir) ?? {
+    os.stdio.eprintln("hxo mcp ${sub}: no hxo daemon is running on this computer (start one with: hxo daemon)")
+    return 1
+  }
+  if sub == "shared" {
+    let offered = fetch_broker_offer(os.net, base)
+    if offered.is_empty() {
+      os.stdio.println("The daemon runs no stdio MCP servers (or is too old to share them).")
+      return 0
+    }
+    var names: List[Str] = []
+    for (n, _) in offered { names.push(n) }
+    os.stdio.println("The daemon shares these MCP servers. In another harness's MCP config:")
+    for n in names.sort() {
+      os.stdio.println("  \"${n}\": {\"command\": \"hxo\", \"args\": [\"mcp\", \"serve\", \"${n}\"]}")
+    }
+    return 0
+  }
+  if args.is_empty() {
+    os.stdio.eprintln("usage: hxo mcp serve NAME   (hxo mcp shared lists the names)")
+    return 2
+  }
+  var envm: Map[Str, Str] = {}
+  for (k, v) in os.env.vars() { envm.put(k, v) }
+  let out_mu: Mutex[Int] = Mutex.new(0)
+  run_mcp_shim(os.net, os.clock, base, args[0], envm, fn() -> Str? uses (stdio, sync) {
+    os.stdio.read_line() ?? _ => None
+  }, fn(s: Str) uses (stdio, sync) {
+    out_mu.with(fn(var _n: Int) uses stdio { os.stdio.println(s) })
+  })
+  0
 }

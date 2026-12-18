@@ -35,6 +35,11 @@ their own copies. If the daemon stops answering for more than 15 s, the
 terminal starts its own copy of that server (log: `[mcp] the daemon's
 'NAME' is gone: this terminal runs its own`) and keeps it until it ends.
 
+Another harness (Claude Code, Codex, an IDE) can use the daemon's copy too:
+`hxo mcp shared` prints, for each server the daemon shares, the entry for
+that harness's MCP config, `"NAME": {"command": "hxo", "args": ["mcp",
+"serve", "NAME"]}`.
+
 ## How a stdio server runs
 
 - A child process of the Hxo process, one per distinct session environment

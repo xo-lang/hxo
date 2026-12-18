@@ -290,3 +290,60 @@ test "a terminal whose daemon stays gone starts its own copy of a brokered serve
   }, os)
   expect(rc) == 0
 }
+
+test "hxo mcp serve: another harness reaches the daemon's server over stdio, with its own environment" uses (clock, env, fs, net.dial, net.listen, proc, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_brokershim_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup broker shim test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/fake-mcp.sh"
+    o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+    let spec = McpSpec{name: "demo", command: "/bin/sh", args: [script, "${tmp}/starts.log"]}
+    let drt = ambient.new_ambient({"mode": "edit"})
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let cfg = HxoConfig{workspace: tmp}
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    scope sc {
+      sc.spawn(fn() { run_mcp_manager_actor(o, drt, {}, [spec], dmgr, dready, false) })
+      let _ = dready.recv()
+      let r = build_daemon_router(o, drt, new_session_store(""), cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, None, None, None, None, false, Some(dmgr))
+      let ln = o.net.listen("127.0.0.1:0")?
+      let base = url_with_token("http://${ln.addr()}", "tok")
+      let stopper = http.stopper()
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("shim test stop") })
+
+      let lines: Chan[Str] = Chan.new(8)
+      for l in [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"other\",\"version\":\"1\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"c3\",\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{}}}",
+      ] { lines.send(l) }
+      lines.close()
+      let out: Mutex[List[Str]] = Mutex.new([])
+      run_mcp_shim(o.net, o.clock, base, "demo", {"A": "shim", "PATH": "/usr/bin:/bin"}, fn() -> Str? uses (stdio, sync) { lines.recv() }, fn(s: Str) uses (stdio, sync) {
+        out.with(fn(var xs: List[Str]) { xs.push(s) })
+      })
+      let got = out.with(fn(xs: List[Str]) -> List[Str] { xs })
+      // One answer per request, none for the notification.
+      expect(got.len()) == 3
+      var by_id: Map[Str, json.Value] = {}
+      for g in got {
+        let v = json.parse_value(g) ?? _ => fault("not JSON: ${g}")
+        by_id.put((v.get("id") ?? json.Value.Null).encode(), v)
+      }
+      let init = (by_id.get("1") ?? json.Value.Null).get("result") ?? json.Value.Null
+      expect(ambient.get_str(init, "instructions")) == "demo rules"
+      let tl = (by_id.get("2") ?? json.Value.Null).get("result") ?? json.Value.Null
+      expect(tl.encode().contains("\"name\":\"ping\"")) == true
+      let call = (by_id.get("\"c3\"") ?? json.Value.Null).get("result") ?? json.Value.Null
+      expect(format_mcp_result(call)) == "pong A=shim"
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
