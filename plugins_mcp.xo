@@ -1005,6 +1005,8 @@ pub fn mount_mcp_bridge(
   deferred: Bool = false,
   /// A session's client environment by its id (SessionStore.session_env).
   env_of: (fn(Str) -> Map[Str, Str] uses sync)? = None,
+  /// Counts the calls (McpManager.act).
+  act: McpActivity? = None,
 ) -> Int ! Str uses sync {
   let shut = Atomic.new(false)
   rt.mount(ambient.PluginSpec{
@@ -1041,8 +1043,17 @@ pub fn mount_mcp_bridge(
             Some(f) => f(ambient.get_str(payload, "session_id"))
             None => {}
           }
+          match act {
+            Some(a) => a.begin(spec.name)
+            None => {}
+          }
           let _ = req_ch.send(McpReq.CallTool(raw_name: raw_name, args: args, reply: rch, env: cenv))
-          match (rch.recv() ?? Err("mcp actor closed")) {
+          let res = rch.recv() ?? Err("mcp actor closed")
+          match act {
+            Some(a) => a.end(spec.name)
+            None => {}
+          }
+          match res {
             Ok(txt) => Ok(ambient.jstr(txt))
             Err(e) => Err(e)
           }
@@ -1275,10 +1286,38 @@ pub enum McpMgrOp {
 
 pub struct McpManager {
   pub ch: Chan[McpMgrOp]
+  /// Calls each server has started and finished (mcp_catalog.xo swaps a
+  /// server for a new version only while it has none running).
+  pub act: McpActivity
 }
 
 pub fn new_mcp_manager() -> McpManager {
-  McpManager{ch: Chan.new(32)}
+  McpManager{ch: Chan.new(32), act: McpActivity{counts: Mutex.new({})}}
+}
+
+pub struct McpActivity {
+  counts: Mutex[Map[Str, (Int, Int)]]
+}
+
+/// A call to server `name` starts.
+pub fn (a: McpActivity) begin(name: Str) uses sync {
+  a.counts.with(fn(var m: Map[Str, (Int, Int)]) {
+    let (s, d) = m.get(name) ?? (0, 0)
+    m.put(name, (s + 1, d))
+  })
+}
+
+/// A call to server `name` ends.
+pub fn (a: McpActivity) end(name: Str) uses sync {
+  a.counts.with(fn(var m: Map[Str, (Int, Int)]) {
+    let (s, d) = m.get(name) ?? (0, 0)
+    m.put(name, (s, d + 1))
+  })
+}
+
+/// (calls started, calls finished) of server `name`.
+pub fn (a: McpActivity) of(name: Str) -> (Int, Int) uses sync {
+  a.counts.with(fn(m: Map[Str, (Int, Int)]) -> (Int, Int) { m.get(name) ?? (0, 0) })
 }
 
 pub fn (m: McpManager) stop() uses sync {
@@ -1423,7 +1462,7 @@ pub fn run_mcp_manager_actor(
               mcp_sc.spawn(fn() { run_mcp_http_actor(os.net, murl, req_ch, mhdrs, sess_id) })
             }
             let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
-            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, if via { env_of } else { None }) {
+            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, if via { env_of } else { None }, Some(mgr.act)) {
               Ok(pid) => {
                 if log_stderr {
                   let dtag = if use_defer { ", deferred" } else { "" }
@@ -1453,7 +1492,7 @@ pub fn run_mcp_manager_actor(
             }
             mcp_sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, req_ch, Some(os.proc), Some(sp_cap), Some(spawn_env)) })
             let use_defer = spec.defer_tools || (cur_total_tools + tools.len() > MCP_AUTO_DEFER_THRESHOLD)
-            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, env_of) {
+            match mount_mcp_bridge(rt, spec, tools, req_ch, use_defer, env_of, Some(mgr.act)) {
               Ok(pid) => {
                 if log_stderr {
                   let dtag = if use_defer { ", deferred" } else { "" }

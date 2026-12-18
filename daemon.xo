@@ -373,6 +373,10 @@ pub fn build_daemon_router(
   /// The daemon's MCP servers, offered to this machine's terminals
   /// (mcp_broker.xo); never on a hub.
   mcp_mgr: McpManager? = None,
+  /// The MCP catalog (mcp_catalog.xo): on a hub, its file; on a daemon,
+  /// the link to its catalog loop.
+  mcp_catalog_file: Str = "",
+  mcp_catalog: McpCatalogLink? = None,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -451,6 +455,7 @@ pub fn build_daemon_router(
     Some(m) => if !is_hub { mount_mcp_broker(r, m) }
     None => {}
   }
+  mount_mcp_catalog_routes(os, r, if is_hub { tunnels } else { None }, mcp_catalog_file, if is_hub { None } else { mcp_catalog })
 
   r.handle("GET /models", fn(req: http.Request) -> http.Response ! Str {
     let refresh = (req.query("refresh") ?? "") != ""

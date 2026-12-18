@@ -1,115 +1,140 @@
 # MCP catalog: the hub decides which MCP servers run, and their versions
 
-Status: Proposed (2026-12-17). Part 2 of
-[mcp-daemon-broker.md](mcp-daemon-broker.md); part 1 (the broker) is built.
+Status: Built (2026-12-17), except the Web UI page. Part 2 of
+[mcp-daemon-broker.md](mcp-daemon-broker.md). Code: `mcp_catalog.xo`;
+tests: `mcp_catalog_test.xo`.
 
 ## Context
 
 With the broker, each computer runs one copy of each stdio MCP server, in
 its daemon, and terminals and other harnesses use it
 ([../infrastructure/mcp-servers-how-they-run.md](../infrastructure/mcp-servers-how-they-run.md)).
-Which servers run is still each computer's own config, and the command is
-whatever is on `PATH`. Hxo's own updates already flow from the hub: a
+Which servers run was still each computer's own config, and the command
+was whatever is on `PATH`. Hxo's own updates already flow from the hub: a
 signed manifest per release, the hub updating first and telling computers
 when to follow (`update_go` on the tunnel), the old binary kept for
 rollback (update.xo, tunnel.xo).
 
-## Decision (proposed)
+## Decision
 
 ### 1. The catalog
 
-The hub keeps one file, `~/.hxo/mcp-catalog.json` on its volume:
+The hub keeps one file, `~/.hxo/mcp-catalog.json` on its volume. A server
+entry is a `.mcp.json` entry with three more keys:
 
 ```json
 {
   "revision": 12,
-  "servers": [
-    {"name": "xo", "version": "0.64.1",
-     "command": "xo", "args": ["mcp"],
-     "download": {
-       "darwin-arm64": {"url": "https://.../xo-0.64.1-darwin-arm64.tar.gz", "sha256": "...", "path": "bin/xo"},
-       "linux-amd64": {"url": "...", "sha256": "...", "path": "bin/xo"}
-     }},
-    {"name": "github", "url": "https://api.githubcopilot.com/mcp/",
-     "headers": {"Authorization": "Bearer ${GITHUB_TOKEN}"}},
-    {"name": "postgres", "command": "pg-mcp", "computers": ["build-box"]}
-  ]
+  "mcpServers": {
+    "xo": {"version": "0.64.1",
+           "download": {
+             "darwin-arm64": {"url": "https://.../xo-0.64.1-darwin-arm64.tar.gz", "sha256": "...", "path": "xo-0.64.1-darwin-arm64/bin/xo"},
+             "linux-amd64": {"url": "...", "sha256": "...", "path": "..."}
+           },
+           "args": ["mcp"]},
+    "github": {"url": "https://api.githubcopilot.com/mcp/",
+               "headers": {"Authorization": "Bearer ${GITHUB_TOKEN}"}},
+    "postgres": {"command": "pg-mcp", "computers": ["build-box"]}
+  }
 }
 ```
 
-- An entry runs a command (found on `PATH`, or the file `download` gives
-  for the computer's platform), or is an HTTP server.
-- Secrets never go in the catalog: `${VAR}` expands on each computer from
-  its own environment, as in `.mcp.json` today.
-- `computers` limits an entry to named computers (device.xo names); none
-  means every computer.
-- `revision` goes up with every change.
+- An entry runs a command (found on `PATH`), the program its `download`
+  names for the computer's platform (`update_platform()`, as Hxo's own
+  releases name them), or is an HTTP server.
+- Secrets never go in the catalog: `${VAR}` is filled in on each computer
+  from its own environment, as in `.mcp.json`.
+- `computers` limits an entry to the named computers (the name
+  `hxo daemon` uses, `computer_name`); none means every computer.
+- `revision` goes up by one with every change. An edit names the revision
+  it read, and the hub refuses it (409) when the catalog changed since.
 
 ### 2. Delivery
 
-- The hub sends the catalog in its tunnel hello and again, as an
-  `mcp_catalog` event, when it changes (as `update_go` is sent).
-- The daemon keeps the last one it got in `~/.hxo/mcp-catalog.json`, so a
-  computer away from its hub keeps running the same servers.
-- Trust: the catalog comes over the computer's authenticated connection to
-  its hub; downloads are checked against the catalog's SHA-256. The hub can
-  already run tools on every connected computer (it forwards sessions), so
-  this adds no new trust. (Alternative in question 1 below.)
+- The hub sends the catalog in its tunnel hello (`mcp_catalog`) and again,
+  as an `mcp_catalog` event, to every connected computer when it changes.
+  A hub with no saved catalog sends an empty one, so computers stop what an
+  earlier catalog started. An older hub sends nothing, and computers keep
+  what they have.
+- The daemon keeps the last one it got in
+  `~/.hxo/mcp-catalog-received.json` and applies it when it starts, so a
+  computer away from its hub runs the same servers.
+- Trust (decision 1, the owner's choice on 2026-12-17): the catalog comes
+  over the computer's authenticated connection to its hub, and downloads
+  are checked against the catalog's SHA-256. Any credential the hub lets
+  in may edit it: the hub can already run tools on every connected
+  computer, so this adds no new trust. No separate signing key.
 
 ### 3. Applying it
 
-- The daemon turns catalog entries into `McpSpec`s (`scope: "catalog"`) and
-  adds, changes or removes them in its `McpManager` (`add_live`,
-  `remove_live`, `restart`).
-- A catalog server is shared like any other (`GET /mcp` marks it
-  `"source": "catalog"`), and a terminal with `mcp_servers: daemon` mounts
-  every catalog server the daemon shares, even one it has no config for.
-  (Today a terminal uses the daemon's copy only of a server it configures
-  itself.)
+- The daemon's catalog loop (`run_mcp_catalog_loop`) turns entries into
+  `McpSpec`s with `scope: "catalog"` and adds, swaps or removes them in its
+  `McpManager` (`add_live`, `remove_live`).
+- A name clash (decision 2): the computer's own config wins, and the
+  daemon logs `[mcp] the catalog's 'NAME' is not used: this computer's own
+  config has a server by that name`.
+- A catalog server is shared like any other. `GET /mcp` marks it
+  `"source": "catalog"` with its command, args and env (as written, `${VAR}`
+  not filled in), and a terminal with `mcp_servers: daemon` mounts every
+  catalog server its daemon runs, even one it has no config for
+  (`broker_catalog_specs`). If the daemon goes away, the terminal starts its
+  own copy from that, filling in `${VAR}` from its own environment.
 
-### 4. Versions and installs
+### 4. Versions, swaps and rollback
 
-- A `download` entry installs into `~/.hxo/mcp/<name>/<version>/`, checked
-  against its SHA-256, keeping the previous version for
-  `hxo mcp rollback NAME`.
-- A new version is swapped in once no call to that server has run for
-  15 s (as `UPDATE_IDLE_SECS`). Terminals see it through the broker: the
-  tools digest makes them reload when the tools change.
-- A setting `mcp_update: auto | notify | off` per computer, like `update`.
-- The hub runs a new catalog first (when it runs the server itself), as
-  it updates Hxo first.
+- A `download` installs into `~/.hxo/mcp/NAME/VERSION/`, checked against
+  its SHA-256 (a download that does not match installs nothing). A
+  `.tar.gz`, `.tgz` or `.zip` is unpacked in memory (std/archive) and the
+  file at `path` kept; any other download is the program itself.
+  `~/.hxo/mcp/NAME/state.json` records the current and previous versions;
+  older ones are deleted.
+- A changed entry (a new version, other args, another command) is
+  installed at once and swapped in once no call to that server has started
+  or run for 15 s (`MCP_SWAP_IDLE_MS`, as `UPDATE_IDLE_SECS`). The manager
+  counts calls per server (`McpManager.act`), from the daemon's own
+  sessions and from the broker. Terminals see the new tools through the
+  broker's tools digest.
+- `hxo mcp rollback NAME` writes `~/.hxo/mcp/NAME/pin` (the previous
+  version, and the catalog version it stands in for) and asks the daemon to
+  apply: the computer runs the previous version until the catalog names
+  another one, or `hxo mcp rollback NAME --clear`.
+- `mcp_update: auto | notify | off` per computer (decision 4: `auto`, as
+  `update`). `notify` logs what the catalog would add, change or remove
+  and changes nothing until `hxo mcp catalog apply`; `off` ignores the
+  catalog. The loop reads the saved setting each time, so a change from a
+  terminal's `/config` applies at once.
 
-## Build order
+### 5. Editing (decision 3: the CLI first)
 
-1. Catalog file and delivery, with command and URL entries (no downloads);
-   the daemon applies them; `hxo mcp catalog` on the hub to list, add and
-   remove entries.
-2. Terminals mount catalog servers they do not configure.
-3. Downloads, versions, the idle swap, rollback, `mcp_update`.
-4. The hub's Web UI page for the catalog.
+- `hxo mcp catalog [list]`, `add NAME [--version V] [--computers A,B]
+  [--env K=V] [--header K=V] [--download PLATFORM=URL#SHA256[#PATH]] (--
+  COMMAND ARGS... | --url URL)`, `remove NAME`. They edit the catalog of
+  the hub this computer connects to (its saved credential), `--hub URL`, or,
+  with no hub set, the server running on this computer (on the hub's own
+  machine, the hub).
+- `hxo mcp catalog status` and `apply` ask this computer's daemon
+  (`GET /mcp-catalog`, `POST /mcp-catalog/apply`).
+- The hub serves `GET /mcp-catalog` and `PUT /mcp-catalog`.
 
-## Open questions (for the maintainers)
+## Not built yet
 
-1. **Trust**: the hub connection plus SHA-256 (proposed), or a separate
-   catalog signing key the owner holds, so a compromised hub cannot change
-   which servers run?
-2. **Name clash**: a computer's own config and the catalog both name a
-   server. Proposed: the computer's own config wins and the daemon logs it.
-3. **Editing**: the CLI on the hub (`hxo mcp catalog add`) first, the Web UI
-   later (proposed), or the Web UI from the start?
-4. **Default `mcp_update`**: `auto` (as `update`) or `notify`?
+- The hub's Web UI page for the catalog.
+- The hub runs no catalog server itself (a hub runs no broker), so "the
+  hub updates first" does not apply to catalog servers.
 
 ## Consequences
 
 - One place decides the servers every agent on every computer gets.
 - An upgrade is one catalog change, rolled out the way Hxo itself is.
-- Computers need the commands a non-download entry names; until downloads
-  exist, the catalog only says what runs, not how to install it.
+- An entry without a download needs its command on each computer.
+- A hub whose catalog file is lost sends an empty catalog, and its
+  computers stop the catalog's servers (their own config is untouched).
 
 ## Alternatives
 
 | Alternative | Why not |
 | --- | --- |
-| Each computer's config only (today) | No one place; every computer drifts |
+| Each computer's config only (before this) | No one place; every computer drifts |
+| A catalog signing key the owner holds | Turned down (decision 1): the hub can already run tools on every computer, so a key guards little and adds key handling |
 | Push config files to computers over SSH | Outside Hxo's connection and trust; no rollback |
 | A package manager per platform (Homebrew, apt) | Per-platform work, and no way to know which version runs where |

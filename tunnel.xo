@@ -49,10 +49,14 @@ pub struct TunnelHub {
   /// with no turn since it started). Hubs update first.
   upd_mode: Mutex[Str]
   upd_go: Atomic[Bool]
+  /// The MCP catalog (mcp_catalog.xo), as JSON: sent to each computer as it
+  /// connects and to every connected one when it changes. "" before the
+  /// hub loads it (a hub that sends none leaves computers as they are).
+  mcp_catalog: Mutex[Str]
 }
 
 pub fn new_tunnel_hub() -> TunnelHub {
-  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false)}
+  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false), mcp_catalog: Mutex.new("")}
 }
 
 /// The hub's update state, sent to each computer as it connects.
@@ -67,9 +71,26 @@ pub fn (h: TunnelHub) update_go() uses sync {
   for t in h.list() { let _ = t.outbox.try_send(ev) }
 }
 
+/// The hub's MCP catalog (JSON), "" for none loaded.
+pub fn (h: TunnelHub) mcp_catalog_text() -> Str uses sync {
+  h.mcp_catalog.with(fn(c: Str) -> Str { c })
+}
+
+/// Sets the MCP catalog and sends it to every connected computer.
+pub fn (h: TunnelHub) set_mcp_catalog(text: Str) uses sync {
+  let _ = h.mcp_catalog.with(fn(var c: Str) -> Int { c = text; 0 })
+  let cat = json.parse_value(text) ?? _ => return
+  let ev = ambient.jobj([("t", ambient.jstr("mcp_catalog")), ("catalog", cat)]).encode()
+  for t in h.list() { let _ = t.outbox.try_send(ev) }
+}
+
 fn (h: TunnelHub) hello_event(tid: Str) -> Str uses sync {
   let mode = h.upd_mode.with(fn(m: Str) -> Str { m })
   var fields = [("t", ambient.jstr("hello")), ("tid", ambient.jstr(tid))]
+  match json.parse_value(h.mcp_catalog_text()) {
+    Ok(cat) => fields.push(("mcp_catalog", cat))
+    Err(_) => {}
+  }
   if mode != "" {
     fields.push(("build_id", ambient.jstr(own_build_id())))
     fields.push(("update_mode", ambient.jstr(mode)))
@@ -406,12 +427,12 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
 /// `hub_of()` before each attempt, so a restarted hub is found) and answers
 /// what comes down it from its own server at `local_url`. Returns when
 /// `alive` goes false. `connected` holds the hub's URL while connected.
-pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var backoff = 1000
   while alive.get() {
     let hub = hub_of()
     if hub != "" {
-      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel, push)
+      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel, push, mcp_catalog)
       connected.with(fn(var s: (Str, Str)) { s = ("", "") })
       if ok { backoff = 1000 }
     }
@@ -433,7 +454,7 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
 }
 
 /// One connection to the hub, until it drops; true when it was made.
-fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None) -> Bool uses (clock, net.dial, rand, sync) {
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None) -> Bool uses (clock, net.dial, rand, sync) {
   let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
   // One client for every reply of this connection: its pool keeps the TLS
   // connections to the hub open between replies (a new one per reply costs
@@ -478,6 +499,7 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                   let my_tid = tid
                   connected.with(fn(var s: (Str, Str)) { s = (hub, my_tid) })
                   note_hub_release(hub_rel, v, false, os.clock.now().unix_millis())
+                  note_mcp_catalog(mcp_catalog, v.get("mcp_catalog"))
                   match push {
                     Some(p) => {
                       p.set_forward(true)
@@ -487,6 +509,8 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                   }
                 } else if kind == "update_go" {
                   note_hub_release(hub_rel, v, true, os.clock.now().unix_millis())
+                } else if kind == "mcp_catalog" {
+                  note_mcp_catalog(mcp_catalog, v.get("catalog"))
                 } else if kind == "req" && tid != "" {
                   let my_tid = tid
                   sc.spawn(fn() { tunnel_answer(os, reply_c, hub, my_tid, local_url, v, alive) })
@@ -535,6 +559,13 @@ fn tunnel_client_ip(req: http.Request) -> Str {
     None => {}
   }
   req.remote_ip
+}
+
+/// Hands the hub's MCP catalog to the daemon's catalog loop (mcp_catalog.xo).
+fn note_mcp_catalog(ch: Chan[Str]?, cat: json.Value?) uses sync {
+  let c = ch ?? return
+  let v = cat ?? return
+  let _ = c.try_send(v.encode())
 }
 
 /// Keeps what the hub said of its updates: in its hello (a hub that says

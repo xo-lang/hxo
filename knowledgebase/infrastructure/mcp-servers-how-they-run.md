@@ -69,12 +69,32 @@ a running process (`McpManager`). The change applies to that process only;
 for a server terminals use through the daemon, a restart in the daemon
 reaches them all at their next call.
 
+## The hub's catalog
+
+Since 2026-12-17 the hub can say which servers every computer's daemon runs,
+and their versions (`mcp_catalog.xo`, design
+[../designs/mcp-catalog.md](../designs/mcp-catalog.md)):
+
+```sh
+hxo mcp catalog add xo --version 0.64.1 -- xo mcp     # every computer runs it
+hxo mcp catalog add pg --computers build-box -- pg-mcp
+hxo mcp catalog                                        # list
+hxo mcp catalog status                                 # what this computer runs from it
+hxo mcp rollback xo                                    # the version before, here only
+```
+
+- The daemon applies it (servers with `scope: catalog`); a server in the
+  computer's own config wins over a catalog one of the same name.
+- A changed server is swapped in after 15 s with no call to it.
+- `mcp_update` (Settings, Tools): `auto` (default), `notify` (log only,
+  `hxo mcp catalog apply` applies), `off`.
+- Downloads go to `~/.hxo/mcp/NAME/VERSION/`, checked against the
+  catalog's SHA-256; the computer keeps the current and previous versions.
+- Terminals with `mcp_servers: daemon` mount the catalog's servers too.
+
 ## Not implemented
 
-- Versions, installs, checksums or rollback: the command is whatever is on
-  `PATH`. Compare Hxo's own updates (update.xo: signed manifests, channels,
-  the hub first, rollback).
-- Any hub-wide or per-computer management of which servers run.
+- The hub's Web UI page for the catalog (the CLI edits it).
 - The MCP features that tie a connection to one client: roots, sampling,
   elicitation, and `notifications/tools/list_changed`. Only
   `notifications/initialized` is sent. (A terminal using the daemon's copy

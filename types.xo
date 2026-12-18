@@ -37,6 +37,9 @@ pub struct HxoConfig {
   /// "daemon" uses this computer's daemon's copy of each one that runs the
   /// same way there (mcp_broker.xo).
   pub mcp_servers: Str = "own"
+  /// Servers from the hub's MCP catalog (mcp_catalog.xo): "auto" applies it,
+  /// "notify" only says what would change, "off" ignores it.
+  pub mcp_update: Str = "auto"
   /// The user's first name (the Web UI greets with it); "" until set up.
   pub user_name: Str = ""
   /// The user's time zone, an IANA name such as America/New_York; "" until
@@ -135,6 +138,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     file_links: c.file_links,
     web_palette: c.web_palette,
     mcp_servers: c.mcp_servers,
+    mcp_update: c.mcp_update,
     user_name: c.user_name,
     time_zone: c.time_zone,
     repeat_breaker: c.repeat_breaker,

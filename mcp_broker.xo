@@ -34,11 +34,25 @@ pub fn mcp_spec_fingerprint(spec: McpSpec) -> Str {
 pub fn mcp_broker_list(routes: List[McpRoute]) -> json.Value {
   var out: List[json.Value] = []
   for r in routes {
-    out.push(ambient.jobj([
+    var fields = [
       ("name", ambient.jstr(r.spec.name)),
       ("fingerprint", ambient.jstr(mcp_spec_fingerprint(r.spec))),
       ("tools", ambient.jint(r.tools.len())),
-    ]))
+    ]
+    // A server from the hub's catalog (mcp_catalog.xo): terminals mount it
+    // too, and need how it runs to start their own copy if the daemon goes.
+    // Its env is as the catalog wrote it (${VAR} not filled in).
+    if r.spec.scope == MCP_CATALOG_SCOPE {
+      fields.push(("source", ambient.jstr("catalog")))
+      fields.push(("command", ambient.jstr(r.spec.command)))
+      var al: List[json.Value] = []
+      for a in r.spec.args { al.push(ambient.jstr(a)) }
+      fields.push(("args", ambient.jlist(al)))
+      var ev: List[(Str, json.Value)] = []
+      for (k, v) in r.spec.env { ev.push((k, ambient.jstr(v))) }
+      fields.push(("env", ambient.jobj(ev)))
+    }
+    out.push(ambient.jobj(fields))
   }
   ambient.jobj([("servers", ambient.jlist(out))])
 }
@@ -87,7 +101,9 @@ fn routed_call[T](mgr: McpManager, name: Str, send: fn(Chan[McpReq]) -> Result[T
   var tries = 0
   while true {
     let r = mgr.route(name) ?? return Err("MCP server '${name}' is not running in the daemon")
+    mgr.act.begin(name)
     let res = send(r.req_ch)
+    mgr.act.end(name)
     match res {
       Err(e) => if e == "mcp actor closed" && tries == 0 {
         tries = tries + 1
@@ -232,25 +248,54 @@ pub fn broker_mcp_specs(specs: List[McpSpec], offered: Map[Str, Str], base: Str)
 /// What the daemon at `base` offers (`GET /mcp`), name to fingerprint; empty
 /// when it cannot be asked (an older daemon, not running).
 pub fn fetch_broker_offer(net: Net, base: Str) -> Map[Str, Str] uses net.dial {
+  var out: Map[Str, Str] = {}
+  for it in fetch_broker_list(net, base) {
+    let n = ambient.get_str(it, "name")
+    if n != "" { out.put(n, ambient.get_str(it, "fingerprint")) }
+  }
+  out
+}
+
+/// The servers from the hub's catalog that the daemon at `base` runs and
+/// that `have` (the terminal's own servers) does not name, as specs the
+/// terminal can run itself: broker_mcp_specs then points them at the daemon.
+pub fn broker_catalog_specs(net: Net, base: Str, have: List[Str]) -> List[McpSpec] uses net.dial {
+  var out: List[McpSpec] = []
+  for it in fetch_broker_list(net, base) {
+    let n = ambient.get_str(it, "name")
+    if n == "" || ambient.get_str(it, "source") != "catalog" || have.contains(n) { continue }
+    var args: List[Str] = []
+    match it.get("args") {
+      Some(json.Value.List(xs)) => {
+        for x in xs {
+          match x {
+            json.Value.Str(a) => args.push(a)
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+    var env: List[(Str, Str)] = []
+    for (k, v) in decode_env_map(it.get("env") ?? ambient.jobj([])) { env.push((k, v)) }
+    out.push(McpSpec{name: n, command: ambient.get_str(it, "command"), args: args, env: env, scope: MCP_CATALOG_SCOPE})
+  }
+  out
+}
+
+fn fetch_broker_list(net: Net, base: Str) -> List[json.Value] uses net.dial {
   let plain = plain_url(base)
   let root = if plain.ends_with("/") { plain[0..plain.len() - 1] } else { plain }
   var hdrs: Map[Str, Str] = {"Accept": "application/json"}
   let token = url_token(base)
   if token != "" { hdrs.put("Authorization", "Bearer ${token}") }
-  let resp = hxo_client(net, 5s, base).send(http.new_request("GET", "${root}/mcp", hdrs, "".bytes())) ?? _ => return {}
-  if resp.status != 200 { return {} }
-  let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => return {}
-  var out: Map[Str, Str] = {}
+  let resp = hxo_client(net, 5s, base).send(http.new_request("GET", "${root}/mcp", hdrs, "".bytes())) ?? _ => return []
+  if resp.status != 200 { return [] }
+  let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => return []
   match v.get("servers") {
-    Some(json.Value.List(items)) => {
-      for it in items {
-        let n = ambient.get_str(it, "name")
-        if n != "" { out.put(n, ambient.get_str(it, "fingerprint")) }
-      }
-    }
-    _ => {}
+    Some(json.Value.List(items)) => items
+    _ => []
   }
-  out
 }
 
 /// How long a terminal keeps trying the daemon for a call before it starts

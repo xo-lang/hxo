@@ -54,6 +54,7 @@ pub struct HxoProfileDoc {
   pub has_stream: Bool = false
   pub web_palette: Str = ""
   pub mcp_servers: Str = ""
+  pub mcp_update: Str = ""
   pub user_name: Str = ""
   pub time_zone: Str = ""
   pub has_web_collapse: Bool = false
@@ -231,6 +232,8 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   if wp == "dark" || wp == "light" { doc.web_palette = wp }
   let ms = ambient.get_str(v, "mcp_servers").trim().to_lower()
   if ms == "own" || ms == "daemon" { doc.mcp_servers = ms }
+  let mu = ambient.get_str(v, "mcp_update").trim().to_lower()
+  if mu == "auto" || mu == "notify" || mu == "off" { doc.mcp_update = mu }
   doc.user_name = ambient.get_str(v, "user_name").trim()
   doc.time_zone = ambient.get_str(v, "time_zone").trim()
   match v.get("web_collapse") {
@@ -522,6 +525,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_file_links { cfg.file_links = doc.file_links }
   if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
   if doc.mcp_servers != "" { cfg.mcp_servers = doc.mcp_servers }
+  if doc.mcp_update != "" { cfg.mcp_update = doc.mcp_update }
   if doc.user_name != "" { cfg.user_name = doc.user_name }
   if doc.time_zone != "" { cfg.time_zone = doc.time_zone }
   if doc.has_responses_stateful { cfg.responses_stateful = doc.responses_stateful }

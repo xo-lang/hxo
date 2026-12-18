@@ -1,0 +1,892 @@
+// The MCP catalog (knowledgebase/designs/mcp-catalog.md): the hub decides
+// which MCP servers every computer's daemon runs, and their versions.
+//
+// The hub keeps ~/.hxo/mcp-catalog.json, `{"revision": N, "mcpServers":
+// {NAME: ENTRY}}`, where an ENTRY is a `.mcp.json` server (command and args,
+// or url; env and headers with ${VAR} filled in on each computer) plus:
+//   "version": "0.64.1"            what the hub names this build
+//   "computers": ["build-box"]     only these computers (none: every one)
+//   "download": {"darwin-arm64": {"url": ..., "sha256": ..., "path": "bin/xo"}}
+// A download (a program, or a .tar.gz, .tgz or .zip holding it at `path`)
+// is installed into ~/.hxo/mcp/NAME/VERSION/ and checked against its
+// SHA-256; the entry's command, when it has one, is then ignored.
+//
+// It reaches a computer over its tunnel (tunnel.xo: the hello, and an
+// `mcp_catalog` event on each change); the daemon keeps the last one in
+// ~/.hxo/mcp-catalog-received.json and applies it (run_mcp_catalog_loop):
+// servers are added, removed, and swapped for a new version once no call to
+// them has run for MCP_SWAP_IDLE_MS. A computer's own config wins over a
+// catalog server of the same name. `mcp_update` (auto, notify, off) says
+// whether a computer applies the catalog, only says what it would change,
+// or ignores it.
+use github.com/xo-lang/ambient
+use std/archive
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+pub const MCP_CATALOG_FILE: Str = "mcp-catalog.json"
+pub const MCP_CATALOG_RECEIVED_FILE: Str = "mcp-catalog-received.json"
+/// The scope of a server the catalog started (McpSpec.scope).
+pub const MCP_CATALOG_SCOPE: Str = "catalog"
+/// A new version replaces a running server once no call to it has started
+/// or run for this long.
+pub const MCP_SWAP_IDLE_MS: Int = 15000
+/// The loop's input that applies the catalog now, even in notify mode
+/// (`hxo mcp catalog apply`, `hxo mcp rollback`).
+pub const MCP_CATALOG_APPLY_NOW: Str = "!apply"
+
+pub struct McpCatalogDownload {
+  pub url: Str
+  pub sha256: Str
+  /// The program's path inside an archive; "" for a download that is the program.
+  pub path: Str = ""
+}
+
+pub struct McpCatalogEntry {
+  pub spec: McpSpec
+  pub version: Str = ""
+  pub computers: List[Str] = []
+  /// Platform ("darwin-arm64") to its download.
+  pub download: Map[Str, McpCatalogDownload] = {}
+}
+
+pub struct McpCatalog {
+  pub revision: Int = 0
+  pub entries: List[McpCatalogEntry] = []
+}
+
+fn valid_catalog_word(s: Str, extra: Str) -> Bool {
+  if s == "" || s.starts_with(".") || s.starts_with("-") { return false }
+  let ok = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" + extra
+  let okb = ok.bytes()
+  for b in s.bytes() {
+    var found = false
+    for o in okb { if o == b { found = true } }
+    if !found { return false }
+  }
+  true
+}
+
+fn is_hex64(s: Str) -> Bool {
+  s.len() == 64 && hex_only(s)
+}
+
+fn hex_only(s: Str) -> Bool {
+  let hx = "0123456789abcdef".bytes()
+  for b in s.bytes() {
+    var found = false
+    for o in hx { if o == b { found = true } }
+    if !found { return false }
+  }
+  true
+}
+
+fn str_list(v: json.Value?) -> List[Str] {
+  var out: List[Str] = []
+  match v {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { out.push(s.trim()) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// The catalog in `text`, or what is wrong with it.
+pub fn parse_mcp_catalog(text: Str) -> McpCatalog ! Str {
+  let v = json.parse_value(text) ?? e => return Err("the catalog is not JSON: ${e}")
+  let pairs = match v.get("mcpServers") {
+    Some(json.Value.Object(ps)) => ps
+    None => []
+    _ => return Err("mcpServers is not an object")
+  }
+  var entries: List[McpCatalogEntry] = []
+  var seen: List[Str] = []
+  for (name, it) in pairs {
+    if !valid_catalog_word(name, ".") { return Err("'${name}' is not a server name (letters, digits, '.', '_', '-')") }
+    if seen.contains(name) { return Err("'${name}' is in the catalog twice") }
+    seen.push(name)
+    let version = ambient.get_str(it, "version").trim()
+    if version != "" && !valid_catalog_word(version, ".+") { return Err("'${name}': '${version}' is not a version (letters, digits, '.', '+', '_', '-')") }
+    var download: Map[Str, McpCatalogDownload] = {}
+    match it.get("download") {
+      Some(json.Value.Object(dps)) => {
+        for (plat, dv) in dps {
+          let u = ambient.get_str(dv, "url").trim()
+          let sum = ambient.get_str(dv, "sha256").trim().to_lower()
+          if !u.starts_with("https://") && !u.starts_with("http://") { return Err("'${name}': the ${plat} download needs an http(s) url") }
+          if !is_hex64(sum) { return Err("'${name}': the ${plat} download needs its sha256 (64 hex digits)") }
+          let inner = ambient.get_str(dv, "path").trim()
+          if inner.starts_with("/") || inner.split("/").contains("..") { return Err("'${name}': the ${plat} download's path must stay inside the archive") }
+          download.put(plat, McpCatalogDownload{url: u, sha256: sum, path: inner})
+        }
+      }
+      None => {}
+      _ => return Err("'${name}': download is not an object")
+    }
+    if !download.is_empty() && version == "" { return Err("'${name}': a download needs a version") }
+    // The server itself, as a .mcp.json entry; a download stands in for a command.
+    var it2 = it
+    if ambient.get_str(it, "command").trim() == "" && ambient.get_str(it, "url").trim() == "" && !download.is_empty() {
+      it2 = json_with(it, "command", ambient.jstr("(download)"))
+    }
+    let doc = ambient.jobj([("mcpServers", ambient.jobj([(name, it2)]))]).encode()
+    var specs = parse_mcp_json_doc(doc, "", MCP_CATALOG_SCOPE)?
+    var sp = specs.pop() ?? return Err("'${name}' needs a command, a url or a download")
+    if sp.command == "(download)" { sp.command = "" }
+    entries.push(McpCatalogEntry{spec: sp, version: version, computers: str_list(it.get("computers")), download: download})
+  }
+  Ok(McpCatalog{revision: ambient.get_int(v, "revision", 0), entries: entries})
+}
+
+/// Whether `e` is for computer `me` (an entry naming no computers is for all).
+pub fn catalog_entry_for(e: McpCatalogEntry, me: Str) -> Bool {
+  e.computers.is_empty() || e.computers.contains(me)
+}
+
+// ---- The hub ----
+
+/// `GET /mcp-catalog` and `PUT /mcp-catalog` on a hub (any credential the
+/// hub lets in edits it, as it can run sessions on every computer), and on
+/// a computer's daemon `GET /mcp-catalog` (what it received and runs) and
+/// `POST /mcp-catalog/apply`.
+pub fn mount_mcp_catalog_routes(os: Os, var r: http.Router, hub: TunnelHub?, hub_file: Str, link: McpCatalogLink?) uses (fs, sync) {
+  match hub {
+    Some(h) => {
+      r.handle("GET /mcp-catalog", fn(_req: http.Request) -> http.Response ! Str {
+        let text = h.mcp_catalog_text()
+        let cat = json.parse_value(if text == "" { "{\"revision\":0,\"mcpServers\":{}}" } else { text }) ?? _ => ambient.jobj([])
+        Ok(json_resp(200, ambient.jobj([("role", ambient.jstr("hub")), ("catalog", cat)]).encode()))
+      })
+      r.handle("PUT /mcp-catalog", fn(req: http.Request) -> http.Response ! Str {
+        let body = req.body.to_str_lossy()
+        let _ = parse_mcp_catalog(body) ?? e => return Ok(json_err(400, e))
+        let v = json.parse_value(body) ?? _ => return Ok(json_err(400, "not JSON"))
+        let cur = parse_mcp_catalog(if h.mcp_catalog_text() == "" { "{}" } else { h.mcp_catalog_text() }) ?? _ => McpCatalog{}
+        let base = ambient.get_int(v, "revision", 0)
+        if base != cur.revision {
+          return Ok(json_err(409, "the catalog changed since it was read (revision ${cur.revision}, not ${base}): read it again"))
+        }
+        let next = json_with(v, "revision", ambient.jint(cur.revision + 1))
+        let text = next.encode()
+        if hub_file != "" {
+          os.fs.create_dir_all(path.dir(hub_file)) ?? e => return Ok(json_err(500, "${e}"))
+          os.fs.write("${hub_file}.new", text.bytes()) ?? e => return Ok(json_err(500, "${e}"))
+          os.fs.rename("${hub_file}.new", hub_file) ?? e => return Ok(json_err(500, "${e}"))
+        }
+        h.set_mcp_catalog(text)
+        Ok(json_resp(200, ambient.jobj([("revision", ambient.jint(cur.revision + 1))]).encode()))
+      })
+    }
+    None => {}
+  }
+  match link {
+    Some(l) => {
+      r.handle("GET /mcp-catalog", fn(_req: http.Request) -> http.Response ! Str {
+        let st = l.status.with(fn(s: Str) -> Str { s })
+        let sv = json.parse_value(if st == "" { "{}" } else { st }) ?? _ => ambient.jobj([])
+        Ok(json_resp(200, json_with(sv, "role", ambient.jstr("computer")).encode()))
+      })
+      r.handle("POST /mcp-catalog/apply", fn(_req: http.Request) -> http.Response ! Str {
+        if !l.inbox.try_send(MCP_CATALOG_APPLY_NOW) { return Ok(json_err(503, "the catalog loop is busy: try again")) }
+        Ok(json_resp(202, "{\"ok\":true}"))
+      })
+    }
+    None => {}
+  }
+}
+
+/// The hub's saved catalog, "" for none.
+pub fn load_hub_mcp_catalog(fs: Fs, file: Str) -> Str uses fs.read {
+  let text = fs.read_text(file) ?? _ => return ""
+  match parse_mcp_catalog(text) {
+    Ok(_) => text
+    Err(_) => ""
+  }
+}
+
+// ---- A computer's daemon ----
+
+/// How the router reaches the daemon's catalog loop.
+pub struct McpCatalogLink {
+  /// Catalogs from the hub (JSON), and MCP_CATALOG_APPLY_NOW.
+  pub inbox: Chan[Str]
+  /// What the loop last did, as JSON (`GET /mcp-catalog`).
+  pub status: Mutex[Str]
+}
+
+pub fn new_mcp_catalog_link() -> McpCatalogLink {
+  McpCatalogLink{inbox: Chan.new(16), status: Mutex.new("")}
+}
+
+pub struct McpPendingSwap {
+  pub spec: McpSpec
+  pub key: Str
+  pub version: Str
+  /// When the server was last seen busy (ms), and its call counts then.
+  pub since_ms: Int
+  pub seen: (Int, Int)
+}
+
+/// What the catalog loop has done on this computer.
+pub struct McpCatalogState {
+  /// The servers it started: name to spec, to its key (how it runs and the
+  /// version), and to its version.
+  pub applied: Map[Str, McpSpec] = {}
+  pub keys: Map[Str, Str] = {}
+  pub versions: Map[Str, Str] = {}
+  pub pending: Map[Str, McpPendingSwap] = {}
+  /// Notices already logged (each once).
+  pub said: List[Str] = []
+  /// The last notices, for `hxo mcp catalog status`.
+  pub notes: List[Str] = []
+  pub idle_ms: Int = MCP_SWAP_IDLE_MS
+}
+
+fn catalog_say(var st: McpCatalogState, log: fn(Str) uses (stdio, sync), msg: Str) uses stdio {
+  if st.said.contains(msg) { return }
+  st.said.push(msg)
+  st.notes.push(msg)
+  if st.notes.len() > 20 { st.notes = st.notes[st.notes.len() - 20..st.notes.len()] }
+  log(msg)
+}
+
+/// The rollback pin of server `name`: (the version to run, the catalog's
+/// version it stands in for); a newer catalog version ends it.
+pub fn mcp_pin(fs: Fs, hxo_dir: Str, name: Str) -> (Str, Str)? uses fs.read {
+  let raw = fs.read_text(path.join(path.join(hxo_dir, "mcp"), path.join(name, "pin"))) ?? _ => return None
+  let parts = raw.trim().split("\n")
+  if parts.len() != 2 { return None }
+  Some((parts[0].trim(), parts[1].trim()))
+}
+
+/// The versions of server `name` installed here: (current, its program),
+/// (previous, its program); "" for none.
+pub fn mcp_installed(fs: Fs, hxo_dir: Str, name: Str) -> ((Str, Str), (Str, Str)) uses fs.read {
+  let raw = fs.read_text(path.join(path.join(hxo_dir, "mcp"), path.join(name, "state.json"))) ?? _ => return (("", ""), ("", ""))
+  let v = json.parse_value(raw) ?? _ => return (("", ""), ("", ""))
+  let c = v.get("current") ?? ambient.jobj([])
+  let p = v.get("previous") ?? ambient.jobj([])
+  ((ambient.get_str(c, "version"), ambient.get_str(c, "exe")), (ambient.get_str(p, "version"), ambient.get_str(p, "exe")))
+}
+
+fn save_mcp_installed(fs: Fs, hxo_dir: Str, name: Str, cur: (Str, Str), prev: (Str, Str)) -> () ! Str uses fs {
+  let (cv, ce) = cur
+  let (pv, pe) = prev
+  let doc = ambient.jobj([
+    ("current", ambient.jobj([("version", ambient.jstr(cv)), ("exe", ambient.jstr(ce))])),
+    ("previous", ambient.jobj([("version", ambient.jstr(pv)), ("exe", ambient.jstr(pe))])),
+  ]).encode()
+  let p = path.join(path.join(hxo_dir, "mcp"), path.join(name, "state.json"))
+  fs.write("${p}.new", doc.bytes()) ?? e => return Err("${e}")
+  fs.rename("${p}.new", p) ?? e => return Err("${e}")
+  Ok(())
+}
+
+fn url_file_name(u: Str) -> Str {
+  var p = u
+  match p.find("?") {
+    Some(i) => p = p[0..i]
+    None => {}
+  }
+  match p.find("#") {
+    Some(i) => p = p[0..i]
+    None => {}
+  }
+  let b = path.base(p)
+  if b == "" || b == "/" || b == "." { "server" } else { b }
+}
+
+/// The program in a download: the bytes themselves, or the file at `inner`
+/// of a .tar.gz, .tgz or .zip archive.
+pub fn mcp_download_program(body: Bytes, file: Str, inner: Str) -> Bytes ! Str {
+  let f = file.to_lower()
+  let is_tgz = f.ends_with(".tar.gz") || f.ends_with(".tgz")
+  if !is_tgz && !f.ends_with(".zip") { return Ok(body) }
+  if inner == "" { return Err("${file} is an archive: the download needs the program's path in it") }
+  let entries = if is_tgz {
+    let tarb = archive.gunzip(body, 1 << 30) ?? e => return Err("${file}: ${e}")
+    archive.untar(tarb) ?? e => return Err("${file}: ${e}")
+  } else {
+    archive.unzip(body, 1 << 30) ?? e => return Err("${file}: ${e}")
+  }
+  for en in entries {
+    let p = if en.path.starts_with("./") { en.path[2..en.path.len()] } else { en.path }
+    if p == inner && !en.is_dir { return Ok(en.data) }
+  }
+  Err("${file} has no ${inner}")
+}
+
+/// Installs version `version` of server `name` from `d` (once: a version
+/// already installed with the same SHA-256 is kept) and records it as the
+/// current one, the one before as previous; older versions are deleted.
+/// The program's path.
+pub fn install_mcp_download(os: Os, hxo_dir: Str, name: Str, version: Str, d: McpCatalogDownload) -> Str ! Str uses (fs, net.dial) {
+  let root = path.join(path.join(hxo_dir, "mcp"), name)
+  let dir = path.join(root, version)
+  let inner_name = if d.path != "" { path.base(d.path) } else { url_file_name(d.url) }
+  let exe = path.join(dir, inner_name)
+  let sum_file = path.join(dir, ".sha256")
+  let have = (os.fs.read_text(sum_file) ?? _ => "").trim()
+  if have != d.sha256 || !(os.fs.exists(exe) ?? _ => false) {
+    let resp = http.client(os.net, 300s).send(http.new_request("GET", d.url, {"User-Agent": "hxo-mcp-catalog"}, b"")) ?? e => return Err("GET ${d.url}: ${e}")
+    if resp.status < 200 || resp.status >= 300 { return Err("HTTP ${resp.status} from ${d.url}") }
+    let body = resp.body
+    if body.len() > (512 << 20) { return Err("${d.url} is larger than 512 MB") }
+    if crypto.sha256(body).to_hex() != d.sha256 { return Err("the download's SHA-256 does not match the catalog (${d.url})") }
+    let prog = mcp_download_program(body, url_file_name(d.url), d.path)?
+    os.fs.create_dir_all(dir) ?? e => return Err("${e}")
+    os.fs.write("${exe}.new", prog) ?? e => return Err("${e}")
+    if !is_windows() { os.fs.set_mode("${exe}.new", 0o755) ?? e => return Err("chmod ${exe}: ${e}") }
+    os.fs.rename("${exe}.new", exe) ?? e => return Err("${e}")
+    os.fs.write(sum_file, d.sha256.bytes()) ?? e => return Err("${e}")
+  }
+  let ((cv, ce), prev) = mcp_installed(os.fs, hxo_dir, name)
+  if cv != version {
+    save_mcp_installed(os.fs, hxo_dir, name, (version, exe), (cv, ce))?
+    // Keep the current and the previous version only.
+    match os.fs.read_dir(root) {
+      Ok(ents) => {
+        for en in ents {
+          if en.is_dir && en.name != version && en.name != cv {
+            let _ = os.fs.remove_all(path.join(root, en.name)).ignore_err("an old MCP server version")
+          }
+        }
+      }
+      Err(_) => {}
+    }
+  } else {
+    let _ = prev
+  }
+  Ok(exe)
+}
+
+/// How entry `e` runs here, and the version: the rollback pin's version
+/// when one stands in for the catalog's.
+fn catalog_plan(fs: Fs, hxo_dir: Str, e: McpCatalogEntry) -> (Str, Str) uses fs.read {
+  var version = e.version
+  match mcp_pin(fs, hxo_dir, e.spec.name) {
+    Some((pv, from)) => if from == e.version { version = pv }
+    None => {}
+  }
+  let dl = e.download.get(update_platform())
+  let how = if dl.is_some() { "download:${(dl ?? McpCatalogDownload{url: "", sha256: ""}).sha256}" } else { mcp_spec_fingerprint(e.spec) }
+  ("${how}@${version}", version)
+}
+
+/// The spec that runs entry `e` at `version` here (installing its download).
+fn catalog_spec(os: Os, hxo_dir: Str, e: McpCatalogEntry, version: Str) -> McpSpec ! Str uses (fs, net.dial) {
+  var sp = e.spec
+  sp.scope = MCP_CATALOG_SCOPE
+  match e.download.get(update_platform()) {
+    Some(d) => {
+      if version != e.version {
+        // A rollback: the previous version, as installed.
+        let (_, (pv, pe)) = mcp_installed(os.fs, hxo_dir, e.spec.name)
+        let ((cv, ce), _) = mcp_installed(os.fs, hxo_dir, e.spec.name)
+        if pv == version && pe != "" { sp.command = pe } else if cv == version && ce != "" { sp.command = ce } else { return Err("version ${version} is not installed here") }
+      } else {
+        sp.command = install_mcp_download(os, hxo_dir, e.spec.name, version, d)?
+      }
+    }
+    None => if sp.command == "" && sp.url == "" {
+      return Err("no download for ${update_platform()} and no command")
+    }
+  }
+  Ok(sp)
+}
+
+/// Applies catalog `cat` for computer `me`: in `auto` mode (or `force`)
+/// starts new servers, stops removed ones and queues changed ones for a swap
+/// (swap_idle_mcp); in `notify` mode only says what it would do; in `off`
+/// mode does nothing.
+pub fn apply_mcp_catalog(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode: Str, force: Bool, cat: McpCatalog, var st: McpCatalogState, now_ms: Int, log: fn(Str) uses (stdio, sync)) uses (fs, net.dial, stdio, sync) {
+  if mode == "off" && !force { return }
+  let auto = force || mode != "notify"
+  var own: List[Str] = []
+  for s in mgr.list() { if s.scope != MCP_CATALOG_SCOPE { own.push(s.name) } }
+  var want: List[Str] = []
+  for e in cat.entries {
+    if !catalog_entry_for(e, me) { continue }
+    let n = e.spec.name
+    if own.contains(n) {
+      catalog_say(st, log, "[mcp] the catalog's '${n}' is not used: this computer's own config has a server by that name")
+      continue
+    }
+    want.push(n)
+    let (key, version) = catalog_plan(os.fs, hxo_dir, e)
+    let vtag = if version != "" { " ${version}" } else { "" }
+    match st.keys.get(n) {
+      None => {
+        if !auto {
+          catalog_say(st, log, "[mcp] the hub's catalog adds '${n}'${vtag} (mcp_update is notify: hxo mcp catalog apply starts it)")
+          continue
+        }
+        let sp = catalog_spec(os, hxo_dir, e, version) ?? er => {
+          catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${er}")
+          continue
+        }
+        match mgr.add_live(sp) {
+          Ok(_) => {
+            st.applied.put(n, sp)
+            st.keys.put(n, key)
+            st.versions.put(n, version)
+            catalog_say(st, log, "[mcp] the catalog started '${n}'${vtag}")
+          }
+          Err(er) => catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${er}")
+        }
+      }
+      Some(k) => {
+        if k == key {
+          st.pending.remove(n)
+          continue
+        }
+        if !auto {
+          catalog_say(st, log, "[mcp] the hub's catalog changes '${n}' to${if vtag == "" { " a new setup" } else { vtag }} (mcp_update is notify: hxo mcp catalog apply swaps it)")
+          continue
+        }
+        match st.pending.get(n) {
+          Some(p) => if p.key == key { continue }
+          None => {}
+        }
+        let sp = catalog_spec(os, hxo_dir, e, version) ?? er => {
+          catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot be installed: ${er}")
+          continue
+        }
+        st.pending.put(n, McpPendingSwap{spec: sp, key: key, version: version, since_ms: now_ms, seen: mgr.act.of(n)})
+        catalog_say(st, log, "[mcp] '${n}'${vtag} is ready: it replaces the running one once no call has run for ${st.idle_ms / 1000} s")
+      }
+    }
+  }
+  var gone: List[Str] = []
+  for (n, _) in st.keys { if !want.contains(n) { gone.push(n) } }
+  for n in gone {
+    if !auto {
+      catalog_say(st, log, "[mcp] the hub's catalog removes '${n}' (mcp_update is notify: hxo mcp catalog apply stops it)")
+      continue
+    }
+    let _ = mgr.remove_live(n).ignore_err("a server the catalog removed")
+    st.applied.remove(n)
+    st.keys.remove(n)
+    st.versions.remove(n)
+    st.pending.remove(n)
+    catalog_say(st, log, "[mcp] the catalog stopped '${n}'")
+  }
+}
+
+/// Swaps in each pending new version whose server has had no call start
+/// or run for st.idle_ms.
+pub fn swap_idle_mcp(mgr: McpManager, var st: McpCatalogState, now_ms: Int, log: fn(Str) uses (stdio, sync)) uses (stdio, sync) {
+  var names: List[Str] = []
+  for (n, _) in st.pending { names.push(n) }
+  for n in names {
+    var p = st.pending.get(n) ?? continue
+    let (started, done) = mgr.act.of(n)
+    if (started, done) != p.seen || started != done {
+      p.seen = (started, done)
+      p.since_ms = now_ms
+      st.pending.put(n, p)
+      continue
+    }
+    if now_ms - p.since_ms < st.idle_ms { continue }
+    st.pending.remove(n)
+    let _ = mgr.remove_live(n).ignore_err("swap an MCP server")
+    let vtag = if p.version != "" { " ${p.version}" } else { "" }
+    match mgr.add_live(p.spec) {
+      Ok(_) => {
+        st.applied.put(n, p.spec)
+        st.keys.put(n, p.key)
+        st.versions.put(n, p.version)
+        catalog_say(st, log, "[mcp] the catalog swapped '${n}' to${if vtag == "" { " its new setup" } else { vtag }}")
+      }
+      Err(e) => {
+        st.applied.remove(n)
+        st.keys.remove(n)
+        st.versions.remove(n)
+        catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${e}")
+      }
+    }
+  }
+}
+
+fn catalog_status_json(revision: Int, mode: Str, st: McpCatalogState) -> Str {
+  var servers: List[json.Value] = []
+  for (n, sp) in st.applied {
+    let pend = match st.pending.get(n) {
+      Some(p) => p.version
+      None => ""
+    }
+    servers.push(ambient.jobj([
+      ("name", ambient.jstr(n)),
+      ("version", ambient.jstr(st.versions.get(n) ?? "")),
+      ("pending", ambient.jstr(pend)),
+      ("command", ambient.jstr(sp.command)),
+      ("url", ambient.jstr(sp.url)),
+    ]))
+  }
+  var notes: List[json.Value] = []
+  for m in st.notes { notes.push(ambient.jstr(m)) }
+  ambient.jobj([
+    ("revision", ambient.jint(revision)),
+    ("mcp_update", ambient.jstr(mode)),
+    ("servers", ambient.jlist(servers)),
+    ("notes", ambient.jlist(notes)),
+  ]).encode()
+}
+
+/// The daemon's catalog loop: applies the last catalog it kept, then each
+/// one the hub sends, and swaps servers in when idle. `mode_of` gives the
+/// `mcp_update` setting as it is now.
+pub fn run_mcp_catalog_loop(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode_of: fn() -> Str uses (env, fs, sync), link: McpCatalogLink, alive: Atomic[Bool], log: fn(Str) uses (stdio, sync), idle_ms: Int = MCP_SWAP_IDLE_MS) uses (clock, env, fs, net.dial, stdio, sync) {
+  let file = path.join(hxo_dir, MCP_CATALOG_RECEIVED_FILE)
+  var st = McpCatalogState{idle_ms: idle_ms}
+  var cat = McpCatalog{}
+  match os.fs.read_text(file) {
+    Ok(text) => match parse_mcp_catalog(text) {
+      Ok(c) => cat = c
+      Err(_) => {}
+    }
+    Err(_) => {}
+  }
+  apply_mcp_catalog(os, mgr, hxo_dir, me, mode_of(), false, cat, st, os.clock.now().unix_millis(), log)
+  let _ = link.status.with(fn(var s: Str) -> Int { s = catalog_status_json(cat.revision, mode_of(), st); 0 })
+  while alive.get() {
+    var force = false
+    var changed = false
+    select {
+      msg = link.inbox.recv() => match msg {
+        Some(text) => if text == MCP_CATALOG_APPLY_NOW {
+          force = true
+          changed = true
+        } else {
+          match parse_mcp_catalog(text) {
+            Ok(c) => {
+              cat = c
+              changed = true
+              let _ = os.fs.create_dir_all(hxo_dir).ignore_err("hxo dir")
+              let _ = os.fs.write("${file}.new", text.bytes()).ignore_err("keep the catalog")
+              let _ = os.fs.rename("${file}.new", file).ignore_err("keep the catalog")
+            }
+            Err(e) => log("[mcp] the hub sent a catalog this hxo cannot read: ${e}")
+          }
+        }
+        None => break
+      }
+      after 1s => {}
+    }
+    let now = os.clock.now().unix_millis()
+    if changed {
+      // A new catalog may say things again.
+      st.said = []
+      apply_mcp_catalog(os, mgr, hxo_dir, me, mode_of(), force, cat, st, now, log)
+    }
+    swap_idle_mcp(mgr, st, now, log)
+    let _ = link.status.with(fn(var s: Str) -> Int { s = catalog_status_json(cat.revision, mode_of(), st); 0 })
+  }
+}
+
+// ---- The CLI: hxo mcp catalog, hxo mcp rollback ----
+
+/// The URL (with its access) of the server that keeps the catalog: --hub
+/// URL, else the hub this computer connects to, else this computer's own
+/// daemon (on the hub's machine, the hub).
+fn catalog_target(os: Os, hxo_dir: Str, hub_flag: Str) -> Str ! Str uses (env, fs, net.dial) {
+  let hub = if hub_flag != "" { hub_flag } else { ambient.get_str(global_cfg_root(os), "hub").trim() }
+  if hub != "" && hub != "off" {
+    let base = hub_base(hub)
+    for r in load_remotes(os.fs, hxo_dir) {
+      if hub_base(r.url) == base && r.token != "" { return Ok(url_with_access(base, r.token, r.pin)) }
+    }
+    return Err("this computer has no credential for ${base}: connect it first (hxo daemon --hub ${base})")
+  }
+  let (base, _) = discover_live_daemon(os.net, os.fs, hxo_dir) ?? return Err("no hub is set (hxo setup) and no hxo daemon or hub runs here")
+  Ok(base)
+}
+
+fn catalog_get(os: Os, target: Str) -> (Str, json.Value) ! Str uses (clock, net.dial, rand) {
+  let (code, v) = hub_json(os, "GET", "${plain_root(target)}/mcp-catalog", "")?
+  if code != 200 { return Err("GET /mcp-catalog: HTTP ${code} ${ambient.get_str(v, "error")}") }
+  Ok((ambient.get_str(v, "role"), v.get("catalog") ?? ambient.jobj([])))
+}
+
+fn plain_root(u: Str) -> Str {
+  // hub_json signs with the URL's credential: keep it, drop a trailing slash.
+  if u.ends_with("/") { u[0..u.len() - 1] } else { u }
+}
+
+fn catalog_servers(cat: json.Value) -> List[(Str, json.Value)] {
+  match cat.get("mcpServers") {
+    Some(json.Value.Object(ps)) => ps
+    _ => []
+  }
+}
+
+fn print_catalog(os: Os, cat: json.Value) uses stdio {
+  let servers = catalog_servers(cat)
+  os.stdio.println("MCP catalog, revision ${ambient.get_int(cat, "revision", 0)}: ${servers.len()} server${if servers.len() == 1 { "" } else { "s" }}")
+  for (n, it) in servers {
+    let ver = ambient.get_str(it, "version")
+    let u = ambient.get_str(it, "url")
+    var how = if u != "" { u } else { ([ambient.get_str(it, "command")] + str_list(it.get("args"))).join(" ") }
+    match it.get("download") {
+      Some(json.Value.Object(dps)) => {
+        var plats: List[Str] = []
+        for (pl, _) in dps { plats.push(pl) }
+        how = "${if how.trim() == "" { "" } else { how + ", " }}download for ${plats.join(", ")}"
+      }
+      _ => {}
+    }
+    let who = str_list(it.get("computers"))
+    os.stdio.println("  ${n}${if ver != "" { " " + ver } else { "" }}: ${how.trim()}${if who.is_empty() { "" } else { " (only " + who.join(", ") + ")" }}")
+  }
+}
+
+fn catalog_usage(os: Os) uses stdio {
+  os.stdio.eprintln("usage: hxo mcp catalog [list]                      the hub's catalog")
+  os.stdio.eprintln("       hxo mcp catalog add NAME [OPTIONS] -- COMMAND [ARGS...]")
+  os.stdio.eprintln("       hxo mcp catalog add NAME [OPTIONS] --url URL")
+  os.stdio.eprintln("         --version V   --computers A,B   --env K=V   --header K=V")
+  os.stdio.eprintln("         --download PLATFORM=URL#SHA256[#PATH-IN-ARCHIVE]   (needs --version)")
+  os.stdio.eprintln("       hxo mcp catalog remove NAME")
+  os.stdio.eprintln("       hxo mcp catalog status                    what this computer runs from it")
+  os.stdio.eprintln("       hxo mcp catalog apply                     apply it now (also in notify mode)")
+  os.stdio.eprintln("       --hub URL picks the hub; else the one this computer connects to")
+}
+
+/// `hxo mcp catalog ...`.
+pub fn cmd_mcp_catalog(os: Os, args0: List[Str]) -> Int uses (clock, env, fs, net.dial, rand, stdio, sync) {
+  let hxo_dir = path.join(env_home(os.env) ?? ".", ".hxo")
+  var args: List[Str] = []
+  var hub_flag = ""
+  var i = 0
+  while i < args0.len() {
+    if args0[i] == "--hub" && i + 1 < args0.len() {
+      hub_flag = args0[i + 1]
+      i = i + 2
+      continue
+    }
+    if args0[i] == "--" {
+      for a in args0[i..args0.len()] { args.push(a) }
+      break
+    }
+    args.push(args0[i])
+    i = i + 1
+  }
+  let sub = if args.is_empty() { "list" } else { args[0] }
+  if sub == "-h" || sub == "--help" || sub == "help" {
+    catalog_usage(os)
+    return 0
+  }
+  if sub == "status" || sub == "apply" {
+    let (base, _) = discover_live_daemon(os.net, os.fs, hxo_dir) ?? {
+      os.stdio.eprintln("hxo mcp catalog ${sub}: no hxo daemon runs on this computer")
+      return 1
+    }
+    if sub == "apply" {
+      let (code, v) = hub_json(os, "POST", "${plain_root(base)}/mcp-catalog/apply", "") ?? e => {
+        os.stdio.eprintln("hxo mcp catalog apply: ${e}")
+        return 1
+      }
+      if code != 202 {
+        os.stdio.eprintln("hxo mcp catalog apply: HTTP ${code} ${ambient.get_str(v, "error")} (a hub applies no catalog itself)")
+        return 1
+      }
+      os.stdio.println("Applying the catalog: hxo mcp catalog status shows the result.")
+      return 0
+    }
+    let (code, v) = hub_json(os, "GET", "${plain_root(base)}/mcp-catalog", "") ?? e => {
+      os.stdio.eprintln("hxo mcp catalog status: ${e}")
+      return 1
+    }
+    if code != 200 { os.stdio.eprintln("hxo mcp catalog status: HTTP ${code}"); return 1 }
+    if ambient.get_str(v, "role") == "hub" {
+      print_catalog(os, v.get("catalog") ?? ambient.jobj([]))
+      return 0
+    }
+    os.stdio.println("Catalog revision ${ambient.get_int(v, "revision", 0)}, mcp_update: ${ambient.get_str(v, "mcp_update")}")
+    match v.get("servers") {
+      Some(json.Value.List(xs)) => {
+        if xs.is_empty() { os.stdio.println("  (no server from the catalog runs here)") }
+        for x in xs {
+          let ver = ambient.get_str(x, "version")
+          let pend = ambient.get_str(x, "pending")
+          os.stdio.println("  ${ambient.get_str(x, "name")}${if ver != "" { " " + ver } else { "" }}${if pend != "" { " (" + pend + " waits for an idle moment)" } else { "" }}")
+        }
+      }
+      _ => {}
+    }
+    for n in str_list(v.get("notes")) { os.stdio.println("  ${n}") }
+    return 0
+  }
+  let target = catalog_target(os, hxo_dir, hub_flag) ?? e => {
+    os.stdio.eprintln("hxo mcp catalog: ${e}")
+    return 1
+  }
+  let (role, cat) = catalog_get(os, target) ?? e => {
+    os.stdio.eprintln("hxo mcp catalog: ${e}")
+    return 1
+  }
+  if role != "hub" {
+    os.stdio.eprintln("hxo mcp catalog: ${hub_base(target)} is not a hub (the catalog lives on the hub)")
+    return 1
+  }
+  if sub == "list" {
+    print_catalog(os, cat)
+    return 0
+  }
+  if (sub != "add" && sub != "remove") || args.len() < 2 {
+    catalog_usage(os)
+    return 2
+  }
+  let name = args[1]
+  var servers = catalog_servers(cat)
+  if sub == "remove" {
+    var kept: List[(Str, json.Value)] = []
+    for (n, it) in servers { if n != name { kept.push((n, it)) } }
+    if kept.len() == servers.len() {
+      os.stdio.eprintln("hxo mcp catalog: no server '${name}' in the catalog")
+      return 1
+    }
+    servers = kept
+  } else {
+    let entry = catalog_entry_from_args(args[2..args.len()]) ?? e => {
+      os.stdio.eprintln("hxo mcp catalog add: ${e}")
+      catalog_usage(os)
+      return 2
+    }
+    var next: List[(Str, json.Value)] = []
+    var put = false
+    for (n, it) in servers {
+      if n == name {
+        next.push((n, entry))
+        put = true
+      } else {
+        next.push((n, it))
+      }
+    }
+    if !put { next.push((name, entry)) }
+    servers = next
+  }
+  let body = json_with(cat, "mcpServers", json.Value.Object(servers))
+  match parse_mcp_catalog(body.encode()) {
+    Ok(_) => {}
+    Err(e) => {
+      os.stdio.eprintln("hxo mcp catalog: ${e}")
+      return 2
+    }
+  }
+  let (code, v) = hub_json(os, "PUT", "${plain_root(target)}/mcp-catalog", body.encode()) ?? e => {
+    os.stdio.eprintln("hxo mcp catalog: ${e}")
+    return 1
+  }
+  if code != 200 {
+    os.stdio.eprintln("hxo mcp catalog: HTTP ${code}: ${ambient.get_str(v, "error")}")
+    return 1
+  }
+  os.stdio.println("${if sub == "add" { "Saved" } else { "Removed" }} '${name}': catalog revision ${ambient.get_int(v, "revision", 0)}, on its way to every connected computer.")
+  0
+}
+
+/// A catalog entry from `hxo mcp catalog add NAME`'s options.
+pub fn catalog_entry_from_args(args: List[Str]) -> json.Value ! Str {
+  var fields: List[(Str, json.Value)] = []
+  var env: List[(Str, json.Value)] = []
+  var hdrs: List[(Str, json.Value)] = []
+  var dls: List[(Str, json.Value)] = []
+  var computers: List[json.Value] = []
+  var url = ""
+  var version = ""
+  var cmd: List[Str] = []
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--" {
+      cmd = args[i + 1..args.len()]
+      break
+    }
+    if i + 1 >= args.len() { return Err("${a} needs a value") }
+    let val = args[i + 1]
+    if a == "--url" {
+      url = val
+    } else if a == "--version" {
+      version = val
+    } else if a == "--computers" {
+      for c in val.split(",") { if c.trim() != "" { computers.push(ambient.jstr(c.trim())) } }
+    } else if a == "--env" || a == "--header" {
+      let eq = val.find("=") ?? return Err("${a} takes K=V")
+      let kv = (val[0..eq], ambient.jstr(val[eq + 1..val.len()]))
+      if a == "--env" { env.push(kv) } else { hdrs.push(kv) }
+    } else if a == "--download" {
+      let eq = val.find("=") ?? return Err("--download takes PLATFORM=URL#SHA256[#PATH]")
+      let parts = val[eq + 1..val.len()].split("#")
+      if parts.len() < 2 || parts.len() > 3 { return Err("--download takes PLATFORM=URL#SHA256[#PATH]") }
+      var d = [("url", ambient.jstr(parts[0])), ("sha256", ambient.jstr(parts[1].to_lower()))]
+      if parts.len() == 3 { d.push(("path", ambient.jstr(parts[2]))) }
+      dls.push((val[0..eq], ambient.jobj(d)))
+    } else {
+      return Err("unknown option ${a}")
+    }
+    i = i + 2
+  }
+  if url != "" && !cmd.is_empty() { return Err("give a command or --url, not both") }
+  if url == "" && cmd.is_empty() && dls.is_empty() { return Err("give a command (after --), --url or --download") }
+  if version != "" { fields.push(("version", ambient.jstr(version))) }
+  if url != "" { fields.push(("url", ambient.jstr(url))) }
+  if !cmd.is_empty() {
+    fields.push(("command", ambient.jstr(cmd[0])))
+    var al: List[json.Value] = []
+    for x in cmd[1..cmd.len()] { al.push(ambient.jstr(x)) }
+    if !al.is_empty() { fields.push(("args", ambient.jlist(al))) }
+  }
+  if !env.is_empty() { fields.push(("env", ambient.jobj(env))) }
+  if !hdrs.is_empty() { fields.push(("headers", ambient.jobj(hdrs))) }
+  if !computers.is_empty() { fields.push(("computers", ambient.jlist(computers))) }
+  if !dls.is_empty() { fields.push(("download", ambient.jobj(dls))) }
+  Ok(ambient.jobj(fields))
+}
+
+/// `hxo mcp rollback NAME [--clear]`: this computer runs the version of
+/// catalog server NAME it ran before, until the catalog names a newer one
+/// (or --clear).
+pub fn cmd_mcp_rollback(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, rand, stdio, sync) {
+  if args.is_empty() {
+    os.stdio.eprintln("usage: hxo mcp rollback NAME [--clear]")
+    return 2
+  }
+  let hxo_dir = path.join(env_home(os.env) ?? ".", ".hxo")
+  let name = args[0]
+  let pin = path.join(path.join(hxo_dir, "mcp"), path.join(name, "pin"))
+  if args.contains("--clear") {
+    let _ = os.fs.remove(pin).ignore_err("clear an MCP rollback")
+    os.stdio.println("'${name}' follows the catalog again.")
+  } else {
+    let ((cv, _), (pv, pe)) = mcp_installed(os.fs, hxo_dir, name)
+    if cv == "" {
+      os.stdio.eprintln("hxo mcp rollback: '${name}' has no version installed from the catalog here")
+      return 1
+    }
+    if pv == "" || pe == "" {
+      os.stdio.eprintln("hxo mcp rollback: '${name}' has no earlier version here (it runs ${cv})")
+      return 1
+    }
+    os.fs.write(pin, "${pv}\n${cv}\n".bytes()) ?? e => {
+      os.stdio.eprintln("hxo mcp rollback: ${e}")
+      return 1
+    }
+    os.stdio.println("'${name}' goes back from ${cv} to ${pv} on this computer, until the catalog names a newer version (hxo mcp rollback ${name} --clear undoes it).")
+  }
+  match discover_live_daemon(os.net, os.fs, hxo_dir) {
+    Some((base, _)) => {
+      let _ = hub_json(os, "POST", "${plain_root(base)}/mcp-catalog/apply", "").ignore_err("ask the daemon to apply")
+    }
+    None => os.stdio.println("No daemon runs here: it takes effect when one starts.")
+  }
+  0
+}

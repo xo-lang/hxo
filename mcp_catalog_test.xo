@@ -1,0 +1,344 @@
+// Tests for the hub's MCP catalog (mcp_catalog.xo).
+use github.com/xo-lang/ambient
+use std/archive
+use std/crypto
+use std/http
+use std/json
+use std/testing
+
+const SUM_A: Str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+test "parse_mcp_catalog reads servers, versions, computers and downloads, and refuses bad ones" {
+  let good = "{\"revision\": 3, \"mcpServers\": {" +
+    "\"xo\": {\"version\": \"0.64.1\", \"command\": \"xo\", \"args\": [\"mcp\"], \"env\": {\"K\": \"\${HOME}\"}}," +
+    "\"gh\": {\"url\": \"https://example.test/mcp\", \"headers\": {\"Authorization\": \"Bearer \${GH}\"}, \"computers\": [\"box\"]}," +
+    "\"dl\": {\"version\": \"1.2\", \"download\": {\"darwin-arm64\": {\"url\": \"https://example.test/dl.tar.gz\", \"sha256\": \"${SUM_A}\", \"path\": \"bin/dl\"}}}}}"
+  let c = parse_mcp_catalog(good) ?? e => fault(e)
+  expect(c.revision) == 3
+  expect(c.entries.len()) == 3
+  expect((c.entries[0].spec.name, c.entries[0].version, c.entries[0].spec.command, c.entries[0].spec.args, c.entries[0].spec.scope)) == ("xo", "0.64.1", "xo", ["mcp"], MCP_CATALOG_SCOPE)
+  // ${VAR} stays as written: each computer fills it in.
+  expect(c.entries[0].spec.env) == [("K", "\${HOME}")]
+  expect((c.entries[1].spec.url, c.entries[1].computers)) == ("https://example.test/mcp", ["box"])
+  expect(catalog_entry_for(c.entries[1], "box")) == true
+  expect(catalog_entry_for(c.entries[1], "other")) == false
+  expect(catalog_entry_for(c.entries[0], "other")) == true
+  // A download stands in for a command.
+  expect(c.entries[2].spec.command) == ""
+  let d = c.entries[2].download.get("darwin-arm64") ?? fault("no download")
+  expect((d.path, d.sha256)) == ("bin/dl", SUM_A)
+  // Refused.
+  let bad = [
+    ("{\"mcpServers\": {\"a b\": {\"command\": \"x\"}}}", "not a server name"),
+    ("{\"mcpServers\": {\"a\": {}}}", "needs a command"),
+    ("{\"mcpServers\": {\"a\": {\"download\": {\"p\": {\"url\": \"https://x/y\", \"sha256\": \"${SUM_A}\"}}}}}", "needs a version"),
+    ("{\"mcpServers\": {\"a\": {\"version\": \"1\", \"download\": {\"p\": {\"url\": \"https://x/y\", \"sha256\": \"abc\"}}}}}", "sha256"),
+    ("{\"mcpServers\": {\"a\": {\"version\": \"1\", \"download\": {\"p\": {\"url\": \"https://x/y.tgz\", \"sha256\": \"${SUM_A}\", \"path\": \"../x\"}}}}}", "inside the archive"),
+    ("{\"mcpServers\": {\"a\": {\"version\": \"1/2\", \"command\": \"x\"}}}", "not a version"),
+    ("{\"mcpServers\": [1]}", "not an object"),
+  ]
+  for (txt, want) in bad {
+    match parse_mcp_catalog(txt) {
+      Ok(_) => fault("accepted: ${txt}")
+      Err(e) => expect(e.contains(want)) == true
+    }
+  }
+}
+
+test "hxo mcp catalog add builds an entry from its options" {
+  let e = catalog_entry_from_args(["--version", "2", "--computers", "a, b", "--env", "K=V=W", "--download", "linux-amd64=https://x/s.tgz#${SUM_A.to_upper()}#bin/s", "--", "srv", "--flag"]) ?? e => fault(e)
+  let doc = ambient.jobj([("mcpServers", ambient.jobj([("s", e)]))]).encode()
+  let c = parse_mcp_catalog(doc) ?? er => fault(er)
+  let en = c.entries[0]
+  expect((en.version, en.computers, en.spec.command, en.spec.args, en.spec.env)) == ("2", ["a", "b"], "srv", ["--flag"], [("K", "V=W")])
+  expect((en.download.get("linux-amd64") ?? fault("no dl")).sha256) == SUM_A
+  expect(catalog_entry_from_args(["--url", "https://x", "--", "srv"]).is_err()) == true
+  expect(catalog_entry_from_args(["--version", "1"]).is_err()) == true
+  expect(catalog_entry_from_args(["--bogus", "1", "--", "x"]).is_err()) == true
+}
+
+test "a catalog download is the program itself, or the file it names in a .tar.gz or .zip" {
+  let prog = "#!/bin/sh\necho hi\n".bytes()
+  expect(mcp_download_program(prog, "srv", "") ?? e => fault(e)) == prog
+  let tgz = archive.gzip(archive.tar([archive.dir("pkg/"), archive.file("pkg/bin/srv", prog), archive.file("pkg/README", "x".bytes())]) ?? e => fault("${e}"))
+  expect(mcp_download_program(tgz, "srv-1.tar.gz", "pkg/bin/srv") ?? e => fault(e)) == prog
+  let zp = archive.zip([archive.file("bin/srv", prog)]) ?? e => fault("${e}")
+  expect(mcp_download_program(zp, "srv.zip", "bin/srv") ?? e => fault(e)) == prog
+  expect((mcp_download_program(tgz, "srv.tgz", "pkg/bin/none").err() ?? "").contains("has no pkg/bin/none")) == true
+  expect((mcp_download_program(tgz, "srv.tgz", "").err() ?? "").contains("needs the program's path")) == true
+}
+
+fn wait_route(o: Os, m: McpManager, name: Str, present: Bool) -> Bool uses (clock, sync) {
+  var waited = 0
+  while waited < 10000 {
+    if m.route(name).is_some() == present { return true }
+    o.clock.sleep(50ms)
+    waited = waited + 50
+  }
+  false
+}
+
+fn wait_note(o: Os, notes: Mutex[List[Str]], part: Str) -> Bool uses (clock, sync) {
+  var waited = 0
+  while waited < 10000 {
+    if notes.with(fn(xs: List[Str]) -> Bool {
+      for x in xs { if x.contains(part) { return true } }
+      false
+    }) { return true }
+    o.clock.sleep(50ms)
+    waited = waited + 50
+  }
+  false
+}
+
+fn catalog_ping(m: McpManager, name: Str) -> Str uses sync {
+  let (_, body) = mcp_broker_handle(m, name, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{}}}")
+  body
+}
+
+test "the hub's catalog reaches a computer over its tunnel: servers start, swap when idle, and stop; its own config wins" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpcatalog_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all("${tmp}/hub")?
+  os.fs.create_dir_all("${tmp}/home")?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup catalog test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/fake-mcp.sh"
+    let log = "${tmp}/starts.log"
+    o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    // The hub, with an empty catalog.
+    let hub = new_tunnel_hub()
+    hub.set_mcp_catalog("{\"revision\":0,\"mcpServers\":{}}")
+    let hub_file = "${tmp}/hub/${MCP_CATALOG_FILE}"
+    let cfg_h = HxoConfig{workspace: tmp}
+    let hub_alive = Atomic.new(true)
+    let rhub = build_daemon_router(o, rt, new_session_store(""), cfg_h, jobs, None, Some(Mutex.new(cfg_h)), None, Some(hub_alive), None, None, "tok-hub", None, false, Some(hub), None, None, None, true, None, hub_file, None)
+    let ln_h = o.net.listen("127.0.0.1:0")?
+    let url_h = url_with_token("http://${ln_h.addr()}", "tok-hub")
+    // The computer: its daemon's MCP manager, with a server of its own named "own".
+    let own = McpSpec{name: "own", command: "/bin/sh", args: [script, "${tmp}/own.log"], scope: "user"}
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let link = new_mcp_catalog_link()
+    let alive = Atomic.new(true)
+    let connected: Mutex[(Str, Str)] = Mutex.new(("", ""))
+    let notes: Mutex[List[Str]] = Mutex.new([])
+    let say = fn(m: Str) uses (stdio, sync) { notes.with(fn(var xs: List[Str]) { xs.push(m) }) }
+    let stop_h = http.stopper()
+    let put = fn(servers: Str, base_rev: Int) -> (Int, json.Value) uses net.dial {
+      daemon_http_json(o.net, "PUT", "${url_h}/mcp-catalog", "{\"revision\": ${base_rev}, \"mcpServers\": {${servers}}}") ?? e => (0, ambient.jstr(e))
+    }
+    let demo = fn(extra: Str) -> Str { "\"demo\": {\"version\": \"${extra}\", \"command\": \"/bin/sh\", \"args\": [\"${script}\", \"${log}\", \"${extra}\"]}" }
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln_h, rhub).with_stopper(stop_h).serve().ignore_err("hub stop") })
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [own], dmgr, dready, false) })
+      let _ = dready.recv()
+      sc.spawn(fn() { run_mcp_catalog_loop(o, dmgr, "${tmp}/home", "box-a", fn() -> Str uses (env, fs, sync) { "auto" }, link, alive, say, 400) })
+      sc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, "http://127.0.0.1:9", "box-a", alive, connected, None, None, None, Some(link.inbox)) })
+
+      // Added on the hub: the computer starts it.
+      let (c1, v1) = put("${demo("1")}, \"own\": {\"command\": \"/bin/false\"}, \"elsewhere\": {\"command\": \"/bin/false\", \"computers\": [\"box-b\"]}", 0)
+      expect((c1, ambient.get_int(v1, "revision", 0))) == (200, 1)
+      expect(wait_route(o, dmgr, "demo", true)) == true
+      expect(catalog_ping(dmgr, "demo").contains("pong")) == true
+      expect(wait_note(o, notes, "the catalog started 'demo' 1")) == true
+      // This computer's own "own" wins; "elsewhere" is for another computer.
+      expect(wait_note(o, notes, "the catalog's 'own' is not used")) == true
+      expect(dmgr.route("elsewhere").is_none()) == true
+      // The hub kept it, and the computer kept the copy it received.
+      expect((o.fs.read_text(hub_file) ?? _ => "").contains("\"revision\":1")) == true
+      expect((o.fs.read_text("${tmp}/home/${MCP_CATALOG_RECEIVED_FILE}") ?? _ => "").contains("demo")) == true
+      // An edit from a stale read is refused; a bad catalog too.
+      expect(put(demo("9"), 0).0) == 409
+      expect(put("\"bad name\": {\"command\": \"x\"}", 1).0) == 400
+
+      // A new version waits while a call runs, then swaps in once idle.
+      dmgr.act.begin("demo")
+      expect(put(demo("2"), 1).0) == 200
+      expect(wait_note(o, notes, "'demo' 2 is ready")) == true
+      o.clock.sleep(1200ms)
+      expect(count_starts(o.fs, log)) == 1
+      dmgr.act.end("demo")
+      expect(wait_note(o, notes, "the catalog swapped 'demo' to 2")) == true
+      expect(count_starts(o.fs, log)) == 2
+      expect(catalog_ping(dmgr, "demo").contains("pong")) == true
+
+      // The computer's status says what runs.
+      let st = link.status.with(fn(s: Str) -> Str { s })
+      expect(st.contains("\"revision\":2")) == true
+      expect(st.contains("\"version\":\"2\"")) == true
+
+      // Removed on the hub: the computer stops it; its own server stays.
+      expect(put("", 2).0) == 200
+      expect(wait_route(o, dmgr, "demo", false)) == true
+      expect(dmgr.route("own").is_some()) == true
+
+      alive.set(false)
+      hub_alive.set(false)
+      dmgr.stop()
+      stop_h.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "in notify mode the catalog only says what it would change, until applied" uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpcatnotify_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup catalog notify test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/fake-mcp.sh"
+    o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let link = new_mcp_catalog_link()
+    let alive = Atomic.new(true)
+    let mode: Mutex[Str] = Mutex.new("notify")
+    let notes: Mutex[List[Str]] = Mutex.new([])
+    let say = fn(m: Str) uses (stdio, sync) { notes.with(fn(var xs: List[Str]) { xs.push(m) }) }
+    scope sc {
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [], dmgr, dready, false) })
+      let _ = dready.recv()
+      sc.spawn(fn() { run_mcp_catalog_loop(o, dmgr, tmp, "box", fn() -> Str uses (env, fs, sync) { mode.with(fn(m: Str) -> Str { m }) }, link, alive, say, 200) })
+      link.inbox.send("{\"revision\": 1, \"mcpServers\": {\"demo\": {\"command\": \"/bin/sh\", \"args\": [\"${script}\", \"${tmp}/s.log\"]}}}")
+      expect(wait_note(o, notes, "the hub's catalog adds 'demo' (mcp_update is notify")) == true
+      o.clock.sleep(300ms)
+      expect(dmgr.route("demo").is_none()) == true
+      // hxo mcp catalog apply.
+      link.inbox.send(MCP_CATALOG_APPLY_NOW)
+      expect(wait_route(o, dmgr, "demo", true)) == true
+      // Off: a new catalog changes nothing.
+      mode.with(fn(var m: Str) { m = "off" })
+      link.inbox.send("{\"revision\": 2, \"mcpServers\": {}}")
+      o.clock.sleep(500ms)
+      expect(dmgr.route("demo").is_some()) == true
+      alive.set(false)
+      dmgr.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "catalog downloads install by version and SHA-256, keep the previous version, and roll back" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpcatdl_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup catalog download test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let prog = FAKE_BROKER_MCP_SH.bytes()
+    let tgz = archive.gzip(archive.tar([archive.file("pkg/bin/srv", prog)]) ?? e => fault("${e}"))
+    let sum_raw = crypto.sha256(prog).to_hex()
+    let sum_tgz = crypto.sha256(tgz).to_hex()
+    var r = http.router()
+    r.handle("GET /dl/srv", fn(_q: http.Request) -> http.Response ! Str { Ok(http.Response{status: 200, headers: {}, body: prog}) })
+    r.handle("GET /dl/srv.tar.gz", fn(_q: http.Request) -> http.Response ! Str { Ok(http.Response{status: 200, headers: {}, body: tgz}) })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let web = "http://${ln.addr()}"
+    let stopper = http.stopper()
+    let plat = update_platform()
+    let log = "${tmp}/starts.log"
+    let entry = fn(ver: Str, file: Str, sum: Str, inner: Str) -> Str {
+      "{\"revision\": 1, \"mcpServers\": {\"srv\": {\"version\": \"${ver}\", \"args\": [\"${log}\"], \"download\": {\"${plat}\": {\"url\": \"${web}/dl/${file}\", \"sha256\": \"${sum}\", \"path\": \"${inner}\"}}}}}"
+    }
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let link = new_mcp_catalog_link()
+    let alive = Atomic.new(true)
+    let notes: Mutex[List[Str]] = Mutex.new([])
+    let say = fn(m: Str) uses (stdio, sync) { notes.with(fn(var xs: List[Str]) { xs.push(m) }) }
+    let home = "${tmp}/home"
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("dl stop") })
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [], dmgr, dready, false) })
+      let _ = dready.recv()
+      sc.spawn(fn() { run_mcp_catalog_loop(o, dmgr, home, "box", fn() -> Str uses (env, fs, sync) { "auto" }, link, alive, say, 200) })
+      // A wrong SHA-256 installs nothing.
+      link.inbox.send(entry("1", "srv", SUM_A, ""))
+      expect(wait_note(o, notes, "SHA-256 does not match")) == true
+      expect(dmgr.route("srv").is_none()) == true
+      // Version 1, the program itself.
+      link.inbox.send(entry("1", "srv", sum_raw, ""))
+      expect(wait_route(o, dmgr, "srv", true)) == true
+      expect(o.fs.exists("${home}/mcp/srv/1/srv") ?? _ => false) == true
+      // Version 2, in an archive: swapped in when idle; 1 is kept as previous.
+      link.inbox.send(entry("2", "srv.tar.gz", sum_tgz, "pkg/bin/srv"))
+      expect(wait_note(o, notes, "swapped 'srv' to 2")) == true
+      expect(mcp_installed(o.fs, home, "srv")) == (("2", "${home}/mcp/srv/2/srv"), ("1", "${home}/mcp/srv/1/srv"))
+      // Version 3: 1 is deleted.
+      link.inbox.send(entry("3", "srv", sum_raw, ""))
+      expect(wait_note(o, notes, "swapped 'srv' to 3")) == true
+      expect(o.fs.exists("${home}/mcp/srv/1") ?? _ => true) == false
+      expect(o.fs.exists("${home}/mcp/srv/2/srv") ?? _ => false) == true
+      // hxo mcp rollback srv: back to 2 until the catalog moves past 3.
+      o.fs.write("${home}/mcp/srv/pin", "2\n3\n".bytes())?
+      link.inbox.send(MCP_CATALOG_APPLY_NOW)
+      var back = false
+      var waited = 0
+      while !back && waited < 10000 {
+        let st = link.status.with(fn(s: Str) -> Str { s })
+        back = st.contains("\"command\":\"${home}/mcp/srv/2/srv\"") && st.contains("\"pending\":\"\"")
+        o.clock.sleep(50ms)
+        waited = waited + 50
+      }
+      expect(back) == true
+      expect(count_starts(o.fs, log)) == 4
+      expect(catalog_ping(dmgr, "srv").contains("pong")) == true
+      alive.set(false)
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a terminal on the daemon's servers also mounts the catalog's, through the daemon" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpcatterm_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup catalog terminal test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/fake-mcp.sh"
+    o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let link = new_mcp_catalog_link()
+    let alive = Atomic.new(true)
+    let mine = McpSpec{name: "mine", command: "/bin/sh", args: [script, "${tmp}/mine.log"]}
+    scope sc {
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [], dmgr, dready, false) })
+      let _ = dready.recv()
+      sc.spawn(fn() { run_mcp_catalog_loop(o, dmgr, tmp, "box", fn() -> Str uses (env, fs, sync) { "auto" }, link, alive, fn(_m: Str) uses stdio {}, 200) })
+      link.inbox.send("{\"revision\": 1, \"mcpServers\": {\"cat\": {\"command\": \"/bin/sh\", \"args\": [\"${script}\", \"${tmp}/cat.log\"], \"env\": {\"A\": \"\${CAT_A}\"}}, \"mine\": {\"command\": \"/bin/false\"}}}")
+      expect(wait_route(o, dmgr, "cat", true)) == true
+      let r = test_broker_router(o, tmp, dmgr)
+      let ln = o.net.listen("127.0.0.1:0")?
+      let stopper = http.stopper()
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("broker stop") })
+      let base = url_with_token("http://${ln.addr()}", "tok")
+      // "mine" is the terminal's own; "cat" comes from the catalog.
+      let extra = broker_catalog_specs(o.net, base, ["mine"])
+      expect(extra.len()) == 1
+      expect((extra[0].name, extra[0].command, extra[0].env)) == ("cat", "/bin/sh", [("A", "\${CAT_A}")])
+      let specs = broker_mcp_specs([mine] + extra, fetch_broker_offer(o.net, base), base)
+      expect((specs[0].via_daemon, specs[1].via_daemon, specs[1].url.ends_with("/mcp/cat"))) == (false, true, true)
+      let t = ambient.new_ambient({"mode": "edit"})
+      let m = new_mcp_manager()
+      let ready: Chan[Bool] = Chan.new(1)
+      sc.spawn(fn() { run_mcp_manager_actor(o, t, {}, [specs[1]], m, ready, false, Some(fn(_s: Str) -> Map[Str, Str] uses sync { {"CAT_A": "from-terminal", "PATH": "/usr/bin:/bin"} })) })
+      let _ = ready.recv()
+      expect(t.call_service("tool:mcp__cat__ping", ambient.jobj([("args", ambient.jobj([])), ("session_id", ambient.jstr("s"))]))) == Ok(ambient.jstr("pong A=from-terminal"))
+      m.stop()
+      alive.set(false)
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

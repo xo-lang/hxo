@@ -771,6 +771,10 @@ fn run_with_runtime(
   for bm in bundle_mcps(installed_bundles) { eff_mcps.push(bm) }
   for mc in ext_mcps { eff_mcps.push(mc) }
   if mcp_broker_base != "" {
+    // Servers from the hub's catalog the daemon runs: this terminal uses them too.
+    var have: List[Str] = []
+    for m in eff_mcps { have.push(m.name) }
+    for cs in broker_catalog_specs(os.net, mcp_broker_base, have) { eff_mcps.push(cs) }
     let offered = fetch_broker_offer(os.net, mcp_broker_base)
     eff_mcps = broker_mcp_specs(eff_mcps, offered, mcp_broker_base)
     var shared: List[Str] = []
@@ -4313,7 +4317,15 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     // Computers dialing in (tunnel.xo), and what this daemon's own hub said of updates.
     let thub = new_tunnel_hub()
     let hub_rel: Mutex[HubRelease] = Mutex.new(HubRelease{})
-    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub, if is_hub { None } else { Some(daemon_mcp) })
+    // The MCP catalog (mcp_catalog.xo): a hub keeps it and sends it to its
+    // computers; a daemon applies the one its hub sends.
+    let mcp_cat_file = path.join(hxo_dir, MCP_CATALOG_FILE)
+    let mcp_link = new_mcp_catalog_link()
+    if is_hub {
+      let saved = load_hub_mcp_catalog(os.fs, mcp_cat_file)
+      thub.set_mcp_catalog(if saved != "" { saved } else { "{\"revision\":0,\"mcpServers\":{}}" })
+    }
+    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub, if is_hub { None } else { Some(daemon_mcp) }, mcp_cat_file, if is_hub { None } else { Some(mcp_link) })
     // The usual port when it is free; else any, on this machine (a port
     // asked for with --addr must be the one).
     let ln = match os.net.listen(addr) {
@@ -4366,7 +4378,16 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       // Publishing to a hub (--hub, /connect): reconnects on its own.
       let rc_local = url_with_token(loopback_base_url(ln.addr()), token)
       let rc_name = computer_name(os)
-      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push)) })
+      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push), if is_hub { None } else { Some(mcp_link.inbox) }) })
+      if !is_hub {
+        wsc.spawn(fn() {
+          run_mcp_catalog_loop(os, daemon_mcp, hxo_dir, rc_name, fn() -> Str uses (env, fs, sync) {
+            // The saved setting (a terminal's /config writes it), else this daemon's.
+            let saved = ambient.get_str(global_cfg_root(os), "mcp_update").trim().to_lower()
+            if saved == "auto" || saved == "notify" || saved == "off" { saved } else { read_cfg_box(cfg_box).mcp_update }
+          }, mcp_link, waker_alive, fn(m: Str) uses (stdio, sync) { os.stdio.eprintln(m) })
+        })
+      }
       // Notifications and badges for the browsers subscribed here (push.xo).
       st.push.set_dir(hxo_dir)
       wsc.spawn(fn() { run_push_loop(os, st.push, waker_alive) })
@@ -4755,6 +4776,8 @@ fn cmd_mcp(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio) {
     os.stdio.println("  hxo mcp remove [--scope user|project] [--workspace DIR] <name>")
     os.stdio.println("  hxo mcp shared             the MCP servers this computer's daemon shares")
     os.stdio.println("  hxo mcp serve <name>       the daemon's server <name> over stdio, for another harness")
+    os.stdio.println("  hxo mcp catalog [list|add|remove|status|apply]   the hub's MCP catalog (--help)")
+    os.stdio.println("  hxo mcp rollback <name>    run the version of a catalog server this computer ran before")
     return 0
   }
   let sub = args[0].trim().to_lower()
@@ -5180,6 +5203,8 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
     if rest.len() > 0 && (rest[0] == "serve" || rest[0] == "shared") {
       return cmd_mcp_broker(os, rest[0], rest[1..rest.len()])
     }
+    if rest.len() > 0 && rest[0] == "catalog" { return cmd_mcp_catalog(os, rest[1..rest.len()]) }
+    if rest.len() > 0 && rest[0] == "rollback" { return cmd_mcp_rollback(os, rest[1..rest.len()]) }
     cmd_mcp(os, rest)
   } else if sub == "plugin" {
     cmd_plugin(os, rest)
