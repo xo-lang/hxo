@@ -168,8 +168,7 @@ pub fn mount_mcp_catalog_routes(os: Os, var r: http.Router, hub: TunnelHub?, hub
         for t in h.list() {
           if !t.alive.get() { continue }
           let resp = tunnel_call(h, t, "GET", "/mcp-catalog", "", {"Accept": "application/json"}, b"", 5s)
-          let v = if resp.status == 200 { json.parse_value(resp.body.to_str_lossy()) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
-          let err = if resp.status == 200 { "" } else if resp.status == 404 { "its hxo is too old to say" } else { "no answer (HTTP ${resp.status})" }
+          let (v, err) = computer_catalog_status(resp.status, resp.body.to_str_lossy())
           out.push(ambient.jobj([("name", ambient.jstr(t.name)), ("error", ambient.jstr(err)), ("status", v)]))
         }
         Ok(json_resp(200, ambient.jobj([("computers", ambient.jlist(out))]).encode()))
@@ -215,6 +214,15 @@ pub fn mount_mcp_catalog_routes(os: Os, var r: http.Router, hub: TunnelHub?, hub
     }
     None => {}
   }
+}
+
+/// A computer's answer to `GET /mcp-catalog`: (its status, why there is
+/// none). An older daemon answers with its Web UI page (200) or 404.
+pub fn computer_catalog_status(status: Int, body: Str) -> (json.Value, Str) {
+  let v = if status == 200 { json.parse_value(body) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
+  if ambient.get_str(v, "role") == "computer" { return (v, "") }
+  let why = if status == 200 || status == 404 { "its hxo is too old to say (update it)" } else { "no answer (HTTP ${status})" }
+  (ambient.jobj([]), why)
 }
 
 /// The hub's saved catalog, "" for none.

@@ -167,6 +167,7 @@ test "the hub's catalog reaches a computer over its tunnel: servers start, swap 
       expect(seen.contains("\"name\":\"box-a\"")) == true
       expect(seen.contains("\"name\":\"demo\"")) == true
       expect(seen.contains("\"role\":\"computer\"")) == true
+      expect(seen.contains("\"error\":\"\"")) == true
       // The hub kept it, and the computer kept the copy it received.
       expect((o.fs.read_text(hub_file) ?? _ => "").contains("\"revision\":1")) == true
       expect((o.fs.read_text("${tmp}/home/${MCP_CATALOG_RECEIVED_FILE}") ?? _ => "").contains("demo")) == true
@@ -362,4 +363,14 @@ test "a terminal on the daemon's servers also mounts the catalog's, through the 
     Ok(())
   }, os)
   expect(rc) == 0
+}
+
+test "the hub tells a computer whose hxo is too old for the catalog from one that runs nothing from it" {
+  let (v, e) = computer_catalog_status(200, "{\"role\":\"computer\",\"revision\":3,\"servers\":[]}")
+  expect((ambient.get_int(v, "revision", 0), e)) == (3, "")
+  // An older daemon: its Web UI page, or 404.
+  expect(computer_catalog_status(200, "<!DOCTYPE html><html></html>").1) == "its hxo is too old to say (update it)"
+  expect(computer_catalog_status(200, "{}").1) == "its hxo is too old to say (update it)"
+  expect(computer_catalog_status(404, "not found").1) == "its hxo is too old to say (update it)"
+  expect(computer_catalog_status(502, "").1) == "no answer (HTTP 502)"
 }
