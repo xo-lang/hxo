@@ -270,7 +270,14 @@ pub struct McpCatalogState {
   /// The last notices, for `hxo mcp catalog status`.
   pub notes: List[Str] = []
   pub idle_ms: Int = MCP_SWAP_IDLE_MS
+  /// Servers that failed to start, and when to try again (ms): a command
+  /// not installed yet, or not on the daemon's PATH.
+  pub retry: Map[Str, Int] = {}
+  pub retry_ms: Int = MCP_RETRY_MS
 }
+
+/// A catalog server that failed to start is tried again this often.
+pub const MCP_RETRY_MS: Int = 60000
 
 fn catalog_say(var st: McpCatalogState, log: fn(Str) uses (stdio, sync), msg: Str) uses stdio {
   if st.said.contains(msg) { return }
@@ -451,8 +458,10 @@ pub fn apply_mcp_catalog(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode: S
           catalog_say(st, log, "[mcp] the hub's catalog adds '${n}'${vtag} (mcp_update is notify: hxo mcp catalog apply starts it)")
           continue
         }
+        let again = st.retry_ms / 1000
         let sp = catalog_spec(os, hxo_dir, e, version) ?? er => {
-          catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${er}")
+          st.retry.put(n, now_ms + st.retry_ms)
+          catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${er} (tries again every ${again} s)")
           continue
         }
         match mgr.add_live(sp) {
@@ -460,9 +469,15 @@ pub fn apply_mcp_catalog(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode: S
             st.applied.put(n, sp)
             st.keys.put(n, key)
             st.versions.put(n, version)
+            st.retry.remove(n)
             catalog_say(st, log, "[mcp] the catalog started '${n}'${vtag}")
           }
-          Err(er) => catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${er}")
+          Err(er) => {
+            // No failed entry left behind: the next try adds it afresh.
+            let _ = mgr.remove_live(n).ignore_err("a catalog server that failed to start")
+            st.retry.put(n, now_ms + st.retry_ms)
+            catalog_say(st, log, "[mcp] the catalog's '${n}'${vtag} cannot start: ${er} (tries again every ${again} s)")
+          }
         }
       }
       Some(k) => {
@@ -487,6 +502,9 @@ pub fn apply_mcp_catalog(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode: S
       }
     }
   }
+  var dropped: List[Str] = []
+  for (n, _) in st.retry { if !want.contains(n) { dropped.push(n) } }
+  for n in dropped { st.retry.remove(n) }
   var gone: List[Str] = []
   for (n, _) in st.keys { if !want.contains(n) { gone.push(n) } }
   for n in gone {
@@ -566,9 +584,9 @@ fn catalog_status_json(revision: Int, mode: Str, st: McpCatalogState) -> Str {
 /// The daemon's catalog loop: applies the last catalog it kept, then each
 /// one the hub sends, and swaps servers in when idle. `mode_of` gives the
 /// `mcp_update` setting as it is now.
-pub fn run_mcp_catalog_loop(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode_of: fn() -> Str uses (env, fs, sync), link: McpCatalogLink, alive: Atomic[Bool], log: fn(Str) uses (stdio, sync), idle_ms: Int = MCP_SWAP_IDLE_MS) uses (clock, env, fs, net.dial, stdio, sync) {
+pub fn run_mcp_catalog_loop(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode_of: fn() -> Str uses (env, fs, sync), link: McpCatalogLink, alive: Atomic[Bool], log: fn(Str) uses (stdio, sync), idle_ms: Int = MCP_SWAP_IDLE_MS, retry_ms: Int = MCP_RETRY_MS) uses (clock, env, fs, net.dial, stdio, sync) {
   let file = path.join(hxo_dir, MCP_CATALOG_RECEIVED_FILE)
-  var st = McpCatalogState{idle_ms: idle_ms}
+  var st = McpCatalogState{idle_ms: idle_ms, retry_ms: retry_ms}
   var cat = McpCatalog{}
   match os.fs.read_text(file) {
     Ok(text) => match parse_mcp_catalog(text) {
@@ -604,6 +622,10 @@ pub fn run_mcp_catalog_loop(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode
       after 1s => {}
     }
     let now = os.clock.now().unix_millis()
+    // A server that failed to start, due for another try.
+    var due = false
+    for (_, at) in st.retry { if at <= now { due = true } }
+    if due && !changed { apply_mcp_catalog(os, mgr, hxo_dir, me, mode_of(), false, cat, st, now, log) }
     if changed {
       // A new catalog may say things again.
       st.said = []
@@ -618,22 +640,44 @@ pub fn run_mcp_catalog_loop(os: Os, mgr: McpManager, hxo_dir: Str, me: Str, mode
 
 /// The URL (with its access) of the server that keeps the catalog: --hub
 /// URL, else the hub this computer connects to, else this computer's own
-/// daemon (on the hub's machine, the hub).
-fn catalog_target(os: Os, hxo_dir: Str, hub_flag: Str) -> Str ! Str uses (env, fs, net.dial) {
+/// daemon (on the hub's machine, the hub). Editing the catalog needs the
+/// hub's owner token: a computer's own credential only publishes its
+/// sessions (device.xo), so it is never used here.
+fn catalog_target(os: Os, hxo_dir: Str, hub_flag: Str, token_flag: Str) -> Str ! Str uses (env, fs, net.dial) {
   let hub = if hub_flag != "" { hub_flag } else { ambient.get_str(global_cfg_root(os), "hub").trim() }
   if hub != "" && hub != "off" {
-    let base = hub_base(hub)
-    for r in load_remotes(os.fs, hxo_dir) {
-      if hub_base(r.url) == base && r.token != "" { return Ok(url_with_access(base, r.token, r.pin)) }
-    }
-    return Err("this computer has no credential for ${base}: connect it first (hxo daemon --hub ${base})")
+    var saved: List[(Str, Str, Str)] = []
+    for r in load_remotes(os.fs, hxo_dir) { saved.push((r.url, r.token, r.pin)) }
+    let fly = os.fs.read_text(path.join(hxo_dir, "fly-hub-token")) ?? _ => ""
+    return catalog_hub_access(hub, saved, token_flag, os.env.get("HXO_HUB_TOKEN") ?? "", fly)
   }
   let (base, _) = discover_live_daemon(os.net, os.fs, hxo_dir) ?? return Err("no hub is set (hxo setup) and no hxo daemon or hub runs here")
   Ok(base)
 }
 
+/// The hub URL with an owner token for the catalog: --token, else
+/// HXO_HUB_TOKEN, else a saved remote for that hub whose token is not a
+/// computer's credential, else the token scripts/deploy_fly.sh keeps in
+/// ~/.hxo/fly-hub-token. `saved` is the remotes as (url, token, pin).
+pub fn catalog_hub_access(hub: Str, saved: List[(Str, Str, Str)], token_flag: Str, env_token: Str, fly_token: Str) -> Str ! Str {
+  let base = hub_base(hub)
+  var pin = ""
+  var owner = ""
+  for (u, t, p) in saved {
+    if hub_base(u) != base { continue }
+    if p != "" { pin = p }
+    if t != "" && !is_device_credential(t) && owner == "" { owner = t }
+  }
+  let tok = if token_flag.trim() != "" { token_flag.trim() } else if env_token.trim() != "" { env_token.trim() } else if owner != "" { owner } else { fly_token.trim() }
+  if tok == "" {
+    return Err("editing the catalog needs ${base}'s access token (this computer's own credential only publishes its sessions): pass --token TOKEN or set HXO_HUB_TOKEN, or use Settings, MCP servers in the hub's Web UI")
+  }
+  Ok(url_with_access(base, tok, pin))
+}
+
 fn catalog_get(os: Os, target: Str) -> (Str, json.Value) ! Str uses (clock, net.dial, rand) {
   let (code, v) = hub_json(os, "GET", "${plain_root(target)}/mcp-catalog", "")?
+  if code == 401 { return Err("${hub_base(target)} refused the access token: pass the hub's own (--token, or HXO_HUB_TOKEN)") }
   if code != 200 { return Err("GET /mcp-catalog: HTTP ${code} ${ambient.get_str(v, "error")}") }
   Ok((ambient.get_str(v, "role"), v.get("catalog") ?? ambient.jobj([])))
 }
@@ -680,6 +724,8 @@ fn catalog_usage(os: Os) uses stdio {
   os.stdio.eprintln("       hxo mcp catalog status                    what this computer runs from it")
   os.stdio.eprintln("       hxo mcp catalog apply                     apply it now (also in notify mode)")
   os.stdio.eprintln("       --hub URL picks the hub; else the one this computer connects to")
+  os.stdio.eprintln("       --token T: the hub's access token (else HXO_HUB_TOKEN, or ~/.hxo/fly-hub-token);")
+  os.stdio.eprintln("         a computer's own credential cannot edit the catalog")
 }
 
 /// `hxo mcp catalog ...`.
@@ -687,10 +733,16 @@ pub fn cmd_mcp_catalog(os: Os, args0: List[Str]) -> Int uses (clock, env, fs, ne
   let hxo_dir = path.join(env_home(os.env) ?? ".", ".hxo")
   var args: List[Str] = []
   var hub_flag = ""
+  var token_flag = ""
   var i = 0
   while i < args0.len() {
     if args0[i] == "--hub" && i + 1 < args0.len() {
       hub_flag = args0[i + 1]
+      i = i + 2
+      continue
+    }
+    if args0[i] == "--token" && i + 1 < args0.len() {
+      token_flag = args0[i + 1]
       i = i + 2
       continue
     }
@@ -747,7 +799,7 @@ pub fn cmd_mcp_catalog(os: Os, args0: List[Str]) -> Int uses (clock, env, fs, ne
     for n in str_list(v.get("notes")) { os.stdio.println("  ${n}") }
     return 0
   }
-  let target = catalog_target(os, hxo_dir, hub_flag) ?? e => {
+  let target = catalog_target(os, hxo_dir, hub_flag, token_flag) ?? e => {
     os.stdio.eprintln("hxo mcp catalog: ${e}")
     return 1
   }

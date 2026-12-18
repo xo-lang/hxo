@@ -374,3 +374,56 @@ test "the hub tells a computer whose hxo is too old for the catalog from one tha
   expect(computer_catalog_status(404, "not found").1) == "its hxo is too old to say (update it)"
   expect(computer_catalog_status(502, "").1) == "no answer (HTTP 502)"
 }
+
+test "hxo mcp catalog edits with the hub's owner token, never this computer's own credential" {
+  let hub = "https://hub.example.test"
+  let dev = [("https://hub.example.test", "hxk_device-credential", "")]
+  // Only a computer credential: refused, with what to do.
+  match catalog_hub_access(hub, dev, "", "", "") {
+    Ok(u) => fault("used ${u}")
+    Err(e) => expect(e.contains("--token") && e.contains("only publishes its sessions")) == true
+  }
+  // --token, then HXO_HUB_TOKEN, then a saved owner token, then the Fly deploy's.
+  expect(url_token(catalog_hub_access(hub, dev, "flag", "env", "fly") ?? _ => "")) == "flag"
+  expect(url_token(catalog_hub_access(hub, dev, "", "env", "fly") ?? _ => "")) == "env"
+  expect(url_token(catalog_hub_access(hub, dev + [("https://hub.example.test/", "owner", "")], "", "", "fly") ?? _ => "")) == "owner"
+  expect(url_token(catalog_hub_access(hub, dev, "", "", "fly\n") ?? _ => "")) == "fly"
+  // Another hub's tokens are not used.
+  expect(catalog_hub_access(hub, [("https://other.test", "owner", "")], "", "", "").is_err()) == true
+}
+
+test "a catalog server that fails to start is tried again, and starts once its command is there" uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_mcpcatretry_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup catalog retry test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let script = "${tmp}/later-mcp.sh"
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let link = new_mcp_catalog_link()
+    let alive = Atomic.new(true)
+    let notes: Mutex[List[Str]] = Mutex.new([])
+    let say = fn(m: Str) uses (stdio, sync) { notes.with(fn(var xs: List[Str]) { xs.push(m) }) }
+    scope sc {
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [], dmgr, dready, false) })
+      let _ = dready.recv()
+      sc.spawn(fn() { run_mcp_catalog_loop(o, dmgr, tmp, "box", fn() -> Str uses (env, fs, sync) { "auto" }, link, alive, say, 200, 300) })
+      // Its program is not there yet.
+      link.inbox.send("{\"revision\": 1, \"mcpServers\": {\"later\": {\"command\": \"${script}\", \"args\": [\"${tmp}/s.log\"]}}}")
+      expect(wait_note(o, notes, "the catalog's 'later' cannot start")) == true
+      expect(wait_note(o, notes, "tries again every")) == true
+      // No failed entry is left in the manager meanwhile.
+      expect(dmgr.list().len()) == 0
+      // Installed: the next try starts it, with no new catalog.
+      o.fs.write(script, FAKE_BROKER_MCP_SH.bytes())?
+      o.fs.set_mode(script, 0o755)?
+      expect(wait_route(o, dmgr, "later", true)) == true
+      expect(wait_note(o, notes, "the catalog started 'later'")) == true
+      alive.set(false)
+      dmgr.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

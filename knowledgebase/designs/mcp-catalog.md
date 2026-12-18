@@ -39,9 +39,12 @@ entry is a `.mcp.json` entry with three more keys:
 }
 ```
 
-- An entry runs a command (found on `PATH`), the program its `download`
+- An entry runs a command (found on the daemon's `PATH`), the program its `download`
   names for the computer's platform (`update_platform()`, as Hxo's own
   releases name them), or is an HTTP server.
+- A server that fails to start (its command not installed yet, or not on
+  the daemon's `PATH`) leaves no entry behind and is tried again every
+  60 s (`MCP_RETRY_MS`), so installing the program is enough.
 - Secrets never go in the catalog: `${VAR}` is filled in on each computer
   from its own environment, as in `.mcp.json`.
 - `computers` limits an entry to the named computers (the name
@@ -109,9 +112,14 @@ entry is a `.mcp.json` entry with three more keys:
 - `hxo mcp catalog [list]`, `add NAME [--version V] [--computers A,B]
   [--env K=V] [--header K=V] [--download PLATFORM=URL#SHA256[#PATH]] (--
   COMMAND ARGS... | --url URL)`, `remove NAME`. They edit the catalog of
-  the hub this computer connects to (its saved credential), `--hub URL`, or,
-  with no hub set, the server running on this computer (on the hub's own
-  machine, the hub).
+  the hub this computer connects to, `--hub URL`, or, with no hub set, the
+  server running on this computer (on the hub's own machine, the hub).
+- Editing needs the hub's own access token: `--token`, else
+  `HXO_HUB_TOKEN`, else a saved remote for that hub holding a token that
+  is not a computer credential, else `~/.hxo/fly-hub-token` (what
+  `scripts/deploy_fly.sh` keeps). A computer's own credential (`hxk_`,
+  from `hxo daemon --hub`) only publishes its sessions, and the hub
+  answers 401 to it, so it is never used.
 - `hxo mcp catalog status` and `apply` ask this computer's daemon
   (`GET /mcp-catalog`, `POST /mcp-catalog/apply`).
 - The hub serves `GET /mcp-catalog` and `PUT /mcp-catalog`, and
