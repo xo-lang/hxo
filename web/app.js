@@ -4917,8 +4917,8 @@ function settingsNavFoot() {
   const shown = d.config_path_short || '~/.hxo/config.json';
   return '<div class="settings-nav-foot">' +
     (role ? `<span class="settings-role settings-role-${esc(d.role)}" title="${esc(role.tip)}">${esc(role.label)}</span>` : '') +
-    `<div class="settings-saved"><span>Saved to <span class="settings-path" title="${esc(full || shown)}">${esc(shown)}</span></span>` +
-    `<button class="icon-btn settings-copy" onclick="copyText(${esc(JSON.stringify(full || shown))}, this)" data-tip="Copy path" aria-label="Copy path">${ICONS.copy}</button></div>` +
+    `<div class="settings-saved"><span>Saved to</span><span class="settings-saved-file"><span class="settings-path" title="${esc(full || shown)}">${esc(shown)}</span>` +
+    `<button class="icon-btn settings-copy" onclick="copyText(${esc(JSON.stringify(full || shown))}, this)" data-tip="Copy path" aria-label="Copy path">${ICONS.copy}</button></span></div>` +
     '</div>';
 }
 
