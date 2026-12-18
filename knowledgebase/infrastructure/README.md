@@ -4,6 +4,7 @@ How things run today: processes, files, commands and hosts. Facts that go
 stale carry `Last verified: YYYY-MM-DD` and the source they were checked
 against.
 
+- [linux-tests-in-docker.md](linux-tests-in-docker.md): running scripts/check.sh on Linux in a Docker container (a Linux xo, the module cache).
 - [mcp-servers-how-they-run.md](mcp-servers-how-they-run.md): where MCP servers are configured, which process starts them, one child per session environment, what is not implemented.
 - [session-runtimes-solo-connected-attach.md](session-runtimes-solo-connected-attach.md): which process runs a session in solo, connected, attach, daemon and hub modes.
 

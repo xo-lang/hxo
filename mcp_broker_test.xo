@@ -507,3 +507,9 @@ test "a call running in a terminal's own copy when the daemon comes back finishe
   }, os)
   expect(rc) == 0
 }
+
+test "connected terminals use the daemon's MCP servers by default; own turns it off" {
+  expect(HxoConfig{}.mcp_servers) == "daemon"
+  expect(config_value(HxoConfig{}, "mcp_servers")) == "daemon"
+  expect(config_value(HxoConfig{mcp_servers: "own"}, "mcp_servers")) == "own"
+}

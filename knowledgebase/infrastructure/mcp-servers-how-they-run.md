@@ -25,8 +25,8 @@ each terminal (solo or connected), the daemon, and a hub. See
 
 A computer with a daemon and three connected terminals runs at least four
 copies of each stdio server, unless the terminals use the daemon's copies:
-with `"mcp_servers": "daemon"` in `~/.hxo/config.json` (or `/config`,
-Tools), a connected terminal uses the daemon's copy of every stdio server
+with `"mcp_servers": "daemon"` (the default since 2026-12-17; `"own"` in
+`~/.hxo/config.json` or `/config`, Tools, turns it off), a connected terminal uses the daemon's copy of every stdio server
 the daemon runs the same way (`GET /mcp`, `POST /mcp/{name}` on the
 daemon, mcp_broker.xo). Its log says `[mcp] using the daemon's NAME` and
 `/mcp` shows that server as `http` to the daemon's `/mcp/NAME`. Solo

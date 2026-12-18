@@ -1,6 +1,6 @@
 # MCP broker in the daemon, and managed MCP servers
 
-Status: Part 1 (the broker) built 2026-12-17, as an opt-in setting; part 2 (the catalog) built 2026-12-17, see [mcp-catalog.md](mcp-catalog.md)
+Status: Part 1 (the broker) built 2026-12-17, the default since then; part 2 (the catalog) built 2026-12-17, see [mcp-catalog.md](mcp-catalog.md)
 
 ## Context
 
@@ -66,7 +66,8 @@ client and no id mapping is needed.
   tools/list (the tools the daemon read at start), tools/call,
   resources/list and read, prompts/list. Loopback addresses only, and the
   daemon's token (Bearer). Never on a hub.
-- A connected terminal with `"mcp_servers": "daemon"` (default `own`) asks
+- A connected terminal with `"mcp_servers": "daemon"` (the default since
+  2026-12-17; it was `own` while the broker was new) asks
   `GET /mcp` at start and uses the daemon's URL for every server whose
   fingerprint matches its own spec (`broker_mcp_specs`); any other server
   it starts itself, so a workspace `.mcp.json` server or one set up another
@@ -119,7 +120,8 @@ daemon's `/mcp/xo`; two `hxo mcp serve xo` clients ran `explain` and
 daemon's (its own, and one for the clients' environment), none under the
 terminal.
 
-Not yet: a switch of the default to `daemon`.
+The default became `daemon` on 2026-12-17 (the owner's decision), after
+the catalog was built: terminals get catalog servers only in this mode.
 Test: mcp_broker_test.xo.
 
 ## Consequences

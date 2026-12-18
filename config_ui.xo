@@ -135,7 +135,7 @@ pub fn config_settings() -> List[ConfigSetting] {
     ConfigSetting{key: "ask_user_mode", tab: "Tools", label: "AskUserQuestion", help: "block: the agent waits for your answer; async: it keeps working and gets the answer as a message", choices: ["block", "async"]},
     ConfigSetting{key: "bash_cwd", tab: "Tools", label: "Bash cd", help: "persist: a cd carries to later calls (never within a batch); reset: every call starts in the workspace root", choices: ["persist", "reset"], applies: "restart"},
     ConfigSetting{key: "bash_timeout_s", tab: "Tools", label: "Bash timeout (seconds)", help: "foreground limit before a command moves to the background", choices: ["60", "120", "300", "600"], applies: "restart"},
-    ConfigSetting{key: "mcp_servers", tab: "Tools", label: "MCP servers", help: "own: each terminal starts its own copy of every MCP server; daemon: a connected terminal uses the daemon's copy of each server it runs the same way (one copy per computer)", choices: ["own", "daemon"], applies: "new terminals"},
+    ConfigSetting{key: "mcp_servers", tab: "Tools", label: "MCP servers", help: "daemon (default): a connected terminal uses the daemon's copy of each server it runs the same way, and the hub catalog's servers (one copy per computer); own: each terminal starts its own copy of every MCP server", choices: ["daemon", "own"], applies: "new terminals"},
     ConfigSetting{key: "mcp_update", tab: "Tools", label: "MCP catalog", help: "Servers from the hub's MCP catalog: auto starts, swaps and stops them as the hub says; notify only says what would change (hxo mcp catalog apply applies it); off ignores the catalog", choices: ["auto", "notify", "off"], applies: "now"},
     ConfigSetting{key: "effort", tab: "Model", label: "Default reasoning effort", help: "for new sessions; /effort changes the current one", choices: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], applies: "new sessions"},
     ConfigSetting{key: "stream", tab: "Model", label: "Stream replies", help: "show text as it is written", choices: ["true", "false"]},
@@ -158,7 +158,7 @@ pub fn config_value(cfg: HxoConfig, key: Str) -> Str {
   if key == "bash_cwd" { return cfg.bash_cwd }
   if key == "connection" { return if cfg.remote_control == "off" || cfg.remote_control == "" { "solo" } else { "connected" } }
   if key == "web_palette" { return if cfg.web_palette == "" { "dark" } else { cfg.web_palette } }
-  if key == "mcp_servers" { return if cfg.mcp_servers == "daemon" { "daemon" } else { "own" } }
+  if key == "mcp_servers" { return if cfg.mcp_servers == "own" { "own" } else { "daemon" } }
   if key == "mcp_update" { return if cfg.mcp_update == "" { "auto" } else { cfg.mcp_update } }
 
   if key == "effort" { return effort_label(cfg.model, cfg.effort) }

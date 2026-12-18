@@ -33,10 +33,11 @@ pub struct HxoConfig {
   pub file_links: Bool = true
   /// The Web UI's palette: "dark", "light", or "" for the theme's own.
   pub web_palette: Str = ""
-  /// MCP servers of a connected terminal: "own" starts its own copy of each;
-  /// "daemon" uses this computer's daemon's copy of each one that runs the
-  /// same way there (mcp_broker.xo).
-  pub mcp_servers: Str = "own"
+  /// MCP servers of a connected terminal: "daemon" (the default since
+  /// 2026-12-17) uses this computer's daemon's copy of each one that runs the
+  /// same way there, and the hub catalog's servers (mcp_broker.xo); "own"
+  /// starts its own copy of each.
+  pub mcp_servers: Str = "daemon"
   /// Servers from the hub's MCP catalog (mcp_catalog.xo): "auto" applies it,
   /// "notify" only says what would change, "off" ignores it.
   pub mcp_update: Str = "auto"
