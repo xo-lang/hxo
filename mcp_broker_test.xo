@@ -175,8 +175,10 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
 }
 
 // A stdio MCP server whose `slow` tool answers after a second, in the
-// background, so it reads the next request meanwhile; its `die` tool exits
-// without answering the first time (a crash), and answers after that.
+// background, so it reads the next request meanwhile; `slow3` answers after
+// three seconds in the foreground (ending the server ends the call); its
+// `die` tool exits without answering the first time (a crash), and answers
+// after that.
 const FAKE_SLOW_MCP_SH: Str = r#"#!/bin/sh
 echo start >> "$1"
 while IFS= read -r line; do
@@ -185,7 +187,9 @@ while IFS= read -r line; do
     *'"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}\n' "$id" ;;
     *'"tools/list"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"slow","inputSchema":{"type":"object"}},{"name":"fast","inputSchema":{"type":"object"}},{"name":"die","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"slow","inputSchema":{"type":"object"}},{"name":"fast","inputSchema":{"type":"object"}},{"name":"die","inputSchema":{"type":"object"}},{"name":"slow3","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"name":"slow3"'*)
+      sleep 3; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"slow3 done"}]}}\n' "$id" ;;
     *'"name":"slow"'*)
       ( sleep 1; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"slow %s"}]}}\n' "$id" "$id" ) & ;;
     *'"name":"fast"'*)
@@ -211,7 +215,7 @@ test "a stdio MCP server's calls overlap: one slow call holds up no other" uses 
   os.fs.write("${tmp}/srv.sh", FAKE_SLOW_MCP_SH.bytes())?
   let spec = McpSpec{name: "conc", command: "/bin/sh", args: ["${tmp}/srv.sh", "${tmp}/starts.log"]}
   let (child, tools, req_ch) = start_mcp_stdio(os.proc, os.clock, spec)?
-  expect(tools.len()) == 3
+  expect(tools.len()) == 4
   let results: Mutex[List[Str]] = Mutex.new([])
   let t0 = os.clock.now()
   scope sc {
@@ -452,6 +456,49 @@ test "a terminal on its own copy goes back to the daemon's once it answers, and 
         waited = waited + 100
       }
       expect(reloads.get()) == 1
+      req_ch.send(McpReq.Shutdown)
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a call running in a terminal's own copy when the daemon comes back finishes there" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_brokerdrain_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup broker drain test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    o.fs.write("${tmp}/srv.sh", FAKE_SLOW_MCP_SH.bytes())?
+    let spec = McpSpec{name: "conc", command: "/bin/sh", args: ["${tmp}/srv.sh", "${tmp}/own.log"]}
+    let dspec = McpSpec{name: "conc", command: "/bin/sh", args: ["${tmp}/srv.sh", "${tmp}/daemon.log"]}
+    let ln0 = o.net.listen("127.0.0.1:0")?
+    let addr = ln0.addr()
+    ln0.close()
+    let bspec = broker_mcp_specs([spec], {"conc": mcp_spec_fingerprint(spec)}, url_with_token("http://${addr}", "tok"))[0]
+    let req_ch: Chan[McpReq] = Chan.new(8)
+    scope sc {
+      sc.spawn(fn() { run_mcp_daemon_actor(o, bspec, {}, req_ch, false, 1s, None, 1s) })
+      // No daemon: the terminal's own copy takes over.
+      expect(mcp_call_text(req_ch, "fast")) == Ok("fast")
+      // A three-second call starts there; then the daemon comes up.
+      let slow: Chan[Result[Str, Str]] = Chan.new(1)
+      sc.spawn(fn() { slow.send(mcp_call_text(req_ch, "slow3")) })
+      o.clock.sleep(100ms)
+      let dmgr = new_mcp_manager()
+      let dready: Chan[Bool] = Chan.new(1)
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [dspec], dmgr, dready, false) })
+      let _ = dready.recv()
+      let ln = o.net.listen(addr)?
+      let stopper = http.stopper()
+      let r = test_broker_router(o, tmp, dmgr)
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("drain broker stop") })
+      o.clock.sleep(1800ms)
+      // This call switches to the daemon's copy while slow3 still runs in the terminal's.
+      expect(mcp_call_text(req_ch, "fast")) == Ok("fast")
+      expect(slow.recv()) == Some(Ok("slow3 done"))
       req_ch.send(McpReq.Shutdown)
       dmgr.stop()
       stopper.stop()

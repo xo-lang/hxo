@@ -87,8 +87,8 @@ client and no id mapping is needed.
   kept (`local_mcp_spec`) and uses it (`run_mcp_daemon_actor`) until the
   daemon answers again: every 30 s the terminal asks the daemon for the
   server's tools, and once it answers, the next call goes to the daemon's
-  copy and the terminal's own copy ends (a call still running in it ends
-  with an error). The daemon keeps its address across restarts (its
+  copy, and the terminal's own copy ends once the calls running in it
+  finish. The daemon keeps its address across restarts (its
   `--addr`, default 127.0.0.1:7781); a daemon moved to another address is
   not followed, and the terminal keeps its own copy.
 - An https daemon (`--tls-cert`, or its self-signed certificate): the
@@ -111,8 +111,7 @@ Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
 first fix the Consequences below name, so terminals sharing a server do not
 queue behind each other's slow calls.
 
-Not yet: a switch of the default to `daemon`; a call running in the
-terminal's own copy when the daemon comes back ends with an error.
+Not yet: a switch of the default to `daemon`.
 Test: mcp_broker_test.xo.
 
 ## Consequences

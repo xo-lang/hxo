@@ -330,6 +330,8 @@ pub fn run_mcp_daemon_actor(
   // Set while this terminal runs its own copy; `back` once the daemon answers again.
   let on_local = Atomic.new(false)
   let back = Atomic.new(false)
+  // Calls running in this terminal's own copy: it ends only after them.
+  let in_local = Atomic.new(0)
   var local: Chan[McpReq]? = None
   scope sc {
     sc.spawn(fn() {
@@ -355,12 +357,15 @@ pub fn run_mcp_daemon_actor(
         Some(McpReq.Shutdown) | None => break
         _ => {}
       }
-      // The daemon answers again: its copy takes the calls from here on.
-      // (A call still running in this terminal's copy ends with an error.)
+      // The daemon answers again: its copy takes the calls from here on,
+      // and this terminal's copy ends once the calls running in it finish.
       if back.get() {
         match local {
           Some(l) => {
-            l.send(McpReq.Shutdown)
+            sc.spawn(fn() {
+              while in_local.get() > 0 { os.clock.sleep(100ms) }
+              l.send(McpReq.Shutdown)
+            })
             if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' is back: using it again") }
           }
           None => {}
@@ -371,7 +376,17 @@ pub fn run_mcp_daemon_actor(
       }
       // Gone to its own copy: everything goes there.
       match (local, msg) {
-        (Some(l), Some(McpReq.RetryCall(raw_name: a, args: b, reply: c, env: d))) => { l.send(McpReq.CallTool(raw_name: a, args: b, reply: c, env: d)); continue }
+        (Some(l), Some(McpReq.CallTool(raw_name: a, args: b, reply: c, env: d))) | (Some(l), Some(McpReq.RetryCall(raw_name: a, args: b, reply: c, env: d))) => {
+          let _ = in_local.add(1)
+          let mine: Chan[Result[Str, Str]] = Chan.new(1)
+          l.send(McpReq.CallTool(raw_name: a, args: b, reply: mine, env: d))
+          sc.spawn(fn() {
+            let r = mine.recv() ?? Err("mcp actor closed")
+            let _ = in_local.add(-1)
+            let _ = c.send(r)
+          })
+          continue
+        }
         (Some(l), Some(m)) => { l.send(m); continue }
         _ => {}
       }
@@ -390,7 +405,14 @@ pub fn run_mcp_daemon_actor(
               local = Some(lch)
               on_local.set(true)
               if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' is gone: this terminal runs its own") }
-              lch.send(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv))
+              let _ = in_local.add(1)
+              let mine: Chan[Result[Str, Str]] = Chan.new(1)
+              lch.send(McpReq.CallTool(raw_name: rname, args: args, reply: mine, env: cenv))
+              sc.spawn(fn() {
+                let r = mine.recv() ?? Err("mcp actor closed")
+                let _ = in_local.add(-1)
+                let _ = rch.send(r)
+              })
             }
             Err(e) => { let _ = rch.send(Err("the daemon's MCP server '${spec.name}' is gone, and this terminal could not start its own: ${e}")) }
           }
