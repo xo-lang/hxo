@@ -92,9 +92,11 @@ hxo mcp rollback xo                                    # the version before, her
   catalog's SHA-256; the computer keeps the current and previous versions.
 - Terminals with `mcp_servers: daemon` mount the catalog's servers too.
 
+The hub's Web UI edits it too (Settings, MCP servers), and shows what each
+connected computer runs.
+
 ## Not implemented
 
-- The hub's Web UI page for the catalog (the CLI edits it).
 - The MCP features that tie a connection to one client: roots, sampling,
   elicitation, and `notifications/tools/list_changed`. Only
   `notifications/initialized` is sent. (A terminal using the daemon's copy

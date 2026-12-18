@@ -127,16 +127,23 @@ test "the hub's catalog reaches a computer over its tunnel: servers start, swap 
     let notes: Mutex[List[Str]] = Mutex.new([])
     let say = fn(m: Str) uses (stdio, sync) { notes.with(fn(var xs: List[Str]) { xs.push(m) }) }
     let stop_h = http.stopper()
+    // The computer's own daemon server, which the hub asks through the tunnel.
+    let cfg_d = HxoConfig{workspace: tmp}
+    let rdae = build_daemon_router(o, rt, new_session_store(""), cfg_d, jobs, None, Some(Mutex.new(cfg_d)), None, None, None, None, "tok-dae", None, false, None, None, None, None, false, Some(dmgr), "", Some(link))
+    let ln_d = o.net.listen("127.0.0.1:0")?
+    let url_d = url_with_token("http://${ln_d.addr()}", "tok-dae")
+    let stop_d = http.stopper()
     let put = fn(servers: Str, base_rev: Int) -> (Int, json.Value) uses net.dial {
       daemon_http_json(o.net, "PUT", "${url_h}/mcp-catalog", "{\"revision\": ${base_rev}, \"mcpServers\": {${servers}}}") ?? e => (0, ambient.jstr(e))
     }
     let demo = fn(extra: Str) -> Str { "\"demo\": {\"version\": \"${extra}\", \"command\": \"/bin/sh\", \"args\": [\"${script}\", \"${log}\", \"${extra}\"]}" }
     scope sc {
       sc.spawn(fn() { let _ = http.server(ln_h, rhub).with_stopper(stop_h).serve().ignore_err("hub stop") })
+      sc.spawn(fn() { let _ = http.server(ln_d, rdae).with_stopper(stop_d).serve().ignore_err("daemon stop") })
       sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [own], dmgr, dready, false) })
       let _ = dready.recv()
       sc.spawn(fn() { run_mcp_catalog_loop(o, dmgr, "${tmp}/home", "box-a", fn() -> Str uses (env, fs, sync) { "auto" }, link, alive, say, 400) })
-      sc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, "http://127.0.0.1:9", "box-a", alive, connected, None, None, None, Some(link.inbox)) })
+      sc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_d, "box-a", alive, connected, None, None, None, Some(link.inbox)) })
 
       // Added on the hub: the computer starts it.
       let (c1, v1) = put("${demo("1")}, \"own\": {\"command\": \"/bin/false\"}, \"elsewhere\": {\"command\": \"/bin/false\", \"computers\": [\"box-b\"]}", 0)
@@ -147,6 +154,19 @@ test "the hub's catalog reaches a computer over its tunnel: servers start, swap 
       // This computer's own "own" wins; "elsewhere" is for another computer.
       expect(wait_note(o, notes, "the catalog's 'own' is not used")) == true
       expect(dmgr.route("elsewhere").is_none()) == true
+      // The hub's Web UI asks each connected computer what it runs.
+      var seen = ""
+      var tries = 0
+      while !seen.contains("\"name\":\"demo\"") && tries < 40 {
+        let (cc, cv) = daemon_http_json(o.net, "GET", "${url_h}/mcp-catalog/computers") ?? e => (0, ambient.jstr(e))
+        expect(cc) == 200
+        seen = cv.encode()
+        o.clock.sleep(100ms)
+        tries = tries + 1
+      }
+      expect(seen.contains("\"name\":\"box-a\"")) == true
+      expect(seen.contains("\"name\":\"demo\"")) == true
+      expect(seen.contains("\"role\":\"computer\"")) == true
       // The hub kept it, and the computer kept the copy it received.
       expect((o.fs.read_text(hub_file) ?? _ => "").contains("\"revision\":1")) == true
       expect((o.fs.read_text("${tmp}/home/${MCP_CATALOG_RECEIVED_FILE}") ?? _ => "").contains("demo")) == true
@@ -179,6 +199,7 @@ test "the hub's catalog reaches a computer over its tunnel: servers start, swap 
       hub_alive.set(false)
       dmgr.stop()
       stop_h.stop()
+      stop_d.stop()
     }
     Ok(())
   }, os)

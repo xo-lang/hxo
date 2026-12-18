@@ -4778,6 +4778,7 @@ const SETTINGS_PAGES = [
   { id: 'appearance', label: 'Appearance', sub: 'Colors of the Web UI.' },
   { id: 'plugins', label: 'Plugins', sub: 'Ambient plugins of this server. A change applies at once, with no restart.' },
   { id: 'access', label: 'Access', sub: 'How this browser is signed in to the server.' },
+  { id: 'mcp', label: 'MCP servers', sub: 'The MCP servers the hub\'s catalog gives every connected computer, and their versions.' },
   { id: 'notifications', label: 'Notifications', sub: 'Alerts on this device when a conversation finishes or waits for you, and the count on the app icon.' },
   { id: 'updates', label: 'Updates', sub: 'The hxo this server runs, and newer builds from GitHub releases.' },
   { id: 'conversation', label: 'This conversation', sub: 'Actions for the open conversation.', needsSession: true },
@@ -4788,8 +4789,9 @@ const SETTING_CHOICE_LABELS = {
   file_links: { true: 'On', false: 'Off' },
   remote_control: { off: 'Off', local: 'This computer' },
 };
-const SETTING_TITLES = { remote_control: 'Publish to' };
+const SETTING_TITLES = { remote_control: 'Publish to', mcp_update: 'MCP catalog' };
 const SETTING_HELP = {
+  mcp_update: 'Auto: starts, swaps and stops servers as the hub\'s catalog says. Notify: only says what would change (Apply below applies it). Off: ignores the catalog.',
   file_links: 'File names in replies link to their files: a click opens them here, and in the terminal a Cmd or Ctrl click opens them. Shared with the terminal (/config). Reload to relink the open conversation.',
   web_collapse: 'Grouped folds thinking and tool calls under one "Worked" line per turn; Inline shows each one. Reload to regroup the open conversation.',
   remote_control: 'Off: each terminal serves its own Web UI. This computer: terminals publish their sessions to the daemon here, so one Web UI shows them all. Applies to terminals started after the change.',
@@ -4953,7 +4955,7 @@ function renderSettings() {
         'Each terminal runs its own sessions; with Remote Control on it also shows them in a hub\'s Web UI.');
     }
     // Any other Web UI setting the server adds.
-    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'remote_control' && k !== 'web_palette');
+    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'remote_control' && k !== 'web_palette' && k !== 'mcp_update');
     if (rest.length) body += settingsGroup('Other', rest.map(row).join(''));
   } else if (settingsPage === 'appearance') {
     const pal = state.palette === 'light' ? 'light' : 'dark';
@@ -4973,6 +4975,11 @@ function renderSettings() {
     loadDevices();
     body += settingsGroup('This browser', settingsRow('Sign out', 'Forget the access token in this browser. To come back, sign in with the token again (hxo daemon token on the machine running the server).',
       '<button class="btn btn-sm btn-danger" onclick="signOut()">Sign out</button>'));
+  } else if (settingsPage === 'mcp') {
+    // A hub runs no catalog server itself: each computer sets mcp_update.
+    if (byKey.mcp_update && !byKey.mcp_update.disabled) body += settingsGroup('This computer', row('mcp_update'));
+    body += '<div id="set-mcp"><p class="set-sub">Loading…</p></div>';
+    loadMcpCatalog();
   } else if (settingsPage === 'notifications') {
     body += '<div id="set-push"><p class="set-sub">Loading…</p></div>';
     loadPushSettings();
@@ -5235,6 +5242,178 @@ async function loadDevices() {
     `<button class="btn btn-sm btn-danger" onclick="removeDevice('${esc(d.id)}','${esc(d.name)}')">Remove</button>`)).join('') ||
     settingsRow('None yet', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code> and approve it here.`, '');
   host.innerHTML = settingsGroup('Connected computers', rows, 'Computers that publish their sessions to this server. They can do nothing else here.');
+}
+// The hub's MCP catalog (mcp_catalog.xo): which MCP servers every
+// connected computer's daemon runs, and their versions. On a hub it is
+// edited here; a computer's daemon shows what it runs from it.
+let mcpCatalog = null;
+async function loadMcpCatalog(msg) {
+  const r = await api('/mcp-catalog');
+  const host = el('set-mcp');
+  if (!host || settingsPage !== 'mcp') return;
+  const note = msg ? `<p class="set-sub">${esc(msg)}</p>` : '';
+  if (!r.ok) {
+    host.innerHTML = note + '<p class="set-sub">This server keeps no MCP catalog: a terminal\'s own Web UI, or an older hxo. The hub keeps it, and each computer\'s daemon runs it.</p>';
+    return;
+  }
+  if (r.data.role === 'hub') return renderMcpHub(host, note, r.data.catalog || {});
+  renderMcpComputer(host, note, r.data);
+}
+function mcpHow(it) {
+  const dl = it.download && Object.keys(it.download).length ? `download for ${Object.keys(it.download).join(', ')}` : '';
+  const how = it.url || [it.command || ''].concat(it.args || []).join(' ').trim();
+  return [how, dl].filter(Boolean).join(' · ');
+}
+function renderMcpHub(host, note, cat) {
+  mcpCatalog = cat;
+  const servers = Object.entries(cat.mcpServers || {});
+  const rows = servers.map(([name, it]) => settingsRow(
+    esc(name) + (it.version ? ` <span class="set-badge">${esc(it.version)}</span>` : ''),
+    `<code>${esc(mcpHow(it))}</code>` + ((it.computers || []).length ? ` · only ${esc(it.computers.join(', '))}` : ' · every computer'),
+    `<span class="set-inline"><button class="btn btn-sm" onclick="editMcpServer(${esc(JSON.stringify(name))})">Edit</button>` +
+    `<button class="btn btn-sm btn-danger" onclick="removeMcpServer(${esc(JSON.stringify(name))})">Remove</button></span>`)).join('') ||
+    settingsRow('No servers yet', 'Add one, and every connected computer\'s daemon starts it. A computer\'s own config wins over a server of the same name.', '');
+  host.innerHTML = note + settingsGroup(`Catalog <span class="set-count">revision ${esc(String(cat.revision || 0))}</span>`,
+    rows + settingsRow('Add a server', 'A command each computer runs (it must be installed there, or give a download), or an HTTP server.',
+      '<span class="set-inline"><button class="btn btn-sm btn-accent" onclick="editMcpServer(\'\')">Add</button><button class="btn btn-sm" onclick="editMcpJson()">Edit JSON</button></span>'),
+    'A changed server replaces the running one on each computer once no call to it has run for 15 seconds. Write secrets as ${VAR}: each computer fills them in from its own environment.') +
+    '<div id="set-mcp-computers"><p class="set-sub">Asking the connected computers…</p></div>';
+  loadMcpComputers();
+}
+async function loadMcpComputers() {
+  const r = await api('/mcp-catalog/computers');
+  const host = el('set-mcp-computers');
+  if (!host) return;
+  if (!r.ok) { host.innerHTML = ''; return; }
+  const list = r.data.computers || [];
+  const rows = list.map((c) => {
+    if (c.error) return settingsRow(esc(c.name), `<span class="set-err">${esc(c.error)}</span>`, '');
+    const s = c.status || {};
+    const run = (s.servers || []).map((x) => esc(x.name) + (x.version ? ' ' + esc(x.version) : '') + (x.pending ? ` (${esc(x.pending)} waits for an idle moment)` : '')).join(', ') || 'nothing from the catalog';
+    const behind = (s.revision || 0) < ((mcpCatalog && mcpCatalog.revision) || 0) ? ` · <span class="set-err">has revision ${esc(String(s.revision || 0))}</span>` : '';
+    return settingsRow(esc(c.name), `Runs ${run} · mcp_update: ${esc(s.mcp_update || 'auto')}${behind}`, '');
+  }).join('') || settingsRow('None connected', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code>.`, '');
+  host.innerHTML = settingsGroup(`Connected computers <span class="set-count">${list.length}</span>`, rows, '');
+}
+function renderMcpComputer(host, note, s) {
+  const rows = (s.servers || []).map((x) => settingsRow(esc(x.name) + (x.version ? ` <span class="set-badge">${esc(x.version)}</span>` : ''),
+    `<code>${esc(x.url || x.command || '')}</code>` + (x.pending ? ` · ${esc(x.pending)} replaces it once no call has run for 15 seconds` : ''), '')).join('') ||
+    settingsRow('None', 'This computer runs no server from its hub\'s catalog.', '');
+  const notes = (s.notes || []).map((n) => `<div class="set-muted">${esc(n.replace(/^\[mcp\] /, ''))}</div>`).join('');
+  host.innerHTML = note + settingsGroup(`From the hub's catalog <span class="set-count">revision ${esc(String(s.revision || 0))}</span>`,
+    rows + (notes ? settingsRow('Recent', notes, '') : '') +
+    settingsRow('Apply now', 'Applies the catalog this computer last received, also when MCP catalog is Notify.', '<button class="btn btn-sm" onclick="applyMcpCatalog()">Apply</button>'),
+    'The hub decides these servers; edit them in the hub\'s Web UI or with <code>hxo mcp catalog</code>.');
+}
+async function applyMcpCatalog() {
+  const r = await api('/mcp-catalog/apply', { method: 'POST' });
+  setTimeout(() => loadMcpCatalog(r.ok ? 'Applied.' : (r.data && r.data.error) || 'The daemon refused.'), 1200);
+}
+// Splits a command line into words, keeping quoted parts together.
+function splitWords(s) {
+  const out = []; let cur = ''; let q = ''; let any = false;
+  for (const ch of s) {
+    if (q) { if (ch === q) q = ''; else cur += ch; continue; }
+    if (ch === '"' || ch === "'") { q = ch; any = true; continue; }
+    if (/\s/.test(ch)) { if (cur || any) out.push(cur); cur = ''; any = false; continue; }
+    cur += ch;
+  }
+  if (cur || any) out.push(cur);
+  return out;
+}
+function quoteWord(w) { return /^[\w@%+=:,./-]+$/.test(w) ? w : `"${w.replace(/"/g, '')}"`; }
+async function saveMcpCatalog(servers, what) {
+  const body = Object.assign({}, mcpCatalog, { revision: mcpCatalog.revision || 0, mcpServers: servers });
+  const r = await api('/mcp-catalog', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) { await uiAlert('Not saved', (r.data && r.data.error) || `HTTP ${r.status}`); return false; }
+  loadMcpCatalog(`${what}: revision ${r.data.revision}, on its way to every connected computer.`);
+  return true;
+}
+async function removeMcpServer(name) {
+  if (!(await uiConfirm(`Remove ${name}?`, 'Every computer that runs it from the catalog stops it.', { okLabel: 'Remove', danger: true }))) return;
+  const servers = Object.assign({}, mcpCatalog.mcpServers || {});
+  delete servers[name];
+  saveMcpCatalog(servers, `Removed ${name}`);
+}
+// A form for one catalog server; keys it does not show (downloads, headers)
+// are kept as they are.
+function mcpForm(title, fields, onSave) {
+  const wrap = document.createElement('div');
+  wrap.className = 'ui-dialog-wrap';
+  wrap.innerHTML = '<form class="ui-dialog ui-dialog-wide" role="dialog" aria-modal="true">' +
+    `<h3 class="ui-dialog-title">${esc(title)}</h3>` +
+    fields.map((f) => `<label class="ui-dialog-label">${esc(f.label)}${f.help ? ` <span class="set-muted">${esc(f.help)}</span>` : ''}</label>` +
+      (f.lines ? `<textarea class="ui-dialog-input ui-dialog-text" name="${f.name}" rows="${f.lines}" spellcheck="false" placeholder="${esc(f.placeholder || '')}"></textarea>`
+        : `<input class="ui-dialog-input" name="${f.name}" autocomplete="off" spellcheck="false" placeholder="${esc(f.placeholder || '')}"/>`)).join('') +
+    '<p class="ui-dialog-msg set-err" hidden></p>' +
+    '<div class="ui-dialog-btns"><button type="button" class="btn ui-dialog-cancel">Cancel</button><button type="submit" class="btn btn-accent">Save</button></div></form>';
+  const form = wrap.querySelector('form');
+  for (const f of fields) form.elements[f.name].value = f.value || '';
+  const close = () => { document.removeEventListener('keydown', onKey, true); wrap.remove(); };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  document.addEventListener('keydown', onKey, true);
+  wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) close(); });
+  form.querySelector('.ui-dialog-cancel').addEventListener('click', close);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const v = {};
+    for (const f of fields) v[f.name] = form.elements[f.name].value;
+    const err = await onSave(v);
+    const p = form.querySelector('.set-err');
+    if (err) { p.textContent = err; p.hidden = false; return; }
+    close();
+  });
+  document.body.appendChild(wrap);
+  form.elements[fields[0].name].focus();
+}
+function editMcpServer(name) {
+  const it = name ? Object.assign({}, (mcpCatalog.mcpServers || {})[name]) : {};
+  const env = Object.entries(it.env || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  mcpForm(name ? `Edit ${name}` : 'Add an MCP server', [
+    { name: 'name', label: 'Name', value: name, placeholder: 'xo' },
+    { name: 'version', label: 'Version', help: 'needed with a download; a new one swaps the server on every computer', value: it.version || '', placeholder: '0.64.1' },
+    { name: 'cmd', label: 'Command', help: 'or a URL for an HTTP server', value: it.url || [it.command || ''].concat(it.args || []).filter((w, i) => i > 0 || w).map(quoteWord).join(' '), placeholder: 'xo mcp' },
+    { name: 'computers', label: 'Only these computers', help: 'comma separated; empty for every computer', value: (it.computers || []).join(', ') },
+    { name: 'env', label: 'Environment', help: 'KEY=value per line; ${VAR} is filled in on each computer', value: env, lines: 3 },
+  ], async (v) => {
+    const n = v.name.trim();
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(n)) return 'A name is letters, digits, ".", "_" and "-".';
+    const servers = Object.assign({}, mcpCatalog.mcpServers || {});
+    if (n !== name && servers[n]) return `The catalog already has ${n}.`;
+    const next = Object.assign({}, it);
+    delete next.command; delete next.args; delete next.url; delete next.env; delete next.computers; delete next.version;
+    const cmd = v.cmd.trim();
+    if (/^https?:\/\//.test(cmd)) next.url = cmd;
+    else if (cmd) { const w = splitWords(cmd); next.command = w[0]; if (w.length > 1) next.args = w.slice(1); }
+    else if (!next.download) return 'Give a command, a URL, or a download (Edit JSON).';
+    if (v.version.trim()) next.version = v.version.trim();
+    const comps = v.computers.split(',').map((x) => x.trim()).filter(Boolean);
+    if (comps.length) next.computers = comps;
+    const envObj = {};
+    for (const line of v.env.split('\n')) {
+      if (!line.trim()) continue;
+      const i = line.indexOf('=');
+      if (i <= 0) return `"${line}" is not KEY=value.`;
+      envObj[line.slice(0, i).trim()] = line.slice(i + 1);
+    }
+    if (Object.keys(envObj).length) next.env = envObj;
+    if (name && n !== name) delete servers[name];
+    servers[n] = next;
+    const ok = await saveMcpCatalog(servers, `Saved ${n}`);
+    return ok ? '' : 'Not saved.';
+  });
+}
+function editMcpJson() {
+  const servers = mcpCatalog.mcpServers || {};
+  mcpForm('Edit the catalog as JSON', [
+    { name: 'json', label: 'mcpServers', help: 'downloads: {"PLATFORM": {"url", "sha256", "path"}}', value: JSON.stringify(servers, null, 2), lines: 16 },
+  ], async (v) => {
+    let parsed;
+    try { parsed = JSON.parse(v.json); } catch (e) { return `Not JSON: ${e.message}`; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'mcpServers is an object of servers by name.';
+    const ok = await saveMcpCatalog(parsed, 'Saved the catalog');
+    return ok ? '' : 'Not saved.';
+  });
 }
 async function removeDevice(id, name) {
   if (!(await uiConfirm(`Remove ${name}?`, 'It can no longer publish its sessions here. To connect it again, run hxo daemon --hub on it and approve it.', { okLabel: 'Remove', danger: true }))) return;

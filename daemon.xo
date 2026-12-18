@@ -2205,13 +2205,13 @@ fn subseq_match(s: Str, q: Str) -> Bool {
 /// The settings the Web UI's settings page shows and saves: its own tab, and
 /// the ones it shares with the terminal.
 pub fn is_web_setting(s: ConfigSetting) -> Bool {
-  s.tab == "Web UI" || s.key == "file_links"
+  s.tab == "Web UI" || s.key == "file_links" || s.key == "mcp_update"
 }
 
 /// Settings that only mean something on a computer whose terminals run
 /// sessions (a daemon or a terminal), never on a hub: a hub publishes nowhere.
 pub fn is_daemon_only_setting(key: Str) -> Bool {
-  key == "connection"
+  key == "connection" || key == "mcp_update"
 }
 
 /// What serves the Web UI: "hub" (`hxo hub`), "daemon" (`hxo daemon`, which

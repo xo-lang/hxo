@@ -1,6 +1,6 @@
 # MCP catalog: the hub decides which MCP servers run, and their versions
 
-Status: Built (2026-12-17), except the Web UI page. Part 2 of
+Status: Built (2026-12-17). Part 2 of
 [mcp-daemon-broker.md](mcp-daemon-broker.md). Code: `mcp_catalog.xo`;
 tests: `mcp_catalog_test.xo`.
 
@@ -104,7 +104,7 @@ entry is a `.mcp.json` entry with three more keys:
   catalog. The loop reads the saved setting each time, so a change from a
   terminal's `/config` applies at once.
 
-### 5. Editing (decision 3: the CLI first)
+### 5. Editing (decision 3: the CLI first, then the Web UI)
 
 - `hxo mcp catalog [list]`, `add NAME [--version V] [--computers A,B]
   [--env K=V] [--header K=V] [--download PLATFORM=URL#SHA256[#PATH]] (--
@@ -114,7 +114,14 @@ entry is a `.mcp.json` entry with three more keys:
   machine, the hub).
 - `hxo mcp catalog status` and `apply` ask this computer's daemon
   (`GET /mcp-catalog`, `POST /mcp-catalog/apply`).
-- The hub serves `GET /mcp-catalog` and `PUT /mcp-catalog`.
+- The hub serves `GET /mcp-catalog` and `PUT /mcp-catalog`, and
+  `GET /mcp-catalog/computers`, which asks each connected computer's daemon
+  (`GET /mcp-catalog` through its tunnel) what it runs.
+- The Web UI's Settings page "MCP servers": on a hub, the catalog with Add,
+  Edit, Remove and Edit JSON (for downloads and headers), and each
+  connected computer's servers, versions and `mcp_update`; on a computer's
+  daemon, the `mcp_update` setting, what it runs from the catalog, its
+  recent notices and Apply.
 
 ## Tried on a real machine (2026-12-17)
 
@@ -128,7 +135,6 @@ with no hub started `xo` from the catalog it had kept.
 
 ## Not built yet
 
-- The hub's Web UI page for the catalog.
 - The hub runs no catalog server itself (a hub runs no broker), so "the
   hub updates first" does not apply to catalog servers.
 

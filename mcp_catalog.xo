@@ -157,9 +157,23 @@ pub fn catalog_entry_for(e: McpCatalogEntry, me: Str) -> Bool {
 /// hub lets in edits it, as it can run sessions on every computer), and on
 /// a computer's daemon `GET /mcp-catalog` (what it received and runs) and
 /// `POST /mcp-catalog/apply`.
-pub fn mount_mcp_catalog_routes(os: Os, var r: http.Router, hub: TunnelHub?, hub_file: Str, link: McpCatalogLink?) uses (fs, sync) {
+pub fn mount_mcp_catalog_routes(os: Os, var r: http.Router, hub: TunnelHub?, hub_file: Str, link: McpCatalogLink?) uses (clock, fs, sync) {
   match hub {
     Some(h) => {
+      // What each connected computer runs from the catalog, asked through
+      // its tunnel (its own GET /mcp-catalog); one too old or slow to answer
+      // is listed with an error.
+      r.handle("GET /mcp-catalog/computers", fn(_req: http.Request) -> http.Response ! Str {
+        var out: List[json.Value] = []
+        for t in h.list() {
+          if !t.alive.get() { continue }
+          let resp = tunnel_call(h, t, "GET", "/mcp-catalog", "", {"Accept": "application/json"}, b"", 5s)
+          let v = if resp.status == 200 { json.parse_value(resp.body.to_str_lossy()) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
+          let err = if resp.status == 200 { "" } else if resp.status == 404 { "its hxo is too old to say" } else { "no answer (HTTP ${resp.status})" }
+          out.push(ambient.jobj([("name", ambient.jstr(t.name)), ("error", ambient.jstr(err)), ("status", v)]))
+        }
+        Ok(json_resp(200, ambient.jobj([("computers", ambient.jlist(out))]).encode()))
+      })
       r.handle("GET /mcp-catalog", fn(_req: http.Request) -> http.Response ! Str {
         let text = h.mcp_catalog_text()
         let cat = json.parse_value(if text == "" { "{\"revision\":0,\"mcpServers\":{}}" } else { text }) ?? _ => ambient.jobj([])
