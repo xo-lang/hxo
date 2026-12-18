@@ -111,6 +111,14 @@ Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
 first fix the Consequences below name, so terminals sharing a server do not
 queue behind each other's slow calls.
 
+Tried on a Mac on 2026-12-17 with a second daemon (its own HOME and port)
+running `xo mcp` (xo 0.64.1): a connected terminal with `mcp_servers:
+daemon` logged `[mcp] using the daemon's xo` and listed it as `http` to the
+daemon's `/mcp/xo`; two `hxo mcp serve xo` clients ran `explain` and
+`check` at once; the computer ran two `xo mcp` processes, both the
+daemon's (its own, and one for the clients' environment), none under the
+terminal.
+
 Not yet: a switch of the default to `daemon`.
 Test: mcp_broker_test.xo.
 
