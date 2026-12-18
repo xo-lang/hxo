@@ -1,6 +1,6 @@
 # MCP broker in the daemon, and managed MCP servers
 
-Status: Part 1 (the broker) built 2026-12-17, as an opt-in setting; part 2 (the catalog) Proposed
+Status: Part 1 (the broker) built 2026-12-17, as an opt-in setting; part 2 (the catalog) Proposed in [mcp-catalog.md](mcp-catalog.md)
 
 ## Context
 
