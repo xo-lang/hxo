@@ -53,8 +53,11 @@ test "broker_mcp_specs uses the daemon's copy only of a stdio server that runs t
   expect((out[0].scope, out[0].priority, out[0].defer_tools)) == ("user", 3, true)
   // not offered, an HTTP server, disabled, or run another way: its own
   expect(out[1] == b && out[2] == c && out[3] == d && out[4] == changed) == true
-  // An https daemon (a pinned certificate) is not used.
-  expect(broker_mcp_specs([a], offered, url_with_token("https://127.0.0.1:7781", "tok"))[0] == a) == true
+  // An https daemon is used, with its certificate's pin.
+  let tls = broker_mcp_specs([a], offered, url_with_access("https://127.0.0.1:7781", "tok", "ab12"))[0]
+  expect((tls.url, tls.daemon_pin, local_mcp_spec(tls) == a)) == ("https://127.0.0.1:7781/mcp/a", "ab12", true)
+  // Another scheme is not.
+  expect(broker_mcp_specs([a], offered, "unix:///tmp/hxo.sock")[0] == a) == true
   // The environment of a call goes only to the daemon.
   expect(mcp_spec_fingerprint(McpSpec{name: "a", command: "/bin/srv", env: [("K", "1")]}) == mcp_spec_fingerprint(McpSpec{name: "a", command: "/bin/srv", env: [("K", "2")]})) == false
 }
@@ -340,6 +343,116 @@ test "hxo mcp serve: another harness reaches the daemon's server over stdio, wit
       expect(tl.encode().contains("\"name\":\"ping\"")) == true
       let call = (by_id.get("\"c3\"") ?? json.Value.Null).get("result") ?? json.Value.Null
       expect(format_mcp_result(call)) == "pong A=shim"
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+fn test_broker_router(o: Os, tmp: Str, dmgr: McpManager) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  let cfg = HxoConfig{workspace: tmp}
+  let jobs: Chan[WorkJob] = Chan.new(8)
+  build_daemon_router(o, ambient.new_ambient({"mode": "edit"}), new_session_store(""), cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, None, None, None, None, false, Some(dmgr))
+}
+
+fn call_ping(req_ch: Chan[McpReq], a: Str) -> Result[Str, Str] uses sync {
+  let rch: Chan[Result[Str, Str]] = Chan.new(1)
+  req_ch.send(McpReq.CallTool(raw_name: "ping", args: ambient.jobj([]), reply: rch, env: {"A": a, "PATH": "/usr/bin:/bin"}))
+  rch.recv() ?? Err("closed")
+}
+
+test "the MCP broker works with an https daemon whose self-signed certificate is pinned" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_brokertls_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup broker tls test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    o.fs.write("${tmp}/fake-mcp.sh", FAKE_BROKER_MCP_SH.bytes())?
+    let spec = McpSpec{name: "demo", command: "/bin/sh", args: ["${tmp}/fake-mcp.sh", "${tmp}/starts.log"]}
+    let dmgr = new_mcp_manager()
+    let dready: Chan[Bool] = Chan.new(1)
+    let tlsd = daemon_tls(o, tmp, "", "", []) ?? e => fault(e)
+    let cert = tlsd.cert ?? fault("no certificate")
+    scope sc {
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [spec], dmgr, dready, false) })
+      let _ = dready.recv()
+      let r = test_broker_router(o, tmp, dmgr)
+      let ln = o.net.listen("127.0.0.1:0")?
+      let stopper = http.stopper()
+      sc.spawn(fn() { let _ = http.server(ln, r).with_tls([cert]).with_stopper(stopper).serve().ignore_err("tls broker stop") })
+      let base = url_with_access("https://${ln.addr()}", "tok", tlsd.pin)
+      let offered = fetch_broker_offer(o.net, base)
+      expect(offered.len()) == 1
+      let bspec = broker_mcp_specs([spec], offered, base)[0]
+      expect((bspec.via_daemon, bspec.daemon_pin == tlsd.pin, bspec.url.starts_with("https://"))) == (true, true, true)
+      // The wrong pin is refused.
+      expect(fetch_broker_offer(o.net, url_with_access("https://${ln.addr()}", "tok", "00" + tlsd.pin[2..tlsd.pin.len()])).is_empty()) == true
+      let t = ambient.new_ambient({"mode": "edit"})
+      let m = new_mcp_manager()
+      let ready: Chan[Bool] = Chan.new(1)
+      sc.spawn(fn() { run_mcp_manager_actor(o, t, {}, [bspec], m, ready, false, Some(fn(_s: Str) -> Map[Str, Str] uses sync { {"A": "tls", "PATH": "/usr/bin:/bin"} })) })
+      let _ = ready.recv()
+      expect(t.call_service("tool:mcp__demo__ping", ambient.jobj([("args", ambient.jobj([])), ("session_id", ambient.jstr("s"))]))) == Ok(ambient.jstr("pong A=tls"))
+      m.stop()
+      dmgr.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a terminal on its own copy goes back to the daemon's once it answers, and sees new tools without a call" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if !(os.fs.exists("/bin/sh") ?? _ => false) { return }
+  let tmp = "/tmp/xo_hxo_brokerback_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup broker back test") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    o.fs.write("${tmp}/fake-mcp.sh", FAKE_BROKER_MCP_SH.bytes())?
+    let own_log = "${tmp}/own.log"
+    let daemon_log = "${tmp}/daemon.log"
+    // The terminal's spec, and the daemon's (another start log, to tell the copies apart).
+    let spec = McpSpec{name: "demo", command: "/bin/sh", args: ["${tmp}/fake-mcp.sh", own_log]}
+    let dspec = McpSpec{name: "demo", command: "/bin/sh", args: ["${tmp}/fake-mcp.sh", daemon_log]}
+    let ln0 = o.net.listen("127.0.0.1:0")?
+    let addr = ln0.addr()
+    ln0.close()
+    let base = url_with_token("http://${addr}", "tok")
+    let bspec = broker_mcp_specs([spec], {"demo": mcp_spec_fingerprint(spec)}, base)[0]
+    let req_ch: Chan[McpReq] = Chan.new(8)
+    let reloads = Atomic.new(0)
+    scope sc {
+      sc.spawn(fn() { run_mcp_daemon_actor(o, bspec, {}, req_ch, false, 1s, Some(fn() uses sync { let _ = reloads.add(1) }), 1s) })
+      // No daemon: its own copy answers.
+      expect(call_ping(req_ch, "x")) == Ok("pong A=x")
+      let own_starts = count_starts(o.fs, own_log)
+      expect(own_starts >= 1) == true
+      // The daemon comes up at its address.
+      let dmgr = new_mcp_manager()
+      let dready: Chan[Bool] = Chan.new(1)
+      sc.spawn(fn() { run_mcp_manager_actor(o, ambient.new_ambient({"mode": "edit"}), {}, [dspec], dmgr, dready, false) })
+      let _ = dready.recv()
+      let ln = o.net.listen(addr)?
+      let stopper = http.stopper()
+      let r = test_broker_router(o, tmp, dmgr)
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("back broker stop") })
+      // Within a watch or two the next call goes to the daemon's copy.
+      o.clock.sleep(2500ms)
+      expect(call_ping(req_ch, "x")) == Ok("pong A=x")
+      expect(count_starts(o.fs, daemon_log)) == 2
+      expect(count_starts(o.fs, own_log)) == own_starts
+      // The daemon's copy gets another tool; no call is made, yet the terminal reloads.
+      o.fs.write("${daemon_log}.v2", "".bytes())?
+      let _ = dmgr.restart("demo") ?? e => fault(e)
+      var waited = 0
+      while waited < 4000 && reloads.get() == 0 {
+        o.clock.sleep(100ms)
+        waited = waited + 100
+      }
+      expect(reloads.get()) == 1
+      req_ch.send(McpReq.Shutdown)
       dmgr.stop()
       stopper.stop()
     }

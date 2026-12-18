@@ -84,13 +84,22 @@ client and no id mapping is needed.
   the server not running there) is tried again for `MCP_DAEMON_GRACE`
   (15 s), which covers a restart onto a new build on the same address. Past
   that the terminal starts its own copy of that server from the command it
-  kept (`local_mcp_spec`) and uses it until it ends
-  (`run_mcp_daemon_actor`).
+  kept (`local_mcp_spec`) and uses it (`run_mcp_daemon_actor`) until the
+  daemon answers again: every 30 s the terminal asks the daemon for the
+  server's tools, and once it answers, the next call goes to the daemon's
+  copy and the terminal's own copy ends (a call still running in it ends
+  with an error). The daemon keeps its address across restarts (its
+  `--addr`, default 127.0.0.1:7781); a daemon moved to another address is
+  not followed, and the terminal keeps its own copy.
+- An https daemon (`--tls-cert`, or its self-signed certificate): the
+  brokered spec carries the certificate's pin (`McpSpec.daemon_pin`) and
+  every request checks it, as `hxo --attach` does.
 - Tools that change: every broker answer carries a digest of the server's
-  current tools in `_meta["hxo/tools"]`. A terminal that sees one other
-  than at its start reloads that server (`McpManager.restart` on its side:
-  an HTTP reconnect, nothing restarts), so a restart onto another version
-  reaches terminals after their next call to it.
+  current tools in `_meta["hxo/tools"]`, and the terminal also asks for it
+  every 30 s. One other than at its start makes the terminal reload that
+  server (`McpManager.restart` on its side: an HTTP reconnect, nothing
+  restarts), so a restart onto another version reaches each terminal within
+  30 s, or at its next call.
 - Other harnesses: `hxo mcp serve NAME` is the daemon's server NAME over
   stdio (`run_mcp_shim`), for any MCP config (`"command": "hxo", "args":
   ["mcp", "serve", "NAME"]`); `hxo mcp shared` lists the names with that
@@ -102,13 +111,9 @@ Calls run at once over one connection (`McpConn` in plugins_mcp.xo), the
 first fix the Consequences below name, so terminals sharing a server do not
 queue behind each other's slow calls.
 
-Not yet: an `https` daemon (its pinned certificate is not passed to the MCP
-client), a terminal learning
-of changed tools before it calls the server (MCP's list-changed
-notification needs a stream the broker does not keep open), a terminal that
-fell back to its own copy moving back to the daemon's, a
-daemon on a new address after a restart, and a switch of the default to
-`daemon`. Test: mcp_broker_test.xo.
+Not yet: a switch of the default to `daemon`; a call running in the
+terminal's own copy when the daemon comes back ends with an error.
+Test: mcp_broker_test.xo.
 
 ## Consequences
 

@@ -34,6 +34,9 @@ pub struct McpSpec {
   /// process for it as a local call would. Never set for another server, so
   /// no environment goes to a remote one.
   pub via_daemon: Bool = false
+  /// The daemon's self-signed certificate's pin (an https daemon), checked
+  /// on every request to it.
+  pub daemon_pin: Str = ""
 }
 
 pub struct McpDiscoveredTool {
@@ -140,6 +143,7 @@ pub fn resolve_mcp_spec_env(spec: McpSpec, env: Env, cfg_env: Map[Str, Str], ove
     defer_tools: spec.defer_tools,
     scope: spec.scope,
     via_daemon: spec.via_daemon,
+    daemon_pin: spec.daemon_pin,
   }
 }
 
@@ -387,6 +391,8 @@ fn mcp_http_exchange(
   id: Int,
   method: Str,
   params: json.Value,
+  /// A pinned self-signed certificate (an https daemon: McpSpec.daemon_pin).
+  pin: Str = "",
 ) -> (json.Value, Str) ! Str uses net.dial {
   let body = mcp_rpc_line(id, method, params)
   var hdrs: Map[Str, Str] = {
@@ -400,7 +406,7 @@ fn mcp_http_exchange(
     hdrs.put("Mcp-Session-Id", session_id.trim())
   }
   let req = http.new_request("POST", url, hdrs, body.bytes())
-  let cli = http.client(net, 60s)
+  let cli = if pin != "" { hxo_client(net, 60s, url_with_access(url, "", pin)) } else { http.client(net, 60s) }
   let resp = cli.send(req) ?? e => return Err("mcp http ${url}: ${e}")
   let raw = resp.body.to_str_lossy()
   if resp.status < 200 || resp.status >= 300 {
@@ -419,6 +425,7 @@ fn mcp_http_notify(
   session_id: Str,
   method: Str,
   params: json.Value,
+  pin: Str = "",
 ) uses net.dial {
   let body = mcp_notify_line(method, params)
   var hdrs: Map[Str, Str] = {
@@ -432,7 +439,7 @@ fn mcp_http_notify(
     hdrs.put("Mcp-Session-Id", session_id.trim())
   }
   let req = http.new_request("POST", url, hdrs, body.bytes())
-  let cli = http.client(net, 10s)
+  let cli = if pin != "" { hxo_client(net, 10s, url_with_access(url, "", pin)) } else { http.client(net, 10s) }
   let _ = cli.send(req).ignore_err("mcp http notify")
 }
 
@@ -889,10 +896,10 @@ pub fn start_mcp_http_session(net: Net, spec: McpSpec) -> (List[McpDiscoveredToo
     ("capabilities", ambient.jobj([])),
     ("clientInfo", ambient.jobj([("name", ambient.jstr("hxo")), ("version", ambient.jstr("0.1.0"))])),
   ])
-  let (init_res, sid1) = mcp_http_exchange(net, spec.url, spec.headers, "", 1, "initialize", init_params)?
+  let (init_res, sid1) = mcp_http_exchange(net, spec.url, spec.headers, "", 1, "initialize", init_params, spec.daemon_pin)?
   let srv_instr = ambient.get_str(init_res, "instructions").trim()
-  mcp_http_notify(net, spec.url, spec.headers, sid1, "notifications/initialized", ambient.jobj([]))
-  let (tlist, sid2) = mcp_http_exchange(net, spec.url, spec.headers, sid1, 2, "tools/list", ambient.jobj([]))?
+  mcp_http_notify(net, spec.url, spec.headers, sid1, "notifications/initialized", ambient.jobj([]), spec.daemon_pin)
+  let (tlist, sid2) = mcp_http_exchange(net, spec.url, spec.headers, sid1, 2, "tools/list", ambient.jobj([]), spec.daemon_pin)?
   let tools = parse_mcp_tools(spec.name, tlist, srv_instr)
   let req_ch: Chan[McpReq] = Chan.new(32)
   Ok((tools, req_ch, sid2))

@@ -200,12 +200,13 @@ pub fn is_loopback_ip(ip: Str) -> Bool {
 /// A terminal's MCP specs with every stdio server the daemon at `base`
 /// offers under the same fingerprint (`offered`: name to fingerprint) turned
 /// into that server's broker URL. `base` is the daemon's URL with its token
-/// (daemon.json); an https daemon is left alone (its pinned certificate is
-/// not passed to the MCP client), as is every other server.
+/// and, for an https daemon with a self-signed certificate, its pin
+/// (daemon.json); every other server is left alone.
 pub fn broker_mcp_specs(specs: List[McpSpec], offered: Map[Str, Str], base: Str) -> List[McpSpec] {
   let plain = plain_url(base)
   let token = url_token(base)
-  if !plain.starts_with("http://") { return specs }
+  if !plain.starts_with("http://") && !plain.starts_with("https://") { return specs }
+  let pin = url_pin(base)
   let root = if plain.ends_with("/") { plain[0..plain.len() - 1] } else { plain }
   var out: List[McpSpec] = []
   for sp in specs {
@@ -222,6 +223,7 @@ pub fn broker_mcp_specs(specs: List[McpSpec], offered: Map[Str, Str], base: Str)
     b.url = "${root}/mcp/${sp.name}"
     b.headers = hdrs
     b.via_daemon = true
+    b.daemon_pin = pin
     out.push(b)
   }
   out
@@ -235,7 +237,7 @@ pub fn fetch_broker_offer(net: Net, base: Str) -> Map[Str, Str] uses net.dial {
   var hdrs: Map[Str, Str] = {"Accept": "application/json"}
   let token = url_token(base)
   if token != "" { hdrs.put("Authorization", "Bearer ${token}") }
-  let resp = http.client(net, 5s).send(http.new_request("GET", "${root}/mcp", hdrs, "".bytes())) ?? _ => return {}
+  let resp = hxo_client(net, 5s, base).send(http.new_request("GET", "${root}/mcp", hdrs, "".bytes())) ?? _ => return {}
   if resp.status != 200 { return {} }
   let v = json.parse_value(resp.body.to_str_lossy()) ?? _ => return {}
   var out: Map[Str, Str] = {}
@@ -269,6 +271,7 @@ pub fn local_mcp_spec(spec: McpSpec) -> McpSpec {
   l.url = ""
   l.headers = []
   l.via_daemon = false
+  l.daemon_pin = ""
   l
 }
 
@@ -291,24 +294,80 @@ pub fn run_mcp_daemon_actor(
   /// Called once when the daemon's copy has other tools than at start (a
   /// restart onto another version): the terminal reloads the server.
   on_tools_changed: (fn() uses sync)? = None,
+  /// How often it asks the daemon for the server's tools: a change is seen
+  /// without a call, and after a fallback the daemon's copy is used again
+  /// once it answers.
+  watch_every: Duration = 30s,
 ) uses (clock, env, net.dial, proc, stdio, sync) {
   let url = spec.url
   let headers = spec.headers
+  let pin = spec.daemon_pin
   let rpc_id = Atomic.new(10)
   let closing = Atomic.new(false)
   // The tools as the terminal mounted them (read again here, a moment later).
-  let baseline = match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/list", ambient.jobj([])) {
+  let first = match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/list", ambient.jobj([]), pin) {
     Ok((v, _)) => meta_tools_digest(v)
     Err(_) => ""
   }
+  let baseline: Mutex[Str] = Mutex.new(first)
   let reloading = Atomic.new(false)
+  // A digest from the daemon: other than the one at start, reload once.
+  let notice = fn(d: Str) uses (stdio, sync) {
+    if d == "" { return }
+    let was = baseline.with(fn(var b: Str) -> Str {
+      let old = b
+      if b == "" { b = d }
+      old
+    })
+    if was != "" && d != was && reloading.compare_and_swap(false, true) {
+      if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' has other tools now: reloading them") }
+      match on_tools_changed {
+        Some(f) => f()
+        None => {}
+      }
+    }
+  }
+  // Set while this terminal runs its own copy; `back` once the daemon answers again.
+  let on_local = Atomic.new(false)
+  let back = Atomic.new(false)
   var local: Chan[McpReq]? = None
   scope sc {
+    sc.spawn(fn() {
+      while !closing.get() {
+        var waited = 0
+        while waited < watch_every.millis() && !closing.get() {
+          os.clock.sleep(250ms)
+          waited = waited + 250
+        }
+        if closing.get() { break }
+        match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/list", ambient.jobj([]), pin) {
+          Ok((v, _)) => {
+            if on_local.get() { back.set(true) }
+            notice(meta_tools_digest(v))
+          }
+          Err(_) => {}
+        }
+      }
+    })
     while true {
       let msg = req_ch.recv()
       match msg {
         Some(McpReq.Shutdown) | None => break
         _ => {}
+      }
+      // The daemon answers again: its copy takes the calls from here on.
+      // (A call still running in this terminal's copy ends with an error.)
+      if back.get() {
+        match local {
+          Some(l) => {
+            l.send(McpReq.Shutdown)
+            if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' is back: using it again") }
+          }
+          None => {}
+        }
+        local = None
+        on_local.set(false)
+        back.set(false)
       }
       // Gone to its own copy: everything goes there.
       match (local, msg) {
@@ -329,6 +388,7 @@ pub fn run_mcp_daemon_actor(
               }
               sc.spawn(fn() { run_mcp_stdio_actor(child, os.clock, lch, Some(os.proc), Some(rs), Some(spawn_env)) })
               local = Some(lch)
+              on_local.set(true)
               if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' is gone: this terminal runs its own") }
               lch.send(McpReq.CallTool(raw_name: rname, args: args, reply: rch, env: cenv))
             }
@@ -344,17 +404,10 @@ pub fn run_mcp_daemon_actor(
             }
             let until = os.clock.now() + grace
             while true {
-              match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/call", params) {
+              match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "tools/call", params, pin) {
                 Ok((v, _)) => {
                   let _ = rch.send(Ok(format_mcp_result(v)))
-                  let now_d = meta_tools_digest(v)
-                  if baseline != "" && now_d != "" && now_d != baseline && reloading.compare_and_swap(false, true) {
-                    if log_stderr { os.stdio.eprintln("[mcp] the daemon's '${spec.name}' has other tools now: reloading them") }
-                    match on_tools_changed {
-                      Some(f) => f()
-                      None => {}
-                    }
-                  }
+                  notice(meta_tools_digest(v))
                   return
                 }
                 Err(e) => {
@@ -372,17 +425,17 @@ pub fn run_mcp_daemon_actor(
         }
         Some(McpReq.ListResources(reply: rch)) => {
           sc.spawn(fn() {
-            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "resources/list", ambient.jobj([])) { Ok((v, _)) => Ok(v); Err(e) => Err(e) })
+            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "resources/list", ambient.jobj([]), pin) { Ok((v, _)) => Ok(v); Err(e) => Err(e) })
           })
         }
         Some(McpReq.ListPrompts(reply: rch)) => {
           sc.spawn(fn() {
-            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "prompts/list", ambient.jobj([])) { Ok((v, _)) => Ok(v); Err(e) => Err(e) })
+            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "prompts/list", ambient.jobj([]), pin) { Ok((v, _)) => Ok(v); Err(e) => Err(e) })
           })
         }
         Some(McpReq.ReadResource(uri: u, reply: rch)) => {
           sc.spawn(fn() {
-            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "resources/read", ambient.jobj([("uri", ambient.jstr(u))])) { Ok((v, _)) => Ok(v.encode()); Err(e) => Err(e) })
+            let _ = rch.send(match mcp_http_exchange(os.net, url, headers, "", rpc_id.add(1), "resources/read", ambient.jobj([("uri", ambient.jstr(u))]), pin) { Ok((v, _)) => Ok(v.encode()); Err(e) => Err(e) })
           })
         }
         _ => {}
@@ -438,7 +491,7 @@ pub fn run_mcp_shim(
       sc.spawn(fn() {
         let until = clock.now() + grace
         while true {
-          match http.client(net, 70s).send(http.new_request("POST", url, hdrs, b.bytes())) {
+          match hxo_client(net, 70s, base).send(http.new_request("POST", url, hdrs, b.bytes())) {
             Ok(resp) => if resp.status == 200 || resp.status == 404 {
               emit(resp.body.to_str_lossy().trim())
               return

@@ -33,7 +33,9 @@ daemon, mcp_broker.xo). Its log says `[mcp] using the daemon's NAME` and
 terminals, `--solo`, and servers the daemon does not run the same way keep
 their own copies. If the daemon stops answering for more than 15 s, the
 terminal starts its own copy of that server (log: `[mcp] the daemon's
-'NAME' is gone: this terminal runs its own`) and keeps it until it ends.
+'NAME' is gone: this terminal runs its own`) and goes back to the daemon's
+within 30 s of the daemon answering again (`... is back: using it again`).
+An https daemon works too (its certificate pin is checked).
 
 Another harness (Claude Code, Codex, an IDE) can use the daemon's copy too:
 `hxo mcp shared` prints, for each server the daemon shares, the entry for
