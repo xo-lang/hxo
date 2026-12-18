@@ -116,6 +116,16 @@ entry is a `.mcp.json` entry with three more keys:
   (`GET /mcp-catalog`, `POST /mcp-catalog/apply`).
 - The hub serves `GET /mcp-catalog` and `PUT /mcp-catalog`.
 
+## Tried on a real machine (2026-12-17)
+
+A scratch hub and a daemon connected to it (each with its own home folder
+and port), with the real `xo mcp` (xo 0.64.1): `hxo mcp catalog add` from
+the computer reached the hub (revisions 1 to 4); the daemon started `xo`
+and skipped an entry for another computer; `hxo mcp serve xo` listed its
+seven tools; a new version swapped in 15 s after it was ready; `remove`
+stopped it (no `xo mcp` left); after the hub stopped, a restarted daemon
+with no hub started `xo` from the catalog it had kept.
+
 ## Not built yet
 
 - The hub's Web UI page for the catalog.
