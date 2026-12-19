@@ -1,6 +1,6 @@
 # Hxo
 
-A coding agent harness written in [Xo](https://github.com/xo-lang) and built on the [Ambient Framework](https://github.com/xo-lang/ambient). Tools, policies, providers, compaction, subagents, MCP servers, and both the terminal UI and Web UI are composed as live Ambient plugins.
+Hxo (pronounced hex-oh, short for "Harness Xo") is an agentic harness written in [Xo](https://github.com/xo-lang) and built on the [Ambient Framework](https://github.com/xo-lang/ambient). It's designed as a distributed architecture of a terminal and daemon that can be run on many computers and centrally managed from the hub (web UI). Tools, policies, providers, compaction, subagents, MCP servers, and both the terminal UI and Web UI (both desktop and mobile) are composed as live plugins.
 
 The terminal and Markdown/Mermaid rendering library is also published on its own as `github.com/xo-lang/hxo/tui`.
 
