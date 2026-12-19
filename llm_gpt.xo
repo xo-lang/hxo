@@ -52,3 +52,45 @@ pub fn build_gpt_payload(
   }
   ambient.jobj(fields).encode()
 }
+
+/// The Responses payload for a ChatGPT subscription (format "chatgpt",
+/// chatgpt_login.xo): OpenAI's rules (build_gpt_payload), stateless. With
+/// store false the server keeps no reasoning items, so a reasoning item sent
+/// back without its id and encrypted content is left out; the reply's text
+/// and tool calls carry the turn.
+pub fn build_chatgpt_payload(
+  cfg: HxoConfig,
+  system_prompt: Str,
+  turn_reminder: Str,
+  msgs: List[ChatMsg],
+  tools: List[ToolDef],
+  stream: Bool,
+) -> Str {
+  var c = cfg.clone_config()
+  c.responses_stateful = false
+  var fields: List[(Str, json.Value)] = []
+  for (k, v) in responses_fields(c, system_prompt, turn_reminder, msgs, tools, stream, "") {
+    if k == "input" {
+      match v {
+        json.Value.List(items) => {
+          var kept: List[json.Value] = []
+          for it in items {
+            if ambient.get_str(it, "type") != "reasoning" { kept.push(it) }
+          }
+          fields.push((k, ambient.jlist(kept)))
+        }
+        _ => fields.push((k, v))
+      }
+    } else {
+      fields.push((k, v))
+    }
+  }
+  let eff = gpt_effort_for(c.model, c.effort)
+  if eff != "" {
+    fields.push(("reasoning", ambient.jobj([("effort", ambient.jstr(eff))])))
+  }
+  if c.temp > 0.0 && !gpt_reasoning_model(c.model) {
+    fields.push(("temperature", json.Value.Num(c.temp)))
+  }
+  ambient.jobj(fields).encode()
+}

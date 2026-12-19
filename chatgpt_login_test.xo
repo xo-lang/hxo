@@ -1,0 +1,136 @@
+// Tests for chatgpt_login.xo and wire format "chatgpt".
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+test "pkce challenge is the unpadded base64url SHA-256 of the verifier" {
+  expect(pkce_challenge("dBjftJeZ4CVP-mJ92K9mlN5ycmqhFbXl7YcJB3vpLnfg")) == "fyJ-Krm73yyuh2wEzwA8EHYKgqjgZI_kYnNizIHsulg"
+}
+
+test "host id is a version 4 UUID URN" {
+  let u = uuid_urn_from_hex("0123456789abcdef0123456789abcdef")
+  expect(u) == "urn:uuid:01234567-89ab-4def-8123-456789abcdef"
+  expect(uuid_urn_from_hex("0123456789abcdeffedcba9876543210")) == "urn:uuid:01234567-89ab-4def-bedc-ba9876543210"
+}
+
+test "authorize url registers a client on a first sign-in and reuses a saved one" {
+  let first = chatgpt_authorize_url("http://127.0.0.1:5555/auth/callback", "CH", "ST", "NO", "", "urn:uuid:h", "")
+  expect(first.starts_with("https://auth.openai.com/api/accounts/authorize?")) == true
+  expect(first.contains("client_id=dynamic_agent_client")) == true
+  expect(first.contains("agent_name_hint=hxo")) == true
+  expect(first.contains("chatgpt.tokens.use.direct")) == true
+  expect(first.contains("code_challenge=CH")) == true
+  expect(first.contains("code_challenge_method=S256")) == true
+  expect(first.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fauth%2Fcallback")) == true
+  expect(first.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")) == true
+  let again = chatgpt_authorize_url("http://127.0.0.1:5555/auth/callback", "CH", "ST", "NO", "app_123", "urn:uuid:h", "a@b.c")
+  expect(again.contains("client_id=app_123")) == true
+  expect(again.contains("agent_name_hint")) == false
+  expect(again.contains("login_hint=a%40b.c")) == true
+}
+
+test "a pasted redirect address finishes only its own sign-in" uses sync {
+  let p = ChatgptPending{id: 1, sid: "s", state: "ST", nonce: "N", verifier: "V", redirect: "r", code: Mutex.new(""), client_id: Mutex.new(""), error: Mutex.new(""), cancel: Atomic.new(false), outcome: Mutex.new("")}
+  let other = parse_redirect_params("http://127.0.0.1:5555/auth/callback?code=C1&state=XX") ?? fault("no params")
+  expect(accept_redirect(p, other).is_err()) == true
+  expect(parse_redirect_params("https://example.com/nothing").is_none()) == true
+  let q = parse_redirect_params("http://127.0.0.1:5555/auth/callback?code=C1&state=ST&client_id=app_9") ?? fault("no params")
+  expect(accept_redirect(p, q).is_ok()) == true
+  expect(p.code.with(fn(s: Str) -> Str { s })) == "C1"
+  expect(p.client_id.with(fn(s: Str) -> Str { s })) == "app_9"
+  let denied = parse_redirect_params("?error=access_denied&state=ST") ?? fault("no params")
+  expect(accept_redirect(p, denied).is_ok()) == true
+  expect(p.error.with(fn(s: Str) -> Str { s })) == "access_denied"
+}
+
+test "a refresh answer keeps the refresh token it leaves out" {
+  let prev = ChatgptAuth{client_id: "app_1", access: "old", refresh: "R1", expires_ms: 5}
+  let v = json.parse_value("{\"access_token\":\"new\",\"expires_in\":60}") ?? e => fault("${e}")
+  let a = chatgpt_auth_from_tokens(prev, v, 1000)
+  expect(a.access) == "new"
+  expect(a.refresh) == "R1"
+  expect(a.expires_ms) == 61000
+  expect(a.signed_in()) == true
+  let b = decode_chatgpt_auth(encode_chatgpt_auth(a))
+  expect(b.client_id) == "app_1"
+  expect(b.refresh) == "R1"
+  expect(b.expires_ms) == 61000
+  expect(ChatgptAuth{}.signed_in()) == false
+}
+
+test "the account's model list keeps listed models usable through the API" {
+  let raw = "{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"visibility\":\"list\",\"supported_in_api\":true},{\"slug\":\"gpt-6.3-astra\",\"visibility\":\"list\",\"supported_in_api\":true},{\"slug\":\"hidden\",\"visibility\":\"hide\",\"supported_in_api\":true},{\"slug\":\"app-only\",\"visibility\":\"list\",\"supported_in_api\":false}]}"
+  expect(parse_chatgpt_models(raw) ?? e => fault(e)) == ["gpt-6.3-astra"]
+  expect(parse_chatgpt_models("{\"data\":[{\"id\":\"m1\"}]}") ?? e => fault(e)) == ["m1"]
+}
+
+test "jwt claims are read from the payload segment" {
+  // {"email":"a@b.c","nonce":"N","aud":["app_1"]}
+  let c = jwt_claims("h.eyJlbWFpbCI6ImFAYi5jIiwibm9uY2UiOiJOIiwiYXVkIjpbImFwcF8xIl19.s") ?? fault("claims")
+  expect(ambient.get_str(c, "email")) == "a@b.c"
+  expect(ambient.get_str(c, "nonce")) == "N"
+  expect(jwt_claims("nope").is_none()) == true
+}
+
+test "format chatgpt speaks the Responses protocol statelessly" {
+  let cfg = HxoConfig{provider: "chatgpt", llm_url: "https://api.openai.com/v1", api_format: "chatgpt", model: "gpt-6.3-astra", effort: "high", responses_stateful: true, session_key: "s1"}
+  expect(wire_format(cfg)) == "chatgpt"
+  expect(is_responses_protocol("chatgpt")) == true
+  expect(guidance_target(cfg)) == "gpt"
+  expect(native_compaction_kind(cfg)) == ""
+  let msgs = [
+    ChatMsg{role: "user", content: ambient.jstr("hello")},
+    ChatMsg{role: "assistant", content: ambient.jlist([
+      ambient.jobj([("type", ambient.jstr("thinking")), ("thinking", ambient.jstr("think"))]),
+      ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr("hi"))]),
+    ])},
+    ChatMsg{role: "user", content: ambient.jstr("again")},
+  ]
+  let body = build_chatgpt_payload(cfg, "SYS", "", msgs, [], true)
+  expect(body.contains("\"store\":false")) == true
+  expect(body.contains("\"type\":\"reasoning\"")) == false
+  expect(body.contains("\"effort\":\"high\"")) == true
+  expect(body.contains("previous_response_id")) == false
+  expect(body.contains("\"output_text\"")) == true
+}
+
+test "the chatgpt preset is mounted and /login chatgpt is recognized" uses sync {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  mount_builtin_llm_presets(rt)
+  let pr = find_llm_preset(rt, "chatgpt") ?? fault("no chatgpt preset")
+  expect(preset_uses_chatgpt_signin(pr)) == true
+  expect(pr.api_key_env) == ""
+  expect(login_arg_is_chatgpt(rt, "chatgpt")) == true
+  expect(login_arg_is_chatgpt(rt, "codex http://127.0.0.1:1/auth/callback?code=1")) == true
+  expect(login_arg_is_chatgpt(rt, "openai sk-1")) == false
+  expect(login_arg_is_chatgpt(rt, "")) == false
+  expect(login_arg_rest("chatgpt  http://x/?code=1")) == "http://x/?code=1"
+  expect(login_arg_rest("chatgpt")) == ""
+}
+
+test "call_llm sends a chatgpt request with the token and session headers" uses (net.listen, net.dial, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let seen: Mutex[Str] = Mutex.new("")
+    var mr = http.router()
+    mr.handle("POST /v1/responses", fn(req: http.Request) -> http.Response ! Str uses sync {
+      let auth = req.headers.get("Authorization") ?? (req.headers.get("authorization") ?? "")
+      let sess = req.headers.get("Session-Id") ?? (req.headers.get("session-id") ?? "")
+      let _ = seen.with(fn(var s: Str) -> Int { s = "${auth}|${sess}"; 0 })
+      Ok(http.text(200, "{\"id\":\"r1\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}").with_header("Content-Type", "application/json"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock chatgpt stop") })
+      let cfg = HxoConfig{provider: "chatgpt", llm_url: "http://${addr}/v1", api_format: "chatgpt", model: "gpt-6.3-astra", api_key: "TOK", session_key: "s1", stream: false}
+      let rep = call_llm(o.net, cfg, "sys", "", [ChatMsg{role: "user", content: ambient.jstr("hi")}], [], 1, fn(_k: Str, _t: Str) {}) ?? e => fault(e)
+      expect(rep.text) == "ok"
+      expect(seen.with(fn(s: Str) -> Str { s })) == "Bearer TOK|s1"
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

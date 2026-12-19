@@ -1316,6 +1316,8 @@ pub fn call_llm[fx: Effects](
     build_claude_payload(ecfg, system_prompt, turn_reminder, msgs, tools, false, Some(ambient.jobj(cobj)))
   } else if fmt == "gpt" {
     build_gpt_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
+  } else if fmt == "chatgpt" {
+    build_chatgpt_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream)
   } else if is_resp {
     build_responses_payload(ecfg, system_prompt, turn_reminder, msgs, tools, cfg.stream, previous_response_id)
   } else if is_oa {
@@ -1342,6 +1344,15 @@ pub fn call_llm[fx: Effects](
   }
   if cfg.session_key != "" {
     headers.put("x-hxo-session-id", cfg.session_key)
+  }
+  if fmt == "chatgpt" {
+    // As Codex and opencode send them: ChatGPT keys its prompt cache on session-id.
+    headers.put("User-Agent", "hxo")
+    if cfg.session_key != "" {
+      headers.put("session-id", cfg.session_key)
+      headers.put("thread-id", cfg.session_key)
+      headers.put("x-client-request-id", cfg.session_key)
+    }
   }
   let raw_bytes = body.bytes()
   let coding = resolve_request_compression(cfg, url)

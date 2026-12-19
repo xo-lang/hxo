@@ -71,7 +71,7 @@ pub fn effort_wire_summary(cfg0: HxoConfig) -> Str {
     if eff == "" { return "omitted (model '${cfg.model}' does not accept output_config.effort)" }
     return "output_config.effort=\"${eff}\""
   }
-  if fmt == "gpt" {
+  if fmt == "gpt" || fmt == "chatgpt" {
     let eff = gpt_effort_for(cfg.model, cfg.effort)
     if eff == "" { return "omitted (model '${cfg.model}' is not an OpenAI reasoning model)" }
     return "reasoning.effort=\"${eff}\""

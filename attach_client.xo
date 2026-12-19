@@ -881,6 +881,9 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
     if !steps.is_empty() {
       scr.set_todos_idle(io, pal, false)
     }
+  } else if kind == "login" {
+    // A ChatGPT sign-in finished in the background (chatgpt_login.xo).
+    att_note(io, scr, pal, r, "${pal.muted}✳${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
   } else if kind == "session_reloaded" {
     att_note(io, scr, pal, r, "${pal.muted}↻${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
   } else if kind == "compacted" || kind == "auto_continue" || kind == "verify_nudge" {

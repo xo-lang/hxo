@@ -171,12 +171,36 @@ pub fn run_cmd_bridge(
   rules_holder: RulesHolder? = None,
   sched_bridge: ScheduleBridge? = None,
   title_bridge: TitleBridge? = None,
-) uses (clock, env, fs, proc, sync) {
+) uses (clock, env, fs, net.dial, net.listen, proc, rand, sync) {
   let compact_ch: Chan[CmdOp] = Chan.new(8)
+  let logins = new_chatgpt_logins()
   scope csc {
     csc.spawn(fn() uses (env, fs, sync) { run_compact_worker(os, rt, st, cfg_box, compact_ch) })
-    run_cmd_bridge_loop(os, rt, st, ctrl, cfg_box, wake_jobs, cb, compact_ch, mcp_mgr, lsp_bridge, skills_holder, rules_holder, sched_bridge, title_bridge)
+    run_cmd_bridge_loop(os, rt, st, ctrl, cfg_box, wake_jobs, cb, compact_ch, logins, mcp_mgr, lsp_bridge, skills_holder, rules_holder, sched_bridge, title_bridge)
     compact_ch.send(CmdOp.Stop)
+  }
+}
+
+/// Whether `/login ARG` names a provider that signs in with ChatGPT.
+pub fn login_arg_is_chatgpt(rt: ambient.Ambient, arg: Str) -> Bool uses sync {
+  let tr = arg.trim()
+  let tok = match tr.find(" ") {
+    Some(sp) => tr[0..sp]
+    None => tr
+  }
+  if tok == "" { return false }
+  match find_llm_preset(rt, tok) {
+    Some(pr) => preset_uses_chatgpt_signin(pr)
+    None => false
+  }
+}
+
+/// What follows the provider in `/login ARG` ("" when nothing).
+pub fn login_arg_rest(arg: Str) -> Str {
+  let tr = arg.trim()
+  match tr.find(" ") {
+    Some(sp) => tr[sp + 1..tr.len()].trim()
+    None => ""
   }
 }
 
@@ -206,13 +230,14 @@ fn run_cmd_bridge_loop(
   wake_jobs: Chan[WorkJob]?,
   cb: CmdBridge,
   compact_ch: Chan[CmdOp],
+  logins: ChatgptLogins,
   mcp_mgr: McpManager? = None,
   lsp_bridge: LspBridge? = None,
   skills_holder: SkillsHolder? = None,
   rules_holder: RulesHolder? = None,
   sched_bridge: ScheduleBridge? = None,
   title_bridge: TitleBridge? = None,
-) uses (clock, env, fs, proc, sync) {
+) uses (clock, env, fs, net.dial, net.listen, proc, rand, sync) {
   let msg_seq = Atomic.new(0)
   while true {
     match cb.ch.recv() {
@@ -312,9 +337,16 @@ fn run_cmd_bridge_loop(
         } else if name == "model" {
           let (ok, msg) = apply_live_model_switch(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[model] ${msg}") }
+        } else if name == "login" && login_arg_is_chatgpt(rt, arg) {
+          let (ok, msg) = chatgpt_login_command(os, rt, st, cfg_box, logins, sid, login_arg_rest(arg))
+          if ok { cmd_ok(msg) } else { cmd_err("[login] ${msg}") }
         } else if name == "login" {
           let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[login] ${msg}") }
+        } else if name == "logout" && (login_arg_is_chatgpt(rt, arg) || (arg.trim() == "" && wire_format(cur_cfg) == "chatgpt")) {
+          let out = chatgpt_logout(os, logins)
+          let (ok, msg) = apply_logout_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, "chatgpt")
+          if ok { cmd_ok("${out}. ${msg}") } else { cmd_err("[logout] ${out}. ${msg}") }
         } else if name == "logout" {
           let (ok, msg) = apply_logout_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[logout] ${msg}") }

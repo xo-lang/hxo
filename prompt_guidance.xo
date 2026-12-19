@@ -16,6 +16,7 @@ pub const SUBCONSCIOUS_GUIDANCE: Str = "## How to work\n### Verify before conclu
 /// The guidance target cfg talks to: "claude", "subconscious", "gpt", or "" for none.
 pub fn guidance_target(cfg: HxoConfig) -> Str {
   let fmt = wire_format(cfg)
+  if fmt == "chatgpt" { return "gpt" }
   if fmt == "claude" || fmt == "subconscious" || fmt == "gpt" { fmt } else { "" }
 }
 

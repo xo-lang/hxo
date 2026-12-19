@@ -65,7 +65,7 @@ hxo init --provider anthropic                     # writes ~/.hxo/config.json (-
 hxo init --provider anthropic --api-key sk-...    # stores the key under "env" (mode 600)
 ```
 
-Providers: `anthropic`, `openai`, `subconscious`, `local`.
+Providers: `anthropic`, `openai`, `chatgpt`, `subconscious`, `local`. `chatgpt` uses a ChatGPT Plus or Pro subscription instead of an API key: `/login chatgpt` opens the browser to sign in (if the browser is on another computer, paste the address it ends on: `/login chatgpt <address>`). `/logout chatgpt` signs out.
 
 ### Start the daemon at login
 
@@ -221,6 +221,7 @@ Live streaming, Markdown and Mermaid rendering, image attachments, slash command
 | File | Scope |
 |---|---|
 | `~/.hxo/config.json` | User defaults: provider, model, keys, permissions, Web UI, Remote Control |
+| `~/.hxo/chatgpt-auth.json` | The ChatGPT sign-in (`/login chatgpt`): tokens, mode 600 |
 | `.hxo.json`, `.hxo/config.json` | Project settings; override the user file |
 | `.mcp.json` | MCP servers (`mcps` or Claude-style `mcpServers`) |
 | `AGENTS.md`, `CLAUDE.md` | Project instructions; nested files load on first use |

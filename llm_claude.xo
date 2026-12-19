@@ -29,9 +29,10 @@ pub fn wire_format(cfg: HxoConfig) -> Str {
 }
 
 /// Whether wire format fmt speaks the OpenAI Responses protocol: "responses",
-/// "gpt" (OpenAI's own API) and "subconscious" (Subconscious's DeepSeek models).
+/// "gpt" (OpenAI's own API), "chatgpt" (the same API on a ChatGPT
+/// subscription) and "subconscious" (Subconscious's DeepSeek models).
 pub fn is_responses_protocol(fmt: Str) -> Bool {
-  fmt == "responses" || fmt == "gpt" || fmt == "subconscious"
+  fmt == "responses" || fmt == "gpt" || fmt == "chatgpt" || fmt == "subconscious"
 }
 
 /// The effort hxo uses for a model when none is set (`auto`): Anthropic's

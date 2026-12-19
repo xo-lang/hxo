@@ -428,6 +428,7 @@ fn setup_providers(os: Os, ui: SetupUi, all: Bool) -> Bool uses (env, fs, proc, 
   let presets = list_llm_presets(rt)
   if presets.is_empty() { return true }
   let have = fn(pr: LlmPreset) -> Bool uses (env, fs.read) {
+    if preset_uses_chatgpt_signin(pr) { return load_chatgpt_auth(os.fs, env_home(os.env) ?? "").signed_in() }
     if pr.api_key_env == "" { return false }
     if (os.env.get(pr.api_key_env) ?? "") != "" { return true }
     match global_cfg_root(os).get("env") {
@@ -480,6 +481,8 @@ fn setup_providers(os: Os, ui: SetupUi, all: Bool) -> Bool uses (env, fs, proc, 
       Ok(_) => {
         chosen.push(pr.name)
         any = true
+        // A browser sign-in needs a running session (chatgpt_login.xo).
+        if preset_uses_chatgpt_signin(pr) && !have(pr) { ui_say(os, ui, "${pr.name}: sign in with /login chatgpt once hxo starts.") }
       }
       Err(e) => ui_say(os, ui, "Could not save ${pr.name}: ${e}")
     }

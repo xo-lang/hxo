@@ -4,11 +4,12 @@
 //       `llm.provider.claude`     (Anthropic's own Messages API, llm_claude.xo)
 //       `llm.provider.subconscious` (Subconscious's DeepSeek models, Responses protocol)
 //       `llm.provider.gpt`        (OpenAI's own Responses API, llm_gpt.xo)
+//       `llm.provider.chatgpt`    (the same API on a ChatGPT subscription, chatgpt_login.xo)
 //       `llm.provider.openai`     (OpenAI Chat Completions `/v1/chat/completions`)
 //       `llm.provider.responses`  (Responses API `/v1/responses`)
 //   - Vendor preset plugins (`llm:preset:<name>`):
 //       `llm.preset.subconscious`, `llm.preset.anthropic`,
-//       `llm.preset.openai`, `llm.preset.local`
+//       `llm.preset.openai`, `llm.preset.chatgpt`, `llm.preset.local`
 //
 // Custom or external stdio plugins can register `llm:preset:<vendor>` and/or
 // `llm:provider:<custom>`, or shadow built-ins at higher priority (> 10).
@@ -198,6 +199,43 @@ pub fn openai_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
+/// A ChatGPT subscription instead of an API key (chatgpt_login.xo): no key,
+/// `/login chatgpt` signs in in the browser. The account's own model list
+/// (discovered at sign-in) replaces this one, which is opencode's fallback
+/// list of models a ChatGPT sign-in may use (2026-12-19).
+pub fn chatgpt_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.chatgpt", LlmPreset{
+    name: "chatgpt",
+    aliases: ["chatgpt-plus", "chatgpt-pro", "codex"],
+    description: "ChatGPT Plus/Pro subscription (sign in with ChatGPT)",
+    llm_url: CHATGPT_RESOURCE,
+    api_format: "chatgpt",
+    model: "gpt-6.3-astra",
+    models: [
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-5.6-luna",
+    ],
+    models_endpoint: "/models",
+    api_key_env: "",
+    // Codex and opencode send store: false; hxo sends the whole conversation each turn.
+    responses_stateful: false,
+    // Uncompressed bodies over about 1 MiB are refused; a refused gzip falls back (should_retry_uncompressed).
+    request_compression: "gzip",
+    max_tokens: 32768,
+    compact_budget_tokens: 180000,
+    order: 3,
+  })
+}
+
 pub fn local_preset_plugin() -> ambient.PluginSpec {
   llm_preset_plugin("llm.preset.local", LlmPreset{
     name: "local",
@@ -222,6 +260,7 @@ pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
   let _ = rt.mount(subconscious_preset_plugin()).ignore_err("mount subconscious preset")
   let _ = rt.mount(anthropic_preset_plugin()).ignore_err("mount anthropic preset")
   let _ = rt.mount(openai_preset_plugin()).ignore_err("mount openai preset")
+  let _ = rt.mount(chatgpt_preset_plugin()).ignore_err("mount chatgpt preset")
   let _ = rt.mount(local_preset_plugin()).ignore_err("mount local preset")
 }
 
@@ -339,10 +378,12 @@ pub enum LlmOp {
 
 pub struct LlmBridge {
   pub ch: Chan[LlmOp]
+  /// Serializes ChatGPT token refreshes (chatgpt_access_token).
+  pub chatgpt_lock: Mutex[Int]
 }
 
 pub fn new_llm_bridge() -> LlmBridge {
-  LlmBridge{ch: Chan.new(32)}
+  LlmBridge{ch: Chan.new(32), chatgpt_lock: Mutex.new(0)}
 }
 
 pub fn (lb: LlmBridge) stop() uses sync {
@@ -533,7 +574,7 @@ pub fn (lb: LlmBridge) list_models(api_fmt: Str, inp: json.Value) -> json.Value 
 /// Actor loop owning `net.dial` + `clock` effects for built-in LLM provider plugins.
 /// Spawns each call inside a structured scope so parallel subagents & daemon sessions
 /// stream concurrently without blocking one another.
-pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.dial, sync) {
+pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env, fs, net.dial, sync) {
   scope lsc {
     while true {
       match lb.ch.recv() {
@@ -547,21 +588,35 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
             if st.is_compression_disabled(eff_cfg.llm_url) {
               eff_cfg.request_compression = "none"
             }
-            let res = call_llm_cancellable(
-              os,
-              st,
-              req.sid,
-              req.turn,
-              cflag,
-              lchars,
-              eff_cfg,
-              req.sys_prompt,
-              req.reminder,
-              req.messages,
-              req.tools,
-              req.seed,
-              req.prev_rid,
-            )
+            let is_chatgpt = req.api_format == "chatgpt"
+            var res: Result[LlmReply, Str] = Err("not sent")
+            var tok_ok = true
+            if is_chatgpt {
+              match chatgpt_access_token(os, lb.chatgpt_lock) {
+                Ok(t) => eff_cfg.api_key = t
+                Err(e) => {
+                  res = Err(e)
+                  tok_ok = false
+                }
+              }
+            }
+            if tok_ok {
+              res = call_llm_cancellable(os, st, req.sid, req.turn, cflag, lchars, eff_cfg, req.sys_prompt, req.reminder, req.messages, req.tools, req.seed, req.prev_rid)
+            }
+            // A token the server no longer takes (revoked early, clock skew): refresh it once and send again.
+            let unauthorized = match res {
+              Err(e) => e.starts_with("LLM HTTP 401")
+              Ok(_) => false
+            }
+            if is_chatgpt && unauthorized {
+              match chatgpt_access_token(os, lb.chatgpt_lock, true) {
+                Ok(t) => {
+                  eff_cfg.api_key = t
+                  res = call_llm_cancellable(os, st, req.sid, req.turn, cflag, lchars, eff_cfg, req.sys_prompt, req.reminder, req.messages, req.tools, req.seed, req.prev_rid)
+                }
+                Err(e) => res = Err(e)
+              }
+            }
             match res {
               Ok(rep) => if rep.compression_fallback { st.disable_compression_for_url(eff_cfg.llm_url) }
               Err(_) => {}
@@ -571,7 +626,7 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, net.
         }
         Some(LlmOp.ListModels(api_format: api_fmt, llm_url: url, api_key: key, models_endpoint: ep, reply: rch)) => {
           lsc.spawn(fn() {
-            let res = fetch_provider_models(os.net, api_fmt, url, key, ep, 5)
+            let res = if api_fmt == "chatgpt" { fetch_chatgpt_models(os, lb.chatgpt_lock, url) } else { fetch_provider_models(os.net, api_fmt, url, key, ep, 5) }
             rch.send(res)
           })
         }
@@ -779,6 +834,23 @@ pub fn subconscious_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
       }, 10)
       let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}subconscious", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.list_models("subconscious", inp)
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+/// Built-in provider plugin for a ChatGPT subscription (`llm.provider.chatgpt`):
+/// OpenAI's Responses API with the sign-in's token (chatgpt_login.xo).
+pub fn chatgpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "llm.provider.chatgpt",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}chatgpt", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.exec_provider("chatgpt", inp)
+      }, 10)
+      let _ = ctx.provide_fn("${LLM_MODELS_PREFIX}chatgpt", fn(inp: json.Value) -> json.Value ! Str uses sync {
+        lb.list_models("chatgpt", inp)
       }, 10)
       Ok(())
     },

@@ -1546,9 +1546,9 @@ test "vendor-as-plugin llm:preset:* discovery, init, api_key resolution, and liv
   }))?
 
   let presets = list_llm_presets(rt)
-  expect(presets.len()) == 5
+  expect(presets.len()) == 6
   expect(presets[0].name) == "subconscious"
-  expect(presets[4].name) == "openrouter"
+  expect(presets[5].name) == "openrouter"
 
   // Alias lookup + init JSON generation work purely from mounted Ambient plugins.
   let (raw, _) = build_init_config_json("or", "", "", "", "sk-or-test-99", Some(rt))?

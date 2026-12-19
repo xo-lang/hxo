@@ -1,0 +1,586 @@
+// Provider "chatgpt": a ChatGPT subscription (Plus, Pro, Business) instead
+// of an API key, through OpenAI's token sharing for coding agents, as
+// opencode does it (packages/core/src/plugin/provider/chatgpt.ts, read
+// 2026-12-19). Design: knowledgebase/designs/chatgpt-subscription-login.md.
+//
+// - `/login chatgpt` opens auth.openai.com in a browser (PKCE, a one-time
+//   listener on 127.0.0.1 for the redirect). The first sign-in registers a
+//   client of the user's own (client_id `dynamic_agent_client`); the
+//   redirect brings back its id, which every later refresh uses.
+// - The browser may be on another computer than hxo (a daemon reached from
+//   a phone or a hub): its redirect to 127.0.0.1 then fails, and pasting
+//   that address (`/login chatgpt <address>`) finishes the sign-in.
+// - The tokens live in ~/.hxo/chatgpt-auth.json (mode 600). Requests go to
+//   the public Responses API (api.openai.com/v1) with the access token as
+//   the Bearer key; the LLM bridge (plugins_llm.xo) adds it to each request
+//   and refreshes it shortly before it expires, or once after a 401.
+use github.com/xo-lang/ambient
+use std/base64
+use std/crypto
+use std/http
+use std/json
+use std/path
+use std/url
+
+pub const CHATGPT_ISSUER = "https://auth.openai.com"
+pub const CHATGPT_AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
+pub const CHATGPT_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
+pub const CHATGPT_REVOKE_URL = "https://auth.openai.com/api/accounts/oauth/revoke"
+/// The API the tokens are for (the `resource` of every token request).
+pub const CHATGPT_RESOURCE = "https://api.openai.com/v1"
+/// The scope that lets the access token call the API on the subscription.
+pub const CHATGPT_SHARING_SCOPE = "chatgpt.tokens.use.direct"
+/// The client id of a first sign-in: OpenAI registers a client for this
+/// user and returns its id with the redirect.
+pub const CHATGPT_REGISTRATION_CLIENT = "dynamic_agent_client"
+/// The name OpenAI shows the user for the client it registers.
+pub const CHATGPT_AGENT_NAME = "hxo"
+/// A token this close to its expiry is refreshed before a request.
+pub const CHATGPT_REFRESH_EARLY_MS = 300000
+/// How long a sign-in waits for the browser.
+pub const CHATGPT_LOGIN_WAIT_MS = 600000
+
+/// The saved sign-in (~/.hxo/chatgpt-auth.json).
+pub struct ChatgptAuth {
+  /// The client OpenAI registered for this user; "" until the first sign-in.
+  pub client_id: Str = ""
+  pub access: Str = ""
+  pub refresh: Str = ""
+  /// When the access token expires (Unix milliseconds).
+  pub expires_ms: Int = 0
+  pub email: Str = ""
+  pub scopes: Str = ""
+  /// This computer's id for OpenAI (`ext_agent_host_id`), kept across sign-ins.
+  pub host_id: Str = ""
+}
+
+/// Whether a is a sign-in requests can use.
+pub fn (a: ChatgptAuth) signed_in() -> Bool { a.refresh != "" && a.client_id != "" }
+
+/// Whether preset pr signs in with ChatGPT instead of an API key.
+pub fn preset_uses_chatgpt_signin(pr: LlmPreset) -> Bool { pr.api_format == "chatgpt" }
+
+pub fn chatgpt_auth_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "chatgpt-auth.json") }
+
+pub fn decode_chatgpt_auth(raw: Str) -> ChatgptAuth {
+  let v = json.parse_value(raw) ?? _ => return ChatgptAuth{}
+  ChatgptAuth{
+    client_id: ambient.get_str(v, "client_id"),
+    access: ambient.get_str(v, "access_token"),
+    refresh: ambient.get_str(v, "refresh_token"),
+    expires_ms: ambient.get_int(v, "expires_ms", 0),
+    email: ambient.get_str(v, "email"),
+    scopes: ambient.get_str(v, "scope"),
+    host_id: ambient.get_str(v, "host_id"),
+  }
+}
+
+pub fn encode_chatgpt_auth(a: ChatgptAuth) -> Str {
+  ambient.jobj([
+    ("client_id", ambient.jstr(a.client_id)),
+    ("access_token", ambient.jstr(a.access)),
+    ("refresh_token", ambient.jstr(a.refresh)),
+    ("expires_ms", ambient.jint(a.expires_ms)),
+    ("email", ambient.jstr(a.email)),
+    ("scope", ambient.jstr(a.scopes)),
+    ("host_id", ambient.jstr(a.host_id)),
+  ]).encode()
+}
+
+/// The saved sign-in ({} when none).
+pub fn load_chatgpt_auth(fs: Fs, home: Str) -> ChatgptAuth uses fs.read {
+  if home == "" { return ChatgptAuth{} }
+  match fs.read_text(chatgpt_auth_path(home)) {
+    Ok(raw) => decode_chatgpt_auth(raw)
+    Err(_) => ChatgptAuth{}
+  }
+}
+
+/// Saves a, readable only by this user.
+pub fn save_chatgpt_auth(fs: Fs, home: Str, a: ChatgptAuth) -> () ! Str uses fs {
+  if home == "" { return Err("HOME is not set") }
+  let p = chatgpt_auth_path(home)
+  let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir ~/.hxo")
+  fs.write(p, encode_chatgpt_auth(a).bytes()) ?? e => return Err("save ${p}: ${e}")
+  let _ = fs.set_mode(p, 0o600).ignore_err("chmod chatgpt-auth.json")
+  Ok(())
+}
+
+/// A random URL-safe token (state, nonce, PKCE verifier).
+pub fn oauth_random(os: Os, n: Int = 32) -> Str uses rand {
+  base64.encode(os.rand.bytes(n), base64.Base64.RawUrl)
+}
+
+/// The PKCE S256 challenge of verifier.
+pub fn pkce_challenge(verifier: Str) -> Str {
+  base64.encode(crypto.sha256(verifier.bytes()), base64.Base64.RawUrl)
+}
+
+/// A random UUID (version 4) as a URN, for `ext_agent_host_id`.
+pub fn random_host_urn(os: Os) -> Str uses rand {
+  uuid_urn_from_hex(os.rand.bytes(16).to_hex())
+}
+
+/// The version 4 UUID URN of 32 random hex digits h.
+pub fn uuid_urn_from_hex(h: Str) -> Str {
+  let c = h[16..17]
+  let vr = if "0123".contains(c) { "8" } else if "4567".contains(c) { "9" } else if "89ab".contains(c) { "a" } else { "b" }
+  "urn:uuid:${h[0..8]}-${h[8..12]}-4${h[13..16]}-${vr}${h[17..20]}-${h[20..32]}"
+}
+
+/// The address the browser opens to sign in. A saved client id signs in
+/// again with the same client; none registers one (named CHATGPT_AGENT_NAME).
+pub fn chatgpt_authorize_url(redirect: Str, challenge: Str, state: Str, nonce: Str, client_id: Str, host_id: Str, email: Str) -> Str {
+  var q = url.values()
+  q.add("client_id", if client_id != "" { client_id } else { CHATGPT_REGISTRATION_CLIENT })
+  if client_id == "" { q.add("agent_name_hint", CHATGPT_AGENT_NAME) }
+  q.add("ext_agent_host_id", host_id)
+  if email != "" { q.add("login_hint", email) }
+  q.add("response_type", "code")
+  q.add("redirect_uri", redirect)
+  q.add("scope", "openid profile email offline_access resource.invoke ${CHATGPT_SHARING_SCOPE}")
+  q.add("resource", CHATGPT_RESOURCE)
+  q.add("state", state)
+  q.add("nonce", nonce)
+  q.add("code_challenge_method", "S256")
+  q.add("code_challenge", challenge)
+  "${CHATGPT_AUTHORIZE_URL}?${q.encode()}"
+}
+
+/// The claims of a JWT, unverified (None when it does not parse). The ID
+/// token comes straight from the token endpoint over TLS; hxo reads only
+/// its email and checks its nonce and audience.
+pub fn jwt_claims(tok: Str) -> json.Value? {
+  let parts = tok.split(".")
+  if parts.len() < 2 { return None }
+  let raw = base64.decode(parts[1], base64.Base64.RawUrl) ?? _ => return None
+  json.parse_value(raw.to_str_lossy()) ?? _ => None
+}
+
+/// Why a token request failed for good (the sign-in is gone), or "".
+pub fn chatgpt_grant_rejected(status: Int, body: Str) -> Bool {
+  (status == 400 || status == 401) && body.contains("invalid_grant")
+}
+
+/// POSTs form to the token endpoint; its JSON answer.
+fn chatgpt_token_post(net: Net, endpoint: Str, form: url.Values) -> json.Value ! Str uses net.dial {
+  let hdrs: Map[Str, Str] = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Accept": "application/json",
+    "User-Agent": "hxo",
+  }
+  let resp = http.client(net, 45s).send(http.new_request("POST", endpoint, hdrs, form.encode().bytes())) ?? e => return Err("POST ${endpoint}: ${e}")
+  let body = resp.body.to_str_lossy()
+  if resp.status < 200 || resp.status >= 300 {
+    if chatgpt_grant_rejected(resp.status, body) {
+      return Err("the ChatGPT sign-in has expired or was revoked; sign in again with /login chatgpt")
+    }
+    return Err("HTTP ${resp.status} from ${endpoint}: ${truncate_head_tail(body.trim(), 300)}")
+  }
+  json.parse_value(body) ?? e => Err("invalid JSON from ${endpoint}: ${e}")
+}
+
+/// prev with the tokens of a token answer v (a refresh may leave some out).
+pub fn chatgpt_auth_from_tokens(prev: ChatgptAuth, v: json.Value, now_ms: Int) -> ChatgptAuth {
+  var a = prev
+  let acc = ambient.get_str(v, "access_token")
+  if acc != "" { a.access = acc }
+  let rt = ambient.get_str(v, "refresh_token")
+  if rt != "" { a.refresh = rt }
+  a.expires_ms = now_ms + ambient.get_int(v, "expires_in", 3600) * 1000
+  let sc = ambient.get_str(v, "scope")
+  if sc != "" { a.scopes = sc }
+  a
+}
+
+/// Trades the redirect's code for tokens. The token must carry the sharing
+/// scope (the user may have declined it) and an ID token for this client
+/// and nonce.
+pub fn chatgpt_exchange(os: Os, prev: ChatgptAuth, code: Str, client_id: Str, redirect: Str, verifier: Str, nonce: Str) -> ChatgptAuth ! Str uses (clock, net.dial) {
+  var form = url.values()
+  form.add("grant_type", "authorization_code")
+  form.add("client_id", client_id)
+  form.add("code", code)
+  form.add("code_verifier", verifier)
+  form.add("redirect_uri", redirect)
+  form.add("resource", CHATGPT_RESOURCE)
+  let v = chatgpt_token_post(os.net, CHATGPT_TOKEN_URL, form)?
+  var a = chatgpt_auth_from_tokens(prev, v, os.clock.now().unix_millis())
+  a.client_id = client_id
+  if !str_list_contains(a.scopes.split(" "), CHATGPT_SHARING_SCOPE) {
+    return Err("ChatGPT sign-in finished without token sharing. Sign in again and allow it, or use /login openai with an API key.")
+  }
+  let idt = ambient.get_str(v, "id_token")
+  if idt == "" { return Err("ChatGPT sign-in did not return an ID token") }
+  match jwt_claims(idt) {
+    Some(c) => {
+      if ambient.get_str(c, "nonce") != nonce { return Err("the ChatGPT ID token is not for this sign-in (nonce)") }
+      let aud_ok = match c.get("aud") {
+        Some(json.Value.Str(s)) => s == client_id
+        Some(json.Value.List(xs)) => json_list_has_str(xs, client_id)
+        _ => false
+      }
+      if !aud_ok { return Err("the ChatGPT ID token is for another client") }
+      let em = ambient.get_str(c, "email")
+      if em != "" { a.email = em }
+    }
+    None => return Err("the ChatGPT ID token does not parse")
+  }
+  Ok(a)
+}
+
+fn json_list_has_str(xs: List[json.Value], want: Str) -> Bool {
+  for x in xs {
+    match x {
+      json.Value.Str(s) => if s == want { return true }
+      _ => {}
+    }
+  }
+  false
+}
+
+/// New tokens for a's refresh token.
+pub fn chatgpt_refresh(os: Os, a: ChatgptAuth) -> ChatgptAuth ! Str uses (clock, net.dial) {
+  if !a.signed_in() { return Err("not signed in to ChatGPT; sign in with /login chatgpt") }
+  var form = url.values()
+  form.add("grant_type", "refresh_token")
+  form.add("client_id", a.client_id)
+  form.add("refresh_token", a.refresh)
+  form.add("resource", CHATGPT_RESOURCE)
+  let v = chatgpt_token_post(os.net, CHATGPT_TOKEN_URL, form)?
+  Ok(chatgpt_auth_from_tokens(a, v, os.clock.now().unix_millis()))
+}
+
+/// Ends the sign-in at OpenAI (best effort, a few seconds at most).
+pub fn chatgpt_revoke(os: Os, a: ChatgptAuth) uses net.dial {
+  if !a.signed_in() { return }
+  var form = url.values()
+  form.add("token", a.refresh)
+  form.add("token_type_hint", "refresh_token")
+  form.add("client_id", a.client_id)
+  let hdrs: Map[Str, Str] = {"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "hxo"}
+  let _ = http.client(os.net, 5s).send(http.new_request("POST", CHATGPT_REVOKE_URL, hdrs, form.encode().bytes())).ignore_err("revoke chatgpt token")
+}
+
+/// An access token for a request: the saved one, refreshed first when it
+/// expires within CHATGPT_REFRESH_EARLY_MS or when force (after a 401).
+/// lock keeps two requests from refreshing at once: OpenAI rotates the
+/// refresh token, and a second use of the old one fails.
+pub fn chatgpt_access_token(os: Os, lock: Mutex[Int], force: Bool = false) -> Str ! Str uses (clock, env, fs, net.dial, sync) {
+  let home = env_home(os.env) ?? ""
+  let r: Result[Str, Str] = lock.with(fn(var _n: Int) -> Result[Str, Str] uses (clock, fs, net.dial) {
+    let a = load_chatgpt_auth(os.fs, home)
+    if !a.signed_in() { return Err("not signed in to ChatGPT; sign in with /login chatgpt") }
+    if !force && a.access != "" && a.expires_ms - os.clock.now().unix_millis() > CHATGPT_REFRESH_EARLY_MS {
+      return Ok(a.access)
+    }
+    match chatgpt_refresh(os, a) {
+      Ok(b) => match save_chatgpt_auth(os.fs, home, b) {
+        Ok(()) => Ok(b.access)
+        Err(e) => Err(e)
+      }
+      Err(e) => Err(e)
+    }
+  })
+  r
+}
+
+/// The models a ChatGPT sign-in may use, from its `GET /models` answer:
+/// `{"models": [{"slug", "visibility", "supported_in_api"}]}`, listed and
+/// usable through the API only. An answer in the usual `data` shape is read
+/// as it is.
+pub fn parse_chatgpt_models(raw: Str) -> List[Str] ! Str {
+  let v = json.parse_value(raw) ?? e => return Err("invalid models JSON: ${e}")
+  var out: List[Str] = []
+  match v.get("models") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let slug = ambient.get_str(it, "slug").trim()
+        if slug == "" { continue }
+        if ambient.get_str(it, "visibility") != "list" { continue }
+        if !ambient.get_bool(it, "supported_in_api", false) { continue }
+        if !str_list_contains(out, slug) { out.push(slug) }
+      }
+      return Ok(out)
+    }
+    _ => {}
+  }
+  parse_models_list_json(raw)
+}
+
+/// The models of the signed-in account.
+pub fn fetch_chatgpt_models(os: Os, lock: Mutex[Int], llm_url: Str) -> List[Str] ! Str uses (clock, env, fs, net.dial, sync) {
+  let tok = chatgpt_access_token(os, lock)?
+  var base = llm_url.trim()
+  while base.ends_with("/") { base = base[0..base.len() - 1] }
+  let u = "${base}/models"
+  let hdrs: Map[Str, Str] = {"Accept": "application/json", "User-Agent": "hxo", "Authorization": "Bearer ${tok}"}
+  let resp = http.client(os.net, 15s).send(http.new_request("GET", u, hdrs, b"")) ?? e => return Err("GET ${u}: ${e}")
+  let body = resp.body.to_str_lossy()
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("HTTP ${resp.status} from ${u}: ${truncate_head_tail(body.trim(), 200)}")
+  }
+  parse_chatgpt_models(body)
+}
+
+// ---- the sign-in ----
+
+/// A sign-in waiting for its browser.
+pub struct ChatgptPending {
+  pub id: Int
+  pub sid: Str
+  pub state: Str
+  pub nonce: Str
+  pub verifier: Str
+  pub redirect: Str
+  /// The redirect's code and client id once they came (from the listener
+  /// or a pasted address); an error the redirect brought; "" meanwhile.
+  pub code: Mutex[Str]
+  pub client_id: Mutex[Str]
+  pub error: Mutex[Str]
+  /// Set to end the wait (a newer sign-in, a logout).
+  pub cancel: Atomic[Bool]
+  /// The sign-in's outcome once it finished; "" meanwhile.
+  pub outcome: Mutex[Str]
+}
+
+/// The sign-in in progress, if any (one per process).
+pub struct ChatgptLogins {
+  pub cur: Mutex[ChatgptPending?]
+  pub seq: Atomic[Int]
+  /// Shared with the LLM bridge's refreshes when both are in one process.
+  pub lock: Mutex[Int]
+}
+
+pub fn new_chatgpt_logins(lock: Mutex[Int] = Mutex.new(0)) -> ChatgptLogins {
+  ChatgptLogins{cur: Mutex.new(None), seq: Atomic.new(0), lock: lock}
+}
+
+fn (l: ChatgptLogins) current() -> ChatgptPending? uses sync {
+  l.cur.with(fn(c: ChatgptPending?) -> ChatgptPending? { c })
+}
+
+/// The redirect's query parameters from a pasted address (or a bare query).
+pub fn parse_redirect_params(raw: Str) -> Map[Str, Str]? {
+  let s = raw.trim()
+  let q = match s.find("?") {
+    Some(i) => s[i + 1..s.len()]
+    None => if s.contains("code=") { s } else { return None }
+  }
+  let q2 = match q.find("#") {
+    Some(i) => q[0..i]
+    None => q
+  }
+  let vals = url.parse_query(q2) ?? _ => return None
+  var m: Map[Str, Str] = {}
+  for k in vals.keys() { m.put(k, vals.get(k) ?? "") }
+  Some(m)
+}
+
+/// Records a redirect's parameters on p; an error for a redirect of
+/// another sign-in.
+pub fn accept_redirect(p: ChatgptPending, q: Map[Str, Str]) -> () ! Str uses sync {
+  if (q.get("state") ?? "") != p.state {
+    return Err("this address is from another sign-in (state does not match); run /login chatgpt again")
+  }
+  let err = q.get("error_description") ?? (q.get("error") ?? "")
+  if err != "" {
+    let _ = p.error.with(fn(var e: Str) -> Int { e = err; 0 })
+    return Ok(())
+  }
+  let code = q.get("code") ?? ""
+  if code == "" { return Err("the address has no authorization code") }
+  let cid = q.get("client_id") ?? ""
+  let _ = p.client_id.with(fn(var c: Str) -> Int { c = cid; 0 })
+  let _ = p.code.with(fn(var c: Str) -> Int { c = code; 0 })
+  Ok(())
+}
+
+fn mutex_str(m: Mutex[Str]) -> Str uses sync { m.with(fn(s: Str) -> Str { s }) }
+
+fn callback_page(ok: Bool, msg: Str) -> http.Response {
+  let title = if ok { "Signed in to ChatGPT" } else { "ChatGPT sign-in failed" }
+  let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>${title}</title></head><body style=\"font-family:system-ui;max-width:32rem;margin:4rem auto\"><h1>${title}</h1><p>${html_escape(msg)}</p></body></html>"
+  http.Response{status: if ok { 200 } else { 400 }, headers: {"Content-Type": "text/html; charset=utf-8"}, body: body.bytes()}
+}
+
+fn html_escape(s: Str) -> Str {
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// `/login chatgpt [address]`. Without an address: starts a sign-in (ending
+/// any other), opens the browser and answers at once with the address to
+/// open; the sign-in finishes in the background and tells the session
+/// (event `login`). With the address the browser ended on: finishes the
+/// sign-in waiting for it.
+pub fn chatgpt_login_command(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  cfg_box: Mutex[HxoConfig],
+  logins: ChatgptLogins,
+  sid: Str,
+  pasted: Str,
+) -> (Bool, Str) uses (clock, env, fs, net.dial, net.listen, proc, rand, sync) {
+  if pasted.trim() != "" {
+    return finish_pasted(os, logins, pasted)
+  }
+  let home = env_home(os.env) ?? ""
+  var saved = load_chatgpt_auth(os.fs, home)
+  if saved.host_id == "" {
+    saved.host_id = random_host_urn(os)
+    let _ = save_chatgpt_auth(os.fs, home, saved).ignore_err("save chatgpt host id")
+  }
+  match logins.current() {
+    Some(old) => old.cancel.set(true)
+    None => {}
+  }
+  let ln = os.net.listen("127.0.0.1:0") ?? e => return (false, "could not listen on 127.0.0.1 for the browser's redirect: ${e}")
+  let redirect = "${loopback_base_url(ln.addr())}/auth/callback"
+  let p = ChatgptPending{
+    id: logins.seq.add(1),
+    sid: sid,
+    state: oauth_random(os),
+    nonce: oauth_random(os),
+    verifier: oauth_random(os, 48),
+    redirect: redirect,
+    code: Mutex.new(""),
+    client_id: Mutex.new(""),
+    error: Mutex.new(""),
+    cancel: Atomic.new(false),
+    outcome: Mutex.new(""),
+  }
+  let _ = logins.cur.with(fn(var c: ChatgptPending?) -> Int { c = Some(p); 0 })
+  // Signing in again with the saved client keeps its id (and its account).
+  let auth_url = chatgpt_authorize_url(redirect, pkce_challenge(p.verifier), p.state, p.nonce, saved.client_id, saved.host_id, saved.email)
+  var r = http.router()
+  r.handle("GET /auth/callback", fn(req: http.Request) -> http.Response ! Str uses sync {
+    let q = req.url.query
+    match accept_redirect(p, q) {
+      Ok(()) => {
+        let err = mutex_str(p.error)
+        if err != "" { Ok(callback_page(false, err)) } else { Ok(callback_page(true, "hxo is finishing the sign-in. You can close this tab.")) }
+      }
+      Err(e) => Ok(callback_page(false, e))
+    }
+  })
+  let stopper = http.stopper()
+  os.tasks.spawn_background(fn() uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+    scope wsc {
+      wsc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("chatgpt callback stop") })
+      let t0 = os.clock.now().unix_millis()
+      while mutex_str(p.code) == "" && mutex_str(p.error) == "" && !p.cancel.get() && os.clock.now().unix_millis() - t0 < CHATGPT_LOGIN_WAIT_MS {
+        os.clock.sleep(200ms)
+      }
+      // Let the browser get its page before the listener goes.
+      os.clock.sleep(500ms)
+      stopper.stop()
+    }
+    let outcome = finish_chatgpt_login(os, rt, st, cfg_box, logins, p)
+    let _ = p.outcome.with(fn(var o: Str) -> Int { o = outcome; 0 })
+    if outcome != "" { st.push_event(os.clock, p.sid, "login", 0, outcome) }
+  })
+  let opened = open_url_in_browser(os.proc, auth_url)
+  let how = if opened { "Your browser should open to sign in with ChatGPT. If it did not, open:" } else { "Open this address to sign in with ChatGPT:" }
+  (true, "${how}\n  ${auth_url}\nAfter you allow access, hxo finishes on its own. If the browser runs on another computer, its last page will not load: copy that page's address and run /login chatgpt <address>.")
+}
+
+fn finish_pasted(os: Os, logins: ChatgptLogins, pasted: Str) -> (Bool, Str) uses (clock, sync) {
+  let p = match logins.current() {
+    Some(x) => x
+    None => return (false, "no ChatGPT sign-in is waiting; run /login chatgpt first")
+  }
+  let q = match parse_redirect_params(pasted) {
+    Some(v) => v
+    None => return (false, "that is not the address the sign-in ended on (it has no ?code=...&state=...)")
+  }
+  match accept_redirect(p, q) {
+    Ok(()) => {}
+    Err(e) => return (false, e)
+  }
+  // The sign-in finishes on its own thread; wait for it to say how.
+  let t0 = os.clock.now().unix_millis()
+  while os.clock.now().unix_millis() - t0 < 60000 {
+    let o = mutex_str(p.outcome)
+    if o != "" { return (!o.starts_with("ChatGPT sign-in failed"), o) }
+    os.clock.sleep(100ms)
+  }
+  (true, "Finishing the ChatGPT sign-in...")
+}
+
+/// Trades the redirect for tokens, saves them, and switches p's session to
+/// provider chatgpt. Its message for the session ("" when canceled).
+fn finish_chatgpt_login(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  cfg_box: Mutex[HxoConfig],
+  logins: ChatgptLogins,
+  p: ChatgptPending,
+) -> Str uses (clock, env, fs, net.dial, proc, sync) {
+  let _ = logins.cur.with(fn(var c: ChatgptPending?) -> Int {
+    match c {
+      Some(x) => if x.id == p.id { c = None }
+      None => {}
+    }
+    0
+  })
+  let err = mutex_str(p.error)
+  if err != "" { return "ChatGPT sign-in failed: ${err}" }
+  let code = mutex_str(p.code)
+  if code == "" {
+    if p.cancel.get() { return "" }
+    return "ChatGPT sign-in failed: no answer from the browser within ${CHATGPT_LOGIN_WAIT_MS / 60000} minutes; run /login chatgpt again"
+  }
+  let home = env_home(os.env) ?? ""
+  let saved = load_chatgpt_auth(os.fs, home)
+  // A sign-in with the saved client may leave its id out of the redirect.
+  let got = mutex_str(p.client_id)
+  if saved.client_id != "" && got != "" && got != saved.client_id {
+    return "ChatGPT sign-in failed: ChatGPT returned another client than this computer's; run /logout chatgpt, then /login chatgpt"
+  }
+  let cid = if got != "" { got } else { saved.client_id }
+  if cid == "" { return "ChatGPT sign-in failed: ChatGPT did not return a client id; run /login chatgpt again" }
+  let ar: Result[ChatgptAuth, Str] = logins.lock.with(fn(var _n: Int) -> Result[ChatgptAuth, Str] uses (clock, fs, net.dial, sync) {
+    match chatgpt_exchange(os, saved, code, cid, p.redirect, p.verifier, p.nonce) {
+      Ok(b) => match save_chatgpt_auth(os.fs, home, b) {
+        Ok(()) => Ok(b)
+        Err(e) => Err(e)
+      }
+      Err(e) => Err(e)
+    }
+  })
+  let a = match ar {
+    Ok(x) => x
+    Err(e) => return "ChatGPT sign-in failed: ${e}"
+  }
+  let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, p.sid, "chatgpt")
+  let who = if a.email != "" { " as ${a.email}" } else { "" }
+  if ok { "Signed in to ChatGPT${who}. ${msg}" } else { "Signed in to ChatGPT${who}, but switching the session failed: ${msg}" }
+}
+
+/// `/logout chatgpt`: ends any sign-in in progress, revokes the refresh
+/// token and forgets the tokens and the client (a client takes only its own
+/// ChatGPT account, so the next sign-in registers a new one and may use
+/// another account). The host id stays.
+pub fn chatgpt_logout(os: Os, logins: ChatgptLogins) -> Str uses (env, fs, net.dial, sync) {
+  match logins.current() {
+    Some(p) => p.cancel.set(true)
+    None => {}
+  }
+  let home = env_home(os.env) ?? ""
+  let a = load_chatgpt_auth(os.fs, home)
+  if !a.signed_in() { return "not signed in to ChatGPT" }
+  chatgpt_revoke(os, a)
+  var b = a
+  b.access = ""
+  b.refresh = ""
+  b.expires_ms = 0
+  b.client_id = ""
+  b.email = ""
+  b.scopes = ""
+  match save_chatgpt_auth(os.fs, home, b) {
+    Ok(()) => "signed out of ChatGPT${if a.email != "" { " (${a.email})" } else { "" }}"
+    Err(e) => "signed out at OpenAI, but ${e}"
+  }
+}

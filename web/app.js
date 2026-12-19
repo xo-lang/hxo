@@ -4257,6 +4257,8 @@ function renderEvent(ev) {
     showThinking();
   } else if (ev.kind === 'compacted') {
     chatAdd({ type: 'card', label: '✻ Compacted:', color: 'var(--muted)', text: ev.message });
+  } else if (ev.kind === 'login') {
+    chatAdd({ type: 'card', label: '✳ Login:', color: 'var(--muted)', text: ev.message });
   } else if (ev.kind === 'llm_retry') {
     chatAdd({ type: 'card', label: '↻ Retry:', color: '#f2cc60', text: ev.message });
     showThinking();

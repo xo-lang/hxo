@@ -720,11 +720,13 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "llm.provider.claude", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.subconscious", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.gpt", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.provider.chatgpt", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.openai", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.provider.responses", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.subconscious", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.anthropic", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.openai", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.chatgpt", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.local", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
@@ -805,6 +807,10 @@ pub fn builtin_plugin_factories(
         name: "llm.provider.gpt",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { gpt_provider_plugin(lb) },
       })
+      facs.put("llm.provider.chatgpt", ambient.PluginFactory{
+        name: "llm.provider.chatgpt",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { chatgpt_provider_plugin(lb) },
+      })
       facs.put("llm.provider.openai", ambient.PluginFactory{
         name: "llm.provider.openai",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { openai_provider_plugin(lb) },
@@ -864,6 +870,10 @@ pub fn builtin_plugin_factories(
   facs.put("llm.preset.anthropic", ambient.PluginFactory{
     name: "llm.preset.anthropic",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { anthropic_preset_plugin() },
+  })
+  facs.put("llm.preset.chatgpt", ambient.PluginFactory{
+    name: "llm.preset.chatgpt",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { chatgpt_preset_plugin() },
   })
   facs.put("llm.preset.openai", ambient.PluginFactory{
     name: "llm.preset.openai",

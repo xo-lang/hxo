@@ -1710,7 +1710,9 @@ fn format_provider_auth_summary(env: Env, cur: HxoConfig, rt: ambient.Ambient) -
   for (idx, p) in presets.indexed() {
     let is_cur = cur.provider == p.name
     let mark = if is_cur { "*" } else { " " }
-    let key_status = if p.api_key_env == "" {
+    let key_status = if preset_uses_chatgpt_signin(p) {
+      "sign in with ChatGPT in the browser"
+    } else if p.api_key_env == "" {
       "no key needed"
     } else {
       let sh = (env.get(p.api_key_env) ?? "").trim()
@@ -2218,6 +2220,10 @@ pub fn apply_login_command(
           cur.fetched_models = live
           cur.fetched_by_provider.put(pr.name, live)
           fetched_note = " · discovered ${live.len()} models"
+          // A ChatGPT account offers only some models: one it lacks becomes its first.
+          if preset_uses_chatgpt_signin(pr) && !str_list_contains(live, cur.model) {
+            cur.model = live[0]
+          }
         }
       }
       Err(_) => {}
@@ -3842,6 +3848,12 @@ fn run_chat_plain(
           }
           if chosen != "" {
             match find_llm_preset(rt, chosen) {
+              Some(pr) if preset_uses_chatgpt_signin(pr) => {
+                // A browser sign-in, not a key (chatgpt_login.xo): the command bridge runs it.
+                let (_, res) = dispatch_ambient_command(rt, sid, "/login ${pr.name}", true)
+                let out_s = ambient.get_str(res, "output")
+                if out_s != "" { os.stdio.eprintln(out_s) }
+              }
               Some(pr) => {
                 var pasted = ""
                 if pr.api_key_env != "" {

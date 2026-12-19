@@ -188,7 +188,9 @@ pub fn model_picker_from_json(v: json.Value) -> tui.PickerMenu {
 pub fn provider_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> json.Value uses (env, sync) {
   var rows: List[json.Value] = []
   for p in list_llm_presets(rt) {
-    let key_status = if p.api_key_env == "" {
+    let key_status = if preset_uses_chatgpt_signin(p) {
+      "sign in with ChatGPT in the browser"
+    } else if p.api_key_env == "" {
       "no key needed"
     } else {
       let sh = (env.get(p.api_key_env) ?? "").trim()
