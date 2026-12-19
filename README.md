@@ -4,6 +4,21 @@ A coding agent harness written in [Xo](https://github.com/xo-lang) and built on 
 
 The terminal and Markdown/Mermaid rendering library is also published on its own as `github.com/xo-lang/hxo/tui`.
 
+<p align="center">
+  <img src="docs/images/web.png" alt="The Hxo Web UI: sessions from every computer in the sidebar, a session's work in the middle, and its files, team and background tasks on the right" width="100%">
+</p>
+
+<table>
+  <tr>
+    <td width="70%"><img src="docs/images/terminal.png" alt="The Hxo terminal UI answering a prompt, with the session's model, tools and Web UI link in the header"></td>
+    <td width="30%"><img src="docs/images/mobile.png" alt="The same session in the Web UI on a phone"></td>
+  </tr>
+  <tr>
+    <td align="center">The terminal UI</td>
+    <td align="center">The Web UI on a phone</td>
+  </tr>
+</table>
+
 ## Contents
 
 - [Install](#install)
