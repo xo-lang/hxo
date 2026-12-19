@@ -1,0 +1,70 @@
+// Tests for tool_result_cap.xo: one tool result never fills the context.
+use github.com/xo-lang/ambient
+use std/json
+use std/testing
+
+fn big(n: Int) -> Str {
+  var parts: List[Str] = []
+  var i = 0
+  while i < n {
+    parts.push("line ${i} of diagnostics")
+    i = i + 1
+  }
+  parts.join("\n")
+}
+
+test "tool result cap: default, config, half the compaction budget, floor" {
+  expect(tool_result_cap_chars(HxoConfig{compact_budget_chars: 0})) == TOOL_RESULT_MAX_CHARS
+  expect(tool_result_cap_chars(HxoConfig{compact_budget_chars: 176000})) == 88000
+  expect(tool_result_cap_chars(HxoConfig{compact_budget_chars: 0, tool_result_max_chars: 20000})) == 20000
+  expect(tool_result_cap_chars(HxoConfig{compact_budget_chars: 1000, tool_result_max_chars: 20000})) == 4096
+}
+
+test "tool result cap: a small result is unchanged" {
+  expect(capped_tool_result_text("ok", 4096, "/x")) == "ok"
+}
+
+test "tool result cap: a large result keeps head, tail and the file path within the cap" {
+  let txt = big(20000)
+  let out = capped_tool_result_text(txt, 8000, "/tmp/s/tool-results/t1.txt")
+  expect(out.len() <= 8000) == true
+  expect(out.starts_with("line 0 of diagnostics")) == true
+  expect(out.ends_with("line 19999 of diagnostics")) == true
+  expect(out.contains("/tmp/s/tool-results/t1.txt")) == true
+  expect(out.contains("${txt.len()} chars")) == true
+}
+
+test "tool result cap: the spill path keeps only safe characters of the id" {
+  expect(tool_result_spill_path("/s", "toolu_01../x")) == "/s/tool-results/toolu_01x.txt"
+  expect(tool_result_spill_path("/s", "../")) == "/s/tool-results/result.txt"
+}
+
+test "tool result cap: the newest oversized result in a history is cut too" {
+  let huge = big(50000)
+  let msgs: List[ChatMsg] = [
+    ChatMsg{role: "user", content: ambient.jstr("check llrt")},
+    ChatMsg{role: "assistant", content: ambient.jlist([ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr("t1")), ("name", ambient.jstr("check")), ("input", ambient.jobj([]))])])},
+    ChatMsg{role: "user", content: ambient.jlist([
+      ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("t1")), ("content", ambient.jstr(huge)), ("is_error", ambient.jbool(true))]),
+    ])},
+  ]
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = create_temp_dir(o.fs, temp_dir(o.env), "hxo-cap") ?? _ => fault("temp dir")
+    defer { let _ = o.fs.remove_all(dir).ignore_err("test cleanup") }
+    let (out, n) = cap_history_tool_results(o.fs, dir, msgs, 10000)
+    expect(n) == 1
+    expect(out.len()) == 3
+    let b = match out[2].content {
+      json.Value.List(bs) => bs[0]
+      _ => ambient.jobj([])
+    }
+    expect(ambient.get_str(b, "content").len() <= 10000) == true
+    expect(ambient.get_str(b, "tool_use_id")) == "t1"
+    expect(ambient.get_bool(b, "is_error", false)) == true
+    expect(o.fs.read_text("${dir}/tool-results/t1.txt") ?? _ => "") == huge
+    let (_, n2) = cap_history_tool_results(o.fs, dir, out, 10000)
+    expect(n2) == 0
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

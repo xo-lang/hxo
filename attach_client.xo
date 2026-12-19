@@ -292,6 +292,63 @@ fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str, ansi: Boo
   }
 }
 
+/// The `/rewind` picker items, newest first, from the server's points
+/// (plugins_commands.xo): the turn and its prompt, marked when compacted.
+pub fn rewind_picker_items(points: List[json.Value]) -> List[tui.PickerItem] {
+  var out: List[tui.PickerItem] = []
+  var i = points.len() - 1
+  while i >= 0 {
+    let p = points[i]
+    let t = ambient.get_int(p, "turn", 0)
+    let tag = if ambient.get_bool(p, "compacted", false) { " (compacted)" } else { "" }
+    out.push(tui.PickerItem{value: "${t}", label: "Turn ${t}${tag}", description: ambient.get_str(p, "prompt")})
+    i = i - 1
+  }
+  out
+}
+
+/// `/rewind` with no turn: the turns in a picker, newest first. A server too
+/// old to send the points prints its list instead.
+fn att_open_rewind_picker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared) uses (net.dial, stdio, sync) {
+  let io = os.stdio
+  let (ok, out_s, rv) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/rewind")
+  let pts = match rv.get("points") {
+    Some(json.Value.List(xs)) => xs
+    _ => {
+      emit_tui_cmd_output(io, scr, pal, out_s, ok)
+      return
+    }
+  }
+  if !ok || pts.is_empty() {
+    emit_tui_cmd_output(io, scr, pal, out_s, ok)
+    return
+  }
+  att_set_overlay(sh, Some(TuiOverlay.PickRewind))
+  scr.set_picker(io, pal, Some(tui.PickerMenu{title: "Rewind the conversation to before which turn?", subtitle: "The turn's prompt and everything after it go away; files the agent changed since go back.", items: rewind_picker_items(pts)}))
+}
+
+/// After a turn is picked: what the rewind does, then rewind, pick another, or cancel.
+fn att_preview_rewind(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, turn: Int) uses (net.dial, stdio, sync) {
+  let io = os.stdio
+  let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/rewind ${turn}")
+  if !ok {
+    emit_tui_cmd_output(io, scr, pal, out_s, false)
+    return
+  }
+  // The plan without its "Run /rewind N confirm" line: the picker asks instead.
+  var kept: List[Str] = []
+  for ln in out_s.split("\n") {
+    if !ln.starts_with("Run /rewind ") { kept.push(ln) }
+  }
+  emit_tui_cmd_output(io, scr, pal, kept.join("\n").trim(), true)
+  att_set_overlay(sh, Some(TuiOverlay.ConfirmRewind(turn: turn)))
+  scr.set_picker(io, pal, Some(tui.PickerMenu{title: "Rewind to before turn ${turn}? This cannot be undone.", items: [
+    tui.PickerItem{value: "rewind", label: "Rewind", description: ""},
+    tui.PickerItem{value: "pick", label: "Pick another turn", description: ""},
+    tui.PickerItem{value: "cancel", label: "Cancel", description: ""},
+  ]}))
+}
+
 /// `/connect [URL|remote|local|off]`: where this terminal publishes its
 /// sessions (Remote Control), changed while it runs. No argument: where now.
 fn att_connect(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, arg: Str) uses (net.dial, stdio, sync) {
@@ -1556,6 +1613,48 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
         _ => { let _ = att_picker_nav(io, scr, pal, k, 3) }
       }
     }
+    TuiOverlay.PickRewind => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          match Int.parse(chosen) {
+            Some(t) => att_preview_rewind(os, scr, pal, sh, t)
+            None => {}
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
+    TuiOverlay.ConfirmRewind(turn: rt_turn) => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, "[rewind] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? "cancel"
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          if chosen == "rewind" {
+            let (ok, out, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/rewind ${rt_turn} confirm")
+            emit_tui_cmd_output(io, scr, pal, out, ok)
+            att_sync_telemetry(os, scr, pal, sh)
+          } else if chosen == "pick" {
+            att_open_rewind_picker(os, scr, pal, sh)
+          } else {
+            emit_tui_cmd_output(io, scr, pal, "[rewind] canceled")
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 3) }
+      }
+    }
     TuiOverlay.ConfirmNew(task_ids: ids) => {
       match k {
         tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
@@ -1778,6 +1877,8 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
         tui.PickerItem{value: "cancel", label: "Cancel", description: "stay in this session", active: false},
       ]}))
     }
+  } else if cmd == "/rewind" && arg == "" {
+    att_open_rewind_picker(os, scr, pal, sh)
   } else if cmd == "/plan" && arg == "show" {
     let (ok, out_s, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/plan show")
     if ok {
@@ -2279,10 +2380,21 @@ fn run_attached_tui(
                     // Handled here (pickers, session switch).
                     att_sync_telemetry(os, scr, pal, sh)
                   } else if tr_exp.starts_with("/") && sp.image_paths.is_empty() {
-                    if is_compact_command(tr_exp) {
-                      emit_tui_cmd_output(os.stdio, scr, pal, "${pal.muted}Compacting the conversation…${pal.reset}")
+                    // /compact waits on the model for up to minutes: the spinner
+                    // (att_ticker) runs with its elapsed time until it answers.
+                    let compacting = is_compact_command(tr_exp) && !sh.busy.get()
+                    if compacting {
+                      let c_now = os.clock.now().unix_millis()
+                      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp = AttSpin{word: "Compacting", detail: "summarizing the conversation", start_ms: c_now}; 0 })
+                      sh.busy.set(true)
+                      scr.set_activity(os.stdio, pal, tui.format_spinner_line(0, "Compacting", "summarizing the conversation", 0, 0, pal), "")
                     }
                     let (ok, out_s, rv) = attached_slash_command(os.net, base_url, kb_sid, tr_exp, pal.ansi)
+                    if compacting {
+                      sh.busy.set(false)
+                      let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp = AttSpin{}; 0 })
+                      scr.set_activity(os.stdio, pal, "", "")
+                    }
                     if ambient.get_bool(rv, "handled", true) {
                       let nm = ambient.get_str(rv, "mode")
                       if nm != "" {

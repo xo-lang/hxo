@@ -331,6 +331,8 @@ Hooks, Bash, MCP servers, and language servers run with the environment of the t
 - **OpenAI** (format `gpt`): `POST /responses/compact`. The returned window (encrypted items) is kept whole and sent back as-is.
 - **Any other provider**, or when the native call fails: the model writes a summary from hxo's checkpoint prompt; with no model answering, a list of message snippets.
 
+One tool result is at most `tool_result_max_tokens` (default 25000, and at most half of `compact_budget_tokens`). A larger one is saved whole under the session's scratch folder (`tool-results/`), and the model gets its start, its end and the file's path to Grep or Read.
+
 Text after `/compact` steers the summary. A provider that cannot read another's block (after `/model` switches) gets the summary as text; an OpenAI window's encrypted part is readable only by OpenAI models. A resumed session shows one "Earlier conversation compacted" line where the summary sits.
 
 Switching the model keeps the conversation, but the next turn reads all of it uncached (each model has its own prompt cache), a model with a smaller compaction limit compacts it first, and another provider reads none of the earlier thinking. So in a conversation of `model_switch_confirm_tokens` or more (default 50000; 0 never asks), the terminal, the Web UI and the plain REPL say what the switch will do and offer **Switch**, **Compact, then switch** (the current model writes the summary) or **Cancel**. ChatGPT models compact at 90% of the context window the account's model list gives.

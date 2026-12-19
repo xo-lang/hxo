@@ -373,7 +373,15 @@ fn run_cmd_bridge_loop(
           let parts = arg.trim().split(" ").filter(fn(w: Str) -> Bool { w != "" })
           if parts.is_empty() {
             match st.get_session(sid) {
-              Some(s) => cmd_ok(format_rewind_points(rewind_points(s)))
+              Some(s) => {
+                // The text for a plain terminal, and the points for a picker.
+                let pts = rewind_points(s)
+                var pv: List[json.Value] = []
+                for p in pts {
+                  pv.push(ambient.jobj([("turn", ambient.jint(p.turn)), ("prompt", ambient.jstr(p.prompt)), ("compacted", ambient.jbool(p.compacted))]))
+                }
+                json_obj_set(cmd_ok(format_rewind_points(pts)), "points", ambient.jlist(pv))
+              }
               None => cmd_err("[rewind] session not found: ${sid}")
             }
           } else {

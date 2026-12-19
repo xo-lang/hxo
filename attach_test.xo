@@ -498,3 +498,25 @@ test "file links only for a daemon on this machine" {
   expect(att_daemon_is_local("http://hxo:tok@127.0.0.1:7799")) == true
   expect(att_daemon_is_local("https://relay.example.com")) == false
 }
+
+test "rewind picker: newest turn first, compacted turns marked" {
+  let pts = [
+    ambient.jobj([("turn", ambient.jint(3)), ("prompt", ambient.jstr("old")), ("compacted", ambient.jbool(true))]),
+    ambient.jobj([("turn", ambient.jint(9)), ("prompt", ambient.jstr("new")), ("compacted", ambient.jbool(false))]),
+  ]
+  let its = rewind_picker_items(pts)
+  expect(its.len()) == 2
+  expect(its[0].value) == "9"
+  expect(its[0].label) == "Turn 9"
+  expect(its[0].description) == "new"
+  expect(its[1].label) == "Turn 3 (compacted)"
+  expect(rewind_picker_items([]).is_empty()) == true
+}
+
+test "a message wakes an idle, canceled or failed session, not a running one" {
+  expect(session_wakeable("idle")) == true
+  expect(session_wakeable("canceled")) == true
+  expect(session_wakeable("error")) == true
+  expect(session_wakeable("running")) == false
+  expect(session_wakeable("waiting_approval")) == false
+}

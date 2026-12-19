@@ -521,9 +521,20 @@ fn first_line_of(m: ChatMsg) -> Str {
     _ => ""
   }
   let tr = strip_hook_context_blocks(raw).trim()
-  let ln = match tr.find("\n") {
-    Some(i) => tr[0..i]
-    None => tr
+  let lines = tr.split("\n")
+  var ln = if lines.is_empty() { "" } else { lines[0].trim() }
+  // A harness notice ("[Background task completed — bg-34]:") says what it
+  // is on its first line and what happened on the next: show both.
+  if ln.starts_with("[") && ln.ends_with("]:") {
+    var i = 1
+    while i < lines.len() {
+      let nx = lines[i].trim()
+      if nx != "" {
+        ln = "${ln} ${nx}"
+        break
+      }
+      i = i + 1
+    }
   }
   truncate_head_tail(ln, 90)
 }

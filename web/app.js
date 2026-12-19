@@ -4122,6 +4122,9 @@ function addWork(step, ts) {
     chatAdd({ type: 'step', step });
     return;
   }
+  // Opening a "Worked" group shows one line per step: Bash calls and diffs,
+  // open by default inline, start closed here too.
+  step.open = false;
   const t = ts || Date.now();
   const cur = state.workId && chatSig.value.find((i) => i.id === state.workId);
   if (!cur) {

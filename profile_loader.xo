@@ -42,6 +42,8 @@ pub struct HxoProfileDoc {
   pub max_tokens: Int = 0
   pub has_compact_budget_chars: Bool = false
   pub compact_budget_chars: Int = 0
+  pub has_tool_result_max_chars: Bool = false
+  pub tool_result_max_chars: Int = 0
   pub has_context_limit_tokens: Bool = false
   pub context_limit_tokens: Int = 0
   pub has_warn_limit_tokens: Bool = false
@@ -188,6 +190,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("compact_budget_chars") {
     Some(json.Value.Int(n)) => if n >= 0 { doc.has_compact_budget_chars = true; doc.compact_budget_chars = n }
+    _ => {}
+  }
+  match v.get("tool_result_max_tokens") {
+    Some(json.Value.Int(n)) => if n >= 0 { doc.has_tool_result_max_chars = true; doc.tool_result_max_chars = n * 4 }
     _ => {}
   }
   match v.get("compact_limit_tokens") {
@@ -515,6 +521,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_max_turns { cfg.max_turns = doc.max_turns }
   if doc.has_max_tokens { cfg.max_tokens = doc.max_tokens }
   if doc.has_compact_budget_chars { cfg.compact_budget_chars = doc.compact_budget_chars }
+  if doc.has_tool_result_max_chars { cfg.tool_result_max_chars = doc.tool_result_max_chars }
   if doc.has_context_limit_tokens { cfg.context_limit_tokens = doc.context_limit_tokens }
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
   if doc.has_model_switch_confirm_tokens { cfg.model_switch_confirm_tokens = doc.model_switch_confirm_tokens }

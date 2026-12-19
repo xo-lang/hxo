@@ -2416,6 +2416,10 @@ enum TuiOverlay {
   /// A model switch in a long conversation (model_switch.xo): switch,
   /// compact then switch, or cancel. save: also make it the default.
   ConfirmModel(value: Str, save: Bool)
+  /// `/rewind`: pick the turn to go back to (newest first).
+  PickRewind
+  /// `/rewind` after a turn is picked and its plan shown: rewind or cancel.
+  ConfirmRewind(turn: Int)
 }
 
 fn init_ask_multi_sel(q: AskQuestion, prev_ans: Str = "") -> List[Bool] {
@@ -4003,7 +4007,7 @@ fn run_daemon_inbox_waker(
       None => true
     }
     for ss in st.list_sessions() {
-      if ss.status != "idle" || ss.id == skip_sid { continue }
+      if !session_wakeable(ss.status) || ss.id == skip_sid { continue }
       // Another hxo process is running this session: its messages stay in
       // the mailbox for that process (or for this one once the turn ends).
       if session_run_locked(os.fs, st, ss.id) { continue }

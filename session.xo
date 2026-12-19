@@ -1057,6 +1057,13 @@ pub fn session_host_path(st: SessionStore, sid: Str) -> Str {
   path.join(path.join(d, "active"), "${sid}.host")
 }
 
+/// Whether a message may start a turn in a session with this status: idle,
+/// or a last turn that was canceled or failed (left so until a new turn
+/// runs). Not running, nor waiting for an approval.
+pub fn session_wakeable(status: Str) -> Bool {
+  status == "idle" || status == "canceled" || status == "error"
+}
+
 /// Makes this process the session's host (and refreshes its heartbeat).
 pub fn claim_session_host(fs: Fs, clock: Clock, st: SessionStore, sid: Str) uses (clock, fs, sync) {
   let tag = st.get_host_tag()

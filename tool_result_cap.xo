@@ -1,0 +1,104 @@
+// The most of one tool result the conversation keeps. A larger result (an MCP
+// check that printed 4.9 MB of diagnostics on 2026-12-19) is saved whole to the
+// session's scratch dir and the model gets its head, its tail and the file's
+// path to Read or Grep. Compaction never trims the newest messages, so without
+// this one oversized result could push every request past the model's limit.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+/// The default cap on one tool result, in chars (~25K tokens).
+pub const TOOL_RESULT_MAX_CHARS: Int = 100000
+
+/// The cap for cfg: tool_result_max_chars (0: TOOL_RESULT_MAX_CHARS), at most
+/// half the compaction budget when there is one, never under 4096.
+pub fn tool_result_cap_chars(cfg: HxoConfig) -> Int {
+  var cap = if cfg.tool_result_max_chars > 0 { cfg.tool_result_max_chars } else { TOOL_RESULT_MAX_CHARS }
+  if cfg.compact_budget_chars > 0 && cap > cfg.compact_budget_chars / 2 { cap = cfg.compact_budget_chars / 2 }
+  if cap < 4096 { 4096 } else { cap }
+}
+
+/// The file a capped result of tool call tool_use_id is saved to.
+pub fn tool_result_spill_path(scratch_dir: Str, tool_use_id: Str) -> Str {
+  var id = ""
+  for r in tool_use_id.runes() {
+    if r.utf8_len() == 1 && (r.is_letter() || r.is_digit() || r == '_' || r == '-') { id = "${id}${r}" }
+  }
+  if id == "" { id = "result" }
+  path.join(path.join(scratch_dir, "tool-results"), "${id}.txt")
+}
+
+/// txt cut to cap chars: its head and tail around a note saying how much was
+/// left out and where the whole text is (spill_path; "" when it could not be saved).
+pub fn capped_tool_result_text(txt: Str, cap: Int, spill_path: Str) -> Str {
+  if txt.len() <= cap { return txt }
+  let where = if spill_path != "" {
+    "The whole result is saved at ${spill_path}: use Grep or Read with an offset on it rather than asking for it again."
+  } else {
+    "The whole result could not be saved: run the tool again with a narrower request."
+  }
+  let note = "\n\n[tool result was ${txt.len()} chars, over the ${cap}-char limit; the middle is left out. ${where}]\n\n"
+  let room = cap - note.len()
+  let keep = if room < 256 { 256 } else { room }
+  let bs = txt.bytes()
+  var h_end = (keep * 2) / 5
+  while h_end > 0 && (Int(bs[h_end]) & 0xC0) == 0x80 { h_end = h_end - 1 }
+  var t_start = txt.len() - (keep - (keep * 2) / 5)
+  while t_start < txt.len() && (Int(bs[t_start]) & 0xC0) == 0x80 { t_start = t_start + 1 }
+  "${txt[0..h_end]}${note}${txt[t_start..txt.len()]}"
+}
+
+/// txt as the conversation keeps it: whole when within cap, else saved to
+/// the session's scratch dir and cut (capped_tool_result_text).
+pub fn cap_tool_result(fs: Fs, scratch_dir: Str, tool_use_id: Str, txt: Str, cap: Int) -> Str uses fs {
+  if cap <= 0 || txt.len() <= cap { return txt }
+  var saved = ""
+  if scratch_dir != "" {
+    let p = tool_result_spill_path(scratch_dir, tool_use_id)
+    let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir tool-results")
+    if fs.write(p, txt.bytes()).is_ok() { saved = p }
+  }
+  capped_tool_result_text(txt, cap, saved)
+}
+
+/// msgs with every tool result over cap cut (cap_tool_result), wherever it
+/// is: also the newest, which the compactor and checkpoint compaction keep
+/// whole. For a history saved before the cap, or a cap since lowered. Returns
+/// the new history and how many results were cut.
+pub fn cap_history_tool_results(fs: Fs, scratch_dir: Str, msgs: List[ChatMsg], cap: Int) -> (List[ChatMsg], Int) uses fs {
+  if cap <= 0 { return (msgs, 0) }
+  var n = 0
+  var out: List[ChatMsg] = []
+  for m in msgs {
+    let blks = match m.content {
+      json.Value.List(bs) => bs
+      _ => {
+        out.push(m)
+        continue
+      }
+    }
+    var changed = false
+    var nb: List[json.Value] = []
+    for b in blks {
+      if ambient.get_str(b, "type") == "tool_result" {
+        let txt = ambient.get_str(b, "content")
+        if txt.len() > cap {
+          let cut = cap_tool_result(fs, scratch_dir, ambient.get_str(b, "tool_use_id"), txt, cap)
+          var fields: List[(Str, json.Value)] = [
+            ("type", ambient.jstr("tool_result")),
+            ("tool_use_id", ambient.jstr(ambient.get_str(b, "tool_use_id"))),
+            ("content", ambient.jstr(cut)),
+          ]
+          if ambient.get_bool(b, "is_error", false) { fields.push(("is_error", ambient.jbool(true))) }
+          nb.push(ambient.jobj(fields))
+          changed = true
+          n = n + 1
+          continue
+        }
+      }
+      nb.push(b)
+    }
+    out.push(if changed { ChatMsg{role: m.role, content: ambient.jlist(nb)} } else { m })
+  }
+  (out, n)
+}

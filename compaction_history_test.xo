@@ -254,3 +254,22 @@ test "trimmed tool results keep their full text for the history" {
   let pc3 = rewind_plan(c, 3) ?? e => { expect(e) == ""; return }
   expect(pc3.unpruned.is_empty()) == true
 }
+
+test "rewind points: a harness notice shows the line after its header" {
+  var offs: Map[Int, Int] = {}
+  offs.put(1, 0)
+  offs.put(2, 2)
+  let s = Session{
+    id: "s1",
+    workspace: "/w",
+    cancel_flag: Atomic.new(false),
+    live_stream_chars: Atomic.new(0),
+    messages: [hu("fix the parser"), ha("done"), hu("[Background task completed — bg-34]:\n\nxw: job c1-2495: pass"), ha("ok")],
+    turn_msg_offsets: offs,
+    turns: 2,
+  }
+  let pts = rewind_points(s)
+  expect(pts.len()) == 2
+  expect(pts[0].prompt) == "fix the parser"
+  expect(pts[1].prompt) == "[Background task completed — bg-34]: xw: job c1-2495: pass"
+}

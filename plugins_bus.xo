@@ -338,7 +338,7 @@ pub fn deliver_peer_message(
             match st.get_session(tid) {
               Some(ts) => {
                 // Running in another hxo process: the message waits in the inbox for that turn.
-                if ts.status == "idle" && !session_run_locked(os.fs, st, tid) && session_host_elsewhere(os.fs, os.clock, st, tid) == "" {
+                if session_wakeable(ts.status) && !session_run_locked(os.fs, st, tid) && session_host_elsewhere(os.fs, os.clock, st, tid) == "" {
                   // Drain the just-enqueued inbox so the prompt isn't delivered twice, and trigger a turn.
                   let _ = st.drain_agent_inbox(tid)
                   let wake_prompt = "[Message from agent ${from_label}]:\n${msg_body}"

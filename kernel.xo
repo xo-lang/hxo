@@ -1045,6 +1045,8 @@ fn run_hxo_turn_held(
   // Keys from the config never reach the model through a tool result
   // (a `cat ~/.hxo/config.json` sent them to the provider on 2026-12-15).
   let secret_vals = config_secret_values(cfg)
+  // One tool result never fills the context on its own (tool_result_cap.xo).
+  let result_cap = tool_result_cap_chars(cfg)
   // The "relative paths resolved from" note is given once per folder in a turn.
   var noted_rebase = ""
   let turn_start_offset = s.messages.len()
@@ -1117,7 +1119,18 @@ fn run_hxo_turn_held(
     var tool_map: Map[Str, ToolDef] = {}
     for td in tools { tool_map.put(td.name, td) }
 
-    // 2. Stage-1 deterministic tool-result pruner (model-free, runs before `before_turn`).
+    // 2. No tool result over the cap anywhere, also the newest, which the
+    // pruner and checkpoint compaction keep whole (tool_result_cap.xo).
+    let (capped_ms, n_capped) = cap_history_tool_results(os.fs, session_scratch_dir(cfg.state_dir, sid), s.messages, result_cap)
+    if n_capped > 0 {
+      // Not kept in unpruned: the whole text is in the spill file.
+      s.messages = capped_ms
+      s.last_response_id = ""
+      s.synced_msg_count = 0
+      st.push_event(os.clock, sid, "compacted", s.turns, "Cut ${n_capped} tool result(s) over ${result_cap} chars")
+    }
+
+    // Stage-1 deterministic tool-result pruner (model-free, runs before `before_turn`).
     let cur_chars = messages_char_len(s.messages)
     if cfg.compact_budget_chars > 0 && cur_chars > cfg.compact_budget_chars {
       let (pruned_ms, n_comp) = run_stage1_compactor(rt, s.messages, cfg.compact_budget_chars, false)
@@ -1626,6 +1639,7 @@ fn run_hxo_turn_held(
           ])
           let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
           out_txt = ambient.get_str(at_out, "output")
+          out_txt = cap_tool_result(os.fs, session_scratch_dir(cfg.state_dir, sid), c.id, out_txt, result_cap)
           let is_err = ambient.get_bool(at_out, "is_error", is_tool_error_text(c.name, out_txt))
           let is_diff_tool = c.name == "Edit" || c.name == "Write" || c.name == "ApplyPatch"
           let done_txt = if is_diff_tool { truncate_head_lines(out_txt, 1600) } else { truncate_head_tail(out_txt, 800) }
@@ -1781,6 +1795,7 @@ fn run_hxo_turn_held(
       ])
       let at_out = rt.run_pipeline("after_tool", at_in) ?? _ => at_in
       out_txt = ambient.get_str(at_out, "output")
+      out_txt = cap_tool_result(os.fs, session_scratch_dir(cfg.state_dir, sid), c.id, out_txt, result_cap)
       let is_err = ambient.get_bool(at_out, "is_error", !permitted || is_tool_error_text(c.name, out_txt))
       let is_diff_tool = c.name == "Edit" || c.name == "Write" || c.name == "ApplyPatch"
       let done_txt = if is_diff_tool { truncate_head_lines(out_txt, 1600) } else { truncate_head_tail(out_txt, 800) }
