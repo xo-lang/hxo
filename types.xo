@@ -84,6 +84,9 @@ pub struct HxoConfig {
   pub models: List[Str] = []
   pub fetched_models: List[Str] = []
   pub fetched_by_provider: Map[Str, List[Str]] = {}
+  /// Never saved: ~/.hxo/chatgpt-auth.json holds a sign-in (chatgpt_login.xo),
+  /// so provider chatgpt counts as logged in (its models show in /model).
+  pub chatgpt_signed_in: Bool = false
   pub models_strict: Bool = false
   pub allowed_dirs: List[Str] = []
   pub disallowed_dirs: List[Str] = []
@@ -168,6 +171,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     models: models_copy,
     fetched_models: fetched_copy,
     fetched_by_provider: fetched_by_prov_copy,
+    chatgpt_signed_in: c.chatgpt_signed_in,
     models_strict: c.models_strict,
     allowed_dirs: allowed_copy,
     disallowed_dirs: disallowed_copy,

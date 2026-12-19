@@ -134,3 +134,22 @@ test "call_llm sends a chatgpt request with the token and session headers" uses 
   }, os)
   expect(rc) == 0
 }
+
+test "a ChatGPT sign-in puts provider chatgpt's models in /model from another provider" uses (env, sync) {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  mount_builtin_llm_presets(rt)
+  var cur = HxoConfig{provider: "anthropic", llm_url: "https://api.anthropic.com/v1", api_format: "claude", model: "claude-opus-5-5"}
+  var names: List[Str] = []
+  for p in authenticated_llm_presets(os.env, cur, rt) { names.push(p.name) }
+  expect(str_list_contains(names, "chatgpt")) == false
+  cur.chatgpt_signed_in = true
+  names = []
+  for p in authenticated_llm_presets(os.env, cur, rt) { names.push(p.name) }
+  expect(str_list_contains(names, "chatgpt")) == true
+  var found = false
+  for mc in collect_unified_models(os.env, cur, rt) {
+    if mc.provider == "chatgpt" && mc.model == "gpt-6.3-astra" { found = true }
+  }
+  expect(found) == true
+  expect(cur.clone_config().chatgpt_signed_in) == true
+}

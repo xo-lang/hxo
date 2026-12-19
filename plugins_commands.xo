@@ -243,6 +243,7 @@ fn run_cmd_bridge_loop(
     match cb.ch.recv() {
       Some(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch)) => {
         let pal = if ansi { active_cli_palette(rt) } else { tui.CliPalette{} }
+        if name == "model" || name == "login" || name == "logout" { refresh_chatgpt_signed_in(os, cfg_box) }
         let cur_cfg = session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box))
         if name == "compact" {
           compact_ch.send(CmdOp.Exec(name: name, sid: sid, arg: arg, ansi: ansi, reply: rch))
@@ -344,7 +345,7 @@ fn run_cmd_bridge_loop(
           let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, arg)
           if ok { cmd_ok(msg) } else { cmd_err("[login] ${msg}") }
         } else if name == "logout" && (login_arg_is_chatgpt(rt, arg) || (arg.trim() == "" && wire_format(cur_cfg) == "chatgpt")) {
-          let out = chatgpt_logout(os, logins)
+          let out = chatgpt_logout(os, logins, cfg_box)
           let (ok, msg) = apply_logout_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, "chatgpt")
           if ok { cmd_ok("${out}. ${msg}") } else { cmd_err("[logout] ${out}. ${msg}") }
         } else if name == "logout" {

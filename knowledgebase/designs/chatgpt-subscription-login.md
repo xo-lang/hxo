@@ -1,6 +1,7 @@
 # ChatGPT subscription login: provider `chatgpt`
 
-Status: Built (2026-12-19), not yet tried against a live ChatGPT account.
+Status: Built (2026-12-19). The owner signed in and used it on a live
+account the same day.
 Code: `chatgpt_login.xo`, `build_chatgpt_payload` in `llm_gpt.xo`, the
 LLM bridge in `plugins_llm.xo`; tests: `chatgpt_login_test.xo`.
 
@@ -74,6 +75,15 @@ read 2026-12-19). opencode used to sign in the way the Codex CLI does
   each model that is `visibility: "list"` with `supported_in_api: true`.
   After sign-in, a session model the account lacks becomes the account's
   first model. The preset's list is opencode's fallback list.
+- Signed in counts as logged in: `/model` lists another provider's models
+  only for providers with credentials (`preset_has_credentials`). Provider
+  `chatgpt` has no key, so `HxoConfig.chatgpt_signed_in` (never saved)
+  stands in for one. It is read from the auth file at startup and again
+  before `/model`, `/login` and `/logout`, `GET /models` and `GET /health`
+  (the Web UI's model menu): a terminal and the daemon are separate
+  processes, and either may have signed in since the other started. Without
+  it, a session that started on another provider showed no ChatGPT models
+  after a restart, though the sign-in was still saved (found 2026-12-19).
 
 ## Turned down
 
@@ -85,9 +95,6 @@ read 2026-12-19). opencode used to sign in the way the Codex CLI does
 
 ## Open
 
-- Not yet run against a live account. Until it has been, the first real
-  sign-in is the test of the authorize parameters, the client id coming
-  back on the redirect, the `/models` shape, and the gzip bodies.
 - Cost: `/cost` prices these models as the API would. A subscription pays
   nothing per token (opencode shows no cost).
 - Errors with codes `subscription_sharing_*` (usage limit, not eligible)

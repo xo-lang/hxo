@@ -554,16 +554,39 @@ fn finish_chatgpt_login(
     Ok(x) => x
     Err(e) => return "ChatGPT sign-in failed: ${e}"
   }
+  set_chatgpt_signed_in(cfg_box, true)
   let (ok, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, p.sid, "chatgpt")
   let who = if a.email != "" { " as ${a.email}" } else { "" }
   if ok { "Signed in to ChatGPT${who}. ${msg}" } else { "Signed in to ChatGPT${who}, but switching the session failed: ${msg}" }
+}
+
+/// Whether this user is signed in to ChatGPT now. Read again before model
+/// lists and commands: a terminal and the daemon are separate processes, and
+/// either may have signed in or out since the other started.
+pub fn chatgpt_signed_in_now(os: Os) -> Bool uses (env, fs.read) {
+  load_chatgpt_auth(os.fs, env_home(os.env) ?? "").signed_in()
+}
+
+/// Brings cfg_box's chatgpt_signed_in up to date with the auth file.
+pub fn refresh_chatgpt_signed_in(os: Os, cfg_box: Mutex[HxoConfig]) uses (env, fs.read, sync) {
+  let now = chatgpt_signed_in_now(os)
+  if read_cfg_box(cfg_box).chatgpt_signed_in != now { set_chatgpt_signed_in(cfg_box, now) }
+}
+
+/// Marks the process's config as signed in to ChatGPT or not (/model lists
+/// provider chatgpt's models only when signed in).
+pub fn set_chatgpt_signed_in(cfg_box: Mutex[HxoConfig], v: Bool) uses sync {
+  var c = read_cfg_box(cfg_box)
+  c.chatgpt_signed_in = v
+  write_cfg_box(cfg_box, c)
 }
 
 /// `/logout chatgpt`: ends any sign-in in progress, revokes the refresh
 /// token and forgets the tokens and the client (a client takes only its own
 /// ChatGPT account, so the next sign-in registers a new one and may use
 /// another account). The host id stays.
-pub fn chatgpt_logout(os: Os, logins: ChatgptLogins) -> Str uses (env, fs, net.dial, sync) {
+pub fn chatgpt_logout(os: Os, logins: ChatgptLogins, cfg_box: Mutex[HxoConfig]) -> Str uses (env, fs, net.dial, sync) {
+  set_chatgpt_signed_in(cfg_box, false)
   match logins.current() {
     Some(p) => p.cancel.set(true)
     None => {}

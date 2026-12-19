@@ -463,6 +463,7 @@ pub fn build_daemon_router(
       Some(cb) => read_cfg_box(cb)
       None => cfg
     }
+    cur.chatgpt_signed_in = chatgpt_signed_in_now(os)
     let (n_tot, n_prov) = discover_all_authenticated_models(os.env, rt, cur, refresh)
     if n_tot > 0 {
       match cfg_box {
@@ -954,10 +955,12 @@ pub fn build_daemon_router(
 
   r.handle("GET /health", fn(_req: http.Request) -> http.Response ! Str {
     let tools = active_tool_defs(rt)
-    let cur_cfg = match cfg_box {
+    var cur_cfg = match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg
     }
+    // The Web UI's model menu lists provider chatgpt's models only when signed in.
+    cur_cfg.chatgpt_signed_in = chatgpt_signed_in_now(os)
     let asid = match active_sid_box {
       Some(m) => m.with(fn(v: Str) -> Str { v })
       None => ""

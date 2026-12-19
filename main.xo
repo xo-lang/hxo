@@ -706,6 +706,7 @@ fn run_with_runtime(
   // Windows: the shell the Bash tool runs, named in every prompt.
   var cfg_run = cfg.clone_config()
   cfg_run.win_shell = windows_prompt_shell(os.fs, os.env)
+  cfg_run.chatgpt_signed_in = load_chatgpt_auth(os.fs, env_home(os.env) ?? "").signed_in()
   let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg_run)
   let bridge = ext_os_bridge ?? new_os_bridge()
   let sub_bridge = new_subagent_bridge()
@@ -1741,6 +1742,10 @@ pub struct ModelChoice {
 fn preset_has_credentials(env: Env, cur: HxoConfig, p: LlmPreset) -> Bool uses env {
   if cur.provider != "" && p.name == cur.provider {
     return true
+  }
+  // No key: the sign-in in ~/.hxo/chatgpt-auth.json (chatgpt_login.xo).
+  if preset_uses_chatgpt_signin(p) {
+    return cur.chatgpt_signed_in
   }
   if p.api_key_env == "" {
     return false
