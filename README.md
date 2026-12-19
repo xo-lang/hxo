@@ -19,8 +19,33 @@ The terminal and Markdown/Mermaid rendering library is also published on its own
   </tr>
 </table>
 
+## Modes
+
+### Where sessions run
+
+| Mode | Start it with | Who runs the sessions | Where you see them |
+|---|---|---|---|
+| Connected (default) | `hxo` | The terminal | The terminal, plus this computer's daemon Web UI and its hub |
+| Solo | `hxo --solo`, or `connection: solo` | The terminal | The terminal, and its own Web UI if you turn it on |
+| Daemon | `hxo daemon start`, or `hxo daemon install` (at login) | The daemon, for sessions started in its Web UI | Its Web UI, and its hub if it has one. One per computer |
+| Hub | `hxo hub` (for example on Fly.io) | The hub, for sessions started on it | One Web UI for every computer connected to it, desktop or phone. Computers are approved in a browser |
+| Attach | `hxo --attach URL\|NAME` | The daemon or hub at URL | The terminal is only a screen for it |
+
+A connected terminal still runs its own sessions (its tools, MCP servers and model calls); connecting shares where they are seen and driven, not where they run.
+
+### What the agent may do
+
+`Shift+Tab` cycles the mode of a session; `hxo setup` sets the default.
+
+| Mode | Behavior |
+|---|---|
+| `ask` | Every tool is available; edits, commands and other changes wait for your approval |
+| `edit` | Works on its own, within each tool's permission (`allow`, `approval`, `ask`, `block`) |
+| `plan` | Reads and researches only; changes are refused. It writes a plan for you to approve |
+
 ## Contents
 
+- [Modes](#modes)
 - [Install](#install)
 - [Usage](#usage)
 - [Web UI and Remote Control](#web-ui-and-remote-control)
