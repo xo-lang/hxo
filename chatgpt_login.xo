@@ -290,8 +290,16 @@ pub fn chatgpt_access_token(os: Os, lock: Mutex[Int], force: Bool = false) -> St
 /// usable through the API only. An answer in the usual `data` shape is read
 /// as it is.
 pub fn parse_chatgpt_models(raw: Str) -> List[Str] ! Str {
+  let (ms, _) = parse_chatgpt_models_ctx(raw)?
+  Ok(ms)
+}
+
+/// parse_chatgpt_models, with each model's `context_window` (tokens) where
+/// the answer gives one.
+pub fn parse_chatgpt_models_ctx(raw: Str) -> (List[Str], Map[Str, Int]) ! Str {
   let v = json.parse_value(raw) ?? e => return Err("invalid models JSON: ${e}")
   var out: List[Str] = []
+  var ctx: Map[Str, Int] = {}
   match v.get("models") {
     Some(json.Value.List(items)) => {
       for it in items {
@@ -300,16 +308,73 @@ pub fn parse_chatgpt_models(raw: Str) -> List[Str] ! Str {
         if ambient.get_str(it, "visibility") != "list" { continue }
         if !ambient.get_bool(it, "supported_in_api", false) { continue }
         if !str_list_contains(out, slug) { out.push(slug) }
+        let cw = ambient.get_int(it, "context_window", 0)
+        if cw > 0 { ctx.put(slug, cw) }
       }
-      return Ok(out)
+      return Ok((out, ctx))
     }
     _ => {}
   }
-  parse_models_list_json(raw)
+  Ok((parse_models_list_json(raw)?, ctx))
 }
 
-/// The models of the signed-in account.
-pub fn fetch_chatgpt_models(os: Os, lock: Mutex[Int], llm_url: Str) -> List[Str] ! Str uses (clock, env, fs, net.dial, sync) {
+pub fn chatgpt_models_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "chatgpt-models.json") }
+
+/// The saved context windows ({} when none).
+pub fn load_chatgpt_model_contexts(fs: Fs, home: Str) -> Map[Str, Int] uses fs.read {
+  var out: Map[Str, Int] = {}
+  if home == "" { return out }
+  let raw = fs.read_text(chatgpt_models_path(home)) ?? _ => return out
+  match json.parse_value(raw) {
+    Ok(json.Value.Object(kv)) => {
+      for (k, v) in kv {
+        match v {
+          json.Value.Int(n) => if n > 0 { out.put(k, n) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Remembers ctx in st and on disk (a later process starts with it).
+pub fn save_chatgpt_model_contexts(fs: Fs, home: Str, st: SessionStore, ctx: Map[Str, Int]) uses (fs, sync) {
+  if ctx.is_empty() { return }
+  let _ = st.model_contexts.with(fn(var m: Map[Str, Int]) -> Int {
+    for (k, v) in ctx { m.put(k, v) }
+    0
+  })
+  if home == "" { return }
+  var fields: List[(Str, json.Value)] = []
+  let all = st.model_contexts.with(fn(m: Map[Str, Int]) -> Map[Str, Int] { m })
+  for (k, v) in all { fields.push((k, ambient.jint(v))) }
+  let p = chatgpt_models_path(home)
+  let _ = fs.write(p, ambient.jobj(fields).encode().bytes()).ignore_err("save chatgpt models")
+}
+
+/// The context window of ChatGPT model m in tokens (0: unknown).
+pub fn chatgpt_model_context(st: SessionStore, m: Str) -> Int uses sync {
+  st.model_contexts.with(fn(x: Map[Str, Int]) -> Int { x.get(m) ?? 0 })
+}
+
+/// cfg with the compaction limit and context size of its ChatGPT model when
+/// the account's model list gave its context window: the limit is 90% of
+/// the window, as the anthropic preset's 360K of 400K. Other formats, and
+/// models with no known window, keep the preset's.
+pub fn with_model_context(st: SessionStore, cfg: HxoConfig) -> HxoConfig uses sync {
+  if wire_format(cfg) != "chatgpt" { return cfg }
+  let cw = chatgpt_model_context(st, cfg.model)
+  if cw <= 0 { return cfg }
+  var c = cfg
+  c.context_limit_tokens = cw
+  c.compact_budget_chars = cw * 9 / 10 * 4
+  c
+}
+
+/// The models of the signed-in account (their context windows go to st).
+pub fn fetch_chatgpt_models(os: Os, st: SessionStore, lock: Mutex[Int], llm_url: Str) -> List[Str] ! Str uses (clock, env, fs, net.dial, sync) {
   let tok = chatgpt_access_token(os, lock)?
   var base = llm_url.trim()
   while base.ends_with("/") { base = base[0..base.len() - 1] }
@@ -320,7 +385,9 @@ pub fn fetch_chatgpt_models(os: Os, lock: Mutex[Int], llm_url: Str) -> List[Str]
   if resp.status < 200 || resp.status >= 300 {
     return Err("HTTP ${resp.status} from ${u}: ${truncate_head_tail(body.trim(), 200)}")
   }
-  parse_chatgpt_models(body)
+  let (ms, ctx) = parse_chatgpt_models_ctx(body)?
+  save_chatgpt_model_contexts(os.fs, env_home(os.env) ?? "", st, ctx)
+  Ok(ms)
 }
 
 // ---- the sign-in ----

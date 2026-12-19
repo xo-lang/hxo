@@ -158,6 +158,9 @@ pub struct SessionStore {
   /// Notifications and badges (push.xo): a session that finishes or waits
   /// on the person makes a note here.
   pub push: PushHub = new_push_hub()
+  /// ChatGPT model -> its context window in tokens, from the account's model
+  /// list (chatgpt_login.xo; saved in ~/.hxo/chatgpt-models.json).
+  pub model_contexts: Mutex[Map[Str, Int]] = Mutex.new({})
   sessions: Mutex[Map[Str, Session]]
   approvals: Mutex[Map[Str, ApprovalRequest]]
   questions: Mutex[Map[Str, PendingQuestion]]

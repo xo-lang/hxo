@@ -707,6 +707,8 @@ fn run_with_runtime(
   var cfg_run = cfg.clone_config()
   cfg_run.win_shell = windows_prompt_shell(os.fs, os.env)
   cfg_run.chatgpt_signed_in = load_chatgpt_auth(os.fs, env_home(os.env) ?? "").signed_in()
+  let saved_ctx = load_chatgpt_model_contexts(os.fs, env_home(os.env) ?? "")
+  let _ = st.model_contexts.with(fn(var m: Map[Str, Int]) -> Int { m = saved_ctx; 0 })
   let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg_run)
   let bridge = ext_os_bridge ?? new_os_bridge()
   let sub_bridge = new_subagent_bridge()
@@ -1968,7 +1970,8 @@ pub fn session_run_cfg(env: Env, rt: ambient.Ambient, st: SessionStore, sid: Str
     }
     None => {}
   }
-  c
+  // A ChatGPT model's own context window, when known (chatgpt_login.xo).
+  with_model_context(st, c)
 }
 
 fn format_models_overview(env: Env, cur: HxoConfig, rt: ambient.Ambient, refresh_note: Str = "") -> Str uses (env, sync) {
@@ -2410,6 +2413,9 @@ enum TuiOverlay {
   Config(tab: Int, changed: List[Str])
   /// `/new` with background tasks running: stop them, keep them, or cancel.
   ConfirmNew(task_ids: List[Str])
+  /// A model switch in a long conversation (model_switch.xo): switch,
+  /// compact then switch, or cancel. save: also make it the default.
+  ConfirmModel(value: Str, save: Bool)
 }
 
 fn init_ask_multi_sel(q: AskQuestion, prev_ans: Str = "") -> List[Bool] {
@@ -3876,6 +3882,36 @@ fn run_chat_plain(
             }
           }
           continue
+        }
+      }
+      // A model switch in a long conversation asks first (model_switch.xo).
+      if raw_ln.starts_with("/model ") && os.stdio.stdin_is_tty() {
+        let marg = raw_ln["/model ".len()..raw_ln.len()].trim()
+        match st.get_session(sid) {
+          Some(ms) => {
+            var mcur = session_run_cfg(os.env, rt, st, sid, read_cfg_box(cfg_box))
+            mcur.chatgpt_signed_in = chatgpt_signed_in_now(os)
+            let mtok = if ms.messages.is_empty() { 0 } else { compute_context_breakdown(os.fs, rt, ms, mcur, env_home(os.env) ?? "").total_tokens }
+            let mc = check_model_switch(os.env, rt, st, mcur, mtok, marg)
+            if mc.ask {
+              os.stdio.eprintln(mc.title)
+              for l in mc.lines { os.stdio.eprintln("  ${l}") }
+              os.stdio.eprint("[s]witch, [c]ompact then switch, or Enter to cancel: ")
+              let ans = match (os.stdio.read_line() ?? _ => None) {
+                Some(a) => a.trim().to_lower()
+                None => ""
+              }
+              if ans == "c" || ans == "compact" {
+                let (_, cres) = dispatch_ambient_command(rt, sid, "/compact", true)
+                let cout = ambient.get_str(cres, "output")
+                if cout != "" { os.stdio.eprintln(cout) }
+              } else if ans != "s" && ans != "switch" {
+                os.stdio.eprintln("[model] canceled")
+                continue
+              }
+            }
+          }
+          None => {}
         }
       }
       let (cmd_handled, cmd_res) = dispatch_ambient_command(rt, sid, raw_ln, true)

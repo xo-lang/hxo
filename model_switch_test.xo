@@ -1,0 +1,77 @@
+// Tests for model_switch.xo and ChatGPT's per-model context windows.
+use github.com/xo-lang/ambient
+
+fn switch_rt() -> ambient.Ambient uses sync {
+  let rt = ambient.new_ambient({"mode": "edit"})
+  mount_builtin_llm_presets(rt)
+  rt
+}
+
+fn switch_claude_cfg() -> HxoConfig {
+  HxoConfig{provider: "anthropic", llm_url: "https://api.anthropic.com/v1", api_format: "claude", model: "claude-opus-5-5", compact_budget_chars: 360000 * 4, chatgpt_signed_in: true}
+}
+
+test "a model switch asks only past the threshold and only for another model" uses (env, sync) {
+  let rt = switch_rt()
+  let st = new_session_store("")
+  let cur = switch_claude_cfg()
+  expect(check_model_switch(os.env, rt, st, cur, 20000, "chatgpt gpt-6.3-astra").ask) == false
+  expect(check_model_switch(os.env, rt, st, cur, 212000, "claude-opus-5-5").ask) == false
+  expect(check_model_switch(os.env, rt, st, cur, 212000, "save").ask) == false
+  var off = cur
+  off.model_switch_confirm_tokens = 0
+  expect(check_model_switch(os.env, rt, st, off, 212000, "chatgpt gpt-6.3-astra").ask) == false
+}
+
+test "switching a long Claude conversation to ChatGPT names the cache, the compaction and the thinking" uses (env, sync) {
+  let rt = switch_rt()
+  let st = new_session_store("")
+  let c = check_model_switch(os.env, rt, st, switch_claude_cfg(), 212000, "chatgpt gpt-6.3-astra")
+  expect(c.ask) == true
+  expect(c.to_provider) == "chatgpt"
+  expect(c.to_model) == "gpt-6.3-astra"
+  expect(c.to_budget) == 180000
+  let all = c.lines.join("\n")
+  expect(all.contains("uncached")) == true
+  expect(all.contains("compaction limit")) == true
+  expect(all.contains("thinking")) == true
+  let pm = model_switch_picker(c)
+  expect(pm.items.len()) == 3
+  expect(pm.items[0].value) == "switch"
+  expect(pm.items[1].value) == "compact"
+  expect(pm.items[2].value) == "cancel"
+  let back = decode_model_switch_check(encode_model_switch_check(c))
+  expect(back.ask) == true
+  expect(back.lines.len()) == c.lines.len()
+}
+
+test "a known ChatGPT context window sets the compaction limit" uses (env, sync) {
+  let rt = switch_rt()
+  let st = new_session_store("")
+  let _ = st.model_contexts.with(fn(var m: Map[Str, Int]) -> Int { m.put("gpt-6.3-astra", 400000); 0 })
+  let c = check_model_switch(os.env, rt, st, switch_claude_cfg(), 212000, "chatgpt gpt-6.3-astra")
+  expect(c.to_budget) == 360000
+  expect(c.lines.join("\n").contains("compaction limit")) == false
+  let cg = HxoConfig{provider: "chatgpt", api_format: "chatgpt", model: "gpt-6.3-astra", compact_budget_chars: 720000}
+  let w = with_model_context(st, cg)
+  expect(w.context_limit_tokens) == 400000
+  expect(w.compact_budget_chars) == 360000 * 4
+  // Other formats keep their own.
+  expect(with_model_context(st, switch_claude_cfg()).compact_budget_chars) == 360000 * 4
+}
+
+test "within one provider family the thinking line is left out" uses (env, sync) {
+  let rt = switch_rt()
+  let st = new_session_store("")
+  let c = check_model_switch(os.env, rt, st, switch_claude_cfg(), 212000, "anthropic claude-sonnet-4-6")
+  expect(c.ask) == true
+  expect(c.lines.join("\n").contains("thinking")) == false
+}
+
+test "the account's model list gives each model's context window" {
+  let raw = "{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"visibility\":\"list\",\"supported_in_api\":true,\"context_window\":400000},{\"slug\":\"gpt-6-luna\",\"visibility\":\"list\",\"supported_in_api\":true}]}"
+  let (ms, ctx) = parse_chatgpt_models_ctx(raw) ?? e => fault(e)
+  expect(ms) == ["gpt-6.3-astra", "gpt-6-luna"]
+  expect(ctx.get("gpt-6.3-astra")) == Some(400000)
+  expect(ctx.get("gpt-6-luna")) == None
+}

@@ -1843,6 +1843,26 @@ pub fn build_daemon_router(
     }
   })
 
+  // What `/model TO` would do to this session's conversation, and whether to
+  // ask first (model_switch.xo). The terminal and the Web UI call it before a switch.
+  r.handle("GET /sessions/{id}/model-switch-check", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let to = (req.query("to") ?? "").trim()
+    match ensure_session_loaded(os, st, sid) {
+      Some(s) => {
+        let base = match cfg_box {
+          Some(cb) => read_cfg_box(cb)
+          None => cfg
+        }
+        var cur = session_run_cfg(os.env, rt, st, sid, base)
+        cur.chatgpt_signed_in = chatgpt_signed_in_now(os)
+        let tokens = if s.messages.is_empty() { 0 } else { compute_context_breakdown(os.fs, rt, s, cur, env_home(os.env) ?? "").total_tokens }
+        Ok(json_resp(200, encode_model_switch_check(check_model_switch(os.env, rt, st, cur, tokens, to)).encode()))
+      }
+      None => Ok(json_err(404, "session not found: ${sid}"))
+    }
+  })
+
   r.handle("GET /sessions/{id}/context", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
     match ensure_session_loaded(os, st, sid) {

@@ -1314,7 +1314,24 @@ fn att_login_provider(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSh
   }
 }
 
+/// Switches to chosen, asking first when the conversation is long enough
+/// (model_switch.xo); a server too old for the check switches at once.
 fn att_switch_model(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, chosen: Str, save: Bool) uses (net.dial, stdio, sync) {
+  match att_get(os, sh, "/sessions/${att_sid(sh)}/model-switch-check?to=${url_encode_query(chosen)}", 30000) {
+    Some(v) => {
+      let c = decode_model_switch_check(v)
+      if c.ask {
+        att_set_overlay(sh, Some(TuiOverlay.ConfirmModel(value: chosen, save: save)))
+        scr.set_picker(os.stdio, pal, Some(model_switch_picker(c)))
+        return
+      }
+    }
+    None => {}
+  }
+  att_switch_model_now(os, scr, pal, sh, chosen, save)
+}
+
+fn att_switch_model_now(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, chosen: Str, save: Bool) uses (net.dial, stdio, sync) {
   let sid = att_sid(sh)
   let (ok, out, _) = attached_slash_command(os.net, sh.base_url, sid, "/model ${chosen}")
   if !ok {
@@ -1512,6 +1529,31 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
           att_set_prefix(os, scr, pal, sh, psid, chosen == "reuse")
         }
         _ => { let _ = att_picker_nav(io, scr, pal, k, 2) }
+      }
+    }
+    TuiOverlay.ConfirmModel(value: mv, save: msave) => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          emit_tui_cmd_output(io, scr, pal, "[model] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? "cancel"
+          att_set_overlay(sh, None)
+          scr.set_picker(io, pal, None)
+          if chosen == "switch" {
+            att_switch_model_now(os, scr, pal, sh, mv, msave)
+          } else if chosen == "compact" {
+            emit_tui_cmd_output(io, scr, pal, "Compacting before the switch...")
+            let (ok, out, _) = attached_slash_command(os.net, sh.base_url, att_sid(sh), "/compact")
+            emit_tui_cmd_output(io, scr, pal, out, ok)
+            if ok { att_switch_model_now(os, scr, pal, sh, mv, msave) } else { emit_tui_cmd_output(io, scr, pal, "[model] not switched: the compaction failed", false) }
+          } else {
+            emit_tui_cmd_output(io, scr, pal, "[model] canceled")
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 3) }
       }
     }
     TuiOverlay.ConfirmNew(task_ids: ids) => {
@@ -1774,6 +1816,9 @@ fn att_local_command(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSha
     scr.set_picker(io, pal, Some(build_effort_picker(cur, cur_eff)))
   } else if cmd == "/model" && (arg == "" || arg.to_lower() == "refresh") {
     att_open_model_picker(os, scr, pal, sh, arg != "")
+  } else if cmd == "/model" && !arg.to_lower().starts_with("save") {
+    // A typed switch asks first too, in a long conversation.
+    att_switch_model(os, scr, pal, sh, arg, false)
   } else if cmd == "/login" && arg == "" {
     match att_get(os, sh, "/providers") {
       Some(pv) => {

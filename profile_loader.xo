@@ -45,6 +45,8 @@ pub struct HxoProfileDoc {
   pub has_context_limit_tokens: Bool = false
   pub context_limit_tokens: Int = 0
   pub has_warn_limit_tokens: Bool = false
+  pub has_model_switch_confirm_tokens: Bool = false
+  pub model_switch_confirm_tokens: Int = 0
   pub parallel_display: Str = ""
   /// "tool_permissions": {TOOL: allow|approval|ask|block}.
   pub tool_permissions: Map[Str, Str] = {}
@@ -220,6 +222,11 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("parallel_display") {
     Some(json.Value.Str(s)) => if s.trim() == "tree" || s.trim() == "flat" { doc.parallel_display = s.trim() }
+    _ => {}
+  }
+  // 0 never asks before a model switch.
+  match v.get("model_switch_confirm_tokens") {
+    Some(json.Value.Int(n)) => { doc.has_model_switch_confirm_tokens = true; doc.model_switch_confirm_tokens = if n > 0 { n } else { 0 } }
     _ => {}
   }
   // Empty or 0 turns the context notice off.
@@ -510,6 +517,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_compact_budget_chars { cfg.compact_budget_chars = doc.compact_budget_chars }
   if doc.has_context_limit_tokens { cfg.context_limit_tokens = doc.context_limit_tokens }
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
+  if doc.has_model_switch_confirm_tokens { cfg.model_switch_confirm_tokens = doc.model_switch_confirm_tokens }
   if doc.parallel_display != "" { cfg.parallel_display = doc.parallel_display }
   // A project file's tool permissions override the global file's.
   let proj_doc = cfg.workspace != "" && doc.label.starts_with("${cfg.workspace.trim_suffix("/")}/")

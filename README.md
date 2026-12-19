@@ -308,6 +308,8 @@ Hooks, Bash, MCP servers, and language servers run with the environment of the t
 
 Text after `/compact` steers the summary. A provider that cannot read another's block (after `/model` switches) gets the summary as text; an OpenAI window's encrypted part is readable only by OpenAI models. A resumed session shows one "Earlier conversation compacted" line where the summary sits.
 
+Switching the model keeps the conversation, but the next turn reads all of it uncached (each model has its own prompt cache), a model with a smaller compaction limit compacts it first, and another provider reads none of the earlier thinking. So in a conversation of `model_switch_confirm_tokens` or more (default 50000; 0 never asks), the terminal, the Web UI and the plain REPL say what the switch will do and offer **Switch**, **Compact, then switch** (the current model writes the summary) or **Cancel**. ChatGPT models compact at 90% of the context window the account's model list gives.
+
 Compaction changes only what the model sees. The session file keeps every message a compaction replaced, and the full text of tool results the size-budget trim cut (results over 8 KB outside the last 6 messages, cut to their first 4 KB and last 1 KB), so `/resume` and the Web UI show the whole conversation, and `/rewind` can go back into it.
 
 ### Rewind

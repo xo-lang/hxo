@@ -2746,6 +2746,30 @@ async function pickModel(model, effort, provider) {
     syncComposerOpts();
     return true;
   }
+  // A long conversation asks first (model_switch.xo): switch, compact then switch, or cancel.
+  if (model) {
+    const to = provider ? `${provider} ${model}` : model;
+    const chk = await api(`/sessions/${encodeURIComponent(state.sid)}/model-switch-check?to=${encodeURIComponent(to)}`);
+    if (chk.ok && chk.data && chk.data.ask) {
+      const pick = await uiDialog({
+        title: chk.data.title,
+        message: (chk.data.lines || []).join('\n'),
+        okLabel: 'Switch',
+        extraLabel: 'Compact, then switch',
+      });
+      if (!pick) return false;
+      if (pick === 'extra') {
+        chatNote('Compacting before the switch...');
+        const cr = await api(`/sessions/${encodeURIComponent(state.sid)}/compact`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ instructions: '' }),
+        });
+        if (!cr.ok) { chatNote(`✕ Not switched: the compaction failed: ${(cr.data && cr.data.error) || ''}`); return false; }
+        chatNote(`✓ Compacted context: ${cr.data.before_tokens}t → ${cr.data.after_tokens}t`);
+      }
+    }
+  }
   const body = { session_id: state.sid };
   if (model) body.model = model;
   if (model && provider) body.provider = provider;
@@ -3152,7 +3176,7 @@ function uiSelect(host, opts) {
   });
 }
 
-function uiDialog({ title, message = '', input = null, okLabel = 'OK', cancelLabel = 'Cancel', danger = false }) {
+function uiDialog({ title, message = '', input = null, okLabel = 'OK', cancelLabel = 'Cancel', danger = false, extraLabel = '' }) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
     const wrap = document.createElement('div');
@@ -3163,6 +3187,7 @@ function uiDialog({ title, message = '', input = null, okLabel = 'OK', cancelLab
       (input ? `<input class="ui-dialog-input" name="v" autocomplete="off" spellcheck="false" placeholder="${esc(input.placeholder || '')}"/>` : '') +
       '<div class="ui-dialog-btns">' +
       (cancelLabel ? `<button type="button" class="btn ui-dialog-cancel">${esc(cancelLabel)}</button>` : '') +
+      (extraLabel ? `<button type="button" class="btn ui-dialog-extra">${esc(extraLabel)}</button>` : '') +
       `<button type="submit" class="btn ${danger ? 'btn-danger' : 'btn-accent'}">${esc(okLabel)}</button></div></form>`;
     const form = wrap.querySelector('form');
     const field = form.elements.v;
@@ -3179,6 +3204,9 @@ function uiDialog({ title, message = '', input = null, okLabel = 'OK', cancelLab
     wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) cancel(); });
     const cb = form.querySelector('.ui-dialog-cancel');
     if (cb) cb.addEventListener('click', cancel);
+    // A third choice (extraLabel) resolves to 'extra'.
+    const xb = form.querySelector('.ui-dialog-extra');
+    if (xb) xb.addEventListener('click', () => done('extra'));
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       if (!input) return done(true);

@@ -59,6 +59,9 @@ pub struct HxoConfig {
   pub context_limit_tokens: Int = 0
   /// Tokens at which the turn meter tells the model how full its context is (0: never).
   pub warn_limit_tokens: Int = 0
+  /// Ask before switching the model of a conversation this many tokens long
+  /// or longer (model_switch.xo); 0 never asks.
+  pub model_switch_confirm_tokens: Int = 50000
   /// How a terminal shows a parallel batch of tool calls: "tree" (a header
   /// naming the batch, each call a branch with its result) or "flat" (one
   /// line per call above its result).
@@ -154,6 +157,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     compact_budget_chars: c.compact_budget_chars,
     context_limit_tokens: c.context_limit_tokens,
     warn_limit_tokens: c.warn_limit_tokens,
+    model_switch_confirm_tokens: c.model_switch_confirm_tokens,
     parallel_display: c.parallel_display,
     ask_user_mode: c.ask_user_mode,
     bash_cwd: c.bash_cwd,

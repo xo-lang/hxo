@@ -997,9 +997,11 @@ pub fn run_hxo_turn(
   st: SessionStore,
   sid: Str,
   user_prompt: Str,
-  cfg: HxoConfig,
+  cfg_in: HxoConfig,
   image_paths: List[Str] = [],
 ) -> RunOutcome uses (clock, fs, net.dial, sync) {
+  // A ChatGPT model's own context window, when known (chatgpt_login.xo).
+  let cfg = with_model_context(st, cfg_in)
   // One turn of a session at a time, across every hxo process (session_run_lock_path).
   let (got, lk) = acquire_session_run_lock(os.fs, os.clock, st, sid)
   if !got {

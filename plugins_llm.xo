@@ -626,7 +626,7 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env,
         }
         Some(LlmOp.ListModels(api_format: api_fmt, llm_url: url, api_key: key, models_endpoint: ep, reply: rch)) => {
           lsc.spawn(fn() {
-            let res = if api_fmt == "chatgpt" { fetch_chatgpt_models(os, lb.chatgpt_lock, url) } else { fetch_provider_models(os.net, api_fmt, url, key, ep, 5) }
+            let res = if api_fmt == "chatgpt" { fetch_chatgpt_models(os, st, lb.chatgpt_lock, url) } else { fetch_provider_models(os.net, api_fmt, url, key, ep, 5) }
             rch.send(res)
           })
         }

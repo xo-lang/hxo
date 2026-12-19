@@ -1,0 +1,191 @@
+// Asking before a model switch in a long conversation. Switching the model
+// keeps the conversation (hxo sends all of it to the new model), but the
+// prompt cache is per model, so the next turn reads it all uncached; a model
+// with a smaller compaction limit compacts it first; and another provider
+// reads none of the earlier thinking. Past `model_switch_confirm_tokens`
+// (50K by default, 0 never asks) the terminal, the Web UI and the plain
+// REPL say so and offer: switch, compact then switch, or cancel.
+// Design: knowledgebase/designs/model-switch-confirm.md.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
+use std/json
+
+/// What a switch would do, and whether to ask first.
+pub struct ModelSwitchCheck {
+  pub ask: Bool = false
+  pub tokens: Int = 0
+  pub from_provider: Str = ""
+  pub from_model: Str = ""
+  pub to_provider: Str = ""
+  pub to_model: Str = ""
+  /// The compaction limit of the target in tokens (0: none).
+  pub to_budget: Int = 0
+  pub title: Str = ""
+  pub lines: List[Str] = []
+}
+
+/// The provider and model `/model ARG` switches to, without switching; None
+/// for an argument that is not a switch (save, refresh, an unknown index).
+pub fn resolve_model_target(env: Env, rt: ambient.Ambient, cur: HxoConfig, arg: Str) -> (Str, Str)? uses (env, sync) {
+  let tr = arg.trim()
+  let lo = tr.to_lower()
+  if tr == "" || lo == "save" || lo == "refresh" || lo.starts_with("save ") { return None }
+  match Int.parse(tr) {
+    Some(idx) => {
+      let all_m = collect_unified_models(env, cur, rt)
+      if idx < 1 || idx > all_m.len() { return None }
+      let pick = all_m[idx - 1]
+      return Some((if pick.provider != "" { pick.provider } else { cur.provider }, pick.model))
+    }
+    None => {}
+  }
+  match tr.find(" ") {
+    Some(sp) => match find_llm_preset(rt, tr[0..sp].trim()) {
+      Some(pr) => {
+        let m = tr[sp + 1..tr.len()].trim()
+        return Some((pr.name, if m != "" { m } else { pr.model }))
+      }
+      None => {}
+    }
+    None => {}
+  }
+  match find_llm_preset(rt, tr) {
+    Some(pr) => return Some((pr.name, if pr.name == cur.provider { cur.model } else { pr.model }))
+    None => {}
+  }
+  let inferred = infer_provider_for_model(env, cur, rt, tr)
+  Some((if inferred != "" { inferred } else { cur.provider }, tr))
+}
+
+/// The compaction limit (tokens) a session on provider prov and model m
+/// gets: the model's own context window for ChatGPT when known
+/// (with_model_context), else the preset's.
+pub fn target_compact_budget(rt: ambient.Ambient, st: SessionStore, cur: HxoConfig, prov: Str, m: Str) -> Int uses sync {
+  var c = cur.clone_config()
+  if prov != "" && prov != cur.provider {
+    match find_llm_preset(rt, prov) {
+      Some(pr) => {
+        apply_llm_preset_defaults(pr, c)
+        c.provider = pr.name
+      }
+      None => {}
+    }
+  }
+  c.model = m
+  let c2 = with_model_context(st, c)
+  c2.compact_budget_chars / 4
+}
+
+/// The wire format provider prov speaks ("" when it is no preset).
+fn provider_format(rt: ambient.Ambient, cur: HxoConfig, prov: Str) -> Str uses sync {
+  if prov == cur.provider { return wire_format(cur) }
+  match find_llm_preset(rt, prov) {
+    Some(pr) => pr.api_format
+    None => ""
+  }
+}
+
+/// Whether formats a and b belong to one provider family (they read each
+/// other's thinking): Anthropic's, or OpenAI's.
+fn same_family(a: Str, b: Str) -> Bool {
+  if a == b { return true }
+  let anth = fn(f: Str) -> Bool { f == "claude" || f == "anthropic" }
+  let oai = fn(f: Str) -> Bool { f == "gpt" || f == "chatgpt" || f == "responses" || f == "openai" }
+  (anth(a) && anth(b)) || (oai(a) && oai(b))
+}
+
+/// What switching cur (a conversation of tokens tokens) to `/model arg`
+/// would do. ask is set when the conversation is at least the threshold
+/// and the switch changes the model.
+pub fn check_model_switch(env: Env, rt: ambient.Ambient, st: SessionStore, cur: HxoConfig, tokens: Int, arg: Str) -> ModelSwitchCheck uses (env, sync) {
+  var c = ModelSwitchCheck{tokens: tokens, from_provider: cur.provider, from_model: cur.model}
+  let (prov, m) = match resolve_model_target(env, rt, cur, arg) {
+    Some(t) => t
+    None => return c
+  }
+  c.to_provider = prov
+  c.to_model = m
+  if prov == cur.provider && m == cur.model { return c }
+  let threshold = cur.model_switch_confirm_tokens
+  if threshold <= 0 || tokens < threshold { return c }
+  c.to_budget = target_compact_budget(rt, st, cur, prov, m)
+  let name = fn(p: Str, mm: Str) -> Str { if p != "" { "${p} ${mm}" } else { mm } }
+  c.title = "Switch to ${m}?"
+  var ls: List[Str] = [
+    "This conversation is about ${fmt_ctx_tokens(tokens)} tokens. Switching from ${name(cur.provider, cur.model)} to ${name(prov, m)} keeps it, but:",
+    "• the next turn reads all of it uncached (each model has its own prompt cache)",
+  ]
+  if c.to_budget > 0 && tokens > c.to_budget {
+    ls.push("• it is over ${m}'s compaction limit (${fmt_ctx_tokens(c.to_budget)}), so hxo compacts it first")
+  }
+  if !same_family(wire_format(cur), provider_format(rt, cur, prov)) {
+    ls.push("• earlier thinking is left out (another provider cannot read it)")
+  }
+  ls.push("Compact, then switch: ${cur.model} summarizes the conversation first, so ${m} starts from a short summary.")
+  c.lines = ls
+  c.ask = true
+  c
+}
+
+pub fn encode_model_switch_check(c: ModelSwitchCheck) -> json.Value {
+  var ls: List[json.Value] = []
+  for l in c.lines { ls.push(ambient.jstr(l)) }
+  ambient.jobj([
+    ("ask", ambient.jbool(c.ask)),
+    ("tokens", ambient.jint(c.tokens)),
+    ("from_provider", ambient.jstr(c.from_provider)),
+    ("from_model", ambient.jstr(c.from_model)),
+    ("to_provider", ambient.jstr(c.to_provider)),
+    ("to_model", ambient.jstr(c.to_model)),
+    ("to_budget", ambient.jint(c.to_budget)),
+    ("title", ambient.jstr(c.title)),
+    ("lines", ambient.jlist(ls)),
+  ])
+}
+
+pub fn decode_model_switch_check(v: json.Value) -> ModelSwitchCheck {
+  var ls: List[Str] = []
+  match v.get("lines") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => ls.push(s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  ModelSwitchCheck{
+    ask: ambient.get_bool(v, "ask", false),
+    tokens: ambient.get_int(v, "tokens", 0),
+    from_provider: ambient.get_str(v, "from_provider"),
+    from_model: ambient.get_str(v, "from_model"),
+    to_provider: ambient.get_str(v, "to_provider"),
+    to_model: ambient.get_str(v, "to_model"),
+    to_budget: ambient.get_int(v, "to_budget", 0),
+    title: ambient.get_str(v, "title"),
+    lines: ls,
+  }
+}
+
+/// The terminal's question for c: switch, compact then switch, or cancel
+/// (values "switch", "compact", "cancel").
+pub fn model_switch_picker(c: ModelSwitchCheck) -> tui.PickerMenu {
+  var effects: List[Str] = []
+  for l in c.lines {
+    if l.starts_with("• ") { effects.push(l["• ".len()..l.len()]) }
+  }
+  tui.PickerMenu{
+    title: c.title,
+    subtitle: if c.lines.is_empty() { "" } else { c.lines[0] },
+    items: [
+      tui.PickerItem{value: "switch", label: "Switch", description: effects.join("; "), active: false},
+      tui.PickerItem{value: "compact", label: "Compact, then switch", description: "${c.from_model} summarizes the conversation first, so ${c.to_model} starts from a short summary", active: false},
+      tui.PickerItem{value: "cancel", label: "Cancel", description: "Stay on ${c.from_model}", active: false},
+    ],
+    selected: 0,
+    footer_hint: "↑/↓ to navigate · Enter to select · Esc to cancel",
+    wrap: true,
+  }
+}

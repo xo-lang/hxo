@@ -72,7 +72,7 @@ In-page dialogs, never the browser's own:
 | `uiAlert(title, message)` | A notice with one OK button |
 | `uiConfirm(title, message, {okLabel, danger})` | Yes or no. `danger` makes the OK button red, for deletes |
 | `uiPrompt(title, value, {okLabel, placeholder, message})` | One line of text. Resolves to the text, or `null` on cancel |
-| `uiDialog({...})` | The general form behind the three above |
+| `uiDialog({...})` | The general form behind the three above. `extraLabel` adds a third button, which resolves to `'extra'` (the model switch's "Compact, then switch") |
 
 A larger form (the first setup) builds its own `.ui-dialog` form inside a
 `.ui-dialog-wrap`, with `.ui-dialog-title`, `.ui-dialog-msg`, labelled

@@ -74,7 +74,9 @@ read 2026-12-19). opencode used to sign in the way the Codex CLI does
   `{"models": [{"slug", "visibility", "supported_in_api", ...}]}`. hxo keeps
   each model that is `visibility: "list"` with `supported_in_api: true`.
   After sign-in, a session model the account lacks becomes the account's
-  first model. The preset's list is opencode's fallback list.
+  first model. The preset's list is opencode's fallback list. Each model's
+  `context_window` sets its compaction limit (90% of it); see
+  [model-switch-confirm.md](model-switch-confirm.md).
 - Signed in counts as logged in: `/model` lists another provider's models
   only for providers with credentials (`preset_has_credentials`). Provider
   `chatgpt` has no key, so `HxoConfig.chatgpt_signed_in` (never saved)
