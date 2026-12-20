@@ -25,6 +25,8 @@ pub enum KeyEvent {
   Right
   Up
   Down
+  PageUp
+  PageDown
   Home
   End
   CtrlA
@@ -34,6 +36,7 @@ pub enum KeyEvent {
   CtrlE
   CtrlK
   CtrlO
+  CtrlR
   CtrlT
   CtrlU
   CtrlV
@@ -142,6 +145,9 @@ pub fn (var p: RawKeyParser) feed(chunk: Bytes) -> List[KeyEvent] {
     } else if b == 15 {
       out.push(KeyEvent.CtrlO)
       i = i + 1
+    } else if b == 18 {
+      out.push(KeyEvent.CtrlR)
+      i = i + 1
     } else if b == 20 {
       out.push(KeyEvent.CtrlT)
       i = i + 1
@@ -194,6 +200,10 @@ pub fn (var p: RawKeyParser) feed(chunk: Bytes) -> List[KeyEvent] {
           out.push(KeyEvent.Home)
         } else if seq == "\x1b[F" || seq == "\x1b[4~" || seq == "\x1b[8~" {
           out.push(KeyEvent.End)
+        } else if seq == "\x1b[5~" {
+          out.push(KeyEvent.PageUp)
+        } else if seq == "\x1b[6~" {
+          out.push(KeyEvent.PageDown)
         } else if seq == "\x1b[Z" {
           out.push(KeyEvent.ShiftTab)
         } else if seq == "\x1b[3~" {
@@ -202,6 +212,15 @@ pub fn (var p: RawKeyParser) feed(chunk: Bytes) -> List[KeyEvent] {
           out.push(KeyEvent.Newline)
         }
         i = j + 1
+        continue
+      } else if i + 2 < n && Int(bs[i + 1]) == 79 {
+        let ss3 = Int(bs[i + 2])
+        if ss3 == 72 {
+          out.push(KeyEvent.Home)
+        } else if ss3 == 70 {
+          out.push(KeyEvent.End)
+        }
+        i = i + 3
         continue
       } else {
         out.push(KeyEvent.Esc)
@@ -588,6 +607,7 @@ pub fn (var ed: LineEditor) handle_key_width(k: KeyEvent, body_w: Int) -> Str? {
       ed.cursor = c
       None
     }
+    KeyEvent.PageUp | KeyEvent.PageDown | KeyEvent.CtrlR => None
     KeyEvent.CtrlU => {
       ed.last_paste_chip = ""
       ed.last_paste_raw = ""
@@ -1608,6 +1628,9 @@ pub struct PickerMenu {
   /// Wrap a long title and descriptions over several lines (questions)
   /// instead of cutting them at the screen's edge (model lists).
   pub wrap: Bool = false
+  /// Optional live search bar shown above the list (e.g. `/model` filter).
+  pub show_search: Bool = false
+  pub search: Str = ""
 }
 
 /// `s` broken at spaces into lines of at most `w` columns (a word longer
@@ -2105,13 +2128,24 @@ fn build_picker_ansi(st: TuiState, pm0: PickerMenu, pal: CliPalette) -> Str {
       lines_after_rule = lines_after_rule + 1
     }
   }
+  // Optional search bar
+  if pm.show_search || pm.search != "" {
+    let q_disp = if pm.search != "" {
+      "${pal.bold}${utf8_clip_cols(picker_one_line(pm.search), if text_w > 10 { text_w - 10 } else { 8 })}${pal.reset}${hi}▏${pal.reset}"
+    } else {
+      "${pal.muted}type to filter…${pal.reset}"
+    }
+    sb.write("\r\n\r\x1b[2K  ${pal.muted}Search:${pal.reset} ${q_disp}")
+    lines_after_rule = lines_after_rule + 1
+  }
   // Blank spacer
   sb.write("\r\n\r\x1b[2K")
   lines_after_rule = lines_after_rule + 1
 
   let n = pm.items.len()
   if n == 0 {
-    sb.write("\r\n\r\x1b[2K    ${pal.muted}(no options available)${pal.reset}")
+    let empty_msg = if pm.search != "" { "(no matches for '${picker_one_line(pm.search)}')" } else { "(no options available)" }
+    sb.write("\r\n\r\x1b[2K    ${pal.muted}${empty_msg}${pal.reset}")
     lines_after_rule = lines_after_rule + 1
   } else {
     let max_rows = list_rows(if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 })
@@ -3033,6 +3067,57 @@ pub fn (tui: TuiScreen) move_picker(io: Stdio, pal: CliPalette, delta: Int) -> I
         nxt
       }
       None => -1
+    }
+  })
+}
+
+/// Move the active picker's highlight by one page (`dir < 0` up, `dir > 0` down),
+/// clamped to the list ends without wrapping, and redraw in-place.
+pub fn (tui: TuiScreen) picker_page(io: Stdio, pal: CliPalette, dir: Int) -> Int uses (stdio, sync) {
+  let w_now = io.width()
+  tui.mu.with(fn(var st: TuiState) -> Int uses stdio {
+    match st.picker {
+      Some(pm0) => {
+        let n = pm0.items.len()
+        if n == 0 { return 0 }
+        let page = list_rows(if st.rows > 18 { 10 } else if st.rows > 11 { st.rows - 8 } else { 4 })
+        let step = if dir < 0 { -page } else { page }
+        var pm = pm0
+        var nxt = pm.selected + step
+        if nxt < 0 { nxt = 0 }
+        if nxt >= n { nxt = n - 1 }
+        pm.selected = nxt
+        let erase = sync_and_erase_locked(st, w_now)
+        st.picker = Some(pm)
+        if !st.active { return nxt }
+        let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
+        record_drawn_locked(st)
+        write_tui_frame_locked(io, out, true, "tui picker page")
+        nxt
+      }
+      None => -1
+    }
+  })
+}
+
+/// Jump to the last item in the active picker and redraw in-place.
+pub fn (tui: TuiScreen) picker_jump_end(io: Stdio, pal: CliPalette) -> Bool uses (stdio, sync) {
+  let w_now = io.width()
+  tui.mu.with(fn(var st: TuiState) -> Bool uses stdio {
+    match st.picker {
+      Some(pm0) => {
+        if pm0.items.is_empty() { return false }
+        var pm = pm0
+        pm.selected = pm.items.len() - 1
+        let erase = sync_and_erase_locked(st, w_now)
+        st.picker = Some(pm)
+        if !st.active { return true }
+        let out = "\x1b[?25l" + erase + build_footer_ansi(st, pal)
+        record_drawn_locked(st)
+        write_tui_frame_locked(io, out, true, "tui picker end")
+        true
+      }
+      None => false
     }
   })
 }

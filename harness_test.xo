@@ -2,6 +2,7 @@
 // ACP JSON-RPC 2.0 stdio harness (`plugin_harness_acp.xo`), and
 // Claude Code NDJSON stdio harness (`plugin_harness_claude.xo`).
 use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
 use std/json
 use std/path
 use std/testing
@@ -610,4 +611,58 @@ test "harness: ACP model discovery extracts availableModels and preset llm_url u
   let cl = find_llm_preset(rt, "claude-code") ?? fault("missing claude-code")
   expect(ag.llm_url) == "stdio://acp"
   expect(cl.llm_url) == "stdio://claude"
+}
+
+test "picker: decode PageUp/PageDown/Home/End/CtrlR and filter_picker_menu" {
+  let ks = tui.decode_raw_keys("\x1b[5~\x1b[6~\x1b[H\x1b[F\x1bOH\x1bOF\x12".bytes())
+  expect(ks.len()) == 7
+  expect(match ks[0] {
+    tui.KeyEvent.PageUp => true
+    _ => false
+  }) == true
+  expect(match ks[1] {
+    tui.KeyEvent.PageDown => true
+    _ => false
+  }) == true
+  expect(match ks[2] {
+    tui.KeyEvent.Home => true
+    _ => false
+  }) == true
+  expect(match ks[3] {
+    tui.KeyEvent.End => true
+    _ => false
+  }) == true
+  expect(match ks[4] {
+    tui.KeyEvent.Home => true
+    _ => false
+  }) == true
+  expect(match ks[5] {
+    tui.KeyEvent.End => true
+    _ => false
+  }) == true
+  expect(match ks[6] {
+    tui.KeyEvent.CtrlR => true
+    _ => false
+  }) == true
+
+  let all = tui.PickerMenu{
+    title: "Select model",
+    items: [
+      tui.PickerItem{value: "anthropic claude-sonnet-4-6", label: "claude-sonnet-4-6", description: "anthropic"},
+      tui.PickerItem{value: "claude-code claude-opus-4-6", label: "claude-opus-4-6", description: "claude-code", active: true},
+      tui.PickerItem{value: "antigravity gemini-4-neon-high", label: "gemini-4-neon-high", description: "antigravity"},
+    ],
+    show_search: true,
+  }
+  let f1 = filter_picker_menu(all, "claude opus")
+  expect(f1.items.len()) == 1
+  expect(f1.items[0].value) == "claude-code claude-opus-4-6"
+  expect(f1.search) == "claude opus"
+
+  let f2 = filter_picker_menu(all, "antigravity neon")
+  expect(f2.items.len()) == 1
+  expect(f2.items[0].label) == "gemini-4-neon-high"
+
+  let f3 = filter_picker_menu(all, "nonexistent")
+  expect(f3.items.len()) == 0
 }

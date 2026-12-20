@@ -2600,7 +2600,7 @@ pub fn build_ask_review_picker(qs: AskQuestionState) -> tui.PickerMenu {
 enum TuiOverlay {
   PickProvider
   PasteKey(provider: Str, env_name: Str, buf: Str)
-  PickModel
+  PickModel(all: tui.PickerMenu, query: Str)
   PickEffort
   PickPrefixReuse(sid: Str)
   BgTaskList

@@ -1207,11 +1207,15 @@ fn att_ticker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, al
 
 // ---- Overlays (pickers, detail panels, key paste) ----
 
-/// Shared picker navigation: arrows, Tab, j/k, and digit jumps. True when handled.
+/// Shared picker navigation: arrows, PageUp/PageDown, Home/End, Tab, j/k, and digit jumps. True when handled.
 fn att_picker_nav(io: Stdio, scr: tui.TuiScreen, pal: tui.CliPalette, k: tui.KeyEvent, max_digit: Int) -> Bool uses (stdio, sync) {
   match k {
     tui.KeyEvent.Up | tui.KeyEvent.ShiftTab => { let _ = scr.move_picker(io, pal, -1); true }
     tui.KeyEvent.Down | tui.KeyEvent.Tab => { let _ = scr.move_picker(io, pal, 1); true }
+    tui.KeyEvent.PageUp => { let _ = scr.picker_page(io, pal, -1); true }
+    tui.KeyEvent.PageDown => { let _ = scr.picker_page(io, pal, 1); true }
+    tui.KeyEvent.Home => { let _ = scr.set_picker_index(io, pal, 0); true }
+    tui.KeyEvent.End => { let _ = scr.picker_jump_end(io, pal); true }
     tui.KeyEvent.Char(s: ch) => {
       let lc = ch.to_lower()
       if lc == "k" {
@@ -1261,8 +1265,9 @@ fn att_open_model_picker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: At
   let q = if refresh { "?refresh=1" } else { "" }
   match att_get(os, sh, "/models${q}", 30000) {
     Some(v) => {
-      att_set_overlay(sh, Some(TuiOverlay.PickModel))
-      scr.set_picker(os.stdio, pal, Some(model_picker_from_json(v)))
+      let pm = model_picker_from_json(v)
+      att_set_overlay(sh, Some(TuiOverlay.PickModel(all: pm, query: "")))
+      scr.set_picker(os.stdio, pal, Some(pm))
     }
     None => {
       att_set_overlay(sh, None)
@@ -1477,33 +1482,69 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
   }
   let io = os.stdio
   match ov {
-    TuiOverlay.PickModel => {
+    TuiOverlay.PickModel(all: all_pm, query: q) => {
       match k {
-        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+        tui.KeyEvent.CtrlC => {
           att_set_overlay(sh, None)
           scr.set_picker(io, pal, None)
           emit_tui_cmd_output(io, scr, pal, "[model] canceled")
         }
-        tui.KeyEvent.Enter => {
-          let chosen = scr.picker_selected_value() ?? ""
-          att_set_overlay(sh, None)
-          scr.set_picker(io, pal, None)
-          if chosen != "" { att_switch_model(os, scr, pal, sh, chosen, false) }
-        }
-        tui.KeyEvent.Char(s: ch) => {
-          let lc = ch.to_lower()
-          if lc == "d" || lc == "s" {
-            let chosen = scr.picker_selected_value() ?? ""
+        tui.KeyEvent.Esc => {
+          if q != "" {
+            att_set_overlay(sh, Some(TuiOverlay.PickModel(all: all_pm, query: "")))
+            scr.set_picker(io, pal, Some(filter_picker_menu(all_pm, "")))
+          } else {
             att_set_overlay(sh, None)
             scr.set_picker(io, pal, None)
-            if chosen != "" { att_switch_model(os, scr, pal, sh, chosen, lc == "d") }
-          } else if lc == "r" {
-            att_open_model_picker(os, scr, pal, sh, true)
-          } else {
-            let _ = att_picker_nav(io, scr, pal, k, 9)
+            emit_tui_cmd_output(io, scr, pal, "[model] canceled")
           }
         }
-        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          if chosen != "" {
+            att_set_overlay(sh, None)
+            scr.set_picker(io, pal, None)
+            att_switch_model(os, scr, pal, sh, chosen, false)
+          }
+        }
+        tui.KeyEvent.CtrlD => {
+          let chosen = scr.picker_selected_value() ?? ""
+          if chosen != "" {
+            att_set_overlay(sh, None)
+            scr.set_picker(io, pal, None)
+            att_switch_model(os, scr, pal, sh, chosen, true)
+          }
+        }
+        tui.KeyEvent.CtrlR => {
+          att_open_model_picker(os, scr, pal, sh, true)
+        }
+        tui.KeyEvent.Backspace => {
+          if q != "" {
+            let nq = pop_last_ascii_or_utf8(q)
+            att_set_overlay(sh, Some(TuiOverlay.PickModel(all: all_pm, query: nq)))
+            scr.set_picker(io, pal, Some(filter_picker_menu(all_pm, nq)))
+          }
+        }
+        tui.KeyEvent.CtrlU => {
+          if q != "" {
+            att_set_overlay(sh, Some(TuiOverlay.PickModel(all: all_pm, query: "")))
+            scr.set_picker(io, pal, Some(filter_picker_menu(all_pm, "")))
+          }
+        }
+        tui.KeyEvent.Char(s: ch) => {
+          let nq = q + ch
+          att_set_overlay(sh, Some(TuiOverlay.PickModel(all: all_pm, query: nq)))
+          scr.set_picker(io, pal, Some(filter_picker_menu(all_pm, nq)))
+        }
+        tui.KeyEvent.Paste(text: t) => {
+          let clean = t.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+          if clean != "" {
+            let nq = q + clean
+            att_set_overlay(sh, Some(TuiOverlay.PickModel(all: all_pm, query: nq)))
+            scr.set_picker(io, pal, Some(filter_picker_menu(all_pm, nq)))
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 0) }
       }
     }
     TuiOverlay.PickEffort => {

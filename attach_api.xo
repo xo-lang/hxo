@@ -180,7 +180,54 @@ pub fn model_picker_from_json(v: json.Value) -> tui.PickerMenu {
     subtitle: if note != "" { "${base_sub} (${note})" } else { base_sub },
     items: items,
     selected: sel,
-    footer_hint: "↑/↓ to navigate · Enter switch session · d save default · r refresh · Esc cancel",
+    footer_hint: "Type to search · ↑/↓/PgUp/PgDn/Home/End · Enter select · Ctrl+D save default · Ctrl+R refresh · Esc clear/cancel",
+    show_search: true,
+  }
+}
+
+/// Filter a `PickerMenu` by case-insensitive whitespace-separated tokens matched
+/// against each item's label, description (provider), and value.
+pub fn filter_picker_menu(all: tui.PickerMenu, query: Str) -> tui.PickerMenu {
+  let q = query.trim()
+  if q == "" {
+    var out = all
+    out.show_search = true
+    out.search = ""
+    return out
+  }
+  var toks: List[Str] = []
+  for t in q.to_lower().split(" ") {
+    if t.trim() != "" { toks.push(t.trim()) }
+  }
+  var filtered: List[tui.PickerItem] = []
+  var sel = 0
+  var found_active = false
+  for it in all.items {
+    let hay = "${it.label} ${it.description} ${it.value}".to_lower()
+    var ok = true
+    for tok in toks {
+      if !hay.contains(tok) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      if it.active && !found_active {
+        sel = filtered.len()
+        found_active = true
+      }
+      filtered.push(it)
+    }
+  }
+  tui.PickerMenu{
+    title: all.title,
+    subtitle: all.subtitle,
+    items: filtered,
+    selected: sel,
+    footer_hint: all.footer_hint,
+    wrap: all.wrap,
+    show_search: true,
+    search: query,
   }
 }
 
