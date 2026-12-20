@@ -2568,9 +2568,23 @@ fn ask_open_question(qs0: AskQuestionState, idx: Int) -> AskQuestionState {
   let prev = qs.answers.get("${idx}") ?? ""
   let q = qs.questions[idx]
   qs.multi_sel = init_ask_multi_sel(q, prev)
-  var is_label = prev == ""
-  for opt in q.options { if opt.label == prev { is_label = true } }
-  qs.other_buf = if q.multi_select || is_label { "" } else { prev }
+  if q.multi_select {
+    var custom: List[Str] = []
+    if prev != "" {
+      for part0 in prev.split(", ") {
+        let part = part0.trim()
+        if part == "" { continue }
+        var is_opt = false
+        for opt in q.options { if opt.label == part { is_opt = true } }
+        if !is_opt { custom.push(part) }
+      }
+    }
+    qs.other_buf = custom.join(", ")
+  } else {
+    var is_label = prev == ""
+    for opt in q.options { if opt.label == prev { is_label = true } }
+    qs.other_buf = if is_label { "" } else { prev }
+  }
   qs
 }
 
@@ -2703,11 +2717,16 @@ pub fn build_ask_question_picker(qs: AskQuestionState, selected: Int = 0) -> tui
   } else {
     "Type a custom answer"
   }
+  let other_lbl = if q.multi_select {
+    if qs.other_buf != "" { "[x] Other" } else { "[ ] Other" }
+  } else {
+    "Other"
+  }
   items.push(tui.PickerItem{
     value: "__other__",
-    label: "Other",
+    label: other_lbl,
     description: other_desc,
-    active: qs.other_buf != "" && !q.multi_select && prev == qs.other_buf,
+    active: if q.multi_select { qs.other_buf != "" } else { qs.other_buf != "" && prev == qs.other_buf },
   })
   let nav_q = if nq > 1 { " · ←/→ switch Q" } else { "" }
   let other_hint = " · on Other, type"

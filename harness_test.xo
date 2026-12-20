@@ -672,3 +672,22 @@ test "harness: claude live model extraction parses initialize control_response" 
   let v = json.parse_value(raw) ?? _ => fault("bad json")
   expect(claude_extract_available_models(v)) == ["claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4-7"]
 }
+
+test "ask_user: arrowing back to multi-select question preserves custom Other text" {
+  let q = AskQuestion{
+    header: "Change types",
+    question: "Which kinds of changes?",
+    multi_select: true,
+    options: [AskOption{label: "Bug fix"}, AskOption{label: "New feature"}],
+  }
+  var qs = new_ask_question_state(QuestionRequest{id: "q1", session_id: "s1", questions: [q]})
+  qs.answers.put("0", "Bug fix, Monkeys")
+  let reopened = ask_open_question(qs, 0)
+  expect(reopened.other_buf) == "Monkeys"
+  expect(reopened.multi_sel) == [true, false]
+  let pm = build_ask_question_picker(reopened, 0)
+  let other_item = pm.items[pm.items.len() - 1]
+  expect(other_item.label) == "[x] Other"
+  expect(other_item.description) == "Monkeys"
+  expect(other_item.active) == true
+}
