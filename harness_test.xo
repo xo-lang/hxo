@@ -1,0 +1,486 @@
+// Tests for the TurnDriver / Harness plugin seam (`plugins_harness.xo`),
+// ACP JSON-RPC 2.0 stdio harness (`plugin_harness_acp.xo`), and
+// Claude Code NDJSON stdio harness (`plugin_harness_claude.xo`).
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+use std/testing
+
+fn test_wait_and_resolve_approval(
+  o: Os,
+  st: SessionStore,
+  sid: Str,
+  allow: Bool,
+  note: Str,
+) uses (clock, sync) {
+  var tries = 0
+  while tries < 120 {
+    match st.events_after(sid, 0) {
+      Some((evs, _)) => {
+        var i = evs.len() - 1
+        while i >= 0 {
+          if evs[i].kind == "approval_required" {
+            match json.decode_str[ApprovalRequest](evs[i].message) {
+              Ok(apr) => {
+                let res = st.resolve_approval(sid, apr.id, allow, note)
+                if res != "" { return }
+              }
+              Err(_) => {}
+            }
+          }
+          i = i - 1
+        }
+      }
+      None => {}
+    }
+    o.clock.sleep(Duration.from_millis(25))
+    tries = tries + 1
+  }
+}
+
+test "harness: normalization, registry, and custom plugin dispatch via run_hxo_turn" uses (clock, fs, net.dial, sync) {
+  expect(normalize_harness_name("")) == "native"
+  expect(normalize_harness_name("native")) == "native"
+  expect(normalize_harness_name("ACP")) == "acp"
+  expect(normalize_harness_name("agy")) == "acp"
+  expect(normalize_harness_name("antigravity")) == "acp"
+  expect(normalize_harness_name("claude")) == "claude"
+  expect(normalize_harness_name("claude-code")) == "claude"
+  expect(normalize_harness_name("CLAUDE_CODE")) == "claude"
+  expect(normalize_harness_name("my-custom")) == "my-custom"
+
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({})
+    defer { rt.shutdown() }
+    let hb = new_harness_bridge()
+    let _ = rt.mount(native_harness_plugin())?
+    let _ = rt.mount(acp_harness_plugin(hb))?
+    let _ = rt.mount(claude_harness_plugin(hb))?
+    let _ = rt.mount(ambient.PluginSpec{
+      name: "harness.mock",
+      apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        register_harness_plugin(
+          ctx,
+          "mock",
+          "Test custom harness",
+          fn(req: json.Value) -> json.Value ! Str uses sync {
+            let prompt = ambient.get_str(req, "prompt")
+            Ok(encode_harness_turn_result(HarnessTurnResult{
+              final_text: "mock reply: ${prompt}",
+              tool_calls: 2,
+              input_tokens: 120,
+              output_tokens: 45,
+              cost_usd: 0.012,
+              stopped_by: "model",
+            }))
+          },
+          10,
+        )
+        Ok(())
+      },
+    })?
+
+    let names = active_harness_names(rt)
+    expect(names) == ["acp", "claude", "mock", "native"]
+
+    let st = new_session_store("")
+    let s = st.create_session(o.clock, ".", "edit")
+    let cfg = HxoConfig{workspace: ".", harness: "mock"}
+    let out = run_hxo_turn(o, rt, st, s.id, "hello custom", cfg)
+    expect(out.error) == ""
+    expect(out.stopped_by) == "model"
+    expect(out.final_text) == "mock reply: hello custom"
+    expect(out.tool_calls) == 2
+    expect(out.input_tokens) == 120
+    expect(out.output_tokens) == 45
+    let saved = st.get_session(s.id) ?? fault("missing session")
+    expect(saved.harness) == "mock"
+    expect(saved.messages.len()) == 2
+    var has_turn_start = false
+    var has_done = false
+    match st.events_after(s.id, 0) {
+      Some((evs, _)) => {
+        for ev in evs {
+          if ev.kind == "turn_start" { has_turn_start = true }
+          if ev.kind == "done" { has_done = true }
+        }
+      }
+      None => {}
+    }
+    expect(has_turn_start) == true
+    expect(has_done) == true
+    Ok(())
+  }, os)) == 0
+}
+
+test "harness: claude env hygiene strips CLAUDECODE* and CLAUDE_CODE_* while preserving HOME and CLAUDE_CONFIG_DIR" {
+  expect(should_strip_claude_env_key("CLAUDECODE")) == true
+  expect(should_strip_claude_env_key("CLAUDECODE_SESSION")) == true
+  expect(should_strip_claude_env_key("CLAUDE_CODE_ENTRYPOINT")) == true
+  expect(should_strip_claude_env_key("claude_code_sse_port")) == true
+  expect(should_strip_claude_env_key("HOME")) == false
+  expect(should_strip_claude_env_key("CLAUDE_CONFIG_DIR")) == false
+  expect(should_strip_claude_env_key("PATH")) == false
+
+  var base: Map[Str, Str] = {}
+  base.put("HOME", "/Users/tester")
+  base.put("PATH", "/usr/bin:/bin")
+  base.put("CLAUDECODE", "1")
+  base.put("CLAUDECODE_SUB", "abc")
+  base.put("CLAUDE_CODE_ENTRYPOINT", "cli")
+  base.put("CLAUDE_CODE_SSE_PORT", "12345")
+
+  var extra: Map[Str, Str] = {}
+  extra.put("CUSTOM_FLAG", "yes")
+  extra.put("CLAUDE_CODE_LEAK", "should-strip")
+
+  let clean = sanitize_claude_env(base, "/tmp/custom-claude-cfg", extra)
+  expect(clean.get("HOME") ?? "") == "/Users/tester"
+  expect(clean.get("PATH") ?? "") == "/usr/bin:/bin"
+  expect(clean.get("CUSTOM_FLAG") ?? "") == "yes"
+  expect(clean.get("CLAUDE_CONFIG_DIR") ?? "") == "/tmp/custom-claude-cfg"
+  expect(clean.get("CLAUDECODE").is_none()) == true
+  expect(clean.get("CLAUDECODE_SUB").is_none()) == true
+  expect(clean.get("CLAUDE_CODE_ENTRYPOINT").is_none()) == true
+  expect(clean.get("CLAUDE_CODE_SSE_PORT").is_none()) == true
+  expect(clean.get("CLAUDE_CODE_LEAK").is_none()) == true
+}
+
+test "harness: profile config parsing and xo mcp auto-mount payloads" {
+  let raw = "{\"harness\":\"claude-code\",\"acp_command\":[\"opencode\",\"acp\"],\"claude_command\":\"/usr/local/bin/claude\",\"claude_config_dir\":\"/tmp/ccfg\"}"
+  let doc = parse_hxo_profile("cfg", raw) ?? e => fault(e)
+  expect(doc.has_harness) == true
+  expect(doc.harness) == "claude"
+  expect(doc.acp_command) == ["opencode", "acp"]
+  expect(doc.claude_command) == "/usr/local/bin/claude"
+  expect(doc.claude_config_dir) == "/tmp/ccfg"
+
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sp: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, sp)
+  expect(cfg.harness) == "claude"
+  expect(cfg.acp_command) == ["opencode", "acp"]
+  expect(cfg.claude_command) == "/usr/local/bin/claude"
+  expect(cfg.claude_config_dir) == "/tmp/ccfg"
+
+  let acp_mcps = acp_mcp_servers_json("/opt/xo/bin/xo").encode()
+  expect(acp_mcps.contains("\"name\":\"xo\"")) == true
+  expect(acp_mcps.contains("\"command\":\"/opt/xo/bin/xo\"")) == true
+  expect(acp_mcps.contains("\"mcp\"")) == true
+  expect(acp_mcp_servers_json("").encode()) == "[]"
+
+  let cl_mcp = claude_xo_mcp_config_json("/opt/xo/bin/xo")
+  expect(cl_mcp.contains("\"mcpServers\"")) == true
+  expect(cl_mcp.contains("\"command\":\"/opt/xo/bin/xo\"")) == true
+  expect(cl_mcp.contains("\"mcp\"")) == true
+}
+
+test "harness: ACP stdio JSON-RPC streaming, permission approval bridge, and persisted session/load resume" uses (clock, env, fs, net.dial, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_acp_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup acp test") }
+
+    let log_file = path.join(tmp, "acp_trace.log")
+    let mock_acp = path.join(tmp, "mock_acp.sh")
+    let script = [
+      "#!/bin/sh",
+      "LOG=\"$1\"",
+      "while IFS= read -r line; do",
+      "  printf '%s\\n' \"$line\" >> \"$LOG\"",
+      "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')",
+      "  case \"$line\" in",
+      "    *'\"method\":\"initialize\"'*)",
+      "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}\\n' \"$id\"",
+      "      ;;",
+      "    *'\"method\":\"session/new\"'*)",
+      "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"acp-sess-42\"}}\\n' \"$id\"",
+      "      ;;",
+      "    *'\"method\":\"session/load\"'*)",
+      "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"acp-sess-42\"}}\\n' \"$id\"",
+      "      ;;",
+      "    *'\"method\":\"session/prompt\"'*)",
+      "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking...\"}}}}\\n'",
+      "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"Bash\",\"rawInput\":{\"command\":\"echo hi\"}}}}\\n'",
+      "      printf '{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"acp-sess-42\",\"toolCall\":{\"toolCallId\":\"tc-1\",\"title\":\"Bash\",\"rawInput\":{\"command\":\"echo hi\"}},\"options\":[{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"},{\"optionId\":\"reject-1\",\"kind\":\"reject_once\"}]}}\\n'",
+      "      IFS= read -r perm_resp",
+      "      printf 'PERM_RESP:%s\\n' \"$perm_resp\" >> \"$LOG\"",
+      "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\",\"rawOutput\":\"hi\"}}}\\n'",
+      "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hello from \"}}}}\\n'",
+      "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ACP!\"}}}}\\n'",
+      "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":80,\"outputTokens\":25,\"cachedInputTokens\":10}}}\\n' \"$id\"",
+      "      ;;",
+      "  esac",
+      "done",
+    ].join("\n") + "\n"
+    o.fs.write(mock_acp, script.bytes())?
+
+    // Turn 1: fresh ACP session -> session/new + permission approval + streaming + disk persist
+    let state_dir = path.join(tmp, "state")
+    let st = new_session_store(state_dir)
+    let s = st.create_session(o.clock, tmp, "ask")
+    let cfg = HxoConfig{
+      workspace: tmp,
+      state_dir: state_dir,
+      harness: "acp",
+      acp_command: ["/bin/sh", mock_acp, log_file],
+    }
+    let rt = ambient.new_ambient({})
+    let hb = new_harness_bridge()
+    let _ = rt.mount(acp_harness_plugin(hb))?
+
+    var out1 = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+    scope sc {
+      sc.spawn(fn() { run_harness_bridge(o, st, hb) })
+      sc.spawn(fn() { test_wait_and_resolve_approval(o, st, s.id, true, "") })
+      out1 = run_hxo_turn(o, rt, st, s.id, "run echo", cfg)
+      hb.stop()
+    }
+    rt.shutdown()
+
+    expect(out1.error) == ""
+    expect(out1.stopped_by) == "model"
+    expect(out1.final_text) == "Hello from ACP!"
+    expect(out1.tool_calls) == 1
+    expect(out1.input_tokens) == 80
+    expect(out1.output_tokens) == 25
+    expect(out1.cached_input_tokens) == 10
+
+    var saw_think = false
+    var saw_tool_start = false
+    var saw_tool_done = false
+    var saw_apr = false
+    var saw_delta = false
+    match st.events_after(s.id, 0) {
+      Some((evs, _)) => {
+        for ev in evs {
+          if ev.kind == "thinking_delta" { saw_think = true }
+          if ev.kind == "tool_start" { saw_tool_start = true }
+          if ev.kind == "tool_done" { saw_tool_done = true }
+          if ev.kind == "approval_required" { saw_apr = true }
+          if ev.kind == "text_delta" { saw_delta = true }
+        }
+      }
+      None => {}
+    }
+    expect(saw_think) == true
+    expect(saw_tool_start) == true
+    expect(saw_tool_done) == true
+    expect(saw_apr) == true
+    expect(saw_delta) == true
+
+    let saved1 = st.get_session(s.id) ?? fault("missing session")
+    expect(saved1.acp_session_id) == "acp-sess-42"
+    expect(saved1.harness) == "acp"
+    st.persist_session_file(o.fs, s.id)?
+
+    let trace1 = o.fs.read_text(log_file)?
+    expect(trace1.contains("\"method\":\"session/new\"")) == true
+    expect(trace1.contains("PERM_RESP:")) == true
+    expect(trace1.contains("\"optionId\":\"allow-1\"")) == true
+
+    // Turn 2: reload session JSON from disk into a fresh SessionStore + fresh HarnessBridge -> must call session/load!
+    let log_file2 = path.join(tmp, "acp_trace2.log")
+    let sess_fp = path.join(path.join(state_dir, "sessions"), "${s.id}.json")
+    let raw_sess = o.fs.read_text(sess_fp)?
+    let parsed_sess = json.parse_value(raw_sess)?
+    let reloaded_s = decode_session_value(parsed_sess)
+    expect(reloaded_s.harness) == "acp"
+    expect(reloaded_s.acp_session_id) == "acp-sess-42"
+
+    let st2 = new_session_store(state_dir)
+    st2.put_loaded_session(reloaded_s)
+    let cfg2 = HxoConfig{
+      workspace: tmp,
+      state_dir: state_dir,
+      harness: "native",
+      acp_command: ["/bin/sh", mock_acp, log_file2],
+    }
+    let rt2 = ambient.new_ambient({})
+    let hb2 = new_harness_bridge()
+    let _ = rt2.mount(acp_harness_plugin(hb2))?
+
+    var out2 = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+    scope sc2 {
+      sc2.spawn(fn() { run_harness_bridge(o, st2, hb2) })
+      sc2.spawn(fn() { test_wait_and_resolve_approval(o, st2, s.id, false, "nope") })
+      out2 = run_hxo_turn(o, rt2, st2, s.id, "second turn", cfg2)
+      hb2.stop()
+    }
+    rt2.shutdown()
+
+    expect(out2.error) == ""
+    let trace2 = o.fs.read_text(log_file2)?
+    expect(trace2.contains("\"method\":\"session/load\"")) == true
+    expect(trace2.contains("\"sessionId\":\"acp-sess-42\"")) == true
+    expect(trace2.contains("\"optionId\":\"reject-1\"")) == true
+    Ok(())
+  }, os)) == 0
+}
+
+test "harness: ACP -32000 auth-required error surfaces actionable login guidance" uses (clock, env, fs, net.dial, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_acp_auth_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup acp auth") }
+
+    let mock_acp = path.join(tmp, "mock_acp_auth.sh")
+    let script = [
+      "#!/bin/sh",
+      "while IFS= read -r line; do",
+      "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')",
+      "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}\\n' \"$id\"",
+      "  exit 0",
+      "done",
+    ].join("\n") + "\n"
+    o.fs.write(mock_acp, script.bytes())?
+
+    let st = new_session_store("")
+    let s = st.create_session(o.clock, tmp, "edit")
+    let cfg = HxoConfig{workspace: tmp, harness: "acp", acp_command: ["/bin/sh", mock_acp]}
+    let rt = ambient.new_ambient({})
+    let hb = new_harness_bridge()
+    let _ = rt.mount(acp_harness_plugin(hb))?
+
+    var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+    scope sc {
+      sc.spawn(fn() { run_harness_bridge(o, st, hb) })
+      out = run_hxo_turn(o, rt, st, s.id, "hi", cfg)
+      hb.stop()
+    }
+    rt.shutdown()
+
+    expect(out.error.contains("-32000")) == true
+    expect(out.error.contains("agy acp --login")) == true
+    Ok(())
+  }, os)) == 0
+}
+
+test "harness: Claude Code NDJSON streaming, control_request approval bridge, env hygiene, and --resume" uses (clock, env, fs, net.dial, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_claude_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup claude test") }
+
+    let args_log = path.join(tmp, "claude_args.log")
+    let stdin_log = path.join(tmp, "claude_stdin.log")
+    let env_log = path.join(tmp, "claude_env.log")
+    let mock_claude = path.join(tmp, "mock_claude.sh")
+    let script = [
+      "#!/bin/sh",
+      "printf '%s\\n' \"$*\" >> \"${args_log}\"",
+      "printf 'CLAUDECODE=%s|CLAUDE_CODE_ENTRYPOINT=%s|CLAUDE_CONFIG_DIR=%s|HOME=%s\\n' \"$CLAUDECODE\" \"$CLAUDE_CODE_ENTRYPOINT\" \"$CLAUDE_CONFIG_DIR\" \"$HOME\" >> \"${env_log}\"",
+      "IFS= read -r user_line",
+      "printf '%s\\n' \"$user_line\" >> \"${stdin_log}\"",
+      "printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-sess-99\"}\\n'",
+      "printf '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"analyzing...\"}}}\\n'",
+      "printf '{\"type\":\"assistant\",\"session_id\":\"claude-sess-99\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu-1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\\n'",
+      "printf '{\"type\":\"control_request\",\"request_id\":\"creq-7\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"ls\"}}}\\n'",
+      "IFS= read -r ctrl_resp",
+      "printf 'CTRL_RESP:%s\\n' \"$ctrl_resp\" >> \"${stdin_log}\"",
+      "printf '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu-1\",\"content\":\"file.xo\"}]}}\\n'",
+      "printf '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Done via Claude!\"}}}\\n'",
+      "printf '{\"type\":\"assistant\",\"session_id\":\"claude-sess-99\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Done via Claude!\"}]}}\\n'",
+      "printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"claude-sess-99\",\"result\":\"Done via Claude!\",\"total_cost_usd\":0.025,\"usage\":{\"input_tokens\":200,\"output_tokens\":60,\"cache_read_input_tokens\":50}}\\n'",
+    ].join("\n") + "\n"
+    o.fs.write(mock_claude, script.bytes())?
+    let _ = o.proc.cmd("chmod", ["+x", mock_claude]).output()?
+
+    let state_dir = path.join(tmp, "state")
+    let st = new_session_store(state_dir)
+    let s = st.create_session(o.clock, tmp, "ask")
+    var dirty_env: Map[Str, Str] = {}
+    dirty_env.put("HOME", "/Users/mockhome")
+    dirty_env.put("PATH", o.env.get("PATH") ?? "/usr/bin:/bin")
+    dirty_env.put("CLAUDECODE", "1")
+    dirty_env.put("CLAUDE_CODE_ENTRYPOINT", "outer-cli")
+    st.set_session_env(s.id, dirty_env)
+
+    let cfg = HxoConfig{
+      workspace: tmp,
+      state_dir: state_dir,
+      harness: "claude",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+      claude_command: mock_claude,
+      claude_config_dir: path.join(tmp, "claude-cfg"),
+    }
+    let rt = ambient.new_ambient({})
+    let hb = new_harness_bridge()
+    let _ = rt.mount(claude_harness_plugin(hb))?
+
+    var out1 = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+    scope sc {
+      sc.spawn(fn() { run_harness_bridge(o, st, hb) })
+      sc.spawn(fn() { test_wait_and_resolve_approval(o, st, s.id, true, "") })
+      out1 = run_hxo_turn(o, rt, st, s.id, "list files", cfg)
+      hb.stop()
+    }
+    rt.shutdown()
+
+    expect(out1.error) == ""
+    expect(out1.stopped_by) == "model"
+    expect(out1.final_text) == "Done via Claude!"
+    expect(out1.tool_calls) == 1
+    expect(out1.input_tokens) == 200
+    expect(out1.output_tokens) == 60
+    expect(out1.cached_input_tokens) == 50
+    expect(out1.cost_usd > 0.02) == true
+
+    let saved = st.get_session(s.id) ?? fault("missing session")
+    expect(saved.claude_session_id) == "claude-sess-99"
+    expect(saved.harness) == "claude"
+    st.persist_session_file(o.fs, s.id)?
+
+    let env_txt = o.fs.read_text(env_log)?
+    expect(env_txt.contains("CLAUDECODE=|")) == true
+    expect(env_txt.contains("CLAUDE_CODE_ENTRYPOINT=|")) == true
+    expect(env_txt.contains("CLAUDE_CONFIG_DIR=${path.join(tmp, "claude-cfg")}|")) == true
+    expect(env_txt.contains("HOME=/Users/mockhome")) == true
+
+    let args_txt = o.fs.read_text(args_log)?
+    expect(args_txt.contains("--input-format stream-json")) == true
+    expect(args_txt.contains("--output-format stream-json")) == true
+    expect(args_txt.contains("--permission-prompt-tool stdio")) == true
+    expect(args_txt.contains("--model claude-sonnet-4-6")) == true
+    expect(args_txt.contains("--effort high")) == true
+    expect(args_txt.contains("--permission-mode default")) == true
+
+    let stdin_txt = o.fs.read_text(stdin_log)?
+    expect(stdin_txt.contains("CTRL_RESP:")) == true
+    expect(stdin_txt.contains("\"request_id\":\"creq-7\"")) == true
+    expect(stdin_txt.contains("\"behavior\":\"allow\"")) == true
+
+    // Turn 2: reload from disk and verify `--resume claude-sess-99` is passed!
+    let sess_fp = path.join(path.join(state_dir, "sessions"), "${s.id}.json")
+    let parsed_cl = json.parse_value(o.fs.read_text(sess_fp)?)?
+    let reloaded = decode_session_value(parsed_cl)
+    expect(reloaded.claude_session_id) == "claude-sess-99"
+    expect(reloaded.harness) == "claude"
+
+    let st2 = new_session_store(state_dir)
+    st2.put_loaded_session(reloaded)
+    st2.set_session_env(s.id, dirty_env)
+    let rt2 = ambient.new_ambient({})
+    let hb2 = new_harness_bridge()
+    let _ = rt2.mount(claude_harness_plugin(hb2))?
+
+    var out2 = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+    scope sc2 {
+      sc2.spawn(fn() { run_harness_bridge(o, st2, hb2) })
+      sc2.spawn(fn() { test_wait_and_resolve_approval(o, st2, s.id, false, "stop") })
+      out2 = run_hxo_turn(o, rt2, st2, s.id, "follow up", cfg)
+      hb2.stop()
+    }
+    rt2.shutdown()
+
+    expect(out2.error) == ""
+    let args_txt2 = o.fs.read_text(args_log)?
+    expect(args_txt2.contains("--resume claude-sess-99")) == true
+    let stdin_txt2 = o.fs.read_text(stdin_log)?
+    expect(stdin_txt2.contains("\"behavior\":\"deny\"")) == true
+    Ok(())
+  }, os)) == 0
+}

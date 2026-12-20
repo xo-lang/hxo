@@ -22,6 +22,7 @@ struct LaunchOpts {
   effort: Str = ""
   provider: Str = ""
   mode: Str = ""
+  harness: Str = ""
 }
 
 /// The running tool calls the live area shows (tui.render_live_calls).
@@ -98,6 +99,7 @@ fn launch_fields(lo: LaunchOpts, var fields: List[(Str, json.Value)]) {
   if lo.model != "" { fields.push(("model", ambient.jstr(lo.model))) }
   if lo.effort != "" { fields.push(("effort", ambient.jstr(lo.effort))) }
   if lo.provider != "" { fields.push(("provider", ambient.jstr(lo.provider))) }
+  if lo.harness != "" { fields.push(("harness", ambient.jstr(lo.harness))) }
 }
 
 /// Spinner and turn-summary state, written by the event thread and read by the ticker.

@@ -1,0 +1,602 @@
+// Pluggable TurnDriver / Harness delegation seam for hxo.
+//
+// Lets Hxo drive external coding-agent harnesses (Antigravity `agy acp`,
+// Claude Code `claude --output-format stream-json`, Codex ACP, OpenCode, or
+// custom Ambient plugins) while keeping core `kernel.xo` minimal and reusing
+// Hxo's unified TurnEvent stream, approval pipeline, TUI, Web UI, daemon,
+// Fly.io hub, mobile PWA, Web Push notifications, and session persistence.
+//
+// Each harness registers an Ambient callable service `harness:<name>` (plus
+// metadata `harness_meta:<name>`). Built-in harnesses:
+//   - `harness:native`  (default Hxo Ambient kernel loop)
+//   - `harness:acp`     (pure-Xo ACP JSON-RPC 2.0 stdio client; plugin_harness_acp.xo)
+//   - `harness:claude`  (pure-Xo Claude Code NDJSON stdio client; plugin_harness_claude.xo)
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub const HARNESS_SERVICE_PREFIX: Str = "harness:"
+pub const HARNESS_META_PREFIX: Str = "harness_meta:"
+
+/// Normalize user/CLI harness names to canonical plugin names.
+/// - "" | "native" -> "native"
+/// - "acp" | "agy" | "antigravity" -> "acp"
+/// - "claude" | "claude-code" | "claude_code" -> "claude"
+/// - any other name -> trimmed lowercase custom plugin name
+pub fn normalize_harness_name(raw: Str) -> Str {
+  let lo = raw.trim().to_lower()
+  if lo == "" || lo == "native" { return "native" }
+  if lo == "acp" || lo == "agy" || lo == "antigravity" { return "acp" }
+  if lo == "claude" || lo == "claude-code" || lo == "claude_code" { return "claude" }
+  lo
+}
+
+/// Resolve the effective harness for a session turn: the session's own saved
+/// harness takes precedence (so `/resume` stays on its harness), falling back
+/// to `cfg.harness`.
+pub fn resolve_session_harness(s: Session, cfg: HxoConfig) -> Str {
+  if s.harness.trim() != "" {
+    return normalize_harness_name(s.harness)
+  }
+  normalize_harness_name(cfg.harness)
+}
+
+/// Register a TurnDriver / Harness plugin on an Ambient `Context`.
+/// Higher `priority` shadows built-in harnesses cleanly.
+pub fn register_harness_plugin(
+  ctx: ambient.Context,
+  name: Str,
+  description: Str,
+  handler: fn(json.Value) -> json.Value ! Str uses sync,
+  priority: Int = 10,
+) uses sync {
+  let canon = normalize_harness_name(name)
+  let _ = ctx.provide("${HARNESS_META_PREFIX}${canon}", ambient.jobj([
+    ("name", ambient.jstr(canon)),
+    ("description", ambient.jstr(description)),
+  ]), priority)
+  let _ = ctx.provide_fn("${HARNESS_SERVICE_PREFIX}${canon}", handler, priority)
+}
+
+/// List all currently mounted harness plugin names, sorted deterministically.
+pub fn active_harness_names(rt: ambient.Ambient) -> List[Str] uses sync {
+  var names: List[Str] = []
+  for svc in rt.active_services() {
+    if svc.starts_with(HARNESS_SERVICE_PREFIX) {
+      names.push(svc[HARNESS_SERVICE_PREFIX.len()..svc.len()])
+    }
+  }
+  names.sort()
+}
+
+/// Structured outcome returned by a harness plugin for one `send_turn` call.
+pub struct HarnessTurnResult {
+  pub final_text: Str = ""
+  pub tool_calls: Int = 0
+  pub input_tokens: Int = 0
+  pub cached_input_tokens: Int = 0
+  pub output_tokens: Int = 0
+  pub cost_usd: Float = 0.0
+  pub stopped_by: Str = "model"
+  pub error: Str = ""
+  pub acp_session_id: Str = ""
+  pub claude_session_id: Str = ""
+  pub pending_approval: ApprovalRequest? = None
+}
+
+pub fn encode_harness_turn_result(r: HarnessTurnResult) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("final_text", ambient.jstr(r.final_text)),
+    ("tool_calls", ambient.jint(r.tool_calls)),
+    ("input_tokens", ambient.jint(r.input_tokens)),
+    ("cached_input_tokens", ambient.jint(r.cached_input_tokens)),
+    ("output_tokens", ambient.jint(r.output_tokens)),
+    ("cost_usd", json.Value.Num(r.cost_usd)),
+    ("stopped_by", ambient.jstr(r.stopped_by)),
+    ("error", ambient.jstr(r.error)),
+    ("acp_session_id", ambient.jstr(r.acp_session_id)),
+    ("claude_session_id", ambient.jstr(r.claude_session_id)),
+  ]
+  match r.pending_approval {
+    Some(apr) => {
+      match json.parse_value(json.encode_str(apr)) {
+        Ok(av) => fields.push(("pending_approval", av))
+        Err(_) => {}
+      }
+    }
+    None => {}
+  }
+  ambient.jobj(fields)
+}
+
+pub fn decode_harness_turn_result(v: json.Value) -> HarnessTurnResult {
+  let pending: ApprovalRequest? = match v.get("pending_approval") {
+    Some(av) => match json.decode_str[ApprovalRequest](av.encode()) {
+      Ok(apr) => Some(apr)
+      Err(_) => None
+    }
+    None => None
+  }
+  HarnessTurnResult{
+    final_text: ambient.get_str(v, "final_text"),
+    tool_calls: ambient.get_int(v, "tool_calls", 0),
+    input_tokens: ambient.get_int(v, "input_tokens", 0),
+    cached_input_tokens: ambient.get_int(v, "cached_input_tokens", 0),
+    output_tokens: ambient.get_int(v, "output_tokens", 0),
+    cost_usd: match v.get("cost_usd") {
+      Some(json.Value.Num(f)) => f
+      _ => 0.0
+    },
+    stopped_by: {
+      let sb = ambient.get_str(v, "stopped_by")
+      if sb != "" { sb } else { "model" }
+    },
+    error: ambient.get_str(v, "error"),
+    acp_session_id: ambient.get_str(v, "acp_session_id"),
+    claude_session_id: ambient.get_str(v, "claude_session_id"),
+    pending_approval: pending,
+  }
+}
+
+/// Request sent to a harness TurnDriver for one turn.
+pub struct HarnessTurnReq {
+  pub harness: Str
+  pub sid: Str
+  pub turn: Int
+  pub workspace: Str
+  pub mode: Str
+  pub prompt: Str
+  pub image_paths: List[Str] = []
+  pub acp_session_id: Str = ""
+  pub claude_session_id: Str = ""
+  pub cfg: HxoConfig
+}
+
+pub fn encode_harness_config_json(cfg: HxoConfig) -> json.Value {
+  var acp_vals: List[json.Value] = []
+  for a in cfg.acp_command { acp_vals.push(ambient.jstr(a)) }
+  var env_fields: List[(Str, json.Value)] = []
+  for (k, v) in cfg.env { env_fields.push((k, ambient.jstr(v))) }
+  ambient.jobj([
+    ("harness", ambient.jstr(cfg.harness)),
+    ("model", ambient.jstr(cfg.model)),
+    ("effort", ambient.jstr(cfg.effort)),
+    ("workspace", ambient.jstr(cfg.workspace)),
+    ("state_dir", ambient.jstr(cfg.state_dir)),
+    ("approval_mode", ambient.jstr(cfg.approval_mode)),
+    ("acp_command", ambient.jlist(acp_vals)),
+    ("claude_command", ambient.jstr(cfg.claude_command)),
+    ("claude_config_dir", ambient.jstr(cfg.claude_config_dir)),
+    ("env", ambient.jobj(env_fields)),
+  ])
+}
+
+pub fn decode_harness_config_json(v: json.Value) -> HxoConfig {
+  var acp_cmd: List[Str] = []
+  match v.get("acp_command") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { acp_cmd.push(s) }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  var env_m: Map[Str, Str] = {}
+  match v.get("env") {
+    Some(json.Value.Object(ps)) => {
+      for (k, ev) in ps {
+        match ev {
+          json.Value.Str(s) => env_m.put(k, s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  HxoConfig{
+    harness: ambient.get_str(v, "harness"),
+    model: ambient.get_str(v, "model"),
+    effort: ambient.get_str(v, "effort"),
+    workspace: ambient.get_str(v, "workspace"),
+    state_dir: ambient.get_str(v, "state_dir"),
+    approval_mode: {
+      let am = ambient.get_str(v, "approval_mode")
+      if am != "" { am } else { "wait" }
+    },
+    acp_command: acp_cmd,
+    claude_command: ambient.get_str(v, "claude_command"),
+    claude_config_dir: ambient.get_str(v, "claude_config_dir"),
+    env: env_m,
+  }
+}
+
+/// Operations dispatched from Ambient `harness:<name>` services to the
+/// background `run_harness_bridge` actor (which holds `Os` / `proc` / `env` effects).
+pub enum HarnessOp {
+  SendTurn(req: HarnessTurnReq, reply: Chan[Result[HarnessTurnResult, Str]])
+  Start(harness: Str, sid: Str, cfg: HxoConfig, reply: Chan[Result[json.Value, Str]])
+  RespondApproval(harness: Str, sid: Str, approval_id: Str, allowed: Bool, note: Str, reply: Chan[Result[json.Value, Str]])
+  Cancel(harness: Str, sid: Str, reply: Chan[Result[json.Value, Str]])
+  Stop
+}
+
+pub struct HarnessBridge {
+  pub ch: Chan[HarnessOp]
+  /// Persistent ACP worker connections keyed by Hxo session ID.
+  pub acp_sessions: Mutex[Map[Str, AcpLiveSession]]
+}
+
+pub fn new_harness_bridge() -> HarnessBridge {
+  HarnessBridge{
+    ch: Chan.new(32),
+    acp_sessions: Mutex.new({}),
+  }
+}
+
+pub fn (hb: HarnessBridge) stop() uses sync {
+  hb.ch.send(HarnessOp.Stop)
+}
+
+/// Dispatch an Ambient `harness:<name>` JSON request through `HarnessBridge`.
+pub fn dispatch_harness_bridge_req(
+  hb: HarnessBridge,
+  harness_name: Str,
+  req: json.Value,
+) -> json.Value ! Str uses sync {
+  let action = ambient.get_str(req, "action").trim().to_lower()
+  if action == "start" {
+    let sid = ambient.get_str(req, "session_id")
+    let cfg = decode_harness_config_json(req.get("config") ?? ambient.jobj([]))
+    let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+    hb.ch.send(HarnessOp.Start(harness: harness_name, sid: sid, cfg: cfg, reply: rch))
+    return rch.recv() ?? Err("harness bridge closed")
+  }
+  if action == "respond_approval" {
+    let sid = ambient.get_str(req, "session_id")
+    let aid = ambient.get_str(req, "approval_id")
+    let allowed = ambient.get_bool(req, "allowed", false)
+    let note = ambient.get_str(req, "note")
+    let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+    hb.ch.send(HarnessOp.RespondApproval(harness: harness_name, sid: sid, approval_id: aid, allowed: allowed, note: note, reply: rch))
+    return rch.recv() ?? Err("harness bridge closed")
+  }
+  if action == "cancel" {
+    let sid = ambient.get_str(req, "session_id")
+    let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
+    hb.ch.send(HarnessOp.Cancel(harness: harness_name, sid: sid, reply: rch))
+    return rch.recv() ?? Err("harness bridge closed")
+  }
+  // Default action: "send_turn"
+  var imgs: List[Str] = []
+  match req.get("image_paths") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => imgs.push(s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  let treq = HarnessTurnReq{
+    harness: harness_name,
+    sid: ambient.get_str(req, "session_id"),
+    turn: ambient.get_int(req, "turn", 1),
+    workspace: ambient.get_str(req, "workspace"),
+    mode: {
+      let m = ambient.get_str(req, "mode")
+      if m != "" { m } else { "edit" }
+    },
+    prompt: ambient.get_str(req, "prompt"),
+    image_paths: imgs,
+    acp_session_id: ambient.get_str(req, "acp_session_id"),
+    claude_session_id: ambient.get_str(req, "claude_session_id"),
+    cfg: decode_harness_config_json(req.get("config") ?? ambient.jobj([])),
+  }
+  let rch: Chan[Result[HarnessTurnResult, Str]] = Chan.new(1)
+  hb.ch.send(HarnessOp.SendTurn(req: treq, reply: rch))
+  match rch.recv() {
+    Some(Ok(res)) => Ok(encode_harness_turn_result(res))
+    Some(Err(e)) => Err(e)
+    None => Err("harness bridge closed")
+  }
+}
+
+/// Built-in Ambient plugin for the default `native` harness (registers metadata
+/// and a descriptive service so `active_harness_names(rt)` includes `native`).
+pub fn native_harness_plugin() -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "harness.native",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_harness_plugin(
+        ctx,
+        "native",
+        "Built-in Hxo Ambient agent kernel (default)",
+        fn(req: json.Value) -> json.Value ! Str uses sync {
+          let act = ambient.get_str(req, "action")
+          Ok(ambient.jobj([("harness", ambient.jstr("native")), ("action", ambient.jstr(act)), ("ok", ambient.jbool(true))]))
+        },
+        10,
+      )
+      Ok(())
+    },
+  }
+}
+
+/// Route a delegated harness permission request through Hxo's unified
+/// `SessionStore` approval pipeline (identical to `kernel.xo`), so TUI, Web UI,
+/// daemon, Fly.io hub, mobile PWA, and Web Push all work unchanged.
+/// Returns `(allowed, deny_note, pending_if_pause_mode)`.
+pub fn harness_request_approval(
+  os: Os,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  tool_name: Str,
+  summary: Str,
+  approval_mode: Str,
+  cancel_flag: Atomic[Bool],
+) -> (Bool, Str, ApprovalRequest?) uses (clock, sync) {
+  let tname = if tool_name.trim() != "" { tool_name.trim() } else { "Tool" }
+  if st.is_tool_approved_for_session(sid, tname) {
+    st.push_event(os.clock, sid, "approval_cached", turn, "${tname} allowed by session approval")
+    return (true, "", None)
+  }
+  let apr = st.request_approval(sid, tname, summary)
+  st.push_event(os.clock, sid, "approval_required", turn, json.encode_str(apr))
+  if approval_mode == "pause" {
+    return (false, "paused pending approval (${apr.id})", Some(apr))
+  }
+  let (allowed, deny_note) = st.wait_approval_note(os.clock, apr.id, cancel_flag)
+  if !allowed {
+    st.push_event(os.clock, sid, "approval_denied", turn, "${tname} (${apr.id})")
+  }
+  (allowed, deny_note, None)
+}
+
+/// Detect the `xo` binary path so delegated ACP / Claude Code sessions can
+/// auto-mount `xo mcp` (giving them Xo compiler + `xo lsp` tools).
+/// Returns "" if `xo` is not found on PATH or standard install locations.
+pub fn detect_xo_mcp_binary(os: Os) -> Str uses (env, fs.read) {
+  match os.env.get("HXO_XO_BIN") {
+    Some(p) => {
+      let tr = p.trim()
+      if tr != "" && (os.fs.exists(tr) ?? _ => false) { return tr }
+    }
+    None => {}
+  }
+  let exe_name = if is_windows() { "xo.exe" } else { "xo" }
+  let sep = if is_windows() { ";" } else { ":" }
+  let path_val = os.env.get("PATH") ?? ""
+  for dir0 in path_val.split(sep) {
+    let dir = dir0.trim()
+    if dir == "" { continue }
+    let cand = path.join(dir, exe_name)
+    if os.fs.exists(cand) ?? _ => false {
+      return cand
+    }
+  }
+  match env_home(os.env) {
+    Some(home) => {
+      for rel in ["xo/bin/${exe_name}", ".xo/bin/${exe_name}", ".local/bin/${exe_name}"] {
+        let cand = path.join(home, rel)
+        if os.fs.exists(cand) ?? _ => false {
+          return cand
+        }
+      }
+    }
+    None => {}
+  }
+  ""
+}
+
+/// Background actor servicing Ambient `harness:acp` and `harness:claude` calls
+/// with full `Os` (`clock`, `env`, `fs`, `proc`, `sync`) capabilities.
+pub fn run_harness_bridge(
+  os: Os,
+  st: SessionStore,
+  hb: HarnessBridge,
+) uses (clock, env, fs, proc, sync) {
+  scope sc {
+    while true {
+      match hb.ch.recv() {
+        Some(HarnessOp.Stop) => {
+          close_all_acp_sessions(hb)
+          return
+        }
+        None => {
+          close_all_acp_sessions(hb)
+          return
+        }
+        Some(HarnessOp.Start(harness, sid, cfg, reply)) => {
+          let h = normalize_harness_name(harness)
+          if h == "acp" {
+            sc.spawn(fn() {
+              let res = acp_start_session(os, st, hb, sid, cfg)
+              let _ = reply.try_send(res)
+            })
+          } else {
+            let _ = reply.try_send(Ok(ambient.jobj([("harness", ambient.jstr(h)), ("ok", ambient.jbool(true))])))
+          }
+        }
+        Some(HarnessOp.RespondApproval(_harness, sid, aid, allowed, note, reply)) => {
+          let resolved_tool = st.resolve_approval(sid, aid, allowed, note)
+          let _ = reply.try_send(Ok(ambient.jobj([("approval_id", ambient.jstr(aid)), ("resolved", ambient.jbool(resolved_tool != "")), ("tool", ambient.jstr(resolved_tool))])))
+        }
+        Some(HarnessOp.Cancel(harness, sid, reply)) => {
+          st.cancel_session(sid)
+          let h = normalize_harness_name(harness)
+          if h == "acp" {
+            acp_cancel_session(hb, sid)
+          }
+          let _ = reply.try_send(Ok(ambient.jobj([("session_id", ambient.jstr(sid)), ("canceled", ambient.jbool(true))])))
+        }
+        Some(HarnessOp.SendTurn(req, reply)) => {
+          let h = normalize_harness_name(req.harness)
+          sc.spawn(fn() {
+            let res: Result[HarnessTurnResult, Str] = if h == "acp" {
+              run_acp_turn(os, st, hb, req)
+            } else if h == "claude" {
+              run_claude_turn(os, st, req)
+            } else {
+              Err("unknown harness driver: ${h}")
+            }
+            let _ = reply.try_send(res)
+          })
+        }
+      }
+    }
+  }
+}
+
+/// Thin TurnDriver runner invoked from `kernel.xo` whenever a session's harness
+/// is non-native. Emits standard Hxo TurnEvents, persists external session IDs,
+/// updates conversation history/telemetry, and saves the session JSON to disk.
+pub fn run_harness_turn(
+  os: Os,
+  rt: ambient.Ambient,
+  st: SessionStore,
+  sid: Str,
+  user_prompt: Str,
+  cfg: HxoConfig,
+  harness_name: Str,
+  image_paths: List[Str] = [],
+) -> RunOutcome uses (clock, fs, net.dial, sync) {
+  let s0 = match st.get_session(sid) {
+    Some(s) => s
+    None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "session not found: ${sid}"}
+  }
+  let canon = normalize_harness_name(harness_name)
+  var s = s0
+  s.harness = canon
+  s.status = "running"
+  s.cancel_flag.set(false)
+  let base_turns = s.turns
+  let base_tools = s.tool_calls
+  let base_in = s.input_tokens
+  let base_out = s.output_tokens
+  let base_cached = s.cached_input_tokens
+  let next_turn = s.turns + 1
+  s.turn_msg_offsets.put(next_turn, s.messages.len())
+  let ucontent = build_user_content(os.fs, user_prompt, image_paths)
+  s.messages.push(ChatMsg{role: "user", content: ucontent})
+  s.turns = next_turn
+  let _ = st.save_session_preserving_live(sid, s)
+  st.push_event(os.clock, sid, "user", next_turn, truncate_head_tail(user_prompt, USER_EVENT_MAX_BYTES))
+  st.push_event(os.clock, sid, "turn_start", next_turn, "Turn ${next_turn} (${canon})")
+  st.push_clear(sid)
+  rt.set_label("mode", s.mode)
+
+  let run_t0_ms = os.clock.now().unix_millis()
+  var img_vals: List[json.Value] = []
+  for ip in image_paths { img_vals.push(ambient.jstr(ip)) }
+  let svc_req = ambient.jobj([
+    ("action", ambient.jstr("send_turn")),
+    ("session_id", ambient.jstr(sid)),
+    ("turn", ambient.jint(next_turn)),
+    ("workspace", ambient.jstr(s.workspace)),
+    ("mode", ambient.jstr(s.mode)),
+    ("prompt", ambient.jstr(user_prompt)),
+    ("image_paths", ambient.jlist(img_vals)),
+    ("acp_session_id", ambient.jstr(s.acp_session_id)),
+    ("claude_session_id", ambient.jstr(s.claude_session_id)),
+    ("config", encode_harness_config_json(cfg)),
+  ])
+
+  let svc_name = "${HARNESS_SERVICE_PREFIX}${canon}"
+  let hres = match rt.call_service(svc_name, svc_req) {
+    Ok(v) => decode_harness_turn_result(v)
+    Err(e) => {
+      st.push_event(os.clock, sid, "error", next_turn, e)
+      HarnessTurnResult{stopped_by: "error", error: e}
+    }
+  }
+
+  // Merge external session IDs, counts, and assistant response back into Session.
+  if hres.acp_session_id != "" { s.acp_session_id = hres.acp_session_id }
+  if hres.claude_session_id != "" { s.claude_session_id = hres.claude_session_id }
+  s.tool_calls = s.tool_calls + hres.tool_calls
+  s.input_tokens = s.input_tokens + hres.input_tokens
+  s.cached_input_tokens = s.cached_input_tokens + hres.cached_input_tokens
+  s.output_tokens = s.output_tokens + hres.output_tokens
+  s.cost_usd = s.cost_usd + hres.cost_usd
+  if hres.input_tokens > 0 { s.last_input_tokens = hres.input_tokens }
+
+  if hres.final_text != "" {
+    s.messages.push(ChatMsg{role: "assistant", content: ambient.jstr(hres.final_text)})
+  }
+
+  let run_err = hres.error
+  let stopped_by = if s.cancel_flag.get() && hres.stopped_by == "model" {
+    "canceled"
+  } else if run_err != "" && hres.stopped_by == "model" {
+    "error"
+  } else {
+    hres.stopped_by
+  }
+
+  s.status = if stopped_by == "canceled" {
+    "canceled"
+  } else if run_err != "" {
+    "error"
+  } else if hres.pending_approval.is_some() {
+    "waiting_approval"
+  } else {
+    "idle"
+  }
+  s.updated_ms = os.clock.now().unix_millis()
+
+  if run_err == "" && stopped_by != "canceled" && hres.pending_approval.is_none() {
+    st.push_event(os.clock, sid, "turn_done", next_turn, "Finished (${canon})")
+  }
+  st.push_event(os.clock, sid, "done", next_turn, if run_err != "" { run_err } else if hres.pending_approval.is_some() { "waiting_approval" } else { "ok" })
+  let final_s = st.save_session_preserving_live(sid, s)
+  st.add_display_event(os.clock, sid, "turn_done", ambient.jobj([
+    ("elapsed_ms", ambient.jint(s.updated_ms - run_t0_ms)),
+    ("turns", ambient.jint(final_s.turns - base_turns)),
+    ("tool_calls", ambient.jint(final_s.tool_calls - base_tools)),
+    ("input_tokens", ambient.jint(final_s.input_tokens - base_in)),
+    ("cached_input_tokens", ambient.jint(final_s.cached_input_tokens - base_cached)),
+    ("output_tokens", ambient.jint(final_s.output_tokens - base_out)),
+    ("stopped_by", ambient.jstr(if run_err != "" { "error" } else { stopped_by })),
+  ]).encode(), final_s.messages.len())
+  let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist harness session")
+  match push_turn_note(stopped_by, run_err, hres.pending_approval.is_some(), s.updated_ms - run_t0_ms, hres.final_text) {
+    Some((pk, pbody)) => st.push_note(sid, pk, pbody)
+    None => {}
+  }
+  rt.emit("turn_finished", ambient.jobj([
+    ("ts_ms", ambient.jint(s.updated_ms)),
+    ("session_id", ambient.jstr(sid)),
+    ("session_name", ambient.jstr(final_s.name)),
+    ("mode", ambient.jstr(final_s.mode)),
+    ("harness", ambient.jstr(canon)),
+    ("stopped_by", ambient.jstr(stopped_by)),
+    ("turns", ambient.jint(final_s.turns)),
+    ("tool_calls", ambient.jint(final_s.tool_calls)),
+    ("input_tokens", ambient.jint(final_s.input_tokens)),
+    ("cached_input_tokens", ambient.jint(final_s.cached_input_tokens)),
+    ("output_tokens", ambient.jint(final_s.output_tokens)),
+    ("cost_usd", json.Value.Num(final_s.cost_usd)),
+    ("final_text", ambient.jstr(truncate_head_tail(hres.final_text, 400))),
+    ("elapsed_ms", ambient.jint(s.updated_ms - run_t0_ms)),
+    ("error", ambient.jstr(run_err)),
+  ]))
+
+  RunOutcome{
+    final_text: hres.final_text,
+    turns: final_s.turns,
+    tool_calls: final_s.tool_calls,
+    input_tokens: final_s.input_tokens,
+    output_tokens: final_s.output_tokens,
+    cached_input_tokens: final_s.cached_input_tokens,
+    cost_usd: final_s.cost_usd,
+    stopped_by: stopped_by,
+    error: run_err,
+    pending_approval: hres.pending_approval,
+  }
+}

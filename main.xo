@@ -15,9 +15,9 @@ use std/time
 fn usage(os: Os) uses stdio {
   os.stdio.println("hxo: Ambient-native composable coding agent harness (${hxo_version_line()})")
   os.stdio.println("Usage:")
-  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--solo] [--trust] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
-  os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
-  os.stdio.println("  hxo daemon --workspace DIR [--hub URL] [--addr 127.0.0.1:7781] [--profile FILE] [--provider NAME] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
+  os.stdio.println("  hxo [chat] [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--harness native|acp|claude] [--resume|--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--watch|--no-watch] [--no-web|--web] [--addr HOST:PORT] [--attach URL|NAME] [--solo] [--trust] [--no-tui] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD]")
+  os.stdio.println("  hxo run [--workspace DIR] [--worktree[=NAME]] [--add-dir DIR] [--deny-dir DIR] [--profile FILE] [--provider NAME] [--harness native|acp|claude] [--session ID|NAME] [--name NAME] [--mode ask|edit|plan] [--max-turns N] [--json] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD] [--plugin NAME=CMD] <prompt>")
+  os.stdio.println("  hxo daemon --workspace DIR [--hub URL] [--addr 127.0.0.1:7781] [--profile FILE] [--provider NAME] [--harness native|acp|claude] [--mode ask|edit|plan] [--llm URL] [--api anthropic|openai|responses] [--api-key KEY] [--responses-stateful] [--model MODEL] [--effort high] [--mcp NAME=CMD]")
   os.stdio.println("  hxo daemon --hub URL         also publish this computer's sessions to a hub (first time: approve it in a browser)")
   os.stdio.println("  hxo daemon start [--workspace DIR] | status | stop [--force]   start runs it in the background (the login agent when installed); the folder is saved for later starts")
   os.stdio.println("  hxo hub [--addr HOST:PORT] [--tls|--no-tls]   a hub: computers connect with hxo daemon --hub URL")
@@ -78,6 +78,10 @@ struct CliParsed {
   mcps: List[McpSpec] = []
   rest: List[Str] = []
   set_provider: Bool = false
+  set_harness: Bool = false
+  set_acp_cmd: Bool = false
+  set_claude_cmd: Bool = false
+  set_claude_config_dir: Bool = false
   set_llm: Bool = false
   set_api: Bool = false
   set_api_key: Bool = false
@@ -198,6 +202,27 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
     } else if a == "--provider" || a == "-p" {
       p.cfg.provider = flag_val(args, i).trim().to_lower()
       p.set_provider = true
+      i = i + 2
+    } else if a == "--harness" {
+      p.cfg.harness = normalize_harness_name(flag_val(args, i))
+      p.set_harness = true
+      i = i + 2
+    } else if a == "--acp-cmd" {
+      let raw_cmd = flag_val(args, i).trim()
+      var toks: List[Str] = []
+      for tok in raw_cmd.split(" ") {
+        if tok.trim() != "" { toks.push(tok.trim()) }
+      }
+      p.cfg.acp_command = toks
+      p.set_acp_cmd = true
+      i = i + 2
+    } else if a == "--claude-cmd" {
+      p.cfg.claude_command = flag_val(args, i).trim()
+      p.set_claude_cmd = true
+      i = i + 2
+    } else if a == "--claude-config-dir" {
+      p.cfg.claude_config_dir = flag_val(args, i).trim()
+      p.set_claude_config_dir = true
       i = i + 2
     } else if a == "--llm" {
       p.cfg.llm_url = flag_val(args, i)
@@ -448,6 +473,10 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[amb
     }
   }
   if cli.set_llm { cfg.llm_url = cli.cfg.llm_url }
+  if cli.set_harness { cfg.harness = normalize_harness_name(cli.cfg.harness) }
+  if cli.set_acp_cmd { cfg.acp_command = cli.cfg.acp_command }
+  if cli.set_claude_cmd { cfg.claude_command = cli.cfg.claude_command }
+  if cli.set_claude_config_dir { cfg.claude_config_dir = cli.cfg.claude_config_dir }
   if cli.set_api { cfg.api_format = cli.cfg.api_format }
   if cli.set_api_key { cfg.api_key = cli.cfg.api_key }
   if cli.set_model { cfg.model = cli.cfg.model }
@@ -718,6 +747,7 @@ fn run_with_runtime(
   let trace_bridge = new_trace_bridge()
   let store_bridge = new_store_bridge()
   let llm_bridge = new_llm_bridge()
+  let harness_bridge = new_harness_bridge()
   let cmd_bridge = new_cmd_bridge()
   let lsp_bridge = new_lsp_bridge()
   let mcp_mgr = ext_mcp_mgr ?? new_mcp_manager()
@@ -802,6 +832,7 @@ fn run_with_runtime(
     trace: Some(trace_bridge),
     store: Some(store_bridge),
     llm: Some(llm_bridge),
+    harness: Some(harness_bridge),
     cmd: Some(cmd_bridge),
     lsp: Some(lsp_bridge),
     schedule: Some(sched_bridge),
@@ -838,6 +869,9 @@ fn run_with_runtime(
     })
     sc.spawn(fn() {
       run_llm_bridge(os, st, llm_bridge)
+    })
+    sc.spawn(fn() {
+      run_harness_bridge(os, st, harness_bridge)
     })
     sc.spawn(fn() {
       run_lsp_bridge(os, cfg.workspace, eff_lsps, lsp_bridge, project_scratch_dir(cfg.state_dir), Some(fn(sid: Str) -> Map[Str, Str] uses sync { st.session_env(sid) }), Some(bridge.files))
@@ -915,6 +949,7 @@ fn run_with_runtime(
     title_bridge.stop()
     lsp_bridge.stop()
     cmd_bridge.stop()
+    harness_bridge.stop()
     llm_bridge.stop()
     store_bridge.stop()
     trace_bridge.stop()
@@ -2000,6 +2035,7 @@ pub fn session_run_cfg(env: Env, rt: ambient.Ambient, st: SessionStore, sid: Str
     Some(s) => {
       let _ = restore_session_provider_model(env, rt, None, c, s, true, true)
       if s.effort.trim() != "" { c.effort = s.effort.trim() }
+      if s.harness.trim() != "" { c.harness = normalize_harness_name(s.harness) }
     }
     None => {}
   }
@@ -4172,14 +4208,16 @@ fn cli_launch_opts(cli: CliParsed, cfg: HxoConfig) -> LaunchOpts {
     effort: if cli.set_effort { cfg.effort } else { "" },
     provider: if cli.set_provider { cfg.provider } else { "" },
     mode: if cli.set_mode { cli.mode } else { "" },
+    harness: if cli.set_harness { normalize_harness_name(cfg.harness) } else { "" },
   }
 }
 
 fn user_daemon_applies(cli: CliParsed) -> Bool {
   if cli.cfg.state_dir != "" || cli.cfg.bus_dir != "" { return false }
   if !cli.profile_paths.is_empty() || !cli.plugins.is_empty() || !cli.mcps.is_empty() { return false }
-  // --model, --effort, --provider and --mode go to the daemon with each session (LaunchOpts).
+  // --model, --effort, --provider, --mode and --harness go to the daemon with each session (LaunchOpts).
   if cli.set_llm || cli.set_api || cli.set_api_key { return false }
+  if cli.set_acp_cmd || cli.set_claude_cmd || cli.set_claude_config_dir { return false }
   if cli.set_max_turns || cli.set_max_tokens || cli.set_compact_budget || cli.set_stream || cli.set_stateful { return false }
   if cli.set_web || cli.set_addr { return false }
   true

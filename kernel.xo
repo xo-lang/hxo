@@ -1039,6 +1039,10 @@ fn run_hxo_turn_held(
     Some(s) => s
     None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "session not found: ${sid}"}
   }
+  let eff_harness = resolve_session_harness(s0, cfg)
+  if eff_harness != "native" {
+    return run_harness_turn(os, rt, st, sid, user_prompt, cfg, eff_harness, image_paths)
+  }
   var s = s0
   s.status = "running"
   s.cancel_flag.set(false)

@@ -1,0 +1,698 @@
+// Pure-Xo ACP (Agent Client Protocol) JSON-RPC 2.0 stdio Harness Plugin.
+//
+// Drives any ACP-compatible agent server over stdio (default:
+// `agy acp --process-per-session`, configurable for Codex ACP / OpenCode).
+// Supports:
+//   - `initialize` handshake & capability discovery
+//   - `session/new` and `session/load` (persisted `acp_session_id` resume)
+//   - `session/prompt` turn execution & `session/cancel`
+//   - `session/update` streaming -> Hxo TurnEvents (`text_delta`, `thinking_delta`,
+//     `tool_start`, `tool_done`, `todo_update`)
+//   - `session/request_permission` -> Hxo unified approval pipeline -> JSON-RPC response
+//   - Auth-required (`-32000`) error handling with actionable guidance
+//   - Auto-mounting `xo mcp` in `mcpServers` when `xo` is available
+use github.com/xo-lang/ambient
+use std/json
+
+pub const ACP_PROTOCOL_VERSION: Int = 1
+pub const ACP_AUTH_REQUIRED_CODE: Int = -32000
+
+/// Persistent ACP stdio child process bound to one Hxo session.
+pub struct AcpLiveSession {
+  pub child: Child
+  pub ext_session_id: Str
+  pub cmd_sig: Str
+  pub supports_load: Bool = false
+  pub next_id: Atomic[Int]
+  pub alive: Atomic[Bool]
+}
+
+/// Ambient plugin (`harness.acp`) providing `harness:acp` through `HarnessBridge`.
+pub fn acp_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "harness.acp",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_harness_plugin(
+        ctx,
+        "acp",
+        "Agent Client Protocol (ACP) JSON-RPC 2.0 stdio harness (agy acp, Codex ACP, OpenCode)",
+        fn(req: json.Value) -> json.Value ! Str uses sync {
+          dispatch_harness_bridge_req(hb, "acp", req)
+        },
+        10,
+      )
+      Ok(())
+    },
+  }
+}
+
+/// Resolve the ACP command and arguments from `HxoConfig`.
+/// Defaults to `["agy", "acp", "--process-per-session"]`.
+pub fn resolve_acp_command(cfg: HxoConfig) -> (Str, List[Str]) {
+  if !cfg.acp_command.is_empty() {
+    let prog = cfg.acp_command[0].trim()
+    if prog != "" {
+      let args = if cfg.acp_command.len() > 1 { cfg.acp_command[1..cfg.acp_command.len()] } else { [] }
+      return (prog, args)
+    }
+  }
+  ("agy", ["acp", "--process-per-session"])
+}
+
+/// Build the ACP `mcpServers` array auto-mounting `xo mcp` when `xo_bin` is non-empty.
+pub fn acp_mcp_servers_json(xo_bin: Str) -> json.Value {
+  let xb = xo_bin.trim()
+  if xb == "" {
+    return ambient.jlist([])
+  }
+  ambient.jlist([
+    ambient.jobj([
+      ("name", ambient.jstr("xo")),
+      ("command", ambient.jstr(xb)),
+      ("args", ambient.jlist([ambient.jstr("mcp")])),
+      ("env", ambient.jlist([])),
+    ]),
+  ])
+}
+
+pub fn acp_req_line(id: Int, method: Str, params: json.Value) -> Str {
+  ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("id", ambient.jint(id)),
+    ("method", ambient.jstr(method)),
+    ("params", params),
+  ]).encode() + "\n"
+}
+
+pub fn acp_notif_line(method: Str, params: json.Value) -> Str {
+  ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("method", ambient.jstr(method)),
+    ("params", params),
+  ]).encode() + "\n"
+}
+
+pub fn acp_resp_line(id_val: json.Value, result: json.Value) -> Str {
+  ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("id", id_val),
+    ("result", result),
+  ]).encode() + "\n"
+}
+
+pub fn acp_err_line(id_val: json.Value, code: Int, message: Str) -> Str {
+  ambient.jobj([
+    ("jsonrpc", ambient.jstr("2.0")),
+    ("id", id_val),
+    ("error", ambient.jobj([
+      ("code", ambient.jint(code)),
+      ("message", ambient.jstr(message)),
+    ])),
+  ]).encode() + "\n"
+}
+
+/// Format a JSON-RPC error object from an ACP server, giving special actionable
+/// guidance for ACP auth-required (`-32000`).
+pub fn acp_format_rpc_error(err_v: json.Value) -> Str {
+  let code = ambient.get_int(err_v, "code", 0)
+  let msg = ambient.get_str(err_v, "message").trim()
+  if code == ACP_AUTH_REQUIRED_CODE {
+    let detail = if msg != "" { msg } else { "Authentication required" }
+    return "ACP authentication required (-32000): ${detail}. Run 'agy acp --login' (or authenticate your ACP server) and retry."
+  }
+  if msg != "" {
+    return "ACP error (${code}): ${msg}"
+  }
+  "ACP error: ${err_v.encode()}"
+}
+
+fn acp_is_auth_error(err_v: json.Value) -> Bool {
+  ambient.get_int(err_v, "code", 0) == ACP_AUTH_REQUIRED_CODE
+}
+
+fn acp_id_matches(v: json.Value, target_id: Int) -> Bool {
+  match v.get("id") {
+    Some(json.Value.Int(rid)) => rid == target_id
+    Some(json.Value.Num(f)) => Int(f) == target_id
+    Some(json.Value.Str(s)) => s == "${target_id}"
+    _ => false
+  }
+}
+
+/// Synchronous JSON-RPC request/response exchange used during handshake
+/// (`initialize`, `session/new`, `session/load`).
+fn acp_rpc_call(
+  child: Child,
+  clock: Clock,
+  id: Int,
+  method: Str,
+  params: json.Value,
+  timeout_ms: Int = 30000,
+) -> json.Value ! Str uses (clock, proc) {
+  let line = acp_req_line(id, method, params)
+  child.write(line.bytes()) ?? e => return Err("acp write (${method}): ${e}")
+  let deadline = clock.now().unix_millis() + timeout_ms
+  while true {
+    let rem = deadline - clock.now().unix_millis()
+    if rem <= 0 {
+      return Err("acp timeout waiting for ${method}")
+    }
+    let step = if rem > 250 { 250 } else { rem }
+    child.set_read_deadline(clock, Some(clock.now() + Duration.from_millis(step)))
+    match child.read_line() {
+      Ok(Some(ln0)) => {
+        let ln = ln0.trim()
+        if ln == "" { continue }
+        let v = json.parse_value(ln) ?? _ => continue
+        if acp_id_matches(v, id) {
+          match v.get("error") {
+            Some(ev) => return Err(acp_format_rpc_error(ev))
+            None => return Ok(v.get("result") ?? ambient.jobj([]))
+          }
+        }
+      }
+      Ok(None) => return Err("acp EOF waiting for ${method}")
+      Err(ProcErr.Timeout) => continue
+      Err(e) => return Err("acp read (${method}): ${e}")
+    }
+  }
+  Err("acp ${method} ended unexpectedly")
+}
+
+/// Kill and clean up all live ACP child processes managed by `HarnessBridge`.
+pub fn close_all_acp_sessions(hb: HarnessBridge) uses (proc, sync) {
+  let all = hb.acp_sessions.with(fn(var m: Map[Str, AcpLiveSession]) -> List[AcpLiveSession] {
+    var out: List[AcpLiveSession] = []
+    for (_, s) in m { out.push(s) }
+    m = {}
+    out
+  })
+  for ls in all {
+    ls.alive.set(false)
+    ls.child.kill()
+    let _ = ls.child.wait().ignore_err("wait closed acp child")
+  }
+}
+
+fn drop_acp_session(hb: HarnessBridge, sid: Str) uses (proc, sync) {
+  let old = hb.acp_sessions.with(fn(var m: Map[Str, AcpLiveSession]) -> AcpLiveSession? {
+    m.remove(sid)
+  })
+  match old {
+    Some(ls) => {
+      ls.alive.set(false)
+      ls.child.kill()
+      let _ = ls.child.wait().ignore_err("wait dropped acp child")
+    }
+    None => {}
+  }
+}
+
+/// Send `session/cancel` JSON-RPC notification to a live ACP session if running.
+pub fn acp_cancel_session(hb: HarnessBridge, sid: Str) uses (proc, sync) {
+  let live = hb.acp_sessions.with(fn(m: Map[Str, AcpLiveSession]) -> AcpLiveSession? { m.get(sid) })
+  match live {
+    Some(ls) => {
+      if ls.alive.get() && ls.ext_session_id != "" {
+        let notif = acp_notif_line("session/cancel", ambient.jobj([
+          ("sessionId", ambient.jstr(ls.ext_session_id)),
+        ]))
+        let _ = ls.child.write(notif.bytes()).ignore_err("acp session/cancel")
+      }
+    }
+    None => {}
+  }
+}
+
+fn acp_ensure_session(
+  os: Os,
+  st: SessionStore,
+  hb: HarnessBridge,
+  sid: Str,
+  workspace: Str,
+  resume_ext_sid: Str,
+  cfg: HxoConfig,
+) -> AcpLiveSession ! Str uses (clock, env, fs, proc, sync) {
+  let (prog, args) = resolve_acp_command(cfg)
+  let cmd_sig = "${prog}\x00${args.join("\x00")}"
+  let existing = hb.acp_sessions.with(fn(m: Map[Str, AcpLiveSession]) -> AcpLiveSession? { m.get(sid) })
+  match existing {
+    Some(ls) => {
+      if ls.alive.get() && ls.cmd_sig == cmd_sig {
+        return Ok(ls)
+      }
+      drop_acp_session(hb, sid)
+    }
+    None => {}
+  }
+
+  let ws = if workspace.trim() != "" { workspace.trim() } else if cfg.workspace.trim() != "" { cfg.workspace.trim() } else { "." }
+  var cmd = os.proc.cmd(prog, args).dir(ws)
+  let senv = st.session_env(sid)
+  if !senv.is_empty() {
+    cmd = with_session_env(os.env, cmd, senv, [])
+  }
+  for (k, v) in cfg.env {
+    cmd = cmd.set_env(k, v)
+  }
+  let child = cmd.spawn() ?? e => return Err("spawn acp '${prog}': ${e}")
+  let next_id = Atomic.new(1)
+
+  // 1. initialize
+  let init_id = next_id.add(1)
+  let init_params = ambient.jobj([
+    ("protocolVersion", ambient.jint(ACP_PROTOCOL_VERSION)),
+    ("clientCapabilities", ambient.jobj([
+      ("fs", ambient.jobj([
+        ("readTextFile", ambient.jbool(false)),
+        ("writeTextFile", ambient.jbool(false)),
+      ])),
+      ("terminal", ambient.jbool(false)),
+    ])),
+    ("clientInfo", ambient.jobj([
+      ("name", ambient.jstr("hxo")),
+      ("version", ambient.jstr("0.1.0")),
+    ])),
+  ])
+  let init_res = match acp_rpc_call(child, os.clock, init_id, "initialize", init_params) {
+    Ok(v) => v
+    Err(e) => {
+      child.kill()
+      let _ = child.wait().ignore_err("wait failed acp init")
+      return Err(e)
+    }
+  }
+  let caps = init_res.get("agentCapabilities") ?? ambient.jobj([])
+  let supports_load = ambient.get_bool(caps, "loadSession", false)
+
+  let xo_bin = detect_xo_mcp_binary(os)
+  let mcp_servers = acp_mcp_servers_json(xo_bin)
+
+  // 2. session/load (when resuming a persisted acp_session_id) or session/new
+  var ext_sid = ""
+  let want_resume = resume_ext_sid.trim()
+  if want_resume != "" {
+    let load_id = next_id.add(1)
+    let load_params = ambient.jobj([
+      ("sessionId", ambient.jstr(want_resume)),
+      ("cwd", ambient.jstr(ws)),
+      ("mcpServers", mcp_servers),
+    ])
+    match acp_rpc_call(child, os.clock, load_id, "session/load", load_params) {
+      Ok(lv) => {
+        let returned_sid = ambient.get_str(lv, "sessionId").trim()
+        ext_sid = if returned_sid != "" { returned_sid } else { want_resume }
+      }
+      Err(e) => {
+        if e.contains("-32000") {
+          child.kill()
+          let _ = child.wait().ignore_err("wait acp auth err")
+          return Err(e)
+        }
+        // Fallback to session/new when agent doesn't support loadSession or session expired.
+        ext_sid = ""
+      }
+    }
+  }
+
+  if ext_sid == "" {
+    let new_id = next_id.add(1)
+    let new_params = ambient.jobj([
+      ("cwd", ambient.jstr(ws)),
+      ("mcpServers", mcp_servers),
+    ])
+    let new_res = match acp_rpc_call(child, os.clock, new_id, "session/new", new_params) {
+      Ok(v) => v
+      Err(e) => {
+        child.kill()
+        let _ = child.wait().ignore_err("wait failed acp session/new")
+        return Err(e)
+      }
+    }
+    ext_sid = ambient.get_str(new_res, "sessionId").trim()
+    if ext_sid == "" {
+      ext_sid = ambient.get_str(new_res, "session_id").trim()
+    }
+    if ext_sid == "" {
+      child.kill()
+      let _ = child.wait().ignore_err("wait missing acp sessionId")
+      return Err("acp session/new returned empty sessionId")
+    }
+  }
+
+  st.set_session_external_ids(sid, ext_sid, "")
+  let live = AcpLiveSession{
+    child: child,
+    ext_session_id: ext_sid,
+    cmd_sig: cmd_sig,
+    supports_load: supports_load,
+    next_id: next_id,
+    alive: Atomic.new(true),
+  }
+  let _ = hb.acp_sessions.with(fn(var m: Map[Str, AcpLiveSession]) -> Int {
+    m.put(sid, live)
+    0
+  })
+  Ok(live)
+}
+
+/// Explicit `start` action for the ACP harness (initializes & creates/loads session).
+pub fn acp_start_session(
+  os: Os,
+  st: SessionStore,
+  hb: HarnessBridge,
+  sid: Str,
+  cfg: HxoConfig,
+) -> json.Value ! Str uses (clock, env, fs, proc, sync) {
+  let (ws, prev_acp) = match st.get_session(sid) {
+    Some(s) => (s.workspace, s.acp_session_id)
+    None => (cfg.workspace, "")
+  }
+  let live = acp_ensure_session(os, st, hb, sid, ws, prev_acp, cfg)?
+  Ok(ambient.jobj([
+    ("harness", ambient.jstr("acp")),
+    ("acp_session_id", ambient.jstr(live.ext_session_id)),
+    ("supports_load", ambient.jbool(live.supports_load)),
+  ]))
+}
+
+/// Extract text from an ACP `content` block (`{"type":"text","text":"..."}` or string).
+fn acp_extract_chunk_text(u: json.Value) -> Str {
+  match u.get("content") {
+    Some(json.Value.Str(s)) => return s
+    Some(cv) => {
+      let t = ambient.get_str(cv, "text")
+      if t != "" { return t }
+    }
+    None => {}
+  }
+  ambient.get_str(u, "text")
+}
+
+/// Pick the matching ACP permission `optionId` from `params.options`.
+pub fn acp_choose_permission_option(options: List[json.Value], allowed: Bool) -> Str {
+  var allow_once = ""
+  var allow_always = ""
+  var reject_once = ""
+  var reject_always = ""
+  for opt in options {
+    let oid = ambient.get_str(opt, "optionId").trim()
+    let kind = ambient.get_str(opt, "kind").trim().to_lower()
+    if oid == "" { continue }
+    if kind == "allow_once" && allow_once == "" {
+      allow_once = oid
+    } else if kind == "allow_always" && allow_always == "" {
+      allow_always = oid
+    } else if kind == "reject_once" && reject_once == "" {
+      reject_once = oid
+    } else if kind == "reject_always" && reject_always == "" {
+      reject_always = oid
+    } else if allowed && kind.contains("allow") && allow_once == "" {
+      allow_once = oid
+    } else if !allowed && (kind.contains("reject") || kind.contains("deny")) && reject_once == "" {
+      reject_once = oid
+    }
+  }
+  if allowed {
+    if allow_once != "" { return allow_once }
+    if allow_always != "" { return allow_always }
+    return ""
+  }
+  if reject_once != "" { return reject_once }
+  if reject_always != "" { return reject_always }
+  ""
+}
+
+/// Build the JSON-RPC `result` object for an ACP `session/request_permission` response.
+pub fn acp_permission_result_json(options: List[json.Value], allowed: Bool) -> json.Value {
+  let chosen = acp_choose_permission_option(options, allowed)
+  if chosen != "" {
+    return ambient.jobj([
+      ("outcome", ambient.jobj([
+        ("outcome", ambient.jstr("selected")),
+        ("optionId", ambient.jstr(chosen)),
+      ])),
+    ])
+  }
+  ambient.jobj([
+    ("outcome", ambient.jobj([
+      ("outcome", ambient.jstr("cancelled")),
+    ])),
+  ])
+}
+
+/// Handle one ACP `session/update` notification and emit standard Hxo TurnEvents.
+fn acp_handle_session_update(
+  clock: Clock,
+  st: SessionStore,
+  sid: Str,
+  turn: Int,
+  params: json.Value,
+  var final_text: Str,
+  var tool_calls: Int,
+  var tool_names: Map[Str, Str],
+) -> (Str, Int) uses (clock, sync) {
+  let u = params.get("update") ?? params
+  var kind = ambient.get_str(u, "sessionUpdate").trim().to_lower()
+  if kind == "" { kind = ambient.get_str(u, "type").trim().to_lower() }
+  if kind == "agent_message_chunk" || kind == "message_chunk" {
+    let chunk = acp_extract_chunk_text(u)
+    if chunk != "" {
+      final_text = final_text + chunk
+      st.push_event(clock, sid, "text_delta", turn, chunk)
+    }
+  } else if kind == "agent_thought_chunk" || kind == "thought_chunk" {
+    let chunk = acp_extract_chunk_text(u)
+    if chunk != "" {
+      st.push_event(clock, sid, "thinking_delta", turn, chunk)
+    }
+  } else if kind == "tool_call" {
+    let tcid = ambient.get_str(u, "toolCallId").trim()
+    var title = ambient.get_str(u, "title").trim()
+    if title == "" { title = ambient.get_str(u, "kind").trim() }
+    if title == "" { title = "Tool" }
+    if tcid != "" { tool_names.put(tcid, title) }
+    tool_calls = tool_calls + 1
+    let raw_in = match u.get("rawInput") {
+      Some(rv) => " ${truncate_head_tail(rv.encode(), 4096)}"
+      None => ""
+    }
+    st.push_event(clock, sid, "tool_start", turn, "${title}${raw_in}")
+  } else if kind == "tool_call_update" {
+    let status = ambient.get_str(u, "status").trim().to_lower()
+    if status == "completed" || status == "failed" || status == "error" || status == "cancelled" {
+      let tcid = ambient.get_str(u, "toolCallId").trim()
+      var title = ambient.get_str(u, "title").trim()
+      if title == "" && tcid != "" { title = tool_names.get(tcid) ?? "" }
+      if title == "" { title = "Tool" }
+      let out_s = match u.get("rawOutput") {
+        Some(json.Value.Str(s)) => truncate_head_tail(s, 800)
+        Some(ov) => truncate_head_tail(ov.encode(), 800)
+        None => status
+      }
+      st.push_event(clock, sid, "tool_done", turn, "${title} -> ${out_s}")
+    }
+  } else if kind == "plan" {
+    match u.get("entries") {
+      Some(json.Value.List(entries)) => {
+        var todos: List[json.Value] = []
+        for ent in entries {
+          let title = ambient.get_str(ent, "content").trim()
+          let st_s = ambient.get_str(ent, "status").trim()
+          if title != "" {
+            todos.push(ambient.jobj([
+              ("title", ambient.jstr(title)),
+              ("status", ambient.jstr(if st_s != "" { st_s } else { "pending" })),
+            ]))
+          }
+        }
+        if !todos.is_empty() {
+          st.push_event(clock, sid, "todo_update", turn, ambient.jlist(todos).encode())
+        }
+      }
+      _ => {}
+    }
+  }
+  (final_text, tool_calls)
+}
+
+/// Execute one turn via the ACP JSON-RPC 2.0 stdio harness.
+pub fn run_acp_turn(
+  os: Os,
+  st: SessionStore,
+  hb: HarnessBridge,
+  req: HarnessTurnReq,
+) -> HarnessTurnResult ! Str uses (clock, env, fs, proc, sync) {
+  let cancel_flag = match st.get_session(req.sid) {
+    Some(s) => s.cancel_flag
+    None => Atomic.new(false)
+  }
+  let live = acp_ensure_session(os, st, hb, req.sid, req.workspace, req.acp_session_id, req.cfg)?
+  let prompt_id = live.next_id.add(1)
+  let prompt_params = ambient.jobj([
+    ("sessionId", ambient.jstr(live.ext_session_id)),
+    ("prompt", ambient.jlist([
+      ambient.jobj([
+        ("type", ambient.jstr("text")),
+        ("text", ambient.jstr(req.prompt)),
+      ]),
+    ])),
+  ])
+  let pline = acp_req_line(prompt_id, "session/prompt", prompt_params)
+  match live.child.write(pline.bytes()) {
+    Ok(_) => {}
+    Err(e) => {
+      drop_acp_session(hb, req.sid)
+      return Err("acp write (session/prompt): ${e}")
+    }
+  }
+
+  var final_text = ""
+  var tool_calls = 0
+  var in_tok = 0
+  var cached_tok = 0
+  var out_tok = 0
+  var cancel_sent = false
+  var tool_names: Map[Str, Str] = {}
+
+  while true {
+    if cancel_flag.get() && !cancel_sent {
+      cancel_sent = true
+      acp_cancel_session(hb, req.sid)
+    }
+    live.child.set_read_deadline(os.clock, Some(os.clock.now() + 250ms))
+    match live.child.read_line() {
+      Ok(Some(ln0)) => {
+        let ln = ln0.trim()
+        if ln == "" { continue }
+        let v = json.parse_value(ln) ?? _ => continue
+        let method = ambient.get_str(v, "method").trim()
+        if method != "" {
+          let params = v.get("params") ?? ambient.jobj([])
+          if method == "session/update" {
+            let (ft2, tc2) = acp_handle_session_update(os.clock, st, req.sid, req.turn, params, final_text, tool_calls, tool_names)
+            final_text = ft2
+            tool_calls = tc2
+          } else if method == "session/request_permission" || method == "requestPermission" {
+            let req_id_val = v.get("id") ?? json.Value.Null
+            let tc = params.get("toolCall") ?? params
+            var tname = ambient.get_str(tc, "title").trim()
+            if tname == "" { tname = ambient.get_str(tc, "kind").trim() }
+            if tname == "" { tname = ambient.get_str(params, "tool").trim() }
+            if tname == "" { tname = "Tool" }
+            let raw_in = match tc.get("rawInput") {
+              Some(rv) => " ${truncate_head_tail(rv.encode(), 180)}"
+              None => ""
+            }
+            let summary = "${tname}${raw_in}"
+            var opts: List[json.Value] = []
+            match params.get("options") {
+              Some(json.Value.List(xs)) => { opts = xs }
+              _ => {}
+            }
+            let (allowed, _note, pending_apr) = harness_request_approval(
+              os, st, req.sid, req.turn, tname, summary, req.cfg.approval_mode, cancel_flag,
+            )
+            match pending_apr {
+              Some(apr) => {
+                // Pause mode: cancel the pending ACP permission and return waiting_approval.
+                let cancel_res = acp_permission_result_json([], false)
+                let _ = live.child.write(acp_resp_line(req_id_val, cancel_res).bytes()).ignore_err("acp pause cancel perm")
+                acp_cancel_session(hb, req.sid)
+                return Ok(HarnessTurnResult{
+                  final_text: final_text,
+                  tool_calls: tool_calls,
+                  input_tokens: in_tok,
+                  cached_input_tokens: cached_tok,
+                  output_tokens: out_tok,
+                  stopped_by: "approval",
+                  acp_session_id: live.ext_session_id,
+                  pending_approval: Some(apr),
+                })
+              }
+              None => {}
+            }
+            let perm_res = acp_permission_result_json(opts, allowed)
+            let _ = live.child.write(acp_resp_line(req_id_val, perm_res).bytes()).ignore_err("acp permission response")
+          } else {
+            // Unknown server-to-client request: reply with method-not-found if it has an id.
+            match v.get("id") {
+              Some(req_id_val) => {
+                let _ = live.child.write(acp_err_line(req_id_val, -32601, "Method not supported by hxo: ${method}").bytes()).ignore_err("acp unsupported method")
+              }
+              None => {}
+            }
+          }
+          continue
+        }
+
+        if acp_id_matches(v, prompt_id) {
+          match v.get("error") {
+            Some(ev) => {
+              let emsg = acp_format_rpc_error(ev)
+              st.push_event(os.clock, req.sid, "error", req.turn, emsg)
+              return Ok(HarnessTurnResult{
+                final_text: final_text,
+                tool_calls: tool_calls,
+                input_tokens: in_tok,
+                cached_input_tokens: cached_tok,
+                output_tokens: out_tok,
+                stopped_by: if acp_is_auth_error(ev) { "auth_required" } else { "error" },
+                error: emsg,
+                acp_session_id: live.ext_session_id,
+              })
+            }
+            None => {}
+          }
+          let res_v = v.get("result") ?? ambient.jobj([])
+          let stop_reason = ambient.get_str(res_v, "stopReason").trim().to_lower()
+          match res_v.get("usage") {
+            Some(uv) => {
+              in_tok = ambient.get_int(uv, "inputTokens", ambient.get_int(uv, "input_tokens", 0))
+              out_tok = ambient.get_int(uv, "outputTokens", ambient.get_int(uv, "output_tokens", 0))
+              cached_tok = ambient.get_int(uv, "cachedInputTokens", ambient.get_int(uv, "cached_input_tokens", 0))
+            }
+            None => {}
+          }
+          if final_text != "" {
+            st.push_event(os.clock, req.sid, "text", req.turn, final_text)
+          }
+          let stopped = if cancel_flag.get() || stop_reason == "cancelled" || stop_reason == "canceled" {
+            st.push_event(os.clock, req.sid, "canceled", req.turn, "Canceled by caller")
+            "canceled"
+          } else {
+            "model"
+          }
+          return Ok(HarnessTurnResult{
+            final_text: final_text,
+            tool_calls: tool_calls,
+            input_tokens: in_tok,
+            cached_input_tokens: cached_tok,
+            output_tokens: out_tok,
+            stopped_by: stopped,
+            acp_session_id: live.ext_session_id,
+          })
+        }
+      }
+      Ok(None) => {
+        drop_acp_session(hb, req.sid)
+        if cancel_flag.get() {
+          st.push_event(os.clock, req.sid, "canceled", req.turn, "Canceled by caller")
+          return Ok(HarnessTurnResult{
+            final_text: final_text,
+            tool_calls: tool_calls,
+            stopped_by: "canceled",
+            acp_session_id: live.ext_session_id,
+          })
+        }
+        return Err("acp server exited unexpectedly (EOF)")
+      }
+      Err(ProcErr.Timeout) => continue
+      Err(e) => {
+        drop_acp_session(hb, req.sid)
+        return Err("acp read error: ${e}")
+      }
+    }
+  }
+  Err("acp turn ended unexpectedly")
+}

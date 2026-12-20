@@ -106,6 +106,14 @@ pub struct HxoConfig {
   /// config's, and the project's, which win.
   pub tool_perms_global: Map[Str, Str] = {}
   pub tool_perms_project: Map[Str, Str] = {}
+  /// TurnDriver harness plugin name: "native" (default), "acp", "claude" (or custom).
+  pub harness: Str = "native"
+  /// Command + args for the ACP harness (empty -> ["agy", "acp", "--process-per-session"]).
+  pub acp_command: List[Str] = []
+  /// Executable for the Claude Code harness (empty -> "claude").
+  pub claude_command: Str = ""
+  /// Optional CLAUDE_CONFIG_DIR passed to the Claude Code harness subprocess.
+  pub claude_config_dir: Str = ""
 }
 
 pub fn (c: HxoConfig) clone_config() -> HxoConfig {
@@ -127,6 +135,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
   for d in c.allowed_dirs { allowed_copy.push(d) }
   var disallowed_copy: List[Str] = []
   for d in c.disallowed_dirs { disallowed_copy.push(d) }
+  var acp_cmd_copy: List[Str] = []
+  for a in c.acp_command { acp_cmd_copy.push(a) }
   HxoConfig{
     provider: c.provider,
     llm_url: c.llm_url,
@@ -191,6 +201,10 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     allowed_dirs: allowed_copy,
     disallowed_dirs: disallowed_copy,
     env: env_copy,
+    harness: c.harness,
+    acp_command: acp_cmd_copy,
+    claude_command: c.claude_command,
+    claude_config_dir: c.claude_config_dir,
   }
 }
 

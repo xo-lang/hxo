@@ -1532,6 +1532,21 @@ pub fn build_daemon_router(
     } else if ne != "" {
       st.set_session_effort(s.id, ne)
     }
+    let from_sid = ambient.get_str(v, "from").trim()
+    let want_harness = ambient.get_str(v, "harness").trim()
+    let eff_harness = if want_harness != "" {
+      normalize_harness_name(want_harness)
+    } else if from_sid != "" {
+      match st.get_session(from_sid) {
+        Some(fs0) => if fs0.harness.trim() != "" { normalize_harness_name(fs0.harness) } else { normalize_harness_name(cfg.harness) }
+        None => normalize_harness_name(cfg.harness)
+      }
+    } else {
+      normalize_harness_name(cfg.harness)
+    }
+    if eff_harness != "native" {
+      st.set_session_harness(s.id, eff_harness)
+    }
     s = st.get_session(s.id) ?? s
     if init_name != "" {
       match st.rename_session(s.id, init_name) {

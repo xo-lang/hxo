@@ -26,6 +26,14 @@ pub struct HxoProfileDoc {
   pub has_api_key_env: Bool = false
   pub api_key_env: Str = ""
   pub api_key_command: Str = ""
+  pub has_harness: Bool = false
+  pub harness: Str = ""
+  pub has_acp_command: Bool = false
+  pub acp_command: List[Str] = []
+  pub has_claude_command: Bool = false
+  pub claude_command: Str = ""
+  pub has_claude_config_dir: Bool = false
+  pub claude_config_dir: Str = ""
   pub env: Map[Str, Str] = {}
   pub has_model: Bool = false
   pub model: Str = ""
@@ -141,6 +149,38 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
     doc.api_key_env = ambient.get_str(v, "api_key_env").trim()
   }
   doc.api_key_command = ambient.get_str(v, "api_key_command").trim()
+  if ambient.get_str(v, "harness").trim() != "" {
+    doc.has_harness = true
+    doc.harness = normalize_harness_name(ambient.get_str(v, "harness"))
+  }
+  match v.get("acp_command") {
+    Some(json.Value.List(xs)) => {
+      doc.has_acp_command = true
+      for x in xs {
+        match x {
+          json.Value.Str(s) => if s.trim() != "" { doc.acp_command.push(s.trim()) }
+          _ => {}
+        }
+      }
+    }
+    Some(json.Value.Str(s)) => {
+      if s.trim() != "" {
+        doc.has_acp_command = true
+        for tok in s.trim().split(" ") {
+          if tok.trim() != "" { doc.acp_command.push(tok.trim()) }
+        }
+      }
+    }
+    _ => {}
+  }
+  if ambient.get_str(v, "claude_command").trim() != "" {
+    doc.has_claude_command = true
+    doc.claude_command = ambient.get_str(v, "claude_command").trim()
+  }
+  if ambient.get_str(v, "claude_config_dir").trim() != "" {
+    doc.has_claude_config_dir = true
+    doc.claude_config_dir = ambient.get_str(v, "claude_config_dir").trim()
+  }
   match v.get("env") {
     Some(json.Value.Object(entries)) => {
       for (ek, ev) in entries {
@@ -517,6 +557,14 @@ pub fn apply_profile_doc_defaults(
   if doc.has_api_key { cfg.api_key = doc.api_key }
   if doc.has_api_key_env { cfg.api_key_env = doc.api_key_env }
   if doc.api_key_command != "" { cfg.api_key_command = doc.api_key_command }
+  if doc.has_harness { cfg.harness = doc.harness }
+  if doc.has_acp_command {
+    var ac: List[Str] = []
+    for a in doc.acp_command { ac.push(a) }
+    cfg.acp_command = ac
+  }
+  if doc.has_claude_command { cfg.claude_command = doc.claude_command }
+  if doc.has_claude_config_dir { cfg.claude_config_dir = doc.claude_config_dir }
   for (ek, ev) in doc.env { cfg.env.put(ek, ev) }
   if doc.has_model { cfg.model = doc.model }
   if doc.has_models {
@@ -686,6 +734,7 @@ pub struct RuntimeBridges {
   pub trace: TraceBridge? = None
   pub store: StoreBridge? = None
   pub llm: LlmBridge? = None
+  pub harness: HarnessBridge? = None
   pub cmd: CmdBridge? = None
   pub lsp: LspBridge? = None
   pub schedule: ScheduleBridge? = None
@@ -721,8 +770,11 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     ambient.PluginRow{name: "ui.sidebar.team", enabled: true},
     ambient.PluginRow{name: "ui.cli.claude", enabled: true},
     ambient.PluginRow{name: "ui.cli.tui", enabled: true},
+    ambient.PluginRow{name: "harness.native", enabled: true},
   ]
   if include_full {
+    rows.push(ambient.PluginRow{name: "harness.acp", enabled: true})
+    rows.push(ambient.PluginRow{name: "harness.claude", enabled: true})
     rows.push(ambient.PluginRow{name: "subagent", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.webfetch", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.websearch", enabled: true})
@@ -845,6 +897,23 @@ pub fn builtin_plugin_factories(
       facs.put("llm.provider.responses", ambient.PluginFactory{
         name: "llm.provider.responses",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { responses_provider_plugin(lb) },
+      })
+    }
+    None => {}
+  }
+  facs.put("harness.native", ambient.PluginFactory{
+    name: "harness.native",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { native_harness_plugin() },
+  })
+  match bridges.harness {
+    Some(hb) => {
+      facs.put("harness.acp", ambient.PluginFactory{
+        name: "harness.acp",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { acp_harness_plugin(hb) },
+      })
+      facs.put("harness.claude", ambient.PluginFactory{
+        name: "harness.claude",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_harness_plugin(hb) },
       })
     }
     None => {}

@@ -47,6 +47,11 @@ pub struct Session {
   pub provider: Str = ""
   pub model: Str = ""
   pub effort: Str = ""
+  /// TurnDriver harness for this session: "" / "native", "acp", "claude", or custom.
+  pub harness: Str = ""
+  /// Persisted external session IDs for resume across reconnects/daemon restarts.
+  pub acp_session_id: Str = ""
+  pub claude_session_id: Str = ""
   pub auto_named: Bool = false
   pub turns: Int = 0
   pub tool_calls: Int = 0
@@ -133,6 +138,9 @@ pub struct SessionSummary {
   pub provider: Str = ""
   pub model: Str = ""
   pub effort: Str = ""
+  pub harness: Str = ""
+  pub acp_session_id: Str = ""
+  pub claude_session_id: Str = ""
   pub project_id: Str = ""
   /// Messages in the conversation (0: nothing said yet).
   pub messages: Int = 0
@@ -405,6 +413,9 @@ pub fn (s: Session) summary() -> SessionSummary {
     provider: s.provider,
     model: s.model,
     effort: s.effort,
+    harness: s.harness,
+    acp_session_id: s.acp_session_id,
+    claude_session_id: s.claude_session_id,
     project_id: s.project_id,
     messages: s.messages.len(),
   }
@@ -515,6 +526,9 @@ pub fn (st: SessionStore) save_session_preserving_live(sid: Str, snap: Session) 
         if saved.cached_memory == "" && prev.cached_memory != "" { saved.cached_memory = prev.cached_memory }
         if saved.provider == "" && prev.provider != "" { saved.provider = prev.provider }
         if saved.model == "" && prev.model != "" { saved.model = prev.model }
+        if saved.harness == "" && prev.harness != "" { saved.harness = prev.harness }
+        if saved.acp_session_id == "" && prev.acp_session_id != "" { saved.acp_session_id = prev.acp_session_id }
+        if saved.claude_session_id == "" && prev.claude_session_id != "" { saved.claude_session_id = prev.claude_session_id }
         if prev.bash_cwd != "" { saved.bash_cwd = prev.bash_cwd }
         for (tk, tv) in prev.session_approved_tools {
           if tv {
@@ -1578,8 +1592,42 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("freeze_prefix", ambient.jbool(s.freeze_prefix)),
     ("provider", ambient.jstr(s.provider)),
     ("model", ambient.jstr(s.model)),
+    ("harness", ambient.jstr(s.harness)),
+    ("acp_session_id", ambient.jstr(s.acp_session_id)),
+    ("claude_session_id", ambient.jstr(s.claude_session_id)),
     ("bash_cwd", ambient.jstr(s.bash_cwd)),
   ])
+}
+
+/// Update the session's harness ("native", "acp", "claude", or custom).
+pub fn (st: SessionStore) set_session_harness(sid: Str, harness: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.harness = harness
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
+}
+
+/// Persist external harness session IDs on `sid` for resume across reconnects/daemon restarts.
+pub fn (st: SessionStore) set_session_external_ids(sid: Str, acp_sid: Str, claude_sid: Str) {
+  let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        if acp_sid != "" { s.acp_session_id = acp_sid }
+        if claude_sid != "" { s.claude_session_id = claude_sid }
+        m.put(sid, s)
+      }
+      None => {}
+    }
+    0
+  })
 }
 
 /// Update the session's active provider and model so `--resume` / `/resume` restores them.
@@ -1963,6 +2011,9 @@ pub fn decode_session_value(v: json.Value) -> Session {
     freeze_prefix: ambient.get_bool(v, "freeze_prefix", false),
     provider: ambient.get_str(v, "provider"),
     model: if ambient.get_str(v, "model") != "" { ambient.get_str(v, "model") } else { ambient.get_str(v, "cached_model") },
+    harness: ambient.get_str(v, "harness"),
+    acp_session_id: ambient.get_str(v, "acp_session_id"),
+    claude_session_id: ambient.get_str(v, "claude_session_id"),
     bash_cwd: ambient.get_str(v, "bash_cwd"),
     runs: runs,
     cancel_flag: Atomic.new(false),

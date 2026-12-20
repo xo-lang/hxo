@@ -1,0 +1,492 @@
+// Pure-Xo Claude Code NDJSON stdio Harness Plugin.
+//
+// Drives the local `claude` CLI directly over stdio NDJSON:
+//   claude -p --input-format stream-json --output-format stream-json --verbose \
+//     --include-partial-messages --permission-prompt-tool stdio \
+//     [--resume <claude_session_id>] [--model ...] [--effort ...] \
+//     [--permission-mode ...] [--mcp-config <xo-mcp.json>]
+//
+// Features:
+//   - Env hygiene: strips outer `CLAUDECODE*` / `CLAUDE_CODE_*` variables to
+//     prevent nested-session collisions while keeping `HOME` intact for macOS
+//     Keychain credentials and supporting optional `CLAUDE_CONFIG_DIR`.
+//   - Maps `stream_event` (`content_block_delta` text/thinking), `assistant`
+//     (`text`, `tool_use`), `user` (`tool_result`), and `result` (usage/cost/
+//     `session_id`) into standard Hxo TurnEvents & session stats.
+//   - Bridges `control_request` (`can_use_tool`) -> Hxo unified approval flow
+//     (`SessionStore.request_approval` / `wait_approval_note`) -> `control_response`
+//     on stdin.
+//   - Auto-mounts `xo mcp` via `--mcp-config` when the `xo` binary is available.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+/// Ambient plugin (`harness.claude`) providing `harness:claude` through `HarnessBridge`.
+pub fn claude_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "harness.claude",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      register_harness_plugin(
+        ctx,
+        "claude",
+        "Claude Code CLI NDJSON stream-json stdio harness",
+        fn(req: json.Value) -> json.Value ! Str uses sync {
+          dispatch_harness_bridge_req(hb, "claude", req)
+        },
+        10,
+      )
+      Ok(())
+    },
+  }
+}
+
+/// True when an environment variable belongs to an outer Claude Code session
+/// and must be stripped to prevent nested-session collisions.
+/// Preserves `HOME`, `CLAUDE_CONFIG_DIR` (when explicitly requested), and all
+/// non-colliding user variables.
+pub fn should_strip_claude_env_key(key: Str) -> Bool {
+  let ku = key.trim().to_upper()
+  ku == "CLAUDECODE" || ku.starts_with("CLAUDECODE_") || ku.starts_with("CLAUDE_CODE_")
+}
+
+/// Produce a clean environment map for a spawned `claude` subprocess:
+/// - Strips outer `CLAUDECODE*` and `CLAUDE_CODE_*` vars.
+/// - Preserves `HOME` (required for macOS Keychain) and all other base vars.
+/// - Applies `extra_env` overrides (also stripping `CLAUDECODE*`/`CLAUDE_CODE_*`).
+/// - Sets `CLAUDE_CONFIG_DIR` when `claude_config_dir` is non-empty.
+pub fn sanitize_claude_env(
+  base_env: Map[Str, Str],
+  claude_config_dir: Str = "",
+  extra_env: Map[Str, Str] = {},
+) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  for (k, v) in base_env {
+    if should_strip_claude_env_key(k) { continue }
+    out.put(k, v)
+  }
+  for (k, v) in extra_env {
+    if should_strip_claude_env_key(k) { continue }
+    out.put(k, v)
+  }
+  let cdir = claude_config_dir.trim()
+  if cdir != "" {
+    out.put("CLAUDE_CONFIG_DIR", cdir)
+  }
+  out
+}
+
+/// Map Hxo session mode (`ask` / `edit` / `plan`) to Claude Code `--permission-mode`.
+pub fn claude_permission_mode_for(hxo_mode: Str) -> Str {
+  let m = hxo_mode.trim().to_lower()
+  if m == "plan" { return "plan" }
+  if m == "edit" { return "acceptEdits" }
+  "default"
+}
+
+/// Build the `--mcp-config` JSON payload auto-mounting `xo mcp`.
+pub fn claude_xo_mcp_config_json(xo_bin: Str) -> Str {
+  ambient.jobj([
+    ("mcpServers", ambient.jobj([
+      ("xo", ambient.jobj([
+        ("command", ambient.jstr(xo_bin.trim())),
+        ("args", ambient.jlist([ambient.jstr("mcp")])),
+      ])),
+    ])),
+  ]).encode()
+}
+
+/// Write the temporary/state `--mcp-config` file for `xo mcp` when `xo_bin` is available.
+/// Returns the written file path, or "" if `xo_bin` is empty or writing fails.
+pub fn write_claude_xo_mcp_config(
+  fs: Fs,
+  state_dir: Str,
+  sid: Str,
+  xo_bin: Str,
+) -> Str uses fs {
+  let xb = xo_bin.trim()
+  if xb == "" { return "" }
+  let base = if state_dir.trim() != "" && state_dir != ":memory:" {
+    path.join(state_dir, "harness")
+  } else {
+    path.join(tmp_root(), "hxo-harness")
+  }
+  if fs.create_dir_all(base).is_err() { return "" }
+  let safe_sid = if sid.trim() != "" { sid.trim().replace("/", "_") } else { "session" }
+  let fp = path.join(base, "claude-mcp-${safe_sid}.json")
+  let body = claude_xo_mcp_config_json(xb)
+  match fs.write(fp, body.bytes()) {
+    Ok(_) => fp
+    Err(_) => ""
+  }
+}
+
+/// Build the CLI arguments for spawning `claude` in bidirectional NDJSON stream-json mode.
+pub fn build_claude_args(
+  cfg: HxoConfig,
+  mode: Str,
+  claude_session_id: Str,
+  mcp_config_path: Str,
+) -> List[Str] {
+  var args: List[Str] = [
+    "-p",
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool", "stdio",
+  ]
+  let rsid = claude_session_id.trim()
+  if rsid != "" {
+    args.push("--resume")
+    args.push(rsid)
+  }
+  let m = cfg.model.trim()
+  if m != "" && m != "qwen4" {
+    args.push("--model")
+    args.push(m)
+  }
+  let eff = cfg.effort.trim().to_lower()
+  if eff == "low" || eff == "medium" || eff == "high" {
+    args.push("--effort")
+    args.push(eff)
+  }
+  let pmode = claude_permission_mode_for(mode)
+  if pmode != "" {
+    args.push("--permission-mode")
+    args.push(pmode)
+  }
+  if mcp_config_path.trim() != "" {
+    args.push("--mcp-config")
+    args.push(mcp_config_path.trim())
+  }
+  args
+}
+
+/// Build the NDJSON user turn line sent to `claude` stdin.
+pub fn claude_user_msg_line(prompt: Str) -> Str {
+  ambient.jobj([
+    ("type", ambient.jstr("user")),
+    ("message", ambient.jobj([
+      ("role", ambient.jstr("user")),
+      ("content", ambient.jstr(prompt)),
+    ])),
+  ]).encode() + "\n"
+}
+
+/// Build the NDJSON `control_response` line answering a `control_request` (`can_use_tool`).
+pub fn claude_control_response_line(
+  request_id: Str,
+  allowed: Bool,
+  tool_input: json.Value,
+  deny_message: Str = "",
+) -> Str {
+  let inner = if allowed {
+    ambient.jobj([
+      ("behavior", ambient.jstr("allow")),
+      ("updatedInput", tool_input),
+    ])
+  } else {
+    let msg = if deny_message.trim() != "" { deny_message.trim() } else { "Denied by user in Hxo" }
+    ambient.jobj([
+      ("behavior", ambient.jstr("deny")),
+      ("message", ambient.jstr(msg)),
+    ])
+  }
+  ambient.jobj([
+    ("type", ambient.jstr("control_response")),
+    ("response", ambient.jobj([
+      ("subtype", ambient.jstr("success")),
+      ("request_id", ambient.jstr(request_id)),
+      ("response", inner),
+    ])),
+  ]).encode() + "\n"
+}
+
+fn claude_extract_tool_result_text(blk: json.Value) -> Str {
+  match blk.get("content") {
+    Some(json.Value.Str(s)) => s
+    Some(json.Value.List(items)) => {
+      var parts: List[Str] = []
+      for it in items {
+        let t = ambient.get_str(it, "text")
+        if t != "" { parts.push(t) }
+      }
+      parts.join("\n")
+    }
+    Some(other) => other.encode()
+    None => ""
+  }
+}
+
+/// Execute one turn via the Claude Code NDJSON stream-json stdio harness.
+pub fn run_claude_turn(
+  os: Os,
+  st: SessionStore,
+  req: HarnessTurnReq,
+) -> HarnessTurnResult ! Str uses (clock, env, fs, proc, sync) {
+  let cancel_flag = match st.get_session(req.sid) {
+    Some(s) => s.cancel_flag
+    None => Atomic.new(false)
+  }
+  let prog = if req.cfg.claude_command.trim() != "" { req.cfg.claude_command.trim() } else { "claude" }
+  let ws = if req.workspace.trim() != "" { req.workspace.trim() } else if req.cfg.workspace.trim() != "" { req.cfg.workspace.trim() } else { "." }
+
+  let xo_bin = detect_xo_mcp_binary(os)
+  let mcp_cfg_path = write_claude_xo_mcp_config(os.fs, req.cfg.state_dir, req.sid, xo_bin)
+  let args = build_claude_args(req.cfg, req.mode, req.claude_session_id, mcp_cfg_path)
+
+  // Build sanitized environment (strips outer CLAUDECODE* / CLAUDE_CODE_* vars, keeps HOME).
+  let senv = st.session_env(req.sid)
+  var base_env: Map[Str, Str] = {}
+  if !senv.is_empty() {
+    base_env = senv
+  } else {
+    for (k, v) in os.env.vars() { base_env.put(k, v) }
+  }
+  let clean_env = sanitize_claude_env(base_env, req.cfg.claude_config_dir, req.cfg.env)
+
+  var cmd = os.proc.cmd(prog, args).dir(ws).env(os.env.only([]))
+  for (k, v) in clean_env {
+    cmd = cmd.set_env(k, v)
+  }
+  let child = cmd.spawn() ?? e => return Err("spawn claude '${prog}': ${e}")
+  defer {
+    child.close_stdin()
+    let _ = child.wait().ignore_err("wait claude child")
+  }
+
+  let uline = claude_user_msg_line(req.prompt)
+  match child.write(uline.bytes()) {
+    Ok(_) => {}
+    Err(e) => {
+      child.kill()
+      return Err("claude write user prompt: ${e}")
+    }
+  }
+
+  var ext_sid = req.claude_session_id.trim()
+  var final_text = ""
+  var streamed_text = ""
+  var tool_calls = 0
+  var in_tok = 0
+  var cached_tok = 0
+  var out_tok = 0
+  var cost_usd = 0.0
+  var is_error = false
+  var err_text = ""
+  var got_result = false
+  var tool_id_names: Map[Str, Str] = {}
+
+  while true {
+    if cancel_flag.get() {
+      child.kill()
+      st.push_event(os.clock, req.sid, "canceled", req.turn, "Canceled by caller")
+      return Ok(HarnessTurnResult{
+        final_text: if final_text != "" { final_text } else { streamed_text },
+        tool_calls: tool_calls,
+        input_tokens: in_tok,
+        cached_input_tokens: cached_tok,
+        output_tokens: out_tok,
+        cost_usd: cost_usd,
+        stopped_by: "canceled",
+        claude_session_id: ext_sid,
+      })
+    }
+    child.set_read_deadline(os.clock, Some(os.clock.now() + 250ms))
+    match child.read_line() {
+      Ok(Some(ln0)) => {
+        let ln = ln0.trim()
+        if ln == "" { continue }
+        let v = json.parse_value(ln) ?? _ => continue
+        let sid_v = ambient.get_str(v, "session_id").trim()
+        if sid_v != "" && sid_v != ext_sid {
+          ext_sid = sid_v
+          st.set_session_external_ids(req.sid, "", ext_sid)
+        }
+        let mtype = ambient.get_str(v, "type").trim()
+
+        if mtype == "stream_event" {
+          let ev = v.get("event") ?? ambient.jobj([])
+          let etype = ambient.get_str(ev, "type").trim()
+          if etype == "content_block_delta" {
+            let delta = ev.get("delta") ?? ambient.jobj([])
+            let dtype = ambient.get_str(delta, "type").trim()
+            if dtype == "text_delta" {
+              let txt = ambient.get_str(delta, "text")
+              if txt != "" {
+                streamed_text = streamed_text + txt
+                st.push_event(os.clock, req.sid, "text_delta", req.turn, txt)
+              }
+            } else if dtype == "thinking_delta" {
+              let th = ambient.get_str(delta, "thinking")
+              if th != "" {
+                st.push_event(os.clock, req.sid, "thinking_delta", req.turn, th)
+              }
+            }
+          }
+        } else if mtype == "assistant" {
+          let msg = v.get("message") ?? ambient.jobj([])
+          match msg.get("usage") {
+            Some(uv) => {
+              let it = ambient.get_int(uv, "input_tokens", 0)
+              let ot = ambient.get_int(uv, "output_tokens", 0)
+              let ct = ambient.get_int(uv, "cache_read_input_tokens", 0)
+              if it > 0 { in_tok = it }
+              if ot > 0 { out_tok = out_tok + ot }
+              if ct > 0 { cached_tok = ct }
+            }
+            None => {}
+          }
+          match msg.get("content") {
+            Some(json.Value.List(blks)) => {
+              for blk in blks {
+                let bt = ambient.get_str(blk, "type").trim()
+                if bt == "text" {
+                  let t = ambient.get_str(blk, "text")
+                  if t != "" {
+                    final_text = t
+                    if streamed_text == "" {
+                      st.push_event(os.clock, req.sid, "text_delta", req.turn, t)
+                    }
+                  }
+                } else if bt == "thinking" {
+                  let th = ambient.get_str(blk, "thinking")
+                  if th != "" {
+                    st.push_event(os.clock, req.sid, "thinking_delta", req.turn, th)
+                  }
+                } else if bt == "tool_use" {
+                  let tid = ambient.get_str(blk, "id").trim()
+                  let tname = ambient.get_str(blk, "name").trim()
+                  let tinp = blk.get("input") ?? ambient.jobj([])
+                  if tid != "" && tname != "" { tool_id_names.put(tid, tname) }
+                  tool_calls = tool_calls + 1
+                  st.push_event(os.clock, req.sid, "tool_start", req.turn, "${tname} ${truncate_head_tail(tinp.encode(), 4096)}")
+                }
+              }
+            }
+            _ => {}
+          }
+        } else if mtype == "user" {
+          let msg = v.get("message") ?? ambient.jobj([])
+          match msg.get("content") {
+            Some(json.Value.List(blks)) => {
+              for blk in blks {
+                if ambient.get_str(blk, "type").trim() == "tool_result" {
+                  let tid = ambient.get_str(blk, "tool_use_id").trim()
+                  let tname = tool_id_names.get(tid) ?? "Tool"
+                  let out_s = truncate_head_tail(claude_extract_tool_result_text(blk), 800)
+                  st.push_event(os.clock, req.sid, "tool_done", req.turn, "${tname} -> ${out_s}")
+                }
+              }
+            }
+            _ => {}
+          }
+        } else if mtype == "control_request" {
+          let req_id = ambient.get_str(v, "request_id").trim()
+          let creq = v.get("request") ?? ambient.jobj([])
+          let subtype = ambient.get_str(creq, "subtype").trim()
+          if subtype == "can_use_tool" {
+            let tname = ambient.get_str(creq, "tool_name").trim()
+            let tinp = creq.get("input") ?? ambient.jobj([])
+            let summary = "${tname} ${truncate_head_tail(tinp.encode(), 180)}"
+            let (allowed, deny_note, pending_apr) = harness_request_approval(
+              os, st, req.sid, req.turn, tname, summary, req.cfg.approval_mode, cancel_flag,
+            )
+            match pending_apr {
+              Some(apr) => {
+                let deny_line = claude_control_response_line(req_id, false, tinp, "Paused pending approval (${apr.id})")
+                let _ = child.write(deny_line.bytes()).ignore_err("claude pause deny")
+                child.close_stdin()
+                return Ok(HarnessTurnResult{
+                  final_text: if final_text != "" { final_text } else { streamed_text },
+                  tool_calls: tool_calls,
+                  input_tokens: in_tok,
+                  cached_input_tokens: cached_tok,
+                  output_tokens: out_tok,
+                  cost_usd: cost_usd,
+                  stopped_by: "approval",
+                  claude_session_id: ext_sid,
+                  pending_approval: Some(apr),
+                })
+              }
+              None => {}
+            }
+            let resp_line = claude_control_response_line(req_id, allowed, tinp, deny_note)
+            let _ = child.write(resp_line.bytes()).ignore_err("claude control_response")
+          }
+        } else if mtype == "result" {
+          got_result = true
+          is_error = ambient.get_bool(v, "is_error", false)
+          let res_txt = ambient.get_str(v, "result")
+          if is_error {
+            err_text = if res_txt.trim() != "" { res_txt.trim() } else { "Claude Code returned an error result" }
+          } else if res_txt != "" && final_text == "" {
+            final_text = res_txt
+          }
+          match v.get("total_cost_usd") {
+            Some(json.Value.Num(f)) => { cost_usd = f }
+            _ => {}
+          }
+          match v.get("usage") {
+            Some(uv) => {
+              let it = ambient.get_int(uv, "input_tokens", 0)
+              let ot = ambient.get_int(uv, "output_tokens", 0)
+              let ct = ambient.get_int(uv, "cache_read_input_tokens", 0)
+              if it > 0 { in_tok = it }
+              if ot > 0 { out_tok = ot }
+              if ct > 0 { cached_tok = ct }
+            }
+            None => {}
+          }
+          child.close_stdin()
+          break
+        }
+      }
+      Ok(None) => break
+      Err(ProcErr.Timeout) => continue
+      Err(e) => {
+        child.kill()
+        return Err("claude read error: ${e}")
+      }
+    }
+  }
+
+  let eff_text = if final_text != "" { final_text } else { streamed_text }
+  if is_error {
+    st.push_event(os.clock, req.sid, "error", req.turn, err_text)
+    return Ok(HarnessTurnResult{
+      final_text: eff_text,
+      tool_calls: tool_calls,
+      input_tokens: in_tok,
+      cached_input_tokens: cached_tok,
+      output_tokens: out_tok,
+      cost_usd: cost_usd,
+      stopped_by: "error",
+      error: err_text,
+      claude_session_id: ext_sid,
+    })
+  }
+  if !got_result && eff_text == "" {
+    let e = "claude subprocess exited before producing a result"
+    st.push_event(os.clock, req.sid, "error", req.turn, e)
+    return Ok(HarnessTurnResult{
+      tool_calls: tool_calls,
+      stopped_by: "error",
+      error: e,
+      claude_session_id: ext_sid,
+    })
+  }
+  if eff_text != "" {
+    st.push_event(os.clock, req.sid, "text", req.turn, eff_text)
+  }
+  Ok(HarnessTurnResult{
+    final_text: eff_text,
+    tool_calls: tool_calls,
+    input_tokens: in_tok,
+    cached_input_tokens: cached_tok,
+    output_tokens: out_tok,
+    cost_usd: cost_usd,
+    stopped_by: "model",
+    claude_session_id: ext_sid,
+  })
+}
