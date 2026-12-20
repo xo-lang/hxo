@@ -1874,16 +1874,14 @@ pub fn discover_all_authenticated_models(
   let auth_ps = authenticated_llm_presets(env, cur, rt)
   for p in auth_ps {
     if p.harness.trim() != "" {
-      if p.harness == "acp" {
-        let cached_p = cur.fetched_by_provider.get(p.name) ?? []
-        if !force && !cached_p.is_empty() { continue }
-        let live = discover_harness_models(rt, cur, "acp")
-        if !live.is_empty() {
-          cur.fetched_by_provider.put(p.name, live)
-          if p.name == cur.provider { cur.fetched_models = live }
-          total = total + live.len()
-          n_prov = n_prov + 1
-        }
+      let cached_p = cur.fetched_by_provider.get(p.name) ?? []
+      if !force && !cached_p.is_empty() { continue }
+      let live = discover_harness_models(rt, cur, p.harness)
+      if !live.is_empty() {
+        cur.fetched_by_provider.put(p.name, live)
+        if p.name == cur.provider { cur.fetched_models = live }
+        total = total + live.len()
+        n_prov = n_prov + 1
       }
       continue
     }
@@ -1964,8 +1962,10 @@ pub fn collect_unified_models(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> 
     let live_p = cur.fetched_by_provider.get(p.name) ?? []
     var cand: List[Str] = []
     for lm in live_p { cand.push(lm) }
-    for pm in p.models { cand.push(pm) }
-    if p.model.trim() != "" { cand.push(p.model.trim()) }
+    if p.harness == "" || live_p.is_empty() {
+      for pm in p.models { cand.push(pm) }
+      if p.model.trim() != "" { cand.push(p.model.trim()) }
+    }
     for m in cand {
       let mt = m.trim()
       if mt == "" || (p_seen.get(mt) ?? false) { continue }
@@ -2344,14 +2344,14 @@ pub fn apply_login_command(
       "active in session (HOME unset)"
     }
     var fetched_note = ""
-    if pr.harness == "acp" {
-      let live = discover_harness_models(rt, cur, "acp")
-      if !live.is_empty() {
-        cur.fetched_models = live
-        cur.fetched_by_provider.put(pr.name, live)
-        if cur.model == "antigravity" || cur.model == "" { cur.model = live[0] }
-        fetched_note = " · discovered ${live.len()} models"
+    let live = discover_harness_models(rt, cur, pr.harness)
+    if !live.is_empty() {
+      cur.fetched_models = live
+      cur.fetched_by_provider.put(pr.name, live)
+      if cur.model == "antigravity" || cur.model == "" || !str_list_contains(live, cur.model) {
+        cur.model = live[0]
       }
+      fetched_note = " · discovered ${live.len()} models"
     }
     write_cfg_box(cfg_box, cur)
     st.set_session_model(sid, cur.provider, cur.model)

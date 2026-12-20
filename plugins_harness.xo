@@ -558,6 +558,11 @@ pub fn run_harness_bridge(
               let res = acp_discover_models(os, cfg)
               let _ = reply.try_send(res)
             })
+          } else if h == "claude" {
+            sc.spawn(fn() {
+              let res = claude_discover_models(os, cfg)
+              let _ = reply.try_send(res)
+            })
           } else {
             let _ = reply.try_send(Ok([]))
           }

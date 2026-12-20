@@ -245,6 +245,87 @@ fn claude_extract_tool_result_text(blk: json.Value) -> Str {
   }
 }
 
+/// Extract live model IDs from a Claude Code `initialize` `control_response`
+/// (`response.response.models[*].resolvedModel` or `value`).
+pub fn claude_extract_available_models(v: json.Value) -> List[Str] {
+  let r1 = v.get("response") ?? v
+  let r2 = r1.get("response") ?? r1
+  var out: List[Str] = []
+  match r2.get("models") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        let rm = ambient.get_str(x, "resolvedModel").trim()
+        let val = ambient.get_str(x, "value").trim()
+        let pick = if rm != "" { rm } else if val != "" && val != "default" { val } else { "" }
+        if pick != "" && !out.contains(pick) {
+          out.push(pick)
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Probe the local `claude` CLI via `control_request` (`initialize`) to
+/// discover all live models available to the user's Claude Code subscription.
+pub fn claude_discover_models(
+  os: Os,
+  cfg: HxoConfig,
+) -> List[Str] ! Str uses (clock, env, fs, proc) {
+  let prog = if cfg.claude_command.trim() != "" { cfg.claude_command.trim() } else { "claude" }
+  let ws = if cfg.workspace.trim() != "" { cfg.workspace.trim() } else { "." }
+  var base_env: Map[Str, Str] = {}
+  for (k, v) in os.env.vars() { base_env.put(k, v) }
+  let clean_env = sanitize_claude_env(base_env, cfg.claude_config_dir, cfg.env)
+  let args = [
+    "-p",
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--verbose",
+  ]
+  var cmd = os.proc.cmd(prog, args).dir(ws).env(os.env.only([]))
+  for (k, v) in clean_env {
+    cmd = cmd.set_env(k, v)
+  }
+  let child = cmd.spawn() ?? e => return Err("spawn claude probe '${prog}': ${e}")
+  defer {
+    child.close_stdin()
+    child.kill()
+    let _ = child.wait().ignore_err("wait claude probe child")
+  }
+  let init_req = ambient.jobj([
+    ("type", ambient.jstr("control_request")),
+    ("request_id", ambient.jstr("hxo-init-1")),
+    ("request", ambient.jobj([("subtype", ambient.jstr("initialize"))])),
+  ]).encode() + "\n"
+  child.write(init_req.bytes()) ?? e => return Err("claude probe write: ${e}")
+  let deadline = os.clock.now().unix_millis() + 10000
+  while true {
+    let rem = deadline - os.clock.now().unix_millis()
+    if rem <= 0 { return Err("claude probe timeout") }
+    let step = if rem > 250 { 250 } else { rem }
+    child.set_read_deadline(os.clock, Some(os.clock.now() + Duration.from_millis(step)))
+    match child.read_line() {
+      Ok(Some(ln0)) => {
+        let ln = ln0.trim()
+        if ln == "" { continue }
+        let v = json.parse_value(ln) ?? _ => continue
+        if ambient.get_str(v, "type") == "control_response" {
+          let r1 = v.get("response") ?? ambient.jobj([])
+          if ambient.get_str(r1, "request_id") == "hxo-init-1" {
+            return Ok(claude_extract_available_models(v))
+          }
+        }
+      }
+      Ok(None) => return Err("claude probe EOF")
+      Err(ProcErr.Timeout) => continue
+      Err(e) => return Err("claude probe read: ${e}")
+    }
+  }
+  Ok([])
+}
+
 /// Execute one turn via the Claude Code NDJSON stream-json stdio harness.
 pub fn run_claude_turn(
   os: Os,

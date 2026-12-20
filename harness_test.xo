@@ -666,3 +666,9 @@ test "picker: decode PageUp/PageDown/Home/End/CtrlR and filter_picker_menu" {
   let f3 = filter_picker_menu(all, "nonexistent")
   expect(f3.items.len()) == 0
 }
+
+test "harness: claude live model extraction parses initialize control_response" {
+  let raw = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"hxo-init-1\",\"response\":{\"models\":[{\"value\":\"fable\",\"resolvedModel\":\"claude-fable-5-2\"},{\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-5-5\"},{\"value\":\"claude-opus-4-7\",\"resolvedModel\":\"claude-opus-4-7\"}]}}}"
+  let v = json.parse_value(raw) ?? _ => fault("bad json")
+  expect(claude_extract_available_models(v)) == ["claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4-7"]
+}

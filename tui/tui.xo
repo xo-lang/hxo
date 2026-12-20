@@ -2156,7 +2156,7 @@ fn build_picker_ansi(st: TuiState, pm0: PickerMenu, pal: CliPalette) -> Str {
     // Compute label column width dynamically from terminal width and visible
     // items so long model names (e.g. `subconscious/deepseek-v4.1-flash-128k`)
     // are never truncated unnecessarily when the terminal has room.
-    let num_w = if n >= 10 { 4 } else { 3 } // "1. " or "10. "
+    let num_w = if n >= 100 { 5 } else if n >= 10 { 4 } else { 3 } // "1. ", "10. ", or "100. "
     var max_lbl = 12
     var max_desc = 0
     var vi = win_start
