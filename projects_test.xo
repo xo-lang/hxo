@@ -852,7 +852,7 @@ test "remote control: a terminal opening a session asks the hub to let go, refus
     let rterm = build_daemon_router(o, rt, st_t, cfg_t, jobs, None, Some(Mutex.new(cfg_t)), None, None, None, None, "", None, false, None, Some(connected))
     scope sc {
       sc.spawn(fn() { let _ = http.server(ln_h, rhub).with_stopper(stop_h).serve().ignore_err("hub stop") })
-      expect(rc_release(o, url_h, "s-busy").contains("running on the Remote Control hub")) == true
+      expect(rc_release(o, url_h, "s-busy").contains("a turn of it is running")) == true
       expect(st_h.get_session("s-busy").is_some()) == true
       let tr = rterm.call(http.new_request("GET", "http://127.0.0.1/sessions/s-busy", {}, b""))
       expect(tr.status) == 409

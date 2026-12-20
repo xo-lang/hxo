@@ -8,6 +8,9 @@ pub struct HxoConfig {
   pub api_format: Str = "anthropic"
   pub api_key: Str = ""
   pub api_key_env: Str = ""
+  /// A command whose output is the bearer token (llm_key_command.xo), for
+  /// providers whose credential expires (Vertex AI); run by the LLM bridge.
+  pub api_key_command: Str = ""
   pub session_key: Str = ""
   pub responses_stateful: Bool = false
   pub request_compression: Str = ""
@@ -64,6 +67,9 @@ pub struct HxoConfig {
   /// Ask before switching the model of a conversation this many tokens long
   /// or longer (model_switch.xo); 0 never asks.
   pub model_switch_confirm_tokens: Int = 50000
+  /// Seconds a session its terminal left waits before mail wakes it in the
+  /// daemon or another terminal (session_wake_waits); 0: at once.
+  pub wake_grace_seconds: Int = 60
   /// How a terminal shows a parallel batch of tool calls: "tree" (a header
   /// naming the batch, each call a branch with its result) or "flat" (one
   /// line per call above its result).
@@ -127,6 +133,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     api_format: c.api_format,
     api_key: c.api_key,
     api_key_env: c.api_key_env,
+    api_key_command: c.api_key_command,
     session_key: c.session_key,
     responses_stateful: c.responses_stateful,
     request_compression: c.request_compression,
@@ -161,6 +168,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     context_limit_tokens: c.context_limit_tokens,
     warn_limit_tokens: c.warn_limit_tokens,
     model_switch_confirm_tokens: c.model_switch_confirm_tokens,
+    wake_grace_seconds: c.wake_grace_seconds,
     parallel_display: c.parallel_display,
     ask_user_mode: c.ask_user_mode,
     bash_cwd: c.bash_cwd,
@@ -195,6 +203,9 @@ pub struct ToolUse {
   pub id: Str
   pub name: Str
   pub input: json.Value
+  /// What the provider sent beside the call to get back with it, encoded
+  /// (Gemini's `extra_content`, its thought signature); "" for none.
+  pub extra_json: Str = ""
 }
 
 pub struct LlmReply {

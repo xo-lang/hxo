@@ -1203,6 +1203,7 @@ fn run_cmd_bridge_loop(
               Ok(next_cfg) => {
                 write_cfg_box(cfg_box, next_cfg)
                 if key == "ask_user_mode" { st.set_ask_async(val == "async") }
+                if key == "wake_grace_seconds" { st.set_wake_grace_ms(next_cfg.wake_grace_seconds * 1000) }
                 let home_c = env_home(os.env) ?? ""
                 match save_global_config_value(os.fs, os.proc, home_c, key, config_json_value(key, val)) {
                   Ok(p) => {

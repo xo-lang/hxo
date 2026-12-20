@@ -135,6 +135,7 @@ pub fn config_settings() -> List[ConfigSetting] {
     ConfigSetting{key: "ask_user_mode", tab: "Tools", label: "AskUserQuestion", help: "block: the agent waits for your answer; async: it keeps working and gets the answer as a message", choices: ["block", "async"]},
     ConfigSetting{key: "bash_cwd", tab: "Tools", label: "Bash cd", help: "persist: a cd carries to later calls (never within a batch); reset: every call starts in the workspace root", choices: ["persist", "reset"], applies: "restart"},
     ConfigSetting{key: "bash_timeout_s", tab: "Tools", label: "Bash timeout (seconds)", help: "foreground limit before a command moves to the background", choices: ["60", "120", "300", "600"], applies: "restart"},
+    ConfigSetting{key: "wake_grace_seconds", tab: "Tools", label: "Wake grace (seconds)", help: "how long a session its terminal left waits before a message (xw, a peer) runs it in the daemon or another terminal, so you can resume it first; 0: at once", choices: ["0", "30", "60", "120", "300"]},
     ConfigSetting{key: "mcp_servers", tab: "Tools", label: "MCP servers", help: "daemon (default): a connected terminal uses the daemon's copy of each server it runs the same way, and the hub catalog's servers (one copy per computer); own: each terminal starts its own copy of every MCP server", choices: ["daemon", "own"], applies: "new terminals"},
     ConfigSetting{key: "mcp_update", tab: "Tools", label: "MCP catalog", help: "Servers from the hub's MCP catalog: auto starts, swaps and stops them as the hub says; notify only says what would change (hxo mcp catalog apply applies it); off ignores the catalog", choices: ["auto", "notify", "off"], applies: "now"},
     ConfigSetting{key: "effort", tab: "Model", label: "Default reasoning effort", help: "for new sessions; /effort changes the current one", choices: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], applies: "new sessions"},
@@ -155,6 +156,7 @@ pub fn config_value(cfg: HxoConfig, key: Str) -> Str {
   if key == "parallel_display" { return cfg.parallel_display }
   if key == "ask_user_mode" { return cfg.ask_user_mode }
   if key == "bash_timeout_s" { return "${cfg.bash_timeout_s}" }
+  if key == "wake_grace_seconds" { return "${cfg.wake_grace_seconds}" }
   if key == "bash_cwd" { return cfg.bash_cwd }
   if key == "connection" { return if cfg.remote_control == "off" || cfg.remote_control == "" { "solo" } else { "connected" } }
   if key == "web_palette" { return if cfg.web_palette == "" { "dark" } else { cfg.web_palette } }
@@ -179,6 +181,7 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
   if key == "parallel_display" { c2.parallel_display = val }
   if key == "ask_user_mode" { c2.ask_user_mode = val }
   if key == "bash_timeout_s" { c2.bash_timeout_s = Int.parse(val) ?? c2.bash_timeout_s }
+  if key == "wake_grace_seconds" { c2.wake_grace_seconds = Int.parse(val) ?? c2.wake_grace_seconds }
   if key == "bash_cwd" { c2.bash_cwd = val }
   if key == "connection" { c2.remote_control = if val == "solo" { "off" } else { "local" } }
   if key == "web_palette" { c2.web_palette = val }
@@ -196,6 +199,7 @@ pub fn config_with(cfg: HxoConfig, key: Str, val: Str) -> HxoConfig ! Str {
 /// The JSON value a setting is saved as in config.json.
 pub fn config_json_value(key: Str, val: Str) -> json.Value {
   if key == "bash_timeout_s" { return ambient.jint(Int.parse(val) ?? 120) }
+  if key == "wake_grace_seconds" { return ambient.jint(Int.parse(val) ?? 60) }
 
   if key == "stream" || key == "prompt_caching" || key == "web_collapse" || key == "file_links" { return ambient.jbool(val == "true") }
   ambient.jstr(val)

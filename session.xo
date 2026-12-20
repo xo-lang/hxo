@@ -181,6 +181,10 @@ pub struct SessionStore {
   pub live_persist: Bool = false
   /// This process in `active/<sid>.host` files ("" = no hosting checks).
   host_tag: Mutex[Str]
+  /// What this process is in host files: "daemon" or "terminal" (session_wake_waits).
+  host_kind: Mutex[Str]
+  /// wake_grace_seconds in ms, for every wake path (session_wake_waits).
+  wake_grace_ms: Atomic[Int]
   /// sid -> the session file's modified time (unix ms) when this process
   /// last wrote or read it: a later time means another hxo saved it since.
   disk_seen: Mutex[Map[Str, Int]]
@@ -202,6 +206,8 @@ pub fn new_session_store(state_dir: Str = "", bus_dir: Str = "") -> SessionStore
     session_dirs: Mutex.new({}),
     session_envs: Mutex.new({}),
     host_tag: Mutex.new(""),
+    host_kind: Mutex.new("terminal"),
+    wake_grace_ms: Atomic.new(60000),
     disk_seen: Mutex.new({}),
   }
 }
@@ -1046,6 +1052,20 @@ pub fn (st: SessionStore) get_host_tag() -> Str uses sync {
   st.host_tag.with(fn(var t: Str) -> Str { t })
 }
 
+/// "daemon" for `hxo daemon` and the hub; "terminal" (the default) otherwise.
+pub fn (st: SessionStore) set_host_kind(kind: Str) uses sync {
+  let _ = st.host_kind.with(fn(var k: Str) -> Int { k = kind; 0 })
+}
+
+pub fn (st: SessionStore) get_host_kind() -> Str uses sync {
+  st.host_kind.with(fn(var k: Str) -> Str { k })
+}
+
+/// The wake grace (config wake_grace_seconds) in ms.
+pub fn (st: SessionStore) set_wake_grace_ms(ms: Int) uses sync { st.wake_grace_ms.set(if ms > 0 { ms } else { 0 }) }
+
+pub fn (st: SessionStore) get_wake_grace_ms() -> Int uses sync { st.wake_grace_ms.get() }
+
 /// `<bus>/active/<sid>.host`: which hxo process hosts the session, the one
 /// that created it, last ran a turn of it, or has it open in a terminal.
 /// Only the host wakes it for a mailbox message: on 2026-12-16 a second
@@ -1070,7 +1090,7 @@ pub fn claim_session_host(fs: Fs, clock: Clock, st: SessionStore, sid: Str) uses
   let p = session_host_path(st, sid)
   if tag == "" || p == "" { return }
   let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir host dir")
-  let body = ambient.jobj([("tag", ambient.jstr(tag)), ("ms", ambient.jint(clock.now().unix_millis()))]).encode()
+  let body = ambient.jobj([("tag", ambient.jstr(tag)), ("kind", ambient.jstr(st.get_host_kind())), ("ms", ambient.jint(clock.now().unix_millis()))]).encode()
   let _ = fs.write(p, "${body}\n".bytes()).ignore_err("write session host")
 }
 
@@ -1086,6 +1106,27 @@ pub fn session_host_elsewhere(fs: Fs, clock: Clock, st: SessionStore, sid: Str) 
   if other == "" || other == tag { return "" }
   if clock.now().unix_millis() - ambient.get_int(v, "ms", 0) > SESSION_HOST_TTL_MS { return "" }
   other
+}
+
+/// Whether a mailbox message must not start a turn of sid in this process
+/// yet: another live process hosts it (session_host_elsewhere), or a
+/// terminal hosted it and stopped less than grace_ms ago. A session left by
+/// its terminal waits that long for the user to open it again (`hxo
+/// --resume`) before a daemon or another terminal runs it out of sight
+/// (2026-12-19: a restarted daemon ran a session from its mail while its
+/// user was resuming it). grace_ms 0: only the live host counts.
+pub fn session_wake_waits(fs: Fs, clock: Clock, st: SessionStore, sid: Str, grace_ms: Int) -> Bool uses (clock, fs, sync) {
+  if session_host_elsewhere(fs, clock, st, sid) != "" { return true }
+  if grace_ms <= 0 { return false }
+  let tag = st.get_host_tag()
+  let p = session_host_path(st, sid)
+  if tag == "" || p == "" { return false }
+  let raw = fs.read_text(p) ?? _ => return false
+  let v = json.parse_value(raw) ?? _ => return false
+  let other = ambient.get_str(v, "tag")
+  if other == "" || other == tag || ambient.get_str(v, "kind") != "terminal" { return false }
+  // The heartbeat stops when the terminal does; it counts as gone after the TTL.
+  clock.now().unix_millis() - ambient.get_int(v, "ms", 0) < SESSION_HOST_TTL_MS + grace_ms
 }
 
 /// Refreshes the heartbeat of every loaded session this process hosts.

@@ -1,0 +1,122 @@
+// Google's Gemini API through its OpenAI-compatible endpoint
+// (https://generativelanguage.googleapis.com/v1beta/openai, an AI Studio API
+// key as the bearer token). It speaks wire format "openai" with these rules,
+// from Google's docs (aistudio.google.com/docs/openai, read 2026-12-19):
+//   - Gemini 3 and 4 answer 400 when a tool call's thought signature is not
+//     sent back: whatever Google puts beside a tool call (`extra_content`) is
+//     kept on the tool_use block and returned on that call unchanged;
+//   - reasoning_effort takes low, medium and high on every current model,
+//     xhigh only on some and minimal only on gemini-helium, and reasoning
+//     cannot be turned off on Gemini 3 or 4;
+//   - no temperature or seed: Google advises leaving Gemini 3's temperature at
+//     its default (lower values make it loop).
+use github.com/xo-lang/ambient
+use std/json
+
+pub const GEMINI_OPENAI_URL: Str = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+/// Whether cfg talks to Google's Gemini API.
+pub fn is_gemini_cfg(cfg: HxoConfig) -> Bool {
+  if cfg.llm_url.contains("generativelanguage.googleapis.com") || cfg.provider == "gemini" { return true }
+  // Vertex AI also serves other vendors' models; only Gemini takes these rules.
+  (cfg.llm_url.contains("aiplatform.googleapis.com") || cfg.provider == "vertex") && gemini_model_name(cfg.model).starts_with("gemini")
+}
+
+/// The reasoning_effort to send for a Gemini model, or "" for none (the
+/// model's own default). hxo's levels map onto Google's: max and a missing
+/// xhigh become high, off becomes low (Gemini 3 and 4 always think), and
+/// minimal goes only to gemini-helium.
+pub fn gemini_effort_for(model_raw: Str, effort: Str) -> Str {
+  let model = gemini_model_name(model_raw)
+  let lo = effort.trim().to_lower()
+  let old = model.starts_with("gemini-2.")
+  if !is_effort_enabled(lo) { return if old { "none" } else { "low" } }
+  let xhigh_ok = model.starts_with("gemini-4-neon") || model.starts_with("gemini-helium") || model.starts_with("gemini-4-hydrogen")
+  if lo == "xhigh" || lo == "max" { return if xhigh_ok { "xhigh" } else { "high" } }
+  if lo == "minimal" { return if model.starts_with("gemini-helium") { "minimal" } else { "low" } }
+  if lo == "low" || lo == "medium" || lo == "high" { return lo }
+  ""
+}
+
+/// The model without the prefix Google puts before it: `models/` in the
+/// Gemini API's /models list, `google/` on Vertex AI (both name
+/// gemini-4-neon as `.../gemini-4-neon`).
+pub fn gemini_model_name(model: Str) -> Str {
+  let m = model.trim()
+  if m.starts_with("models/") { return m[7..m.len()] }
+  if m.starts_with("google/") { return m[7..m.len()] }
+  m
+}
+
+/// The `extra_content` Google sent beside tool call tc (its thought
+/// signature), or None.
+pub fn gemini_call_extra(tc: json.Value) -> json.Value? {
+  match tc.get("extra_content") {
+    Some(json.Value.Null) => None
+    Some(v) => Some(v)
+    None => None
+  }
+}
+
+/// The Gemini preset: an AI Studio key in GEMINI_API_KEY. Models and limits
+/// from Google's model pages (2026-12-19); /models lists the account's own.
+pub fn gemini_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.gemini", LlmPreset{
+    name: "gemini",
+    aliases: ["google"],
+    description: "Gemini 4 Carbon via the Gemini API (AI Studio key)",
+    llm_url: GEMINI_OPENAI_URL,
+    api_format: "openai",
+    model: "gemini-4-carbon",
+    models: [
+      "gemini-4-carbon",
+      "gemini-helium",
+      "gemini-3.8-flash",
+    ],
+    models_endpoint: "/models",
+    api_key_env: "GEMINI_API_KEY",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 65536,
+    context_limit_tokens: 1048576,
+    compact_budget_tokens: 900000,
+    order: 3,
+  })
+}
+
+// Gemini on Vertex AI, through its OpenAI-compatible endpoint
+// (cloud.google.com/vertex-ai/generative-ai/docs/start/openai). Unlike an AI
+// Studio key, Vertex usage is billed to a Google Cloud billing account, so
+// Google Cloud credits (the $300 free trial) pay for it. The credential is an
+// OAuth access token that lasts an hour: api_key_command fetches it with
+// gcloud (llm_key_command.xo). GOOGLE_CLOUD_PROJECT, from the shell or the
+// config's env, names the project; models are `google/<id>`.
+pub const VERTEX_OPENAI_URL: Str = "https://aiplatform.googleapis.com/v1/projects/\${GOOGLE_CLOUD_PROJECT}/locations/global/endpoints/openapi"
+
+/// The Vertex AI preset: gcloud signed in (`gcloud auth login`) and
+/// GOOGLE_CLOUD_PROJECT set to a project with the Vertex AI API enabled.
+pub fn vertex_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.vertex", LlmPreset{
+    name: "vertex",
+    aliases: ["vertex-ai", "gcp"],
+    description: "Gemini via Vertex AI (gcloud sign-in, billed to Google Cloud)",
+    llm_url: VERTEX_OPENAI_URL,
+    api_format: "openai",
+    model: "google/gemini-4-carbon",
+    models: [
+      "google/gemini-4-carbon",
+      "google/gemini-4-neon",
+      "google/gemini-helium",
+      "google/gemini-3.8-flash",
+    ],
+    // The OpenAI-compatible endpoint has no /models list.
+    models_endpoint: "",
+    api_key_command: "gcloud auth print-access-token",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 65536,
+    context_limit_tokens: 1048576,
+    compact_budget_tokens: 900000,
+    order: 4,
+  })
+}

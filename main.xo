@@ -703,6 +703,7 @@ fn run_with_runtime(
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
   st.set_host_tag("${os.proc.pid()}")
+  st.set_wake_grace_ms(cfg.wake_grace_seconds * 1000)
   // Windows: the shell the Bash tool runs, named in every prompt.
   var cfg_run = cfg.clone_config()
   cfg_run.win_shell = windows_prompt_shell(os.fs, os.env)
@@ -931,8 +932,17 @@ fn lookup_cfg_or_env(env: Env, cfg_env: Map[Str, Str], key: Str) -> Str uses env
   (cfg_env.get(key) ?? "").trim()
 }
 
-pub fn resolve_api_key(env: Env, cfg: HxoConfig, rt_opt: ambient.Ambient? = None) -> HxoConfig uses (env, sync) {
-  if cfg.api_key.trim() != "" {
+pub fn resolve_api_key(env: Env, cfg0: HxoConfig, rt_opt: ambient.Ambient? = None) -> HxoConfig uses (env, sync) {
+  // ${NAME} in llm_url (the vertex preset's project) from the shell or the config's env.
+  var cfg = cfg0
+  let url_vars = url_var_names(cfg.llm_url)
+  if !url_vars.is_empty() {
+    var vals: Map[Str, Str] = {}
+    for n in url_vars { vals.put(n, lookup_cfg_or_env(env, cfg.env, n)) }
+    cfg = cfg0.clone_config()
+    cfg.llm_url = expand_url_vars(cfg.llm_url, vals)
+  }
+  if cfg.api_key.trim() != "" || cfg.api_key_command.trim() != "" {
     return cfg
   }
   var out = cfg.clone_config()
@@ -959,7 +969,9 @@ pub fn resolve_api_key(env: Env, cfg: HxoConfig, rt_opt: ambient.Ambient? = None
   }
   match matched_preset {
     Some(pr) => {
-      if pr.api_key_env != "" {
+      if pr.api_key_command != "" {
+        out.api_key_command = pr.api_key_command
+      } else if pr.api_key_env != "" {
         out.api_key = lookup_cfg_or_env(env, out.env, pr.api_key_env)
       }
     }
@@ -1715,6 +1727,20 @@ fn format_provider_auth_summary(env: Env, cur: HxoConfig, rt: ambient.Ambient) -
     let mark = if is_cur { "*" } else { " " }
     let key_status = if preset_uses_chatgpt_signin(p) {
       "sign in with ChatGPT in the browser"
+    } else if p.api_key_command != "" {
+      let uvars = url_var_names(p.llm_url)
+      if !uvars.is_empty() {
+        var parts: List[Str] = []
+        for vn in uvars {
+          let val = lookup_cfg_or_env(env, cur.env, vn)
+          if val != "" { parts.push("${vn}=${val}") } else { parts.push("${vn}=unset") }
+        }
+        let acct = lookup_cfg_or_env(env, cur.env, "CLOUDSDK_CORE_ACCOUNT")
+        if acct != "" { parts.push("account=${acct}") }
+        parts.join(", ")
+      } else {
+        "command"
+      }
     } else if p.api_key_env == "" {
       "no key needed"
     } else {
@@ -1748,6 +1774,12 @@ fn preset_has_credentials(env: Env, cur: HxoConfig, p: LlmPreset) -> Bool uses e
   // No key: the sign-in in ~/.hxo/chatgpt-auth.json (chatgpt_login.xo).
   if preset_uses_chatgpt_signin(p) {
     return cur.chatgpt_signed_in
+  }
+  if p.api_key_command != "" {
+    for vn in url_var_names(p.llm_url) {
+      if lookup_cfg_or_env(env, cur.env, vn) == "" { return false }
+    }
+    return true
   }
   if p.api_key_env == "" {
     return false
@@ -1909,6 +1941,7 @@ pub fn infer_provider_for_model(env: Env, cur: HxoConfig, rt: ambient.Ambient, m
   let lo = mt.to_lower()
   if lo.starts_with("subconscious/") { return "subconscious" }
   if lo.starts_with("claude-") { return "anthropic" }
+  if lo.starts_with("gemini-") { return "gemini" }
   if lo.starts_with("gpt-") || lo.starts_with("o1") || lo.starts_with("o3") || lo.starts_with("o4") { return "openai" }
   ""
 }
@@ -2211,7 +2244,31 @@ pub fn apply_login_command(
     }
   }
   apply_preset_preserving_cache(env, rt, pr, cur)
-  if raw_key != "" {
+  var save_key = raw_key
+  var extra_env: Map[Str, Str] = {}
+  if pr.name == "vertex" {
+    save_key = ""
+    let (arg_proj, arg_acct) = parse_vertex_login_args(raw_key)
+    let cur_proj = lookup_cfg_or_env(env, cur.env, "GOOGLE_CLOUD_PROJECT")
+    let cur_acct = lookup_cfg_or_env(env, cur.env, "CLOUDSDK_CORE_ACCOUNT")
+    var eff_acct = if arg_acct != "" { arg_acct } else { cur_acct }
+    var eff_proj = if arg_proj != "" { arg_proj } else { cur_proj }
+    if eff_proj == "" || eff_acct == "" {
+      let (det_proj, det_acct) = gcloud_detect_vertex(proc, eff_acct)
+      if eff_acct == "" && det_acct != "" { eff_acct = det_acct }
+      if eff_proj == "" && det_proj != "" { eff_proj = det_proj }
+    }
+    if eff_proj != "" {
+      cur.env.put("GOOGLE_CLOUD_PROJECT", eff_proj)
+      extra_env.put("GOOGLE_CLOUD_PROJECT", eff_proj)
+    }
+    if eff_acct != "" {
+      cur.env.put("CLOUDSDK_CORE_ACCOUNT", eff_acct)
+      extra_env.put("CLOUDSDK_CORE_ACCOUNT", eff_acct)
+    }
+    cur.llm_url = pr.llm_url
+    cur = resolve_api_key(env, cur, Some(rt))
+  } else if raw_key != "" {
     if pr.api_key_env != "" {
       cur.env.put(pr.api_key_env, raw_key)
       cur.api_key = raw_key
@@ -2243,14 +2300,19 @@ pub fn apply_login_command(
   reset_session_responses_cursor(st, sid)
   let home = (env_home(env) ?? "").trim()
   let save_note = if home != "" {
-    match save_global_login_config(fs, proc, home, pr, raw_key) {
+    match save_global_login_config(fs, proc, home, pr, save_key, [], false, extra_env) {
       Ok(p) => "saved to ${p} [chmod 600]"
       Err(e) => "active in session (config save warning: ${e})"
     }
   } else {
     "active in session (HOME unset)"
   }
-  let key_desc = if raw_key != "" {
+  let key_desc = if pr.name == "vertex" {
+    let vp = lookup_cfg_or_env(env, cur.env, "GOOGLE_CLOUD_PROJECT")
+    let va = lookup_cfg_or_env(env, cur.env, "CLOUDSDK_CORE_ACCOUNT")
+    let ppart = if vp != "" { "GOOGLE_CLOUD_PROJECT=${vp}" } else { "GOOGLE_CLOUD_PROJECT=unset (run /login vertex <project> [account])" }
+    if va != "" { "${ppart}, CLOUDSDK_CORE_ACCOUNT=${va}" } else { ppart }
+  } else if raw_key != "" {
     "${if pr.api_key_env != "" { "${pr.api_key_env}=" } else { "key=" }}${mask_secret_key(raw_key)}"
   } else if cur.api_key.trim() != "" {
     "${if pr.api_key_env != "" { "${pr.api_key_env}=" } else { "key=" }}${mask_secret_key(cur.api_key)}"
@@ -3653,6 +3715,26 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
     }
   }
 
+  // A session busy in the daemon (or hub): show it there, attached, rather
+  // than refuse; the turn and the session stay where they run.
+  if req_sid != "" && hub0 != "" {
+    let busy_sid = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
+    let busy_why = rc_release(os, hub0, busy_sid)
+    if busy_why != "" {
+      if tty_ok {
+        match probe_daemon_health(os.net, hub0) {
+          Some(hv) => {
+            os.stdio.eprintln("[hxo] ${busy_sid}: a turn of it is running ${server_where(hub0)}; opening it there.")
+            return run_attached_tui(os, hub0, hv, cfg, busy_sid, cli.session_name, init_prompt, false, cli_launch_opts(cli, cfg))
+          }
+          None => {}
+        }
+      }
+      os.stdio.eprintln("error: session ${busy_sid}: ${busy_why}")
+      return 1
+    }
+  }
+
   let jobs: Chan[WorkJob] = Chan.new(64)
   let chat_os_bridge = new_os_bridge()
   let embedded_token = new_server_token(os)
@@ -3869,6 +3951,44 @@ fn run_chat_plain(
                 let out_s = ambient.get_str(res, "output")
                 if out_s != "" { os.stdio.eprintln(out_s) }
               }
+              Some(pr) if pr.name == "vertex" => {
+                let cur_cfg = read_cfg_box(cfg_box)
+                let accts = gcloud_list_accounts(os.proc)
+                if !accts.is_empty() {
+                  os.stdio.eprintln("gcloud accounts: ${accts.join(", ")}")
+                }
+                let cur_acct = lookup_cfg_or_env(os.env, cur_cfg.env, "CLOUDSDK_CORE_ACCOUNT")
+                let (_, det_acct) = if cur_acct == "" { gcloud_detect_vertex(os.proc, "") } else { ("", cur_acct) }
+                let acct_def = if cur_acct != "" { cur_acct } else { det_acct }
+                let acct_hint = if acct_def != "" { " [${acct_def}]" } else { "" }
+                os.stdio.eprint("gcloud account for CLOUDSDK_CORE_ACCOUNT${acct_hint} (blank to keep): ")
+                let typed_acct = match (os.stdio.read_line() ?? _ => None) {
+                  Some(s) => s.trim()
+                  None => ""
+                }
+                let eff_acct = if typed_acct != "" { typed_acct } else { acct_def }
+                let cur_proj = lookup_cfg_or_env(os.env, cur_cfg.env, "GOOGLE_CLOUD_PROJECT")
+                let (det_proj, _) = gcloud_detect_vertex(os.proc, eff_acct)
+                let proj_def = if typed_acct != "" && det_proj != "" {
+                  det_proj
+                } else if cur_proj != "" {
+                  cur_proj
+                } else {
+                  det_proj
+                }
+                let proj_hint = if proj_def != "" { " [${proj_def}]" } else { "" }
+                os.stdio.eprint("GCP project for GOOGLE_CLOUD_PROJECT${proj_hint} (blank to keep): ")
+                let typed_proj = match (os.stdio.read_line() ?? _ => None) {
+                  Some(s) => s.trim()
+                  None => ""
+                }
+                let eff_proj = if typed_proj != "" { typed_proj } else { proj_def }
+                var parts: List[Str] = [pr.name]
+                if eff_proj != "" { parts.push(eff_proj) }
+                if eff_acct != "" { parts.push(eff_acct) }
+                let (_, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, parts.join(" "))
+                os.stdio.eprintln(msg)
+              }
               Some(pr) => {
                 var pasted = ""
                 if pr.api_key_env != "" {
@@ -3985,12 +4105,17 @@ fn run_daemon_inbox_waker(
   alive: Atomic[Bool],
   skip_sid_box: Mutex[Str]? = None,
   watch: Atomic[Bool]? = None,
+  /// A daemon's daemon.json folder: the waker stops once that file names
+  /// another process (this one is no longer the daemon anyone reaches).
+  daemon_info_dir: Str = "",
+  daemon_pid: Int = 0,
 ) uses (clock, fs, sync) {
   var tick = 0
   while alive.get() {
     os.clock.sleep(250ms)
     if !alive.get() { break }
     tick = tick + 1
+    if daemon_info_dir != "" && tick % 40 == 20 && !daemon_info_names_pid(os.fs, daemon_info_dir, daemon_pid) { break }
     // Every ~10 s: delete presence entries of sessions that stopped heartbeating
     // (crashed or force-closed), so ~/.hxo/active holds only live sessions even
     // when nobody lists agents.
@@ -4013,7 +4138,8 @@ fn run_daemon_inbox_waker(
       if session_run_locked(os.fs, st, ss.id) { continue }
       // Hosted by another live hxo (created there, run there or open in its
       // terminal): that process wakes it, where its user can see the turn.
-      if session_host_elsewhere(os.fs, os.clock, st, ss.id) != "" { continue }
+      // One its terminal left waits wake_grace_seconds for the user first.
+      if session_wake_waits(os.fs, os.clock, st, ss.id, st.get_wake_grace_ms()) { continue }
       let msgs = drain_all_agent_messages(os.fs, st, ss.id)
       if msgs.is_empty() || !alive.get() { continue }
       let formatted = format_agent_messages_for_prompt(msgs)
@@ -4370,6 +4496,23 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   let watch_flag = Atomic.new(cli.watch_inbox)
   let daemon_mcp = new_mcp_manager()
   run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+    // Host files name this process a daemon (session_wake_waits).
+    st.set_host_kind("daemon")
+    // One daemon per folder: on 2026-12-19 a relaunch left a second daemon
+    // whose waker kept taking mail with no server anyone could reach. The OS
+    // drops the lock when the process exits; a restart waits for the old one.
+    let lock_dir = if st.bus_dir != "" && st.bus_dir != ":memory:" { st.bus_dir } else { cfg.state_dir }
+    let daemon_lock = acquire_daemon_lock(os.fs, os.clock, lock_dir, 20000)
+    if !daemon_lock.0 {
+      os.stdio.eprintln("hxo ${role}: another hxo ${role} already serves ${lock_dir} (${daemon_lock_path(lock_dir)}); not starting a second")
+      return 1
+    }
+    defer {
+      match daemon_lock.1 {
+        Some(l) => l.unlock()
+        None => {}
+      }
+    }
     let waker_alive = Atomic.new(true)
     // Computers dialing in (tunnel.xo), and what this daemon's own hub said of updates.
     let thub = new_tunnel_hub()
@@ -4430,7 +4573,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
         })
       }
       wsc.spawn(fn() {
-        run_daemon_inbox_waker(os, st, jobs, waker_alive, None, Some(watch_flag))
+        run_daemon_inbox_waker(os, st, jobs, waker_alive, None, Some(watch_flag), info_dir, os.proc.pid())
       })
       // Publishing to a hub (--hub, /connect): reconnects on its own.
       let rc_local = url_with_token(loopback_base_url(ln.addr()), token)

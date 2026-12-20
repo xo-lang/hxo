@@ -79,6 +79,10 @@ pub fn effort_wire_summary(cfg0: HxoConfig) -> Str {
   if is_responses_protocol(fmt) {
     return "reasoning.effort=\"${cfg.effort}\""
   }
+  if fmt == "openai" && is_gemini_cfg(cfg) {
+    let ge = gemini_effort_for(cfg.model, cfg.effort)
+    return if ge == "" { "omitted (the model's default)" } else { "reasoning_effort=\"${ge}\"" }
+  }
   if fmt == "openai" {
     return "reasoning_effort=\"${cfg.effort}\""
   }
@@ -134,6 +138,14 @@ pub fn model_pricing_per_1m(model_raw: Str, llm_url: Str = "") -> ModelPricing {
   }
   if m.starts_with("o3") {
     return ModelPricing{input_per_1m: 2.0, cached_per_1m: 0.50, output_per_1m: 8.0, known: true, label: "OpenAI o3"}
+  }
+  // Google Gemini (paid tier, aistudio.google.com/docs/models, 2026-12-19;
+  // cached input not published there: the input price is used)
+  if m.starts_with("gemini-4-carbon") {
+    return ModelPricing{input_per_1m: 4.0, cached_per_1m: 4.0, output_per_1m: 20.0, known: true, label: "Gemini 4 Carbon"}
+  }
+  if m.starts_with("gemini-3.8-flash") {
+    return ModelPricing{input_per_1m: 0.75, cached_per_1m: 0.75, output_per_1m: 3.75, known: true, label: "Gemini 3.8 Flash"}
   }
   // DeepSeek / Subconscious / GLM family
   if m.starts_with("deepseek") {

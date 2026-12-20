@@ -201,6 +201,26 @@ fn mark_msg_cacheable(msg_v: json.Value) -> json.Value {
 /// The Anthropic Messages fields every server takes: model, system, messages,
 /// tools, max_tokens and stream. build_anthropic_payload (the local xo server)
 /// and build_claude_payload (Anthropic's own API, llm_claude.xo) add the rest.
+/// content without the `extra_content` Gemini puts on tool_use blocks
+/// (llm_gemini.xo): Anthropic refuses fields it does not define.
+fn without_call_extras(content: json.Value) -> json.Value {
+  let blks = match content {
+    json.Value.List(bs) => bs
+    _ => return content
+  }
+  var changed = false
+  var out: List[json.Value] = []
+  for b in blks {
+    if ambient.get_str(b, "type") == "tool_use" && b.get("extra_content").is_some() {
+      out.push(ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr(ambient.get_str(b, "id"))), ("name", ambient.jstr(ambient.get_str(b, "name"))), ("input", b.get("input") ?? ambient.jobj([]))]))
+      changed = true
+    } else {
+      out.push(b)
+    }
+  }
+  if changed { ambient.jlist(out) } else { content }
+}
+
 pub fn anthropic_messages_fields(
   cfg: HxoConfig,
   system_prompt: Str,
@@ -219,9 +239,9 @@ pub fn anthropic_messages_fields(
   }
   var msg_vals: List[json.Value] = []
   for (i, m) in msgs.indexed() {
-    var content = m.content
+    var content = without_call_extras(m.content)
     if i == last_user && turn_reminder.trim() != "" {
-      match m.content {
+      match content {
         json.Value.Str(txt) => content = ambient.jstr("${txt}\n\n${turn_reminder}")
         json.Value.List(blocks) => {
           var nb: List[json.Value] = []
@@ -283,6 +303,7 @@ pub fn build_openai_payload(
   seed: Int,
   stream: Bool,
 ) -> Str {
+  let gemini = is_gemini_cfg(cfg)
   var last_user = -1
   if turn_reminder.trim() != "" {
     for (i, m) in msgs.indexed() {
@@ -364,14 +385,23 @@ pub fn build_openai_payload(
               if tx != "" { texts.push(tx) }
             } else if bt == "tool_use" {
               let inp = b.get("input") ?? ambient.jobj([])
-              tcs.push(ambient.jobj([
+              var tcf: List[(Str, json.Value)] = [
                 ("id", ambient.jstr(ambient.get_str(b, "id"))),
                 ("type", ambient.jstr("function")),
                 ("function", ambient.jobj([
                   ("name", ambient.jstr(ambient.get_str(b, "name"))),
                   ("arguments", ambient.jstr(inp.encode())),
                 ])),
-              ]))
+              ]
+              // Gemini's thought signature goes back on the call it came with.
+              if gemini {
+                match b.get("extra_content") {
+                  Some(json.Value.Null) => {}
+                  Some(xv) => tcf.push(("extra_content", xv))
+                  None => {}
+                }
+              }
+              tcs.push(ambient.jobj(tcf))
             }
           }
           var af: List[(Str, json.Value)] = [
@@ -391,14 +421,20 @@ pub fn build_openai_payload(
     ("messages", ambient.jlist(oa_msgs)),
     ("tools", openai_tools_json(tools)),
     ("max_tokens", ambient.jint(cfg.max_tokens)),
-    ("temperature", json.Value.Num(cfg.temp)),
-    ("seed", ambient.jint(seed)),
   ]
+  // Gemini: the model's own temperature (llm_gemini.xo), no seed.
+  if !gemini {
+    fields.push(("temperature", json.Value.Num(cfg.temp)))
+    fields.push(("seed", ambient.jint(seed)))
+  }
   if stream {
     fields.push(("stream", ambient.jbool(true)))
     fields.push(("stream_options", ambient.jobj([("include_usage", ambient.jbool(true))])))
   }
-  if is_effort_enabled(cfg.effort) {
+  if gemini {
+    let ge = gemini_effort_for(cfg.model, cfg.effort)
+    if ge != "" { fields.push(("reasoning_effort", ambient.jstr(ge))) }
+  } else if is_effort_enabled(cfg.effort) {
     fields.push(("reasoning_effort", ambient.jstr(cfg.effort)))
   }
   if cfg.repeat_breaker {
@@ -608,12 +644,20 @@ pub fn reply_to_content_blocks(r: LlmReply) -> json.Value {
     blocks.push(ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(r.text))]))
   }
   for c in r.calls {
-    blocks.push(ambient.jobj([
+    var tf: List[(Str, json.Value)] = [
       ("type", ambient.jstr("tool_use")),
       ("id", ambient.jstr(c.id)),
       ("name", ambient.jstr(c.name)),
       ("input", c.input),
-    ]))
+    ]
+    // Gemini's thought signature, sent back on this call (build_openai_payload).
+    if c.extra_json != "" {
+      match json.parse_value(c.extra_json) {
+        Ok(xv) => tf.push(("extra_content", xv))
+        Err(_) => {}
+      }
+    }
+    blocks.push(ambient.jobj(tf))
   }
   ambient.jlist(blocks)
 }
@@ -728,6 +772,10 @@ pub fn parse_openai_response(raw: Str) -> LlmReply ! Str {
           id: if id0 != "" { id0 } else { "tc_${i + 1}" },
           name: ambient.get_str(fn_o, "name"),
           input: arg_v,
+          extra_json: match gemini_call_extra(tc) {
+            Some(x) => x.encode()
+            None => ""
+          },
         })
       }
     }
@@ -993,13 +1041,20 @@ struct OaToolAcc {
   id: Str = ""
   name: Str = ""
   args: Str = ""
+  /// Gemini's `extra_content` for the call, encoded (any chunk may carry it).
+  extra: Str = ""
 }
 
 struct OaSseState {
   thinking: Str = ""
   text: Str = ""
+  /// Accumulated calls by slot; a slot is the call's position in order.
   tools: Map[Int, OaToolAcc] = {}
   order: List[Int] = []
+  /// The slot a wire `index` currently feeds. Gemini sends each call whole
+  /// in its own chunk with no index or index 0 every time, so a new call id
+  /// opens a new slot instead of appending to the last call.
+  slot_of: Map[Int, Int] = {}
   in_tok: Int = 0
   cached_tok: Int = 0
   out_tok: Int = 0
@@ -1051,12 +1106,32 @@ fn (var p: OaSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
   }
   match delta.get("tool_calls") {
     Some(json.Value.List(tcs)) => {
-      for (pos, tc) in tcs.indexed() {
-        let idx = ambient.get_int(tc, "index", pos)
-        var acc = p.tools.get(idx) ?? OaToolAcc{}
-        if p.tools.get(idx).is_none() { p.order.push(idx) }
+      for tc in tcs {
         let idp = ambient.get_str(tc, "id")
+        let wire = ambient.get_int(tc, "index", -1)
+        // No index: a chunk with an id starts a call, one without continues
+        // the last call.
+        let key = if wire >= 0 { wire } else if idp != "" || p.order.is_empty() { -1000 - p.order.len() } else { -1 }
+        var idx = match p.slot_of.get(key) {
+          Some(s) => s
+          None => if key == -1 { p.order[p.order.len() - 1] } else { -1 }
+        }
+        if idx >= 0 && idp != "" {
+          let prev = p.tools.get(idx) ?? OaToolAcc{}
+          if prev.id != "" && prev.id != idp { idx = -1 }
+        }
+        if idx < 0 {
+          idx = p.order.len()
+          p.order.push(idx)
+          p.tools.put(idx, OaToolAcc{})
+        }
+        if key != -1 { p.slot_of.put(key, idx) }
+        var acc = p.tools.get(idx) ?? OaToolAcc{}
         if idp != "" { acc.id = idp }
+        match gemini_call_extra(tc) {
+          Some(x) => { acc.extra = x.encode() }
+          None => {}
+        }
         let fo = tc.get("function") ?? ambient.jobj([])
         let fn_name = ambient.get_str(fo, "name")
         let fn_args = ambient.get_str(fo, "arguments")
@@ -1081,7 +1156,7 @@ fn (p: OaSseState) finish() -> LlmReply {
     match p.tools.get(idx) {
       Some(acc) => {
         let iv = if acc.args.trim() != "" { json.parse_value(acc.args) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
-        calls.push(ToolUse{id: if acc.id != "" { acc.id } else { "tc_${ord + 1}" }, name: acc.name, input: iv})
+        calls.push(ToolUse{id: if acc.id != "" { acc.id } else { "tc_${ord + 1}" }, name: acc.name, input: iv, extra_json: acc.extra})
       }
       None => {}
     }

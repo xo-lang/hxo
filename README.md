@@ -105,7 +105,7 @@ hxo init --provider anthropic                     # writes ~/.hxo/config.json (-
 hxo init --provider anthropic --api-key sk-...    # stores the key under "env" (mode 600)
 ```
 
-Providers: `anthropic`, `openai`, `chatgpt`, `subconscious`, `local`. `chatgpt` uses a ChatGPT Plus or Pro subscription instead of an API key: `/login chatgpt` opens the browser to sign in (if the browser is on another computer, paste the address it ends on: `/login chatgpt <address>`). `/logout chatgpt` signs out.
+Providers: `anthropic`, `openai`, `chatgpt`, `gemini`, `vertex`, `subconscious`, `local`. `gemini` takes an API key from Google AI Studio (`GEMINI_API_KEY`); Gemini API usage is paid from a prepaid balance in AI Studio, not from Google Cloud's free-trial credit. `vertex` runs Gemini on Vertex AI, billed to Google Cloud (credits apply): sign in with `gcloud auth login`, enable the Vertex AI API, and set `GOOGLE_CLOUD_PROJECT` in your shell or the config's `env`; hxo gets a token from `gcloud auth print-access-token` (change it with `api_key_command`, e.g. to name an account). `chatgpt` uses a ChatGPT Plus or Pro subscription instead of an API key: `/login chatgpt` opens the browser to sign in (if the browser is on another computer, paste the address it ends on: `/login chatgpt <address>`). `/logout chatgpt` signs out.
 
 ### Start the daemon at login
 
@@ -336,6 +336,8 @@ One tool result is at most `tool_result_max_tokens` (default 25000, and at most 
 Text after `/compact` steers the summary. A provider that cannot read another's block (after `/model` switches) gets the summary as text; an OpenAI window's encrypted part is readable only by OpenAI models. A resumed session shows one "Earlier conversation compacted" line where the summary sits.
 
 Switching the model keeps the conversation, but the next turn reads all of it uncached (each model has its own prompt cache), a model with a smaller compaction limit compacts it first, and another provider reads none of the earlier thinking. So in a conversation of `model_switch_confirm_tokens` or more (default 50000; 0 never asks), the terminal, the Web UI and the plain REPL say what the switch will do and offer **Switch**, **Compact, then switch** (the current model writes the summary) or **Cancel**. ChatGPT models compact at 90% of the context window the account's model list gives.
+
+A message (xw, a peer) starts a turn in an idle, canceled or failed session, in the process that hosts it. A session whose terminal closed waits `wake_grace_seconds` (default 60; 0 at once) before the daemon or another terminal runs it, so you can `hxo --resume` it first; resuming a session whose turn runs in the daemon opens it there.
 
 Compaction changes only what the model sees. The session file keeps every message a compaction replaced, and the full text of tool results the size-budget trim cut (results over 8 KB outside the last 6 messages, cut to their first 4 KB and last 1 KB), so `/resume` and the Web UI show the whole conversation, and `/rewind` can go back into it.
 

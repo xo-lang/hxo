@@ -1,0 +1,177 @@
+// api_key_command: a provider whose credential is a short-lived token
+// (Vertex AI's OAuth access token from `gcloud auth print-access-token`)
+// names a command instead of a fixed key. The LLM bridge runs it before a
+// request, keeps its output for KEY_COMMAND_TTL_MS, and runs it again after
+// a 401. The output is the bearer token, trimmed.
+
+/// How long a command's token is reused. gcloud hands back its own cached
+/// token until close to expiry, so a short reuse costs one quick command and
+/// never sends a token about to lapse.
+pub const KEY_COMMAND_TTL_MS: Int = 300000
+
+pub struct KeyCmdToken {
+  pub token: Str = ""
+  pub at_ms: Int = 0
+}
+
+/// Run cmd in the shell (sh -c, or cmd /c on Windows) and return its output,
+/// trimmed. Static entries from extra_env (the config's `env`, e.g.
+/// CLOUDSDK_CORE_ACCOUNT) are forwarded when not already set in the shell.
+pub fn run_api_key_command(os: Os, cmd: Str, extra_env: Map[Str, Str] = {}) -> Str ! Str uses (env, proc) {
+  var c = if is_windows() { os.proc.cmd("cmd", ["/c", cmd]) } else { os.proc.cmd("sh", ["-c", cmd]) }
+  for (k, v) in extra_env {
+    if v != "" && (os.env.get(k) ?? "") == "" {
+      c = c.set_env(k, v)
+    }
+  }
+  let r = c.output()
+  let o = r ?? e => return Err("api_key_command `${cmd}`: ${e}")
+  if o.code != 0 {
+    return Err("api_key_command `${cmd}` exited ${o.code}: ${truncate_head_tail(o.stderr.to_str_lossy().trim(), 300)}")
+  }
+  let t = o.stdout.to_str_lossy().trim()
+  if t == "" { return Err("api_key_command `${cmd}` printed nothing") }
+  Ok(t)
+}
+
+fn key_cmd_cache_key(os: Os, cmd: Str, extra_env: Map[Str, Str]) -> Str uses env {
+  if extra_env.is_empty() { return cmd }
+  var keys: List[Str] = []
+  for (k, v) in extra_env {
+    if v != "" && (os.env.get(k) ?? "") == "" {
+      keys.push(k)
+    }
+  }
+  if keys.is_empty() { return cmd }
+  var parts: List[Str] = [cmd]
+  for k in keys.sort() {
+    parts.push("${k}=${extra_env.get(k) ?? ""}")
+  }
+  parts.join("\u{0}")
+}
+
+/// The token for cmd: the last one if younger than KEY_COMMAND_TTL_MS and not
+/// force (after a 401), else a fresh run. cache is shared by every session
+/// of the process; its lock keeps two requests from running cmd at once.
+pub fn api_key_from_command(os: Os, cache: Mutex[Map[Str, KeyCmdToken]], cmd: Str, force: Bool = false, extra_env: Map[Str, Str] = {}) -> Str ! Str uses (clock, env, proc, sync) {
+  let ckey = key_cmd_cache_key(os, cmd, extra_env)
+  let r: Result[Str, Str] = cache.with(fn(var m: Map[Str, KeyCmdToken]) -> Result[Str, Str] uses (clock, env, proc) {
+    let now = os.clock.now().unix_millis()
+    if !force {
+      match m.get(ckey) {
+        Some(c) => if now - c.at_ms < KEY_COMMAND_TTL_MS { return Ok(c.token) }
+        None => {}
+      }
+    }
+    match run_api_key_command(os, cmd, extra_env) {
+      Ok(t) => {
+        m.put(ckey, KeyCmdToken{token: t, at_ms: now})
+        Ok(t)
+      }
+      Err(e) => Err(e)
+    }
+  })
+  r
+}
+
+/// The names of the ${NAME} placeholders in s, in order.
+pub fn url_var_names(s: Str) -> List[Str] {
+  var out: List[Str] = []
+  var rest = s
+  while true {
+    let i = match rest.find("\${") {
+      Some(x) => x
+      None => break
+    }
+    let after = rest[i + 2..rest.len()]
+    let j = match after.find("}") {
+      Some(x) => x
+      None => break
+    }
+    let name = after[0..j]
+    if name != "" && !out.contains(name) { out.push(name) }
+    rest = after[j + 1..after.len()]
+  }
+  out
+}
+
+/// s with each ${NAME} whose value vals has (non-empty) replaced by it.
+pub fn expand_url_vars(s: Str, vals: Map[Str, Str]) -> Str {
+  var out = s
+  for (k, v) in vals {
+    if v != "" { out = out.replace("\${${k}}", v) }
+  }
+  out
+}
+
+/// Parse `/login vertex [project] [account]` arguments in either order:
+/// a token containing `@` is treated as CLOUDSDK_CORE_ACCOUNT, otherwise
+/// GOOGLE_CLOUD_PROJECT.
+pub fn parse_vertex_login_args(raw: Str) -> (Str, Str) {
+  var proj = ""
+  var acct = ""
+  for tok in raw.trim().split(" ") {
+    let t = tok.trim()
+    if t == "" { continue }
+    if t.starts_with("project=") {
+      proj = t["project=".len()..t.len()].trim()
+    } else if t.starts_with("account=") {
+      acct = t["account=".len()..t.len()].trim()
+    } else if t.contains("@") {
+      acct = t
+    } else if proj == "" {
+      proj = t
+    }
+  }
+  (proj, acct)
+}
+
+fn run_gcloud_quiet(proc: Proc, args: List[Str]) -> Str uses proc {
+  let c = proc.cmd("gcloud", args).set_env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+  let o = match c.output() {
+    Ok(v) => v
+    Err(_) => return ""
+  }
+  if o.code != 0 { return "" }
+  let s = o.stdout.to_str_lossy().trim()
+  if s == "(unset)" { return "" }
+  s
+}
+
+/// Credentialed gcloud accounts (best-effort, non-interactive).
+pub fn gcloud_list_accounts(proc: Proc) -> List[Str] uses proc {
+  let raw = run_gcloud_quiet(proc, ["auth", "list", "--quiet", "--format=value(account)"])
+  var out: List[Str] = []
+  if raw == "" { return out }
+  for ln in raw.split("\n") {
+    let a = ln.trim()
+    if a != "" { out.push(a) }
+  }
+  out
+}
+
+/// Best-effort non-interactive detection of (GOOGLE_CLOUD_PROJECT, CLOUDSDK_CORE_ACCOUNT)
+/// from gcloud. When account_hint is given, queries projects for that account
+/// (selecting it automatically if that account has a single project).
+pub fn gcloud_detect_vertex(proc: Proc, account_hint: Str = "") -> (Str, Str) uses proc {
+  let hint = account_hint.trim()
+  let acct = if hint != "" {
+    hint
+  } else {
+    run_gcloud_quiet(proc, ["config", "get-value", "account", "--quiet"])
+  }
+  var proj = ""
+  if hint != "" {
+    let raw = run_gcloud_quiet(proc, ["projects", "list", "--account=${hint}", "--quiet", "--format=value(projectId)", "--limit=2"])
+    var ps: List[Str] = []
+    for ln in raw.split("\n") {
+      let p = ln.trim()
+      if p != "" { ps.push(p) }
+    }
+    if ps.len() == 1 { proj = ps[0] }
+  }
+  if proj == "" && hint == "" {
+    proj = run_gcloud_quiet(proc, ["config", "get-value", "project", "--quiet"])
+  }
+  (proj, acct)
+}

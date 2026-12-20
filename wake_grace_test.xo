@@ -1,0 +1,96 @@
+// Tests for the wake grace (session_wake_waits), the daemon lock and the
+// resume message: who may run a session from its mail, and when.
+use github.com/xo-lang/ambient
+use std/testing
+
+fn write_host(o: Os, dir: Str, sid: Str, tag: Str, kind: Str, ms: Int) {
+  let _ = o.fs.create_dir_all(dir + "/active").ignore_err("test mkdir")
+  let _ = o.fs.write(dir + "/active/${sid}.host", "{\"tag\":\"${tag}\",\"kind\":\"${kind}\",\"ms\":${ms}}\n".bytes()).ignore_err("test write host")
+}
+
+test "a session its terminal left waits the grace before another process wakes it" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = create_temp_dir(o.fs, temp_dir(o.env), "hxo-grace") ?? _ => fault("temp dir")
+    defer { let _ = o.fs.remove_all(dir).ignore_err("test cleanup") }
+    let st = new_session_store(dir, dir)
+    st.set_host_tag("100")
+    st.set_host_kind("daemon")
+    let now = o.clock.now().unix_millis()
+    let grace = 60000
+    // A live terminal hosts it: wait.
+    write_host(o, dir, "s1", "200", "terminal", now)
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", grace)) == true
+    // Its terminal stopped 40 s ago (past the 30 s TTL, within TTL + grace): still wait.
+    write_host(o, dir, "s1", "200", "terminal", now - 40000)
+    expect(session_host_elsewhere(o.fs, o.clock, st, "s1")) == ""
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", grace)) == true
+    // Gone longer than TTL + grace: wake.
+    write_host(o, dir, "s1", "200", "terminal", now - SESSION_HOST_TTL_MS - grace - 1000)
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", grace)) == false
+    // Grace 0: only a live host counts.
+    write_host(o, dir, "s1", "200", "terminal", now - 40000)
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", 0)) == false
+    // Last hosted by a daemon that went away, or by this process, or a file
+    // from before kinds were written: no grace.
+    write_host(o, dir, "s1", "300", "daemon", now - 40000)
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", grace)) == false
+    write_host(o, dir, "s1", "100", "daemon", now)
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", grace)) == false
+    write_host(o, dir, "s1", "200", "", now - 40000)
+    expect(session_wake_waits(o.fs, o.clock, st, "s1", grace)) == false
+    // Never hosted: wake.
+    expect(session_wake_waits(o.fs, o.clock, st, "s9", grace)) == false
+    // A claim records what this process is.
+    claim_session_host(o.fs, o.clock, st, "s2")
+    expect((o.fs.read_text(dir + "/active/s2.host") ?? _ => "").contains("\"kind\":\"daemon\"")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "wake grace: 60 seconds by default, set in config" {
+  expect(HxoConfig{}.wake_grace_seconds) == 60
+  let doc = parse_hxo_profile("c.json", "{\"wake_grace_seconds\": 120}") ?? e => fault(e)
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sps: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, sps)
+  expect(cfg.wake_grace_seconds) == 120
+  expect(config_with(HxoConfig{}, "wake_grace_seconds", "0").map(fn(c) { c.wake_grace_seconds }) ?? _ => -1) == 0
+  expect(config_json_value("wake_grace_seconds", "120").encode()) == "120"
+}
+
+test "one daemon per folder: a second cannot take the lock" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = create_temp_dir(o.fs, temp_dir(o.env), "hxo-dlock") ?? _ => fault("temp dir")
+    defer { let _ = o.fs.remove_all(dir).ignore_err("test cleanup") }
+    let first = acquire_daemon_lock(o.fs, o.clock, dir, 0)
+    expect(first.0) == true
+    expect(first.1.is_some()) == true
+    let second = acquire_daemon_lock(o.fs, o.clock, dir, 300)
+    expect(second.0) == false
+    match first.1 {
+      Some(l) => l.unlock()
+      None => {}
+    }
+    let third = acquire_daemon_lock(o.fs, o.clock, dir, 0)
+    expect(third.0) == true
+    match third.1 {
+      Some(l) => l.unlock()
+      None => {}
+    }
+    // daemon.json naming another process stops a daemon's waker.
+    write_daemon_info(o.fs, dir, "http://127.0.0.1:1", "", ".", "", "", 4242)
+    expect(daemon_info_names_pid(o.fs, dir, 4242)) == true
+    expect(daemon_info_names_pid(o.fs, dir, 4243)) == false
+    expect(daemon_info_names_pid(o.fs, dir + "/none", 4243)) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a busy session's message names the daemon or the hub" {
+  expect(server_where("http://127.0.0.1:7781")) == "in the hxo daemon (http://127.0.0.1:7781)"
+  expect(server_where("https://hub.example.com").starts_with("on the Remote Control hub")) == true
+}

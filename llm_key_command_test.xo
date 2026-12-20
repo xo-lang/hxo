@@ -1,0 +1,173 @@
+// Tests for llm_key_command.xo and the vertex preset: a token from a command,
+// reused, fetched again after a 401; ${NAME} in llm_url.
+use github.com/xo-lang/ambient
+use std/http
+use std/testing
+
+test "key command: url placeholders are found and filled" {
+  expect(url_var_names(VERTEX_OPENAI_URL)) == ["GOOGLE_CLOUD_PROJECT"]
+  expect(url_var_names("http://\${A}/x/\${B}/\${A}")) == ["A", "B"]
+  expect(url_var_names("http://plain/v1")) == []
+  let u = expand_url_vars(VERTEX_OPENAI_URL, {"GOOGLE_CLOUD_PROJECT": "p1"})
+  expect(u) == "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/endpoints/openapi"
+  // An empty value leaves the placeholder, so the bridge can say what is missing.
+  expect(expand_url_vars(VERTEX_OPENAI_URL, {"GOOGLE_CLOUD_PROJECT": ""}).contains("\${GOOGLE_CLOUD_PROJECT}")) == true
+}
+
+test "vertex: Gemini models take the Gemini rules, other vendors' do not" {
+  let v = HxoConfig{provider: "vertex", llm_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi", api_format: "openai", model: "google/gemini-4-neon", effort: "xhigh"}
+  expect(is_gemini_cfg(v)) == true
+  expect(gemini_effort_for(v.model, "xhigh")) == "xhigh"
+  let body = build_openai_payload(v, "S", "", [ChatMsg{role: "user", content: ambient.jstr("hi")}], [], 1, true)
+  expect(body.contains("\"seed\"")) == false
+  expect(body.contains("\"reasoning_effort\":\"xhigh\"")) == true
+  var other = v.clone_config()
+  other.model = "meta/llama-4-maverick"
+  expect(is_gemini_cfg(other)) == false
+}
+
+test "vertex: the preset brings its key command and the project from the config's env" uses (env, sync) {
+  let rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(rt)
+  defer { rt.shutdown() }
+  let pr = match find_llm_preset(rt, "vertex") {
+    Some(p) => p
+    None => { expect(false) == true; return }
+  }
+  expect(pr.api_key_command) == "gcloud auth print-access-token"
+  var cfg = HxoConfig{}
+  apply_llm_preset_defaults(pr, cfg)
+  expect(cfg.api_key_command) == "gcloud auth print-access-token"
+  cfg.env.put("GOOGLE_CLOUD_PROJECT", "proj-from-config")
+  let out = resolve_api_key(os.env, cfg, Some(rt))
+  // The shell's GOOGLE_CLOUD_PROJECT wins when set; either way it is filled.
+  expect(out.llm_url.contains("\${")) == false
+  expect(out.api_key_command) == "gcloud auth print-access-token"
+  expect(out.api_key) == ""
+  // Another preset clears the command.
+  match find_llm_preset(rt, "gemini") {
+    Some(g) => {
+      apply_llm_preset_defaults(g, cfg)
+      expect(cfg.api_key_command) == ""
+    }
+    None => expect(false) == true
+  }
+}
+
+test "key command: profile key round-trips" {
+  let doc = parse_hxo_profile("cfg", "{\"provider\":\"vertex\",\"api_key_command\":\"gcloud auth print-access-token --account=a@b.c\"}") ?? e => fault(e)
+  expect(doc.api_key_command) == "gcloud auth print-access-token --account=a@b.c"
+}
+
+test "key command: the bridge sends the command's token, reuses it, and runs it again after a 401" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  let tmp = "/tmp/hxo_keycmd_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup keycmd") }
+  // Prints tok1, tok2, ... one more each run.
+  let cmd = "n=$(cat ${tmp}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > ${tmp}/n; echo tok$n"
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let seen: Mutex[List[Str]] = Mutex.new([])
+    var r = http.router()
+    r.handle("POST /v1/chat/completions", fn(req: http.Request) -> http.Response ! Str {
+      let auth = req.headers.get("Authorization") ?? ""
+      let _ = seen.with(fn(var xs: List[Str]) -> Int { xs.push(auth); 0 })
+      // tok1 "expires" after its first use.
+      let n = seen.with(fn(xs: List[Str]) -> Int { xs.len() })
+      if auth == "Bearer tok1" && n > 1 { return Ok(http.text(401, "{\"error\":\"expired\"}")) }
+      Ok(http.text(200, "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}").with_header("Content-Type", "application/json"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let addr = ln.addr()
+    let stopper = http.stopper()
+    let st = new_session_store("")
+    let lb = new_llm_bridge()
+    scope sc {
+      sc.spawn(fn() { run_llm_bridge(o, st, lb) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("mock keycmd") })
+      let cfg = HxoConfig{llm_url: "http://${addr}/v1", api_format: "openai", model: "m", stream: false, api_key_command: cmd}
+      let req = LlmRequestPayload{api_format: "openai", sid: "s1", turn: 1, cfg: cfg, sys_prompt: "S", reminder: "", messages: [ChatMsg{role: "user", content: ambient.jstr("hi")}], tools: [], seed: 1, prev_rid: ""}
+      let _ = lb.exec_provider("openai", encode_llm_req_json(req)) ?? e => fault(e)
+      let _ = lb.exec_provider("openai", encode_llm_req_json(req)) ?? e => fault(e)
+      let _ = lb.exec_provider("openai", encode_llm_req_json(req)) ?? e => fault(e)
+      // 1: tok1; 2: tok1 reused, 401, then tok2; 3: tok2 reused.
+      expect(seen.with(fn(xs: List[Str]) -> List[Str] { xs })) == ["Bearer tok1", "Bearer tok1", "Bearer tok2", "Bearer tok2"]
+      // A placeholder left in llm_url is named, not sent.
+      var bad = cfg.clone_config()
+      bad.llm_url = VERTEX_OPENAI_URL
+      let breq = LlmRequestPayload{api_format: "openai", sid: "s1", turn: 1, cfg: bad, sys_prompt: "S", reminder: "", messages: [ChatMsg{role: "user", content: ambient.jstr("hi")}], tools: [], seed: 1, prev_rid: ""}
+      match lb.exec_provider("openai", encode_llm_req_json(breq)) {
+        Ok(_) => expect(false) == true
+        Err(e) => expect(e.contains("GOOGLE_CLOUD_PROJECT")) == true
+      }
+      // A failing command's error reaches the caller.
+      var fail = cfg.clone_config()
+      fail.api_key_command = "echo nope >&2; exit 3"
+      let freq = LlmRequestPayload{api_format: "openai", sid: "s1", turn: 1, cfg: fail, sys_prompt: "S", reminder: "", messages: [ChatMsg{role: "user", content: ambient.jstr("hi")}], tools: [], seed: 1, prev_rid: ""}
+      match lb.exec_provider("openai", encode_llm_req_json(freq)) {
+        Ok(_) => expect(false) == true
+        Err(e) => {
+          expect(e.contains("exited 3")) == true
+          expect(e.contains("nope")) == true
+        }
+      }
+      // Config env entries reach api_key_command and separate cache entries.
+      var e1 = cfg.clone_config()
+      e1.api_key_command = "echo tok-$HXO_TEST_KEY_ACCT"
+      e1.env.put("HXO_TEST_KEY_ACCT", "acct1")
+      var e2 = cfg.clone_config()
+      e2.api_key_command = "echo tok-$HXO_TEST_KEY_ACCT"
+      e2.env.put("HXO_TEST_KEY_ACCT", "acct2")
+      let ereq1 = LlmRequestPayload{api_format: "openai", sid: "s1", turn: 1, cfg: e1, sys_prompt: "S", reminder: "", messages: [ChatMsg{role: "user", content: ambient.jstr("hi")}], tools: [], seed: 1, prev_rid: ""}
+      let ereq2 = LlmRequestPayload{api_format: "openai", sid: "s1", turn: 1, cfg: e2, sys_prompt: "S", reminder: "", messages: [ChatMsg{role: "user", content: ambient.jstr("hi")}], tools: [], seed: 1, prev_rid: ""}
+      let _ = lb.exec_provider("openai", encode_llm_req_json(ereq1)) ?? e => fault(e)
+      let _ = lb.exec_provider("openai", encode_llm_req_json(ereq2)) ?? e => fault(e)
+      expect(seen.with(fn(xs: List[Str]) -> List[Str] { xs })) == ["Bearer tok1", "Bearer tok1", "Bearer tok2", "Bearer tok2", "Bearer tok-acct1", "Bearer tok-acct2"]
+      lb.stop()
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "vertex login: argument parsing, auth summary, and config save" uses (clock, env, fs, proc, sync) {
+  expect(parse_vertex_login_args("my-proj a@b.com")) == ("my-proj", "a@b.com")
+  expect(parse_vertex_login_args("a@b.com my-proj")) == ("my-proj", "a@b.com")
+  expect(parse_vertex_login_args("my-proj")) == ("my-proj", "")
+  expect(parse_vertex_login_args("a@b.com")) == ("", "a@b.com")
+  expect(parse_vertex_login_args("project=p1 account=u@d.com")) == ("p1", "u@d.com")
+  expect(parse_vertex_login_args("")) == ("", "")
+
+  let rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(rt)
+  defer { rt.shutdown() }
+  let pr = match find_llm_preset(rt, "vertex") {
+    Some(p) => p
+    None => { expect(false) == true; return }
+  }
+  var cfg = HxoConfig{provider: "anthropic"}
+  cfg.env.put("GOOGLE_CLOUD_PROJECT", "proj-1")
+  cfg.env.put("CLOUDSDK_CORE_ACCOUNT", "me@example.com")
+  expect(preset_has_credentials(os.env, cfg, pr)) == true
+  let summary = format_provider_auth_summary(os.env, cfg, rt)
+  expect(summary.contains("GOOGLE_CLOUD_PROJECT=proj-1")) == true
+  expect(summary.contains("account=me@example.com")) == true
+
+  let fake_home = "/tmp/hxo_vertex_login_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(fake_home)?
+  defer { let _ = os.fs.remove_all(fake_home).ignore_err("cleanup vertex login") }
+  let anth = match find_llm_preset(rt, "anthropic") {
+    Some(p) => p
+    None => { expect(false) == true; return }
+  }
+  let _ = save_global_login_config(os.fs, os.proc, fake_home, anth, "sk-ant-keep-1234")?
+  let vpath = save_global_login_config(os.fs, os.proc, fake_home, pr, "", [], false, {
+    "GOOGLE_CLOUD_PROJECT": "proj-saved",
+    "CLOUDSDK_CORE_ACCOUNT": "user@example.com",
+  })?
+  let saved = os.fs.read_text(vpath)?
+  expect(saved.contains("\"GOOGLE_CLOUD_PROJECT\": \"proj-saved\"")) == true
+  expect(saved.contains("\"CLOUDSDK_CORE_ACCOUNT\": \"user@example.com\"")) == true
+  expect(saved.contains("sk-ant-keep-1234")) == true
+  expect(saved.contains("\"provider\": \"anthropic\"")) == true
+}

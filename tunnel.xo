@@ -665,6 +665,14 @@ pub fn tunnel_goodbye(os: Os, connected: Mutex[(Str, Str)]) uses (clock, net.dia
   let _ = hxo_client(os.net, 3s, hub).send(bye).ignore_err("tunnel close")
 }
 
+/// Where a server at url runs sessions, for messages: this computer's hxo
+/// daemon at a loopback address, else the Remote Control hub.
+pub fn server_where(url: Str) -> Str {
+  let u = plain_url(url)
+  let lo = u.to_lower()
+  if lo.contains("://127.0.0.1") || lo.contains("://localhost") || lo.contains("://[::1]") { "in the hxo daemon (${u})" } else { "on the Remote Control hub (${u})" }
+}
+
 /// Asks the hub to let go of a session this terminal is about to open: ""
 /// when it may (or no hub answers: then nothing else can be running it), else
 /// why not.
@@ -672,7 +680,7 @@ pub fn rc_release(os: Os, hub: Str, sid: Str) -> Str uses (net.dial) {
   if hub == "" || sid == "" { return "" }
   let req = authed_request(http.new_request("POST", "${hub}/sessions/${sid}/release", {"Content-Type": "application/json"}, b"{}"))
   match hxo_client(os.net, 5s, hub).send(req) {
-    Ok(resp) => if resp.status == 409 { "a turn of it is running on the Remote Control hub (${plain_url(hub)}); open it when that turn ends" } else { "" }
+    Ok(resp) => if resp.status == 409 { "a turn of it is running ${server_where(hub)}; open it when that turn ends" } else { "" }
     Err(_) => ""
   }
 }

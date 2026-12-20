@@ -9,7 +9,7 @@
 //       `llm.provider.responses`  (Responses API `/v1/responses`)
 //   - Vendor preset plugins (`llm:preset:<name>`):
 //       `llm.preset.subconscious`, `llm.preset.anthropic`,
-//       `llm.preset.openai`, `llm.preset.chatgpt`, `llm.preset.local`
+//       `llm.preset.openai`, `llm.preset.chatgpt`, `llm.preset.gemini`, `llm.preset.vertex`, `llm.preset.local`
 //
 // Custom or external stdio plugins can register `llm:preset:<vendor>` and/or
 // `llm:provider:<custom>`, or shadow built-ins at higher priority (> 10).
@@ -31,6 +31,8 @@ pub struct LlmPreset {
   pub models: List[Str] = []
   pub models_endpoint: Str = "/models"
   pub api_key_env: Str = ""
+  /// A command printing the bearer token, run per request (llm_key_command.xo).
+  pub api_key_command: Str = ""
   pub responses_stateful: Bool = false
   pub request_compression: Str = ""
   pub max_tokens: Int = 16384
@@ -55,6 +57,7 @@ pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
     ("models", ambient.jlist(mv)),
     ("models_endpoint", ambient.jstr(p.models_endpoint)),
     ("api_key_env", ambient.jstr(p.api_key_env)),
+    ("api_key_command", ambient.jstr(p.api_key_command)),
     ("responses_stateful", ambient.jbool(p.responses_stateful)),
     ("request_compression", ambient.jstr(p.request_compression)),
     ("max_tokens", ambient.jint(p.max_tokens)),
@@ -106,6 +109,7 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     models: models,
     models_endpoint: mep,
     api_key_env: ambient.get_str(v, "api_key_env").trim(),
+    api_key_command: ambient.get_str(v, "api_key_command").trim(),
     responses_stateful: ambient.get_bool(v, "responses_stateful", false),
     request_compression: ambient.get_str(v, "request_compression").trim().to_lower(),
     max_tokens: ambient.get_int(v, "max_tokens", 16384),
@@ -261,6 +265,8 @@ pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
   let _ = rt.mount(anthropic_preset_plugin()).ignore_err("mount anthropic preset")
   let _ = rt.mount(openai_preset_plugin()).ignore_err("mount openai preset")
   let _ = rt.mount(chatgpt_preset_plugin()).ignore_err("mount chatgpt preset")
+  let _ = rt.mount(gemini_preset_plugin()).ignore_err("mount gemini preset")
+  let _ = rt.mount(vertex_preset_plugin()).ignore_err("mount vertex preset")
   let _ = rt.mount(local_preset_plugin()).ignore_err("mount local preset")
 }
 
@@ -349,6 +355,7 @@ pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
   cfg.models = ms
   cfg.fetched_models = []
   cfg.api_key_env = p.api_key_env
+  cfg.api_key_command = p.api_key_command
   cfg.responses_stateful = p.responses_stateful
   cfg.request_compression = p.request_compression
   if p.max_tokens > 0 { cfg.max_tokens = p.max_tokens }
@@ -380,10 +387,12 @@ pub struct LlmBridge {
   pub ch: Chan[LlmOp]
   /// Serializes ChatGPT token refreshes (chatgpt_access_token).
   pub chatgpt_lock: Mutex[Int]
+  /// Tokens from api_key_command, by command (api_key_from_command).
+  pub key_cmds: Mutex[Map[Str, KeyCmdToken]]
 }
 
 pub fn new_llm_bridge() -> LlmBridge {
-  LlmBridge{ch: Chan.new(32), chatgpt_lock: Mutex.new(0)}
+  LlmBridge{ch: Chan.new(32), chatgpt_lock: Mutex.new(0), key_cmds: Mutex.new({})}
 }
 
 pub fn (lb: LlmBridge) stop() uses sync {
@@ -393,11 +402,13 @@ pub fn (lb: LlmBridge) stop() uses sync {
 pub fn encode_llm_reply_json(r: LlmReply) -> json.Value {
   var call_vals: List[json.Value] = []
   for c in r.calls {
-    call_vals.push(ambient.jobj([
+    var cf: List[(Str, json.Value)] = [
       ("id", ambient.jstr(c.id)),
       ("name", ambient.jstr(c.name)),
       ("input", c.input),
-    ]))
+    ]
+    if c.extra_json != "" { cf.push(("extra_json", ambient.jstr(c.extra_json))) }
+    call_vals.push(ambient.jobj(cf))
   }
   ambient.jobj([
     ("thinking", ambient.jstr(r.thinking)),
@@ -422,6 +433,7 @@ pub fn decode_llm_reply_json(v: json.Value) -> LlmReply {
           id: ambient.get_str(x, "id"),
           name: ambient.get_str(x, "name"),
           input: x.get("input") ?? ambient.jobj([]),
+          extra_json: ambient.get_str(x, "extra_json"),
         })
       }
     }
@@ -453,6 +465,10 @@ fn encode_llm_req_json(req: LlmRequestPayload) -> json.Value {
   for td in req.tools {
     tool_vals.push(encode_tool_def(td))
   }
+  var env_pairs: List[(Str, json.Value)] = []
+  for (k, v) in req.cfg.env {
+    env_pairs.push((k, ambient.jstr(v)))
+  }
   ambient.jobj([
     ("api_format", ambient.jstr(req.api_format)),
     ("session_id", ambient.jstr(req.sid)),
@@ -460,6 +476,8 @@ fn encode_llm_req_json(req: LlmRequestPayload) -> json.Value {
     ("provider", ambient.jstr(req.cfg.provider)),
     ("llm_url", ambient.jstr(req.cfg.llm_url)),
     ("api_key", ambient.jstr(req.cfg.api_key)),
+    ("api_key_command", ambient.jstr(req.cfg.api_key_command)),
+    ("env", ambient.jobj(env_pairs)),
     ("session_key", ambient.jstr(req.cfg.session_key)),
     ("model", ambient.jstr(req.cfg.model)),
     ("effort", ambient.jstr(req.cfg.effort)),
@@ -510,11 +528,25 @@ fn decode_llm_req_json(api_fmt: Str, v: json.Value) -> LlmRequestPayload {
     }
     _ => {}
   }
+  var cfg_env: Map[Str, Str] = {}
+  match v.get("env") {
+    Some(json.Value.Object(pairs)) => {
+      for (k, ev) in pairs {
+        match ev {
+          json.Value.Str(s) => cfg_env.put(k, s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
   let cfg = HxoConfig{
     provider: ambient.get_str(v, "provider"),
     llm_url: ambient.get_str(v, "llm_url"),
     api_format: api_fmt,
     api_key: ambient.get_str(v, "api_key"),
+    api_key_command: ambient.get_str(v, "api_key_command"),
+    env: cfg_env,
     session_key: ambient.get_str(v, "session_key"),
     model: ambient.get_str(v, "model"),
     effort: ambient.get_str(v, "effort"),
@@ -574,7 +606,7 @@ pub fn (lb: LlmBridge) list_models(api_fmt: Str, inp: json.Value) -> json.Value 
 /// Actor loop owning `net.dial` + `clock` effects for built-in LLM provider plugins.
 /// Spawns each call inside a structured scope so parallel subagents & daemon sessions
 /// stream concurrently without blocking one another.
-pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env, fs, net.dial, sync) {
+pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env, fs, net.dial, proc, sync) {
   scope lsc {
     while true {
       match lb.ch.recv() {
@@ -591,6 +623,7 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env,
             let is_chatgpt = req.api_format == "chatgpt"
             var res: Result[LlmReply, Str] = Err("not sent")
             var tok_ok = true
+            let key_cmd = if is_chatgpt { "" } else { eff_cfg.api_key_command.trim() }
             if is_chatgpt {
               match chatgpt_access_token(os, lb.chatgpt_lock) {
                 Ok(t) => eff_cfg.api_key = t
@@ -599,6 +632,18 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env,
                   tok_ok = false
                 }
               }
+            } else if key_cmd != "" {
+              match api_key_from_command(os, lb.key_cmds, key_cmd, false, eff_cfg.env) {
+                Ok(t) => eff_cfg.api_key = t
+                Err(e) => {
+                  res = Err(e)
+                  tok_ok = false
+                }
+              }
+            }
+            if tok_ok && eff_cfg.llm_url.contains("\${") {
+              res = Err("llm_url ${eff_cfg.llm_url} still has a placeholder: set ${url_var_names(eff_cfg.llm_url).join(", ")} in your shell or in the config's env")
+              tok_ok = false
             }
             if tok_ok {
               res = call_llm_cancellable(os, st, req.sid, req.turn, cflag, lchars, eff_cfg, req.sys_prompt, req.reminder, req.messages, req.tools, req.seed, req.prev_rid)
@@ -610,6 +655,14 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env,
             }
             if is_chatgpt && unauthorized {
               match chatgpt_access_token(os, lb.chatgpt_lock, true) {
+                Ok(t) => {
+                  eff_cfg.api_key = t
+                  res = call_llm_cancellable(os, st, req.sid, req.turn, cflag, lchars, eff_cfg, req.sys_prompt, req.reminder, req.messages, req.tools, req.seed, req.prev_rid)
+                }
+                Err(e) => res = Err(e)
+              }
+            } else if key_cmd != "" && unauthorized {
+              match api_key_from_command(os, lb.key_cmds, key_cmd, true, eff_cfg.env) {
                 Ok(t) => {
                   eff_cfg.api_key = t
                   res = call_llm_cancellable(os, st, req.sid, req.turn, cflag, lchars, eff_cfg, req.sys_prompt, req.reminder, req.messages, req.tools, req.seed, req.prev_rid)

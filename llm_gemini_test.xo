@@ -1,0 +1,105 @@
+// Tests for llm_gemini.xo: Gemini through the OpenAI-compatible endpoint.
+use github.com/xo-lang/ambient
+
+fn gcfg(model: Str) -> HxoConfig {
+  HxoConfig{llm_url: GEMINI_OPENAI_URL, api_format: "openai", provider: "gemini", model: model, max_tokens: 1000, effort: "high"}
+}
+
+test "gemini: effort maps onto the levels each model takes" {
+  expect(gemini_effort_for("gemini-4-carbon", "high")) == "high"
+  expect(gemini_effort_for("gemini-4-carbon", "max")) == "high"
+  expect(gemini_effort_for("gemini-4-carbon", "xhigh")) == "high"
+  expect(gemini_effort_for("gemini-helium", "xhigh")) == "xhigh"
+  expect(gemini_effort_for("gemini-4-carbon", "off")) == "low"
+  expect(gemini_effort_for("gemini-2.5-pro", "off")) == "none"
+  expect(gemini_effort_for("gemini-3.8-flash", "minimal")) == "low"
+  expect(gemini_effort_for("gemini-helium", "minimal")) == "minimal"
+}
+
+test "gemini: a tool call's signature comes back on that call, and never reaches Anthropic" {
+  let raw = "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}}]},\"finish_reason\":\"tool_calls\"}]}"
+  let r = parse_openai_response(raw) ?? e => fault(e)
+  expect(r.calls.len()) == 1
+  expect(r.calls[0].extra_json.contains("SIG")) == true
+  // Through the LLM service's JSON and back.
+  let r2 = decode_llm_reply_json(encode_llm_reply_json(r))
+  expect(r2.calls[0].extra_json) == r.calls[0].extra_json
+  let msgs = [
+    ChatMsg{role: "user", content: ambient.jstr("read a")},
+    ChatMsg{role: "assistant", content: reply_to_content_blocks(r2)},
+    ChatMsg{role: "user", content: ambient.jlist([ambient.jobj([("type", ambient.jstr("tool_result")), ("tool_use_id", ambient.jstr("c1")), ("content", ambient.jstr("x"))])])},
+  ]
+  let body = build_openai_payload(gcfg("gemini-4-carbon"), "S", "", msgs, [], 1, true)
+  expect(body.contains("\"thought_signature\":\"SIG\"")) == true
+  expect(body.contains("\"temperature\"")) == false
+  expect(body.contains("\"seed\"")) == false
+  expect(body.contains("\"reasoning_effort\":\"high\"")) == true
+  // Another OpenAI-format server gets neither the signature nor a change.
+  let other = HxoConfig{llm_url: "http://127.0.0.1:9/v1", api_format: "openai", model: "m", effort: "high"}
+  let ob = build_openai_payload(other, "S", "", msgs, [], 1, false)
+  expect(ob.contains("thought_signature")) == false
+  expect(ob.contains("\"seed\"")) == true
+  // A switch to Claude drops the field Anthropic would refuse.
+  let ab = build_anthropic_payload(HxoConfig{api_format: "anthropic", model: "m"}, "S", "", msgs, [], 1, false)
+  expect(ab.contains("extra_content")) == false
+  expect(ab.contains("\"tool_use\"")) == true
+}
+
+test "gemini: a streamed call keeps its signature" {
+  var p = OaSseState{}
+  let _ = p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"S2\"}}}]}}]}") ?? e => fault(e)
+  let _ = p.feed("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}") ?? e => fault(e)
+  let r = p.finish()
+  expect(r.calls.len()) == 1
+  expect(r.calls[0].extra_json.contains("S2")) == true
+}
+
+test "gemini: models are routed to the gemini provider and priced" {
+  expect(model_pricing_per_1m("gemini-4-carbon").known) == true
+  expect(model_pricing_per_1m("gemini-3.8-flash").output_per_1m) == 3.75
+  expect(is_gemini_cfg(gcfg("gemini-4-carbon"))) == true
+  expect(is_gemini_cfg(HxoConfig{llm_url: "https://api.openai.com/v1"})) == false
+}
+
+test "gemini: parallel calls streamed whole, one per chunk, stay separate" {
+  // Gemini sends each call complete in its own chunk; first with index 0 on
+  // every call, then with no index at all.
+  for with_index in [true, false] {
+    var p = OaSseState{}
+    let ix = if with_index { "\"index\":0," } else { "" }
+    let calls = [("c1", "Read", "{\\\"path\\\":\\\"a\\\"}", "S1"), ("c2", "Bash", "{\\\"command\\\":\\\"ls\\\"}", "S2"), ("c3", "Bash", "{\\\"command\\\":\\\"pwd\\\"}", "S3")]
+    for (id, nm, args, sig) in calls {
+      let _ = p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{${ix}\"id\":\"${id}\",\"type\":\"function\",\"function\":{\"name\":\"${nm}\",\"arguments\":\"${args}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"${sig}\"}}}]}}]}") ?? e => fault(e)
+    }
+    let _ = p.feed("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}") ?? e => fault(e)
+    let r = p.finish()
+    expect(r.calls.len()) == 3
+    expect(r.calls[0].name) == "Read"
+    expect(r.calls[1].name) == "Bash"
+    expect(r.calls[2].name) == "Bash"
+    expect(r.calls[0].id) == "c1"
+    expect(r.calls[2].id) == "c3"
+    expect(ambient.get_str(r.calls[0].input, "path")) == "a"
+    expect(ambient.get_str(r.calls[1].input, "command")) == "ls"
+    expect(ambient.get_str(r.calls[2].input, "command")) == "pwd"
+    expect(r.calls[1].extra_json.contains("S2")) == true
+    expect(r.calls[2].extra_json.contains("S3")) == true
+  }
+}
+
+test "openai stream: a call split over chunks by index still joins" {
+  var p = OaSseState{}
+  let _ = p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"Re\",\"arguments\":\"\"}},{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}") ?? e => fault(e)
+  let _ = p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}},{\"index\":1,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}") ?? e => fault(e)
+  let r = p.finish()
+  expect(r.calls.len()) == 2
+  expect(r.calls[0].name) == "Read"
+  expect(ambient.get_str(r.calls[0].input, "path")) == "x"
+  expect(ambient.get_str(r.calls[1].input, "command")) == "ls"
+}
+
+test "gemini: a models/ prefix from the /models list is dropped for effort" {
+  expect(gemini_effort_for("models/gemini-4-neon", "xhigh")) == "xhigh"
+  expect(gemini_effort_for("models/gemini-2.5-pro", "off")) == "none"
+  expect(gemini_model_name("models/gemini-4-neon")) == "gemini-4-neon"
+}

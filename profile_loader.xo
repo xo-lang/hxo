@@ -25,6 +25,7 @@ pub struct HxoProfileDoc {
   pub api_key: Str = ""
   pub has_api_key_env: Bool = false
   pub api_key_env: Str = ""
+  pub api_key_command: Str = ""
   pub env: Map[Str, Str] = {}
   pub has_model: Bool = false
   pub model: Str = ""
@@ -48,6 +49,8 @@ pub struct HxoProfileDoc {
   pub context_limit_tokens: Int = 0
   pub has_warn_limit_tokens: Bool = false
   pub has_model_switch_confirm_tokens: Bool = false
+  pub has_wake_grace_seconds: Bool = false
+  pub wake_grace_seconds: Int = 0
   pub model_switch_confirm_tokens: Int = 0
   pub parallel_display: Str = ""
   /// "tool_permissions": {TOOL: allow|approval|ask|block}.
@@ -137,6 +140,7 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
     doc.has_api_key_env = true
     doc.api_key_env = ambient.get_str(v, "api_key_env").trim()
   }
+  doc.api_key_command = ambient.get_str(v, "api_key_command").trim()
   match v.get("env") {
     Some(json.Value.Object(entries)) => {
       for (ek, ev) in entries {
@@ -231,6 +235,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
     _ => {}
   }
   // 0 never asks before a model switch.
+  match v.get("wake_grace_seconds") {
+    Some(json.Value.Int(n)) => { doc.has_wake_grace_seconds = true; doc.wake_grace_seconds = if n > 0 { n } else { 0 } }
+    _ => {}
+  }
   match v.get("model_switch_confirm_tokens") {
     Some(json.Value.Int(n)) => { doc.has_model_switch_confirm_tokens = true; doc.model_switch_confirm_tokens = if n > 0 { n } else { 0 } }
     _ => {}
@@ -508,6 +516,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_api { cfg.api_format = doc.api_format }
   if doc.has_api_key { cfg.api_key = doc.api_key }
   if doc.has_api_key_env { cfg.api_key_env = doc.api_key_env }
+  if doc.api_key_command != "" { cfg.api_key_command = doc.api_key_command }
   for (ek, ev) in doc.env { cfg.env.put(ek, ev) }
   if doc.has_model { cfg.model = doc.model }
   if doc.has_models {
@@ -525,6 +534,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_context_limit_tokens { cfg.context_limit_tokens = doc.context_limit_tokens }
   if doc.has_warn_limit_tokens { cfg.warn_limit_tokens = doc.warn_limit_tokens }
   if doc.has_model_switch_confirm_tokens { cfg.model_switch_confirm_tokens = doc.model_switch_confirm_tokens }
+  if doc.has_wake_grace_seconds { cfg.wake_grace_seconds = doc.wake_grace_seconds }
   if doc.parallel_display != "" { cfg.parallel_display = doc.parallel_display }
   // A project file's tool permissions override the global file's.
   let proj_doc = cfg.workspace != "" && doc.label.starts_with("${cfg.workspace.trim_suffix("/")}/")
@@ -742,6 +752,8 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "llm.preset.anthropic", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.openai", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.chatgpt", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.gemini", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.vertex", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.local", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
@@ -889,6 +901,14 @@ pub fn builtin_plugin_factories(
   facs.put("llm.preset.chatgpt", ambient.PluginFactory{
     name: "llm.preset.chatgpt",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { chatgpt_preset_plugin() },
+  })
+  facs.put("llm.preset.gemini", ambient.PluginFactory{
+    name: "llm.preset.gemini",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { gemini_preset_plugin() },
+  })
+  facs.put("llm.preset.vertex", ambient.PluginFactory{
+    name: "llm.preset.vertex",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { vertex_preset_plugin() },
   })
   facs.put("llm.preset.openai", ambient.PluginFactory{
     name: "llm.preset.openai",
@@ -1250,6 +1270,7 @@ pub fn save_global_login_config(
   api_key: Str,
   models_override: List[Str] = [],
   set_default: Bool = false,
+  extra_env: Map[Str, Str] = {},
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
   var root = read_or_empty_config_obj(fs, cfg_path)
@@ -1264,6 +1285,11 @@ pub fn save_global_login_config(
       root = json_obj_set(root, "api_key_env", ambient.jstr(preset.api_key_env))
     } else {
       root = json_obj_remove(root, "api_key_env")
+    }
+    if preset.api_key_command != "" {
+      root = json_obj_set(root, "api_key_command", ambient.jstr(preset.api_key_command))
+    } else {
+      root = json_obj_remove(root, "api_key_command")
     }
     root = json_obj_set(root, "model", ambient.jstr(preset.model))
     let msrc = if !models_override.is_empty() { models_override } else { preset.models }
@@ -1309,6 +1335,18 @@ pub fn save_global_login_config(
     }
   } else if preset.api_key_env != "" {
     root = json_obj_remove(root, "api_key")
+  }
+  if !extra_env.is_empty() {
+    var env_obj = match root.get("env") {
+      Some(json.Value.Object(es)) => ambient.jobj(es)
+      _ => ambient.jobj([])
+    }
+    for (k, v) in extra_env {
+      if k.trim() != "" && v.trim() != "" {
+        env_obj = json_obj_set(env_obj, k.trim(), ambient.jstr(v.trim()))
+      }
+    }
+    root = json_obj_set(root, "env", env_obj)
   }
   write_global_config_obj(fs, proc, cfg_path, root)?
   Ok(cfg_path)
@@ -1378,6 +1416,11 @@ pub fn save_global_models_config(
   }
   if cfg.api_key_env.trim() != "" {
     root = json_obj_set(root, "api_key_env", ambient.jstr(cfg.api_key_env.trim()))
+  }
+  if cfg.api_key_command.trim() != "" {
+    root = json_obj_set(root, "api_key_command", ambient.jstr(cfg.api_key_command.trim()))
+  } else {
+    root = json_obj_remove(root, "api_key_command")
   }
   if cfg.model.trim() != "" {
     root = json_obj_set(root, "model", ambient.jstr(cfg.model.trim()))

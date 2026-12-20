@@ -92,3 +92,18 @@ test "parallel_display reads tree or flat and defaults to tree" {
   apply_profile_doc_defaults(bad, cfg2, mode, mcps, plugs)
   expect(cfg2.parallel_display) == "tree"
 }
+
+test "every built-in provider preset is in the full profile and has a factory" uses sync {
+  // A preset only mount_builtin_llm_presets knows (setup, init) never
+  // reaches a session's /login or /model list (gemini, 2026-12-19).
+  let rt = ambient.new_ambient({"mode": "edit"})
+  mount_builtin_llm_presets(rt)
+  var rows: List[Str] = []
+  for r in default_profile_layer(true).rows { rows.push(r.name) }
+  let facs = builtin_plugin_factories(new_session_store(""), new_os_bridge())
+  for p in list_llm_presets(rt) {
+    expect(rows.contains("llm.preset.${p.name}")) == true
+    expect(facs.contains("llm.preset.${p.name}")) == true
+  }
+  expect(list_llm_presets(rt).len() >= 6) == true
+}

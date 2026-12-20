@@ -1974,6 +1974,45 @@ pub fn write_daemon_info(fs: Fs, state_dir: Str, url: Str, active_sid: Str, work
   let _ = fs.write(p, "${ambient.jobj(fields).encode()}\n".bytes()).ignore_err("write daemon.json")
 }
 
+/// Whether `<dir>/daemon.json` names process pid, or names none (no file,
+/// or no pid in it): false only when it names another process.
+pub fn daemon_info_names_pid(fs: Fs, dir: Str, pid: Int) -> Bool uses fs.read {
+  let p = daemon_info_path(dir)
+  if p == "" || pid <= 0 { return true }
+  let raw = fs.read_text(p) ?? _ => return true
+  let v = json.parse_value(raw) ?? _ => return true
+  let theirs = ambient.get_int(v, "pid", 0)
+  theirs == 0 || theirs == pid
+}
+
+/// The file whose OS lock a running daemon holds (`<dir>/daemon.lock`).
+pub fn daemon_lock_path(dir: Str) -> Str {
+  if dir == "" || dir == ":memory:" { return "" }
+  path.join(dir, "daemon.lock")
+}
+
+/// Takes the daemon lock of dir, waiting up to wait_ms for a daemon that is
+/// exiting (an update restart starts the new one before the old has gone):
+/// (true, Some(lock)) when taken, (true, None) when dir keeps no files or
+/// the lock cannot be made, (false, None) when another daemon holds it.
+pub fn acquire_daemon_lock(fs: Fs, clock: Clock, dir: Str, wait_ms: Int) -> (Bool, FileLock?) uses (clock, fs) {
+  let p = daemon_lock_path(dir)
+  if p == "" { return (true, None) }
+  let _ = fs.create_dir_all(dir).ignore_err("mkdir daemon lock dir")
+  var waited = 0
+  while true {
+    match fs.try_lock(p) {
+      Ok(Some(l)) => return (true, Some(l))
+      Ok(None) => {}
+      Err(_) => return (true, None)
+    }
+    if waited >= wait_ms { break }
+    clock.sleep(250ms)
+    waited = waited + 250
+  }
+  (false, None)
+}
+
 /// The server named in `<dir>/daemon.json` as a URL carrying its token ("" when none).
 pub fn daemon_info_url(fs: Fs, dir: Str) -> Str uses fs.read {
   let p = daemon_info_path(dir)
