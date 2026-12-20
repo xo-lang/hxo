@@ -60,8 +60,11 @@ without duplicating the UI/daemon/hub stack or pulling Node.js into Hxo.
   `--permission-mode`, and `--mcp-config`.
 - **Env hygiene (`sanitize_claude_env`)**: strips outer `CLAUDECODE*` and
   `CLAUDE_CODE_*` environment variables to prevent nested-session collisions,
-  preserves `HOME` (required for macOS Keychain credentials), and supports
-  optional `CLAUDE_CONFIG_DIR` (`--claude-config-dir` / `claude_config_dir`).
+  strips `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL`
+  (so Hxo's native Anthropic API key in `~/.hxo/config.json` never hijacks
+  Claude Code subscription auth), preserves `HOME` (required for macOS Keychain
+  credentials), and supports optional `CLAUDE_CONFIG_DIR` (`--claude-config-dir`
+  / `claude_config_dir`).
 - Maps `stream_event` (`content_block_delta`), `assistant` (`text`, `tool_use`),
   `user` (`tool_result`), and `result` (usage/cost/`session_id`) into Hxo
   events and session telemetry.

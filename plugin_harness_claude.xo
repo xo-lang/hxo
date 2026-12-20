@@ -41,12 +41,18 @@ pub fn claude_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec {
 }
 
 /// True when an environment variable belongs to an outer Claude Code session
-/// and must be stripped to prevent nested-session collisions.
-/// Preserves `HOME`, `CLAUDE_CONFIG_DIR` (when explicitly requested), and all
-/// non-colliding user variables.
+/// or an API-key override (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+/// `ANTHROPIC_BASE_URL`) that would hijack Claude Code subscription auth.
+/// Preserves `HOME` (macOS Keychain), `CLAUDE_CONFIG_DIR` (when explicitly
+/// requested), and all non-colliding user variables.
 pub fn should_strip_claude_env_key(key: Str) -> Bool {
   let ku = key.trim().to_upper()
-  ku == "CLAUDECODE" || ku.starts_with("CLAUDECODE_") || ku.starts_with("CLAUDE_CODE_")
+  ku == "CLAUDECODE" ||
+    ku.starts_with("CLAUDECODE_") ||
+    ku.starts_with("CLAUDE_CODE_") ||
+    ku == "ANTHROPIC_API_KEY" ||
+    ku == "ANTHROPIC_AUTH_TOKEN" ||
+    ku == "ANTHROPIC_BASE_URL"
 }
 
 /// Produce a clean environment map for a spawned `claude` subprocess:

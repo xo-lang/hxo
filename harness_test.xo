@@ -118,6 +118,9 @@ test "harness: claude env hygiene strips CLAUDECODE* and CLAUDE_CODE_* while pre
   expect(should_strip_claude_env_key("CLAUDECODE_SESSION")) == true
   expect(should_strip_claude_env_key("CLAUDE_CODE_ENTRYPOINT")) == true
   expect(should_strip_claude_env_key("claude_code_sse_port")) == true
+  expect(should_strip_claude_env_key("ANTHROPIC_API_KEY")) == true
+  expect(should_strip_claude_env_key("ANTHROPIC_AUTH_TOKEN")) == true
+  expect(should_strip_claude_env_key("ANTHROPIC_BASE_URL")) == true
   expect(should_strip_claude_env_key("HOME")) == false
   expect(should_strip_claude_env_key("CLAUDE_CONFIG_DIR")) == false
   expect(should_strip_claude_env_key("PATH")) == false
@@ -129,10 +132,13 @@ test "harness: claude env hygiene strips CLAUDECODE* and CLAUDE_CODE_* while pre
   base.put("CLAUDECODE_SUB", "abc")
   base.put("CLAUDE_CODE_ENTRYPOINT", "cli")
   base.put("CLAUDE_CODE_SSE_PORT", "12345")
+  base.put("ANTHROPIC_API_KEY", "sk-ant-should-strip")
 
   var extra: Map[Str, Str] = {}
   extra.put("CUSTOM_FLAG", "yes")
   extra.put("CLAUDE_CODE_LEAK", "should-strip")
+  extra.put("ANTHROPIC_API_KEY", "sk-ant-from-hxo-config")
+  extra.put("ANTHROPIC_BASE_URL", "https://proxy.example")
 
   let clean = sanitize_claude_env(base, "/tmp/custom-claude-cfg", extra)
   expect(clean.get("HOME") ?? "") == "/Users/tester"
@@ -144,6 +150,8 @@ test "harness: claude env hygiene strips CLAUDECODE* and CLAUDE_CODE_* while pre
   expect(clean.get("CLAUDE_CODE_ENTRYPOINT").is_none()) == true
   expect(clean.get("CLAUDE_CODE_SSE_PORT").is_none()) == true
   expect(clean.get("CLAUDE_CODE_LEAK").is_none()) == true
+  expect(clean.get("ANTHROPIC_API_KEY").is_none()) == true
+  expect(clean.get("ANTHROPIC_BASE_URL").is_none()) == true
 }
 
 test "harness: profile config parsing and xo mcp auto-mount payloads" {
