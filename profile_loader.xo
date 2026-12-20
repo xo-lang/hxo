@@ -34,6 +34,8 @@ pub struct HxoProfileDoc {
   pub claude_command: Str = ""
   pub has_claude_config_dir: Bool = false
   pub claude_config_dir: Str = ""
+  pub has_computer_name: Bool = false
+  pub computer_name: Str = ""
   pub env: Map[Str, Str] = {}
   pub has_model: Bool = false
   pub model: Str = ""
@@ -180,6 +182,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   if ambient.get_str(v, "claude_config_dir").trim() != "" {
     doc.has_claude_config_dir = true
     doc.claude_config_dir = ambient.get_str(v, "claude_config_dir").trim()
+  }
+  if ambient.get_str(v, "computer_name").trim() != "" {
+    doc.has_computer_name = true
+    doc.computer_name = ambient.get_str(v, "computer_name").trim()
   }
   match v.get("env") {
     Some(json.Value.Object(entries)) => {
@@ -565,6 +571,7 @@ pub fn apply_profile_doc_defaults(
   }
   if doc.has_claude_command { cfg.claude_command = doc.claude_command }
   if doc.has_claude_config_dir { cfg.claude_config_dir = doc.claude_config_dir }
+  if doc.has_computer_name { cfg.computer_name = doc.computer_name }
   for (ek, ev) in doc.env { cfg.env.put(ek, ev) }
   if doc.has_model { cfg.model = doc.model }
   if doc.has_models {

@@ -116,6 +116,8 @@ pub struct HxoConfig {
   pub acp_command: List[Str] = []
   /// Executable for the Claude Code harness (empty -> "claude").
   pub claude_command: Str = ""
+  /// Optional custom display name for this computer when `hxo daemon` publishes to a hub.
+  pub computer_name: Str = ""
   /// Optional CLAUDE_CONFIG_DIR passed to the Claude Code harness subprocess.
   pub claude_config_dir: Str = ""
 }
@@ -211,6 +213,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     acp_command: acp_cmd_copy,
     claude_command: c.claude_command,
     claude_config_dir: c.claude_config_dir,
+    computer_name: c.computer_name,
   }
 }
 

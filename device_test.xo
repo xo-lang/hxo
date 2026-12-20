@@ -126,4 +126,10 @@ test "a computer with a key: approved without a bearer credential, each request 
   expect(old_tok.starts_with(DEVICE_TOKEN_PREFIX)) == true
   expect(s.set_key(os.fs, old_id, pubkey)) == true
   expect(s.check(os.fs, old_tok, now) == None) == true
+
+  // Renaming a paired computer updates its stored name.
+  expect(s.rename(os.fs, old_id, "Mac Studio")) == true
+  expect(s.name_of(os.fs, old_id)) == "Mac Studio"
+  expect(s.rename(os.fs, old_id, "   ")) == false
+  expect(s.rename(os.fs, "nonexistent", "Other")) == false
 }

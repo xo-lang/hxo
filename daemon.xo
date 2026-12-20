@@ -348,7 +348,7 @@ fn resolve_machine_tunnel(tunnels: TunnelHub?, machine: Str, is_hub: Bool) -> Tu
   let ts = h.list()
   if q != "" {
     for t in ts {
-      if t.id == q || t.name == q { return Some(t) }
+      if t.id == q || t.device_id == q || t.name == q { return Some(t) }
     }
     return None
   }
@@ -1105,7 +1105,13 @@ pub fn build_daemon_router(
         Some(h) => {
           var mv: List[json.Value] = []
           for t in h.list() {
-            mv.push(ambient.jobj([("id", ambient.jstr(t.id)), ("name", ambient.jstr(t.name))]))
+            let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
+            let eff_name = if dname != "" { dname } else { t.name }
+            mv.push(ambient.jobj([
+              ("id", ambient.jstr(t.id)),
+              ("device_id", ambient.jstr(t.device_id)),
+              ("name", ambient.jstr(eff_name)),
+            ]))
           }
           mv
         }

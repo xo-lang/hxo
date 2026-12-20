@@ -3405,9 +3405,12 @@ function MachineChip() {
     ${open ? html`<div class="pop-menu pop-down">
       <div class="pop-head"><span>Run on machine</span></div>
       <div class="pop-list">
-        ${ms.length ? ms.map((m) => html`<button key=${m.id} class="pop-item" onClick=${() => { setSelectedMachine(m.id, true); setOpen(false); }}>
-          <span>${m.name || m.id}</span>${cur && cur.id === m.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
-        </button>`) : html`<div class="pop-item" style="opacity:.6">No machines connected</div>`}
+        ${ms.length ? ms.map((m) => html`<div key=${m.id} class="pop-item" style="display:flex;align-items:center;gap:6px">
+          <button style="flex:1;display:flex;align-items:center;justify-content:space-between;background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer;text-align:left" onClick=${() => { setSelectedMachine(m.id, true); setOpen(false); }}>
+            <span>${m.name || m.id}</span>${cur && cur.id === m.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
+          </button>
+          ${m.device_id ? html`<button class="sess-del" title="Rename computer" aria-label="Rename computer" onClick=${(e) => { e.stopPropagation(); setOpen(false); renameDevice(m.device_id, m.name || m.id); }} dangerouslySetInnerHTML=${{ __html: ICONS.rowEdit }}></button>` : null}
+        </div>`) : html`<div class="pop-item" style="opacity:.6">No machines connected</div>`}
       </div>
     </div>` : null}
   </span>`;
@@ -5397,7 +5400,7 @@ async function loadDevices() {
   const list = r.data.devices || [];
   const rows = list.map((d) => settingsRow(esc(d.name),
     `Connected ${esc(when(d.created_ms))} · last seen ${esc(when(d.last_ms))}${d.version ? ` · ${esc(d.version)}` : ''}`,
-    `<button class="btn btn-sm btn-danger" onclick="removeDevice('${esc(d.id)}','${esc(d.name)}')">Remove</button>`)).join('') ||
+    `<span class="set-inline"><button class="btn btn-sm" onclick="renameDevice('${esc(d.id)}','${esc(d.name)}')">Rename</button><button class="btn btn-sm btn-danger" onclick="removeDevice('${esc(d.id)}','${esc(d.name)}')">Remove</button></span>`)).join('') ||
     settingsRow('None yet', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code> and approve it here.`, '');
   host.innerHTML = settingsGroup('Connected computers', rows, 'Computers that publish their sessions to this server. They can do nothing else here.');
 }
@@ -5572,6 +5575,14 @@ function editMcpJson() {
     const ok = await saveMcpCatalog(parsed, 'Saved the catalog');
     return ok ? '' : 'Not saved.';
   });
+}
+async function renameDevice(id, name) {
+  const next = await uiPrompt('Rename computer', name, { okLabel: 'Rename', placeholder: 'Computer name' });
+  if (!next || !next.trim()) return;
+  const r = await api('/device/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, name: next.trim() }) });
+  if (!r.ok) { uiAlert('Could not rename computer', (r.data && r.data.error) || ''); return; }
+  loadDevices();
+  refreshHealth();
 }
 async function removeDevice(id, name) {
   if (!(await uiConfirm(`Remove ${name}?`, 'It can no longer publish its sessions here. To connect it again, run hxo daemon --hub on it and approve it.', { okLabel: 'Remove', danger: true }))) return;

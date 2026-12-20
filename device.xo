@@ -387,6 +387,26 @@ pub fn (s: DeviceState) set_key(fs: Fs, id: Str, pubkey: Str) -> Bool uses (fs, 
   })
 }
 
+/// Rename the computer `id` in `devices.json`; false when there is none or name is empty.
+pub fn (s: DeviceState) rename(fs: Fs, id: Str, new_name: Str) -> Bool uses (fs, sync) {
+  let clean = new_name.trim()
+  if clean == "" { return false }
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur: List[Device] = []
+    var hit = false
+    for d0 in load_devices(fs, s.file) {
+      var d = d0
+      if d.id == id {
+        d.name = clean
+        hit = true
+      }
+      cur.push(d)
+    }
+    if hit { let _ = save_devices(fs, s.file, cur) }
+    hit
+  })
+}
+
 /// Forgets the computer `id`; false when there is none.
 pub fn (s: DeviceState) remove(fs: Fs, id: Str) -> Bool uses (fs, sync) {
   s.store.with(fn(var _n: Int) -> Bool {
@@ -526,6 +546,14 @@ pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str) -> 
       items.push(ambient.jobj([("id", ambient.jstr(d.id)), ("name", ambient.jstr(d.name)), ("created_ms", ambient.jint(d.created_ms)), ("last_ms", ambient.jint(d.last_ms)), ("version", ambient.jstr(s.version_of(d.id)))]))
     }
     return passkey_json(200, ambient.jobj([("devices", ambient.jlist(items))]))
+  }
+  if req.method == "POST" && req.path == "/device/rename" {
+    let body = json.parse_value(req.body.to_str_lossy()) ?? _ => return passkey_err(400, "The request is not JSON.")
+    let id = ambient.get_str(body, "id").trim()
+    let name = ambient.get_str(body, "name").trim()
+    if id == "" || name == "" { return passkey_err(400, "Both 'id' and 'name' are required.") }
+    if !s.rename(os.fs, id, name) { return passkey_err(404, "No such computer.") }
+    return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("id", ambient.jstr(id)), ("name", ambient.jstr(name))]))
   }
   if req.method == "POST" && req.path == "/device/remove" {
     let body = json.parse_value(req.body.to_str_lossy()) ?? _ => return passkey_err(400, "The request is not JSON.")

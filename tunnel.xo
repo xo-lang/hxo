@@ -29,6 +29,8 @@ pub struct TunnelMsg {
 pub struct Tunnel {
   id: Str
   name: Str
+  /// Device id from `X-Hxo-Device` when this tunnel is a paired computer.
+  device_id: Str = ""
   /// Request events waiting to go down the connection.
   outbox: Chan[Str]
   pending: Mutex[Map[Str, Chan[TunnelMsg]]]
@@ -114,9 +116,9 @@ pub fn (h: TunnelHub) list() -> List[Tunnel] uses sync {
   h.tunnels.with(fn(ts: List[Tunnel]) -> List[Tunnel] { ts })
 }
 
-fn (h: TunnelHub) add(name: Str) -> Tunnel uses sync {
+fn (h: TunnelHub) add(name: Str, device_id: Str = "") -> Tunnel uses sync {
   let id = "t${h.seq.add(1)}"
-  let t = Tunnel{id: id, name: name, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([])}
+  let t = Tunnel{id: id, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([])}
   h.tunnels.with(fn(var ts: List[Tunnel]) { ts.push(t) })
   t
 }
@@ -323,7 +325,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
       None => ""
     }
     if who != "" { os.stdio.println("hub: computer connected: ${who}") }
-    let t = h.add(name)
+    let t = h.add(name, computer)
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
         if who != "" { os.stdio.println("hub: computer disconnected: ${who}") }
