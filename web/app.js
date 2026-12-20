@@ -3433,7 +3433,8 @@ function ProjectChip() {
           <span>${projectLabel(p, all)}</span>${cur && cur.id === p.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
         </button>`)}
       </div>
-      ${isHub ? null : html`<div class="pop-sep"></div><button class="pop-item" onClick=${() => { setOpen(false); openNewProjectDrawer(); }}><span>+ New project from folder…</span></button>`}
+      <div class="pop-sep"></div>
+      <button class="pop-item" onClick=${() => { setOpen(false); openNewProjectDrawer(); }}><span>+ New project from folder…</span></button>
     </div>` : null}
   </span>`;
 }
@@ -3448,16 +3449,26 @@ function pickFolder(start = '~/') {
     const prev = document.activeElement;
     const wrap = document.createElement('div');
     wrap.className = 'fp-wrap';
+    const ms = isHubSig.value ? machinesSig.value : [];
+    let curMachine = isHubSig.value ? (selectedMachineSig.value || (ms[0] ? ms[0].id : '')) : '';
+    const machineSelectHtml = isHubSig.value && ms.length
+      ? `<select class="fp-machine" style="margin-right:auto;background:var(--bg2);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:2px 6px;font-size:12px">` +
+        ms.map((m) => `<option value="${esc(m.id)}"${m.id === curMachine ? ' selected' : ''}>${esc(m.name || m.id)}</option>`).join('') +
+        `</select>`
+      : '';
     wrap.innerHTML = '<div class="fp" role="dialog" aria-modal="true">' +
       '<div class="fp-head"><input class="fp-in" autocomplete="off" spellcheck="false" placeholder="Type a folder path"/>' +
-      '<button class="fp-ok" type="button">OK</button></div>' +
+      '<button class="fp-ok" type="button">OK</button>' +
+      '<button class="fp-close" type="button" aria-label="Close" style="background:transparent;color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:4px 9px;font-size:16px;line-height:1;cursor:pointer">×</button></div>' +
       '<div class="fp-path" aria-hidden="true"></div>' +
-      '<div class="fp-jump"><button type="button" data-go="/">Root</button><button type="button" data-go="~">Home</button></div>' +
+      `<div class="fp-jump">${machineSelectHtml}<button type="button" data-go="/">Root</button><button type="button" data-go="~">Home</button></div>` +
       '<div class="fp-list"></div><div class="fp-err" hidden></div></div>';
     document.body.appendChild(wrap);
     const input = wrap.querySelector('.fp-in');
     const list = wrap.querySelector('.fp-list');
     const errEl = wrap.querySelector('.fp-err');
+    const machSel = wrap.querySelector('.fp-machine');
+    const closeBtn = wrap.querySelector('.fp-close');
     const cache = new Map();
     let home = '';
     let rows = [];
@@ -3469,6 +3480,17 @@ function pickFolder(start = '~/') {
       if (prev && prev.focus) prev.focus();
       resolve(v);
     };
+    if (closeBtn) closeBtn.addEventListener('click', () => done(null));
+    if (machSel) {
+      machSel.addEventListener('change', () => {
+        curMachine = machSel.value;
+        setSelectedMachine(curMachine, true);
+        cache.clear();
+        home = '';
+        input.value = '~/';
+        refresh();
+      });
+    }
     const split = (v) => {
       const i = v.lastIndexOf('/');
       return i < 0 ? { dir: '~', part: v } : { dir: v.slice(0, i + 1) || '/', part: v.slice(i + 1) };
@@ -3476,11 +3498,13 @@ function pickFolder(start = '~/') {
     const expand = (p) => (home && (p === '~' || p.startsWith('~/')) ? home + p.slice(1) : p);
     async function browse(dir) {
       const key = expand(dir);
-      if (cache.has(key)) return cache.get(key);
-      const r = await api(`/fs/browse?path=${encodeURIComponent(key)}&hidden=1`);
+      const ckey = `${curMachine}:${key}`;
+      if (cache.has(ckey)) return cache.get(ckey);
+      const mq = curMachine ? `&machine=${encodeURIComponent(curMachine)}` : '';
+      const r = await api(`/fs/browse?path=${encodeURIComponent(key)}&hidden=1${mq}`);
       const v = r.ok && r.data ? r.data : null;
       if (v && v.home) home = v.home;
-      cache.set(key, v);
+      cache.set(ckey, v);
       return v;
     }
     function draw() {
@@ -3581,7 +3605,7 @@ async function trustFolderAfter(r) {
   const t = await api('/trusted', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: dir }),
+    body: JSON.stringify(isHubSig.value && selectedMachineSig.value ? { path: dir, machine: selectedMachineSig.value } : { path: dir }),
   });
   if (!t.ok) { uiAlert('Could not trust the folder', (t.data && t.data.error) || ''); return false; }
   return true;
@@ -3590,12 +3614,16 @@ async function trustFolderAfter(r) {
 // New project: pick its folder; the project takes the folder's name
 // (rename it later from the projects menu).
 async function openNewProjectDrawer() {
+  if (isHubSig.value && !machinesSig.value.length) {
+    uiAlert('No machine connected', 'Connect a computer running hxo daemon to this hub before creating a project.');
+    return;
+  }
   const p = await pickFolder('~/');
   if (!p) return;
   const create = () => api('/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: p, name: '' }),
+    body: JSON.stringify(isHubSig.value && selectedMachineSig.value ? { path: p, name: '', machine: selectedMachineSig.value } : { path: p, name: '' }),
   });
   let r = await create();
   if (await trustFolderAfter(r)) r = await create();

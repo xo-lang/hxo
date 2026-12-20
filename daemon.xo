@@ -358,6 +358,24 @@ fn resolve_machine_tunnel(tunnels: TunnelHub?, machine: Str, is_hub: Bool) -> Tu
   None
 }
 
+/// Forward a machine-scoped request on a hub (or when `want_machine` is set)
+/// over the tunnel; returns `Some(resp)` if handled, `None` to handle locally.
+fn hub_forward_machine_req(
+  tunnels: TunnelHub?,
+  is_hub: Bool,
+  want_machine: Str,
+  req: http.Request,
+) -> http.Response? uses (clock, sync) {
+  if !is_hub && want_machine.trim() == "" { return None }
+  match tunnels {
+    Some(h) => match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
+      Some(t) => Some(tunnel_forward(h, t, req))
+      None => if is_hub { Some(json_err(503, "No machine connected to this hub. Connect a computer first.")) } else { None }
+    }
+    None => if is_hub { Some(json_err(503, "No machine connected to this hub.")) } else { None }
+  }
+}
+
 pub fn build_daemon_router(
   os: Os,
   rt: ambient.Ambient,
@@ -1240,6 +1258,14 @@ pub fn build_daemon_router(
   // Trust a folder (and everything under it): {path}.
   r.handle("POST /trusted", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let want_m = {
+      let bm = ambient.get_str(v, "machine").trim()
+      if bm != "" { bm } else { (req.query("machine") ?? "").trim() }
+    }
+    match hub_forward_machine_req(tunnels, is_hub, want_m, req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let raw = ambient.get_str(v, "path").trim()
     if raw == "" { return Ok(json_err(400, "missing 'path'")) }
     let list = trust_folder(os, anchor_path(cfg.workspace, raw)) ?? e => return Ok(json_err(400, e))
@@ -1264,6 +1290,14 @@ pub fn build_daemon_router(
   // Create (or find) the project of a folder: {path, name?}.
   r.handle("POST /projects", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let want_m = {
+      let bm = ambient.get_str(v, "machine").trim()
+      if bm != "" { bm } else { (req.query("machine") ?? "").trim() }
+    }
+    match hub_forward_machine_req(tunnels, is_hub, want_m, req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let reg = projects_registry_path(st.bus_dir)
     if reg == "" { return Ok(json_err(400, "projects need a global hxo folder (~/.hxo)")) }
     var raw = ambient.get_str(v, "path").trim()
@@ -1292,6 +1326,14 @@ pub fn build_daemon_router(
   r.handle("POST /projects/{id}", fn(req: http.Request) -> http.Response ! Str {
     let id = req.param("id")
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let want_m = {
+      let bm = ambient.get_str(v, "machine").trim()
+      if bm != "" { bm } else { (req.query("machine") ?? "").trim() }
+    }
+    match hub_forward_machine_req(tunnels, is_hub, want_m, req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let reg = projects_registry_path(st.bus_dir)
     let name = ambient.get_str(v, "name").trim()
     let set_arch = match v.get("archived") {
@@ -1313,6 +1355,10 @@ pub fn build_daemon_router(
 
   // Delete a project and every session of it. The folder is never touched.
   r.handle("DELETE /projects/{id}", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let id = req.param("id")
     let reg = projects_registry_path(st.bus_dir)
     if find_project(load_projects(os.fs, reg), id).is_none() {
@@ -1335,6 +1381,10 @@ pub fn build_daemon_router(
   // The folder browser in "New project from folder": one folder's subfolders.
   // ?path= (default the home folder; ~ is home), ?hidden=1 lists dot folders.
   r.handle("GET /fs/browse", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let home = env_home(os.env) ?? ""
     var raw = (req.query("path") ?? "").trim()
     if raw == "" || raw == "~" { raw = if home != "" { home } else { "/" } }
@@ -1369,6 +1419,10 @@ pub fn build_daemon_router(
 
   // Folder suggestions for the "new project from folder" field.
   r.handle("GET /fs/dirs", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let home = env_home(os.env) ?? ""
     var vals: List[json.Value] = []
     for d in list_dir_suggestions(os.fs, home, req.query("prefix") ?? "") { vals.push(ambient.jstr(d)) }
