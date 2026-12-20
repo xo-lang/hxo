@@ -581,3 +581,19 @@ test "harness: mid-thread handoff prompt preserves prior conversation turns" {
   expect(p.ends_with("Now add unit tests")) == true
   expect(build_harness_handoff_prompt([], "fresh")) == "fresh"
 }
+
+test "harness: claude AskUserQuestion control_request bridges through Hxo question picker" {
+  let qs = [
+    AskQuestion{
+      header: "Task",
+      question: "What would you like to work on?",
+      options: [AskOption{label: "Run tests"}, AskOption{label: "Fix bug"}],
+    },
+  ]
+  let orig = ambient.jobj([("questions", ambient.jlist([]))])
+  var amap: Map[Str, Str] = {}
+  amap.put("0", "Run tests")
+  let updated = claude_ask_user_updated_input(orig, qs, QuestionAnswer{declined: false, answers: amap})
+  let answers_v = updated.get("answers") ?? fault("missing answers")
+  expect(ambient.get_str(answers_v, "What would you like to work on?")) == "Run tests"
+}

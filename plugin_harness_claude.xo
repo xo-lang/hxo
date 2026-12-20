@@ -179,6 +179,27 @@ pub fn claude_user_msg_line(prompt: Str) -> Str {
   ]).encode() + "\n"
 }
 
+/// Build the `updatedInput` object for a Claude Code `AskUserQuestion`
+/// `control_response`, attaching `"answers": { "<question>": "<choice>" }`.
+pub fn claude_ask_user_updated_input(
+  tinp: json.Value,
+  qs: List[AskQuestion],
+  ans: QuestionAnswer,
+) -> json.Value {
+  var ans_fields: List[(Str, json.Value)] = []
+  for (i, q) in qs.indexed() {
+    let idx_key = "${i}"
+    let chosen = match ans.answers.get(idx_key) {
+      Some(v) => v
+      None => ans.answers.get(q.question) ?? ""
+    }
+    if chosen != "" {
+      ans_fields.push((q.question, ambient.jstr(chosen)))
+    }
+  }
+  json_obj_set(tinp, "answers", ambient.jobj(ans_fields))
+}
+
 /// Build the NDJSON `control_response` line answering a `control_request` (`can_use_tool`).
 pub fn claude_control_response_line(
   request_id: Str,
@@ -394,6 +415,24 @@ pub fn run_claude_turn(
           if subtype == "can_use_tool" {
             let tname = ambient.get_str(creq, "tool_name").trim()
             let tinp = creq.get("input") ?? ambient.jobj([])
+            // Bridge Claude Code's AskUserQuestion through Hxo's interactive
+            // multiple-choice question UI and return the user's answers in updatedInput.
+            if tname == "AskUserQuestion" {
+              let qs = parse_ask_questions_value(tinp.get("questions") ?? ambient.jlist([]))
+              if !qs.is_empty() && st.has_interactive_questions() {
+                let (qreq, qch) = st.request_question(req.sid, qs)
+                st.push_event(os.clock, req.sid, "question_required", req.turn, json.encode_str(qreq))
+                let ans = st.wait_question(qreq.id, qch)
+                let resp_line = if ans.declined {
+                  claude_control_response_line(req_id, false, tinp, "The user declined to answer the questions.")
+                } else {
+                  let updated = claude_ask_user_updated_input(tinp, qs, ans)
+                  claude_control_response_line(req_id, true, updated, "")
+                }
+                let _ = child.write(resp_line.bytes()).ignore_err("claude ask_user control_response")
+                continue
+              }
+            }
             let summary = "${tname} ${truncate_head_tail(tinp.encode(), 180)}"
             let (allowed, deny_note, pending_apr) = harness_request_approval(
               os, st, req.sid, req.turn, tname, summary, req.cfg.approval_mode, cancel_flag,
