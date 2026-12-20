@@ -541,7 +541,11 @@ pub fn build_daemon_router(
     Ok(json_resp(200, model_list_json(os.env, cur, rt, note).encode()))
   })
 
-  r.handle("GET /providers", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /providers", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     var cur = match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg
@@ -572,7 +576,11 @@ pub fn build_daemon_router(
     ]).encode()))
   })
 
-  r.handle("GET /slash", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /slash", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     var rows: List[json.Value] = []
     for c in collect_slash_commands(rt) {
       rows.push(ambient.jobj([
@@ -853,7 +861,11 @@ pub fn build_daemon_router(
     Ok(json_resp(200, compose_ui_manifest(rt, cfg).encode()))
   })
 
-  r.handle("GET /workspace/files", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /workspace/files", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     var files: List[Str] = []
     let root = canonicalize_path(os.fs, cfg.workspace)
     walk_files(os.fs, root, root, files, 400)
@@ -863,14 +875,26 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /workspace/dir", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(workspace_dir_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
   })
 
   r.handle("GET /workspace/file", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(workspace_read_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
   })
 
   r.handle("POST /workspace/file", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     if (rt.get_label("mode") ?? "edit") == "plan" {
       return Ok(json_err(403, "workspace file editing is disabled in read-only plan mode"))
     }
@@ -895,10 +919,18 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /workspace/find", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(workspace_find_resp(os.fs, cfg.workspace, req.query("q") ?? "", index_files_any(os, fic, cfg.workspace)))
   })
 
   r.handle("GET /workspace/resolve", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(resolve_with_index(os, fic, cfg.workspace, req.query("path") ?? ""))
   })
 
@@ -933,6 +965,10 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /workspace/raw", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(workspace_raw_resp(os.fs, cfg.workspace, req.query("path") ?? ""))
   })
 
@@ -1149,11 +1185,19 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("now", ambient.jbool(true))]).encode()))
   })
 
-  r.handle("GET /plugins", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /plugins", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(json_resp(200, json.encode_str(rt.status())))
   })
 
-  r.handle("GET /profile", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /profile", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     match prof_ctrl {
       Some(pc) => Ok(json_resp(200, pc.snapshot_json().encode()))
       None => Ok(json_resp(200, ambient.jobj([("plugins", ambient.jlist([])), ("available_plugins", ambient.jlist([]))]).encode()))
@@ -1161,6 +1205,10 @@ pub fn build_daemon_router(
   })
 
   r.handle("POST /profile", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let pc = match prof_ctrl {
       Some(c) => c
       None => return Ok(json_err(400, "profile controller not attached"))
@@ -1275,6 +1323,10 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /trusted", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     var vals: List[json.Value] = []
     for t in trusted_folders(os) { vals.push(ambient.jstr(t)) }
     Ok(json_resp(200, ambient.jobj([("trusted_folders", ambient.jlist(vals))]).encode()))
@@ -1283,6 +1335,14 @@ pub fn build_daemon_router(
   // Stop trusting a folder: {path}, exactly as listed.
   r.handle("POST /trusted/remove", fn(req: http.Request) -> http.Response ! Str {
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let want_m = {
+      let bm = ambient.get_str(v, "machine").trim()
+      if bm != "" { bm } else { (req.query("machine") ?? "").trim() }
+    }
+    match hub_forward_machine_req(tunnels, is_hub, want_m, req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     let _ = untrust_folder(os, ambient.get_str(v, "path").trim())
     Ok(json_resp(200, "{\"ok\":true}"))
   })
@@ -2075,7 +2135,11 @@ pub fn build_daemon_router(
     Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("result", ambient.jstr(res))]).encode()))
   })
 
-  r.handle("GET /team/messages", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /team/messages", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
     Ok(json_resp(200, json.encode_str(st.recent_bus_messages(50))))
   })
 

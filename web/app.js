@@ -929,7 +929,7 @@ async function refreshManifest() {
 async function loadTeamPanel() {
   const rb = el('right-body');
   if (!rb) return;
-  const [sr, mr] = await Promise.all([api('/sessions'), api('/team/messages')]);
+  const [sr, mr] = await Promise.all([api('/sessions'), api(`/team/messages${machineQuery()}`)]);
   const sessions = (sr.ok && Array.isArray(sr.data)) ? sr.data : [];
   const msgs = (mr.ok && Array.isArray(mr.data)) ? mr.data : [];
   const teamOpts = [
@@ -3046,6 +3046,10 @@ const machinesSig = signal([]);
 const selectedMachineSig = signal((() => { try { return localStorage.getItem('hxo_machine') || ''; } catch (_) { return ''; } })());
 let modelsLoadedForMachine = null;
 
+function machineQuery(sep = '?') {
+  return isHubSig.value && selectedMachineSig.value ? `${sep}machine=${encodeURIComponent(selectedMachineSig.value)}` : '';
+}
+
 function setSelectedMachine(id, reload = true) {
   selectedMachineSig.value = id || '';
   try { localStorage.setItem('hxo_machine', selectedMachineSig.value); } catch (_) {}
@@ -3285,7 +3289,7 @@ function uiAlert(title, message) { return uiDialog({ title, message, cancelLabel
 async function renameProject(p) {
   const next = await uiPrompt('Rename project', p.name, { okLabel: 'Rename', placeholder: 'Project name' });
   if (!next) return;
-  await api(`/projects/${encodeURIComponent(p.id)}`, {
+  await api(`/projects/${encodeURIComponent(p.id)}${machineQuery()}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: next.trim() }),
@@ -3294,7 +3298,7 @@ async function renameProject(p) {
 }
 
 async function archiveProject(p, archived) {
-  await api(`/projects/${encodeURIComponent(p.id)}`, {
+  await api(`/projects/${encodeURIComponent(p.id)}${machineQuery()}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ archived }),
@@ -3308,7 +3312,7 @@ async function deleteProject(p) {
   const n = p.sessions || 0;
   const msg = `Its ${n} session${n === 1 ? '' : 's'} are deleted too. The folder ${p.path} is not touched. This cannot be undone.`;
   if (!(await uiConfirm(`Delete project "${p.name}"?`, msg, { okLabel: 'Delete', danger: true }))) return;
-  const r = await api(`/projects/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+  const r = await api(`/projects/${encodeURIComponent(p.id)}${machineQuery()}`, { method: 'DELETE' });
   if (!r.ok) return;
   if (projectFilterSig.value === p.id) setProjectFilter('');
   if (draftProjectSig.value === p.id) draftProjectSig.value = '';
@@ -5148,7 +5152,7 @@ function renderSettings() {
 }
 
 async function loadSettingsPlugins() {
-  const [pr, st] = await Promise.all([api('/profile'), api('/plugins')]);
+  const [pr, st] = await Promise.all([api(`/profile${machineQuery()}`), api(`/plugins${machineQuery()}`)]);
   const host = el('set-plugins');
   if (!host || settingsPage !== 'plugins') return;
   const rows = (pr.ok && pr.data.plugins) || [];
@@ -5666,7 +5670,7 @@ async function setWebSetting(key, value) {
 }
 
 async function togglePlugin(name, enabled) {
-  await api('/profile', {
+  await api(`/profile${machineQuery()}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, enabled }),
