@@ -806,6 +806,8 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "llm.preset.chatgpt", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.gemini", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.vertex", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.claude-code", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.antigravity", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.local", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
@@ -978,6 +980,14 @@ pub fn builtin_plugin_factories(
   facs.put("llm.preset.vertex", ambient.PluginFactory{
     name: "llm.preset.vertex",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { vertex_preset_plugin() },
+  })
+  facs.put("llm.preset.claude-code", ambient.PluginFactory{
+    name: "llm.preset.claude-code",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_code_preset_plugin() },
+  })
+  facs.put("llm.preset.antigravity", ambient.PluginFactory{
+    name: "llm.preset.antigravity",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { antigravity_preset_plugin() },
   })
   facs.put("llm.preset.openai", ambient.PluginFactory{
     name: "llm.preset.openai",

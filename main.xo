@@ -737,6 +737,9 @@ fn run_with_runtime(
   var cfg_run = cfg.clone_config()
   cfg_run.win_shell = windows_prompt_shell(os.fs, os.env)
   cfg_run.chatgpt_signed_in = load_chatgpt_auth(os.fs, env_home(os.env) ?? "").signed_in()
+  let init_hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
+  cfg_run.claude_code_signed_in = init_hauth.claude_code
+  cfg_run.antigravity_signed_in = init_hauth.antigravity
   let saved_ctx = load_chatgpt_model_contexts(os.fs, env_home(os.env) ?? "")
   let _ = st.model_contexts.with(fn(var m: Map[Str, Int]) -> Int { m = saved_ctx; 0 })
   let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg_run)
@@ -1765,6 +1768,10 @@ fn format_provider_auth_summary(env: Env, cur: HxoConfig, rt: ambient.Ambient) -
     let mark = if is_cur { "*" } else { " " }
     let key_status = if preset_uses_chatgpt_signin(p) {
       "sign in with ChatGPT in the browser"
+    } else if p.harness == "claude" {
+      if cur.claude_code_signed_in { "Claude Code subscription (signed in)" } else { "Claude Code subscription (run /login claude-code)" }
+    } else if p.harness == "acp" {
+      if cur.antigravity_signed_in { "Antigravity ACP (signed in)" } else { "Antigravity ACP (run /login antigravity)" }
     } else if p.api_key_command != "" {
       let uvars = url_var_names(p.llm_url)
       if !uvars.is_empty() {
@@ -1813,6 +1820,12 @@ fn preset_has_credentials(env: Env, cur: HxoConfig, p: LlmPreset) -> Bool uses e
   if preset_uses_chatgpt_signin(p) {
     return cur.chatgpt_signed_in
   }
+  if p.harness == "claude" {
+    return cur.claude_code_signed_in
+  }
+  if p.harness == "acp" {
+    return cur.antigravity_signed_in
+  }
   if p.api_key_command != "" {
     for vn in url_var_names(p.llm_url) {
       if lookup_cfg_or_env(env, cur.env, vn) == "" { return false }
@@ -1860,6 +1873,7 @@ pub fn discover_all_authenticated_models(
   var n_prov = 0
   let auth_ps = authenticated_llm_presets(env, cur, rt)
   for p in auth_ps {
+    if p.harness.trim() != "" { continue }
     let cached_p = cur.fetched_by_provider.get(p.name) ?? []
     let already = if p.name == cur.provider {
       !cur.fetched_models.is_empty() || !cached_p.is_empty()
@@ -2156,6 +2170,7 @@ pub fn apply_live_model_switch(
     cur = resolve_api_key(env, cur, Some(rt))
     write_cfg_box(cfg_box, cur)
     st.set_session_model(sid, cur.provider, cur.model)
+    st.set_session_harness(sid, normalize_harness_name(cur.harness))
     let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
     reset_session_responses_cursor(st, sid)
     let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
@@ -2176,6 +2191,7 @@ pub fn apply_live_model_switch(
         cur.model = pick.model
         write_cfg_box(cfg_box, cur)
         st.set_session_model(sid, cur.provider, cur.model)
+        st.set_session_harness(sid, normalize_harness_name(cur.harness))
         let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
         reset_session_responses_cursor(st, sid)
         let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
@@ -2198,6 +2214,7 @@ pub fn apply_live_model_switch(
           if mtok != "" { cur.model = mtok }
           write_cfg_box(cfg_box, cur)
           st.set_session_model(sid, cur.provider, cur.model)
+          st.set_session_harness(sid, normalize_harness_name(cur.harness))
           let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
           reset_session_responses_cursor(st, sid)
           return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
@@ -2213,6 +2230,7 @@ pub fn apply_live_model_switch(
       apply_preset_preserving_cache(env, rt, pr, cur)
       write_cfg_box(cfg_box, cur)
       st.set_session_model(sid, cur.provider, cur.model)
+      st.set_session_harness(sid, normalize_harness_name(cur.harness))
       let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
       reset_session_responses_cursor(st, sid)
       return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
@@ -2228,6 +2246,7 @@ pub fn apply_live_model_switch(
         cur.model = tr
         write_cfg_box(cfg_box, cur)
         st.set_session_model(sid, cur.provider, cur.model)
+        st.set_session_harness(sid, normalize_harness_name(cur.harness))
         let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
         reset_session_responses_cursor(st, sid)
         return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
@@ -2283,6 +2302,46 @@ pub fn apply_login_command(
     }
   }
   apply_preset_preserving_cache(env, rt, pr, cur)
+  if pr.harness == "claude" || pr.harness == "acp" {
+    let home = (env_home(env) ?? "").trim()
+    let bin_needed = if pr.harness == "claude" {
+      if cur.claude_command.trim() != "" { cur.claude_command.trim() } else { "claude" }
+    } else {
+      let (p0, _) = resolve_acp_command(cur)
+      p0
+    }
+    let found_bin = detect_cli_binary(env, fs, bin_needed)
+    if found_bin == "" {
+      return (false, "${pr.name} requires '${bin_needed}' on PATH (not found)")
+    }
+    var hauth = load_harness_auth(fs, home)
+    if pr.harness == "claude" {
+      hauth.claude_code = true
+      cur.claude_code_signed_in = true
+    } else {
+      hauth.antigravity = true
+      cur.antigravity_signed_in = true
+    }
+    let auth_note = if home != "" {
+      match save_harness_auth(fs, home, hauth) {
+        Ok(fp) => "saved to ${fp}"
+        Err(e) => "harness-auth warning: ${e}"
+      }
+    } else {
+      "active in session (HOME unset)"
+    }
+    write_cfg_box(cfg_box, cur)
+    st.set_session_model(sid, cur.provider, cur.model)
+    st.set_session_harness(sid, normalize_harness_name(cur.harness))
+    let _ = st.persist_session_file(fs, sid).ignore_err("persist harness login")
+    reset_session_responses_cursor(st, sid)
+    let hint = if pr.harness == "claude" {
+      "uses local Claude Code subscription (${found_bin}); models now appear in /model"
+    } else {
+      "uses local Antigravity ACP (${found_bin}); run 'agy acp --login' if not signed in; appears in /model"
+    }
+    return (true, "Logged in to ${pr.name} (${hint}; ${auth_note}) · model=${cur.model}")
+  }
   var save_key = raw_key
   var extra_env: Map[Str, Str] = {}
   if pr.name == "vertex" {
@@ -2382,6 +2441,20 @@ pub fn apply_logout_command(
   if tr != "" {
     match find_llm_preset(rt, tr) {
       Some(pr) => {
+        if pr.harness == "claude" || pr.harness == "acp" {
+          let home = (env_home(env) ?? "").trim()
+          var hauth = load_harness_auth(fs, home)
+          if pr.harness == "claude" {
+            hauth.claude_code = false
+            cur.claude_code_signed_in = false
+          } else {
+            hauth.antigravity = false
+            cur.antigravity_signed_in = false
+          }
+          if home != "" { let _ = save_harness_auth(fs, home, hauth).ignore_err("save harness logout") }
+          write_cfg_box(cfg_box, cur)
+          return (true, "Logged out of ${pr.name} (removed from /model picker)")
+        }
         target_name = pr.name
         target_env = pr.api_key_env
         clear_active = cur.provider == pr.name || cur.api_key_env == pr.api_key_env

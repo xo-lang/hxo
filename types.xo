@@ -98,6 +98,10 @@ pub struct HxoConfig {
   /// Never saved: ~/.hxo/chatgpt-auth.json holds a sign-in (chatgpt_login.xo),
   /// so provider chatgpt counts as logged in (its models show in /model).
   pub chatgpt_signed_in: Bool = false
+  /// Never saved: ~/.hxo/harness-auth.json holds sign-in flags for local CLI
+  /// harnesses (`claude-code`, `antigravity`), so their models show in /model.
+  pub claude_code_signed_in: Bool = false
+  pub antigravity_signed_in: Bool = false
   pub models_strict: Bool = false
   pub allowed_dirs: List[Str] = []
   pub disallowed_dirs: List[Str] = []
@@ -197,6 +201,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     fetched_models: fetched_copy,
     fetched_by_provider: fetched_by_prov_copy,
     chatgpt_signed_in: c.chatgpt_signed_in,
+    claude_code_signed_in: c.claude_code_signed_in,
+    antigravity_signed_in: c.antigravity_signed_in,
     models_strict: c.models_strict,
     allowed_dirs: allowed_copy,
     disallowed_dirs: disallowed_copy,

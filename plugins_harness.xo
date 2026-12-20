@@ -358,6 +358,119 @@ pub fn harness_request_approval(
   (allowed, deny_note, None)
 }
 
+/// Detect a CLI binary by name on `PATH` or common local install locations.
+pub fn detect_cli_binary(env: Env, fs: Fs, bin_name: Str) -> Str uses (env, fs.read) {
+  let raw = bin_name.trim()
+  if raw == "" { return "" }
+  if raw.contains("/") || raw.contains("\\") {
+    return if fs.exists(raw) ?? _ => false { raw } else { "" }
+  }
+  let exe_name = if is_windows() && !raw.ends_with(".exe") { "${raw}.exe" } else { raw }
+  let sep = if is_windows() { ";" } else { ":" }
+  let path_val = env.get("PATH") ?? ""
+  for dir0 in path_val.split(sep) {
+    let dir = dir0.trim()
+    if dir == "" { continue }
+    let cand = path.join(dir, exe_name)
+    if fs.exists(cand) ?? _ => false {
+      return cand
+    }
+  }
+  match env_home(env) {
+    Some(home) => {
+      for rel in [".local/bin/${exe_name}", "bin/${exe_name}"] {
+        let cand = path.join(home, rel)
+        if fs.exists(cand) ?? _ => false {
+          return cand
+        }
+      }
+    }
+    None => {}
+  }
+  ""
+}
+
+/// Persisted sign-in flags for local CLI harnesses (`~/.hxo/harness-auth.json`).
+/// Holds no secrets (auth lives in each CLI's own Keychain / config); controls
+/// whether `claude-code` and `antigravity` appear as logged-in providers in `/model`.
+pub struct HarnessAuth {
+  pub claude_code: Bool = false
+  pub antigravity: Bool = false
+} derive Json
+
+pub fn harness_auth_path(home_dir: Str) -> Str {
+  let h = home_dir.trim()
+  if h == "" { return "" }
+  path.join(path.join(h, ".hxo"), "harness-auth.json")
+}
+
+pub fn load_harness_auth(fs: Fs, home_dir: Str) -> HarnessAuth uses fs.read {
+  let fp = harness_auth_path(home_dir)
+  if fp == "" { return HarnessAuth{} }
+  let raw = match fs.read_text(fp) {
+    Ok(s) => s
+    Err(_) => return HarnessAuth{}
+  }
+  json.decode_str[HarnessAuth](raw) ?? _ => HarnessAuth{}
+}
+
+pub fn save_harness_auth(fs: Fs, home_dir: Str, auth: HarnessAuth) -> Str ! Str uses fs {
+  let fp = harness_auth_path(home_dir)
+  if fp == "" { return Err("HOME is not set") }
+  fs.create_dir_all(path.dir(fp)) ?? e => return Err("mkdir .hxo: ${e}")
+  fs.write(fp, json.encode_str(auth).bytes()) ?? e => return Err("write harness-auth.json: ${e}")
+  Ok(fp)
+}
+
+/// Build a compact handoff context prefix when switching mid-thread into a
+/// harness that has no external session ID yet, so prior turns aren't lost.
+pub fn build_harness_handoff_prompt(prior_msgs: List[ChatMsg], user_prompt: Str, max_chars: Int = 12000) -> Str {
+  if prior_msgs.is_empty() { return user_prompt }
+  var lines: List[Str] = []
+  var used = 0
+  // Walk backwards from most recent messages so the latest context is preserved.
+  var i = prior_msgs.len() - 1
+  while i >= 0 && used < max_chars {
+    let m = prior_msgs[i]
+    let snippet = match m.content {
+      json.Value.Str(s) => s.trim()
+      json.Value.List(blks) => {
+        var ps: List[Str] = []
+        for b in blks {
+          let bt = ambient.get_str(b, "type")
+          if bt == "text" {
+            let t = ambient.get_str(b, "text").trim()
+            if t != "" { ps.push(t) }
+          } else if bt == "tool_use" {
+            ps.push("[tool:${ambient.get_str(b, "name")}]")
+          }
+        }
+        ps.join(" ")
+      }
+      _ => ""
+    }
+    if snippet != "" {
+      let clipped = truncate_head_tail(snippet, 1200)
+      let entry = "${m.role}: ${clipped}"
+      lines.push(entry)
+      used = used + entry.len()
+    }
+    i = i - 1
+  }
+  if lines.is_empty() { return user_prompt }
+  // Reverse back to chronological order.
+  var ordered: List[Str] = []
+  var j = lines.len() - 1
+  while j >= 0 {
+    ordered.push(lines[j])
+    j = j - 1
+  }
+  "<conversation-handoff>\nThis conversation was switched from another model/harness in Hxo. Prior context:\n" +
+    ordered.join("\n") +
+    "\n</conversation-handoff>\n\n" +
+    user_prompt
+}
+
 /// Detect the `xo` binary path so delegated ACP / Claude Code sessions can
 /// auto-mount `xo mcp` (giving them Xo compiler + `xo lsp` tools).
 /// Returns "" if `xo` is not found on PATH or standard install locations.
@@ -480,6 +593,7 @@ pub fn run_harness_turn(
   let base_in = s.input_tokens
   let base_out = s.output_tokens
   let base_cached = s.cached_input_tokens
+  let prior_msgs = s.messages
   let next_turn = s.turns + 1
   s.turn_msg_offsets.put(next_turn, s.messages.len())
   let ucontent = build_user_content(os.fs, user_prompt, image_paths)
@@ -491,6 +605,16 @@ pub fn run_harness_turn(
   st.push_clear(sid)
   rt.set_label("mode", s.mode)
 
+  // Mid-thread harness switch: if this harness has no external session ID yet
+  // but the Hxo session already has prior turns, prepend a compact handoff.
+  let missing_ext = (canon == "claude" && s.claude_session_id.trim() == "") || (canon == "acp" && s.acp_session_id.trim() == "")
+  let needs_handoff = !prior_msgs.is_empty() && missing_ext
+  let eff_prompt = if needs_handoff {
+    build_harness_handoff_prompt(prior_msgs, user_prompt)
+  } else {
+    user_prompt
+  }
+
   let run_t0_ms = os.clock.now().unix_millis()
   var img_vals: List[json.Value] = []
   for ip in image_paths { img_vals.push(ambient.jstr(ip)) }
@@ -500,7 +624,7 @@ pub fn run_harness_turn(
     ("turn", ambient.jint(next_turn)),
     ("workspace", ambient.jstr(s.workspace)),
     ("mode", ambient.jstr(s.mode)),
-    ("prompt", ambient.jstr(user_prompt)),
+    ("prompt", ambient.jstr(eff_prompt)),
     ("image_paths", ambient.jlist(img_vals)),
     ("acp_session_id", ambient.jstr(s.acp_session_id)),
     ("claude_session_id", ambient.jstr(s.claude_session_id)),

@@ -464,6 +464,9 @@ pub fn build_daemon_router(
       None => cfg
     }
     cur.chatgpt_signed_in = chatgpt_signed_in_now(os)
+    let hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
+    cur.claude_code_signed_in = hauth.claude_code
+    cur.antigravity_signed_in = hauth.antigravity
     let (n_tot, n_prov) = discover_all_authenticated_models(os.env, rt, cur, refresh)
     if n_tot > 0 {
       match cfg_box {
@@ -476,10 +479,13 @@ pub fn build_daemon_router(
   })
 
   r.handle("GET /providers", fn(_req: http.Request) -> http.Response ! Str {
-    let cur = match cfg_box {
+    var cur = match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg
     }
+    let hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
+    cur.claude_code_signed_in = hauth.claude_code
+    cur.antigravity_signed_in = hauth.antigravity
     Ok(json_resp(200, provider_list_json(os.env, cur, rt).encode()))
   })
 
@@ -961,6 +967,9 @@ pub fn build_daemon_router(
     }
     // The Web UI's model menu lists provider chatgpt's models only when signed in.
     cur_cfg.chatgpt_signed_in = chatgpt_signed_in_now(os)
+    let hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
+    cur_cfg.claude_code_signed_in = hauth.claude_code
+    cur_cfg.antigravity_signed_in = hauth.antigravity
     let asid = match active_sid_box {
       Some(m) => m.with(fn(v: Str) -> Str { v })
       None => ""
@@ -1435,6 +1444,10 @@ pub fn build_daemon_router(
         let want_prov = ambient.get_str(v, "provider").trim()
         let prov = if want_prov != "" { want_prov } else { infer_provider_for_model(os.env, base, rt, next_model) }
         st.set_session_model(only, prov, next_model)
+        match find_llm_preset(rt, prov) {
+          Some(pr) => st.set_session_harness(only, if pr.harness.trim() != "" { normalize_harness_name(pr.harness) } else { "native" })
+          None => {}
+        }
       }
       if next_effort != "" { st.set_session_effort(only, next_effort) }
       let _ = st.persist_session_file(os.fs, only).ignore_err("persist session model")
@@ -1871,6 +1884,9 @@ pub fn build_daemon_router(
         }
         var cur = session_run_cfg(os.env, rt, st, sid, base)
         cur.chatgpt_signed_in = chatgpt_signed_in_now(os)
+        let hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
+        cur.claude_code_signed_in = hauth.claude_code
+        cur.antigravity_signed_in = hauth.antigravity
         let tokens = if s.messages.is_empty() { 0 } else { compute_context_breakdown(os.fs, rt, s, cur, env_home(os.env) ?? "").total_tokens }
         Ok(json_resp(200, encode_model_switch_check(check_model_switch(os.env, rt, st, cur, tokens, to)).encode()))
       }

@@ -190,6 +190,10 @@ pub fn provider_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> json
   for p in list_llm_presets(rt) {
     let key_status = if preset_uses_chatgpt_signin(p) {
       "sign in with ChatGPT in the browser"
+    } else if p.harness == "claude" {
+      if cur.claude_code_signed_in { "Claude Code subscription (signed in)" } else { "Claude Code subscription (via local claude)" }
+    } else if p.harness == "acp" {
+      if cur.antigravity_signed_in { "Antigravity ACP (signed in)" } else { "Antigravity ACP (via local agy acp)" }
     } else if p.api_key_env == "" {
       "no key needed"
     } else {

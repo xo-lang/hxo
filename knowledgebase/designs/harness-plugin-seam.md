@@ -73,13 +73,22 @@ without duplicating the UI/daemon/hub stack or pulling Node.js into Hxo.
 - Auto-mounts `xo mcp` via a generated `--mcp-config` JSON file when `xo` is
   available.
 
-### 4. Session Persistence & Scope (v1)
+### 4. `/login`, `/model`, Session Persistence & Mid-Thread Switching
 
+- `claude-code` (`harness: "claude"`) and `antigravity` (`harness: "acp"`) are
+  mounted as built-in `LlmPreset` plugins (`llm.preset.claude-code`,
+  `llm.preset.antigravity`).
+- `/login claude-code` and `/login antigravity` verify the local CLI binary and
+  record sign-in flags in `~/.hxo/harness-auth.json` (no secrets), causing
+  their models to appear in `/model` alongside API providers (e.g.,
+  `claude-sonnet-4-6 [claude-code]` alongside `claude-sonnet-4-6 [anthropic]`).
+- Selecting a model under `claude-code` or `antigravity` in `/model` (or Web UI
+  model menu) switches both `Session.provider`/`model` and `Session.harness`.
+  Switching mid-thread into a harness with no external session ID yet prepends
+  a compact `<conversation-handoff>` summary of prior turns automatically.
 - `Session` and `SessionSummary` persist `harness`, `acp_session_id`, and
   `claude_session_id` in session JSON so `--resume`, `/resume`, reconnects,
   and daemon restarts resume the external session automatically.
 - CLI flags (`--harness native|acp|claude`, `--acp-cmd`, `--claude-cmd`,
-  `--claude-config-dir`) and `LaunchOpts` pass per-session harness selection
-  to solo, daemon, and attached terminals.
-- Mid-thread harness switching and cross-harness `/rewind` are intentionally
-  out of scope for v1.
+  `--claude-config-dir`) and `LaunchOpts` also work for explicit per-session
+  launch overrides.

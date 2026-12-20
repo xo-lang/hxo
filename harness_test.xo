@@ -492,3 +492,92 @@ test "harness: Claude Code NDJSON streaming, control_request approval bridge, en
     Ok(())
   }, os)) == 0
 }
+
+test "harness: /login claude-code and /login antigravity expose models in /model and switch session harness" uses (clock, env, fs, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_harness_login_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup harness login") }
+
+    // Create fake claude binary so detect_cli_binary succeeds deterministically.
+    let fake_claude = path.join(tmp, "claude")
+    o.fs.write(fake_claude, "#!/bin/sh\nexit 0\n".bytes())?
+
+    let rt = ambient.new_ambient({})
+    defer { rt.shutdown() }
+    mount_builtin_llm_presets(rt)
+
+    // Presets are mounted and carry their harness names.
+    let cl_pr = find_llm_preset(rt, "claude-code") ?? fault("missing claude-code preset")
+    expect(cl_pr.harness) == "claude"
+    let ag_pr = find_llm_preset(rt, "antigravity") ?? fault("missing antigravity preset")
+    expect(ag_pr.harness) == "acp"
+
+    // Before sign-in, claude-code is not in authenticated_llm_presets.
+    var cfg = HxoConfig{workspace: tmp, provider: "anthropic", model: "claude-sonnet-4-6", claude_command: fake_claude}
+    cfg.env.put("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    var before_names: List[Str] = []
+    for p in authenticated_llm_presets(o.env, cfg, rt) { before_names.push(p.name) }
+    expect(before_names.contains("claude-code")) == false
+
+    // Sign in via HarnessAuth & /model switch.
+    let _ = save_harness_auth(o.fs, tmp, HarnessAuth{claude_code: true, antigravity: true})?
+    let loaded_auth = load_harness_auth(o.fs, tmp)
+    expect(loaded_auth.claude_code) == true
+    expect(loaded_auth.antigravity) == true
+
+    cfg.claude_code_signed_in = true
+    cfg.antigravity_signed_in = true
+    var after_names: List[Str] = []
+    for p in authenticated_llm_presets(o.env, cfg, rt) { after_names.push(p.name) }
+    expect(after_names.contains("claude-code")) == true
+    expect(after_names.contains("antigravity")) == true
+
+    // Unified /model list includes BOTH anthropic and claude-code models side by side.
+    let unified = collect_unified_models(o.env, cfg, rt)
+    var saw_anthropic_sonnet = false
+    var saw_claudecode_sonnet = false
+    var saw_antigravity = false
+    for mc in unified {
+      if mc.provider == "anthropic" && mc.model == "claude-sonnet-4-6" { saw_anthropic_sonnet = true }
+      if mc.provider == "claude-code" && mc.model == "claude-sonnet-4-6" { saw_claudecode_sonnet = true }
+      if mc.provider == "antigravity" && mc.model == "antigravity" { saw_antigravity = true }
+    }
+    expect(saw_anthropic_sonnet) == true
+    expect(saw_claudecode_sonnet) == true
+    expect(saw_antigravity) == true
+
+    // Switching `/model claude-code claude-opus-4-6` sets session harness to "claude",
+    // and switching back `/model anthropic claude-sonnet-4-6` resets harness to "native"!
+    let st = new_session_store("")
+    let s = st.create_session(o.clock, tmp, "edit")
+    let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg)
+    let (ok1, _) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "claude-code claude-opus-4-6")
+    expect(ok1) == true
+    let s1 = st.get_session(s.id) ?? fault("missing session")
+    expect(s1.provider) == "claude-code"
+    expect(s1.model) == "claude-opus-4-6"
+    expect(s1.harness) == "claude"
+
+    let (ok2, _) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "anthropic claude-sonnet-4-6")
+    expect(ok2) == true
+    let s2 = st.get_session(s.id) ?? fault("missing session")
+    expect(s2.provider) == "anthropic"
+    expect(s2.model) == "claude-sonnet-4-6"
+    expect(s2.harness) == "native"
+    Ok(())
+  }, os)) == 0
+}
+
+test "harness: mid-thread handoff prompt preserves prior conversation turns" {
+  let prior = [
+    ChatMsg{role: "user", content: ambient.jstr("We are refactoring kernel.xo")},
+    ChatMsg{role: "assistant", content: ambient.jstr("Done refactoring kernel.xo.")},
+  ]
+  let p = build_harness_handoff_prompt(prior, "Now add unit tests")
+  expect(p.contains("<conversation-handoff>")) == true
+  expect(p.contains("user: We are refactoring kernel.xo")) == true
+  expect(p.contains("assistant: Done refactoring kernel.xo.")) == true
+  expect(p.ends_with("Now add unit tests")) == true
+  expect(build_harness_handoff_prompt([], "fresh")) == "fresh"
+}

@@ -39,6 +39,9 @@ pub struct LlmPreset {
   pub compact_budget_tokens: Int = 180000
   pub context_limit_tokens: Int = 0
   pub warn_limit_tokens: Int = 0
+  /// Optional TurnDriver harness plugin name ("claude" / "acp") when this
+  /// preset delegates turns to an external harness instead of the native loop.
+  pub harness: Str = ""
   pub order: Int = 100
 }
 
@@ -64,6 +67,7 @@ pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
     ("compact_budget_tokens", ambient.jint(p.compact_budget_tokens)),
     ("context_limit_tokens", ambient.jint(p.context_limit_tokens)),
     ("warn_limit_tokens", ambient.jint(p.warn_limit_tokens)),
+    ("harness", ambient.jstr(p.harness)),
     ("order", ambient.jint(p.order)),
   ])
 }
@@ -116,6 +120,7 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     compact_budget_tokens: ambient.get_int(v, "compact_budget_tokens", 180000),
     context_limit_tokens: ambient.get_int(v, "context_limit_tokens", 0),
     warn_limit_tokens: ambient.get_int(v, "warn_limit_tokens", 0),
+    harness: ambient.get_str(v, "harness").trim().to_lower(),
     order: ambient.get_int(v, "order", 100),
   }
 }
@@ -260,6 +265,50 @@ pub fn local_preset_plugin() -> ambient.PluginSpec {
 }
 
 /// Mount all built-in vendor preset plugins into a runtime (used by `hxo init` and config resolution).
+pub fn claude_code_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.claude-code", LlmPreset{
+    name: "claude-code",
+    aliases: ["claudecode", "claude-sub"],
+    description: "Claude Code CLI (subscription via local claude)",
+    llm_url: "",
+    api_format: "harness-claude",
+    model: "claude-sonnet-4-6",
+    models: [
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+      "claude-haiku-4-5",
+    ],
+    models_endpoint: "",
+    api_key_env: "",
+    max_tokens: 16384,
+    compact_budget_tokens: 180000,
+    context_limit_tokens: 200000,
+    warn_limit_tokens: 0,
+    harness: "claude",
+    order: 25,
+  })
+}
+
+pub fn antigravity_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.antigravity", LlmPreset{
+    name: "antigravity",
+    aliases: ["agy", "acp"],
+    description: "Antigravity ACP harness (via local agy acp)",
+    llm_url: "",
+    api_format: "harness-acp",
+    model: "antigravity",
+    models: ["antigravity"],
+    models_endpoint: "",
+    api_key_env: "",
+    max_tokens: 16384,
+    compact_budget_tokens: 180000,
+    context_limit_tokens: 0,
+    warn_limit_tokens: 0,
+    harness: "acp",
+    order: 26,
+  })
+}
+
 pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
   let _ = rt.mount(subconscious_preset_plugin()).ignore_err("mount subconscious preset")
   let _ = rt.mount(anthropic_preset_plugin()).ignore_err("mount anthropic preset")
@@ -267,6 +316,8 @@ pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
   let _ = rt.mount(chatgpt_preset_plugin()).ignore_err("mount chatgpt preset")
   let _ = rt.mount(gemini_preset_plugin()).ignore_err("mount gemini preset")
   let _ = rt.mount(vertex_preset_plugin()).ignore_err("mount vertex preset")
+  let _ = rt.mount(claude_code_preset_plugin()).ignore_err("mount claude-code preset")
+  let _ = rt.mount(antigravity_preset_plugin()).ignore_err("mount antigravity preset")
   let _ = rt.mount(local_preset_plugin()).ignore_err("mount local preset")
 }
 
@@ -362,6 +413,7 @@ pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
   if p.compact_budget_tokens >= 0 { cfg.compact_budget_chars = p.compact_budget_tokens * 4 }
   cfg.context_limit_tokens = if p.context_limit_tokens > 0 { p.context_limit_tokens } else { 0 }
   cfg.warn_limit_tokens = if p.warn_limit_tokens > 0 { p.warn_limit_tokens } else { 0 }
+  cfg.harness = if p.harness.trim() != "" { normalize_harness_name(p.harness) } else { "native" }
 }
 
 pub struct LlmRequestPayload {
