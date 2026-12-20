@@ -136,8 +136,9 @@ pub fn is_local_host(host: Str) -> Bool {
   h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-/// Whether `req` carries `token`: Basic auth, a Bearer header, the cookie, or `?token=`.
-pub fn request_has_token(req: http.Request, token: Str) -> Bool {
+/// Whether `req` carries `token`: Basic auth, a Bearer header, the cookie, or
+/// (when `allow_query` is true, i.e. local servers) `?token=`.
+pub fn request_has_token(req: http.Request, token: Str, allow_query: Bool = true) -> Bool {
   match req.basic_auth() {
     Some((_, p)) => if same_token(p, token) { return true }
     None => {}
@@ -150,10 +151,42 @@ pub fn request_has_token(req: http.Request, token: Str) -> Bool {
     Some(c) => if same_token(c.value, token) { return true }
     None => {}
   }
-  match req.query("token") {
-    Some(q) => same_token(q, token)
-    None => false
+  if allow_query {
+    match req.query("token") {
+      Some(q) => return same_token(q, token)
+      None => {}
+    }
   }
+  false
+}
+
+/// True when `req` explicitly attempted token auth (Basic, Bearer, cookie, or `?token=`).
+fn request_presented_credential(req: http.Request, host: Str, allow_query: Bool) -> Bool {
+  if req.basic_auth().is_some() { return true }
+  match req.header("Authorization") {
+    Some(h) => if h.starts_with("Bearer ") { return true }
+    None => {}
+  }
+  if req.cookie(token_cookie_name(host)).is_some() { return true }
+  if allow_query && req.query("token").is_some() { return true }
+  false
+}
+
+const DEFAULT_HUB_CSP: Str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+/// Attach standard defensive HTTP headers to every response from an hxo server.
+pub fn with_security_headers(req: http.Request, resp0: http.Response) -> http.Response {
+  var resp = resp0
+  if resp.header("X-Frame-Options").is_none() { resp = resp.with_header("X-Frame-Options", "DENY") }
+  if resp.header("X-Content-Type-Options").is_none() { resp = resp.with_header("X-Content-Type-Options", "nosniff") }
+  if resp.header("Referrer-Policy").is_none() { resp = resp.with_header("Referrer-Policy", "no-referrer") }
+  if resp.header("Permissions-Policy").is_none() { resp = resp.with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()") }
+  if resp.header("Content-Security-Policy").is_none() { resp = resp.with_header("Content-Security-Policy", DEFAULT_HUB_CSP) }
+  let is_https = req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https"
+  if is_https && resp.header("Strict-Transport-Security").is_none() {
+    resp = resp.with_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+  }
+  resp
 }
 
 fn query_without_token(req: http.Request) -> Str {
@@ -172,6 +205,7 @@ fn query_without_token(req: http.Request) -> Str {
 /// `devices`: the file of the computers connected to this hub (device.xo), "" for none.
 pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkeys: Str = "", devices: DeviceState? = None) -> fn(http.Request, http.Next) -> http.Response uses (clock, fs, sync) {
   let limiter = new_signin_limiter()
+  let device_limiter = new_signin_limiter()
   let pk = new_passkey_state(match os { Some(_) => passkeys
     None => "" })
   let dv = match (os, devices) {
@@ -179,6 +213,22 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
     _ => new_device_state("")
   }
   fn(req0: http.Request, next: http.Next) -> http.Response {
+    let resp = auth_middleware_inner(token, public, os, limiter, device_limiter, pk, dv, req0, next)
+    with_security_headers(req0, resp)
+  }
+}
+
+fn auth_middleware_inner(
+  token: Str,
+  public: Bool,
+  os: Os?,
+  limiter: SigninLimiter,
+  device_limiter: SigninLimiter,
+  pk: PasskeyState,
+  dv: DeviceState,
+  req0: http.Request,
+  next: http.Next,
+) -> http.Response uses (clock, fs, sync) {
     // Only the hub says which computer a request is from.
     let req = if (req0.header(DEVICE_HEADER) ?? "") != "" { req0.with_header(DEVICE_HEADER, "") } else { req0 }
     if token == "" { return next(req) }
@@ -193,6 +243,9 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
       return http.text(403, "hxo: this server answers only on this machine (127.0.0.1 or localhost)")
     }
     if req.method != "GET" && req.method != "HEAD" {
+      if (req.header("Sec-Fetch-Site") ?? "").trim().to_lower() == "cross-site" {
+        return http.text(403, "hxo: cross-site request refused")
+      }
       match req.header("Origin") {
         Some(o) => {
           let oh = plain_url(o)
@@ -251,6 +304,14 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
     match os {
       Some(o) => {
         if dv.file != "" && req.path.starts_with("/device/") {
+          if req.method == "POST" && req.path == "/device/start" {
+            let now = o.clock.now().unix_millis()
+            let who = signin_client_key(req, public)
+            if device_limiter.blocked(who, now) {
+              return passkey_err(429, "Too many pairing requests. Wait a minute, then try again.").with_header("Retry-After", "60")
+            }
+            device_limiter.failed(who, now)
+          }
           match device_public_route(o, dv, req, token, host) {
             Some(resp) => return resp
             None => {}
@@ -283,7 +344,24 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
     }
     // A Home Screen app's manifest, icons and service worker come without the cookie.
     if req.method == "GET" && push_public_path(req.path) { return next(req) }
-    if !request_has_token(req, token) {
+    let allow_query_tok = !public
+    let has_cred = request_presented_credential(req, host, allow_query_tok)
+    if !request_has_token(req, token, allow_query_tok) {
+      if has_cred {
+        match os {
+          Some(o) => {
+            let now = o.clock.now().unix_millis()
+            let who = signin_client_key(req, public)
+            if limiter.blocked(who, now) {
+              return http.text(429, ambient.jobj([("error", ambient.jstr("too many failed authentication attempts; wait a minute"))]).encode())
+                .with_header("Content-Type", "application/json")
+                .with_header("Retry-After", "60")
+            }
+            limiter.failed(who, now)
+          }
+          None => {}
+        }
+      }
       if req.method == "GET" && (req.path == "/" || req.path.starts_with("/s/") || req.path == "/signin" || req.path == "/device") {
         let next_path = if req.path == "/signin" {
           safe_next_path(req.query("next") ?? "/")
@@ -313,15 +391,16 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
       }
       None => {}
     }
-    // A browser that came with ?token=: keep it as a cookie, and drop it from the address.
-    match req.query("token") {
-      Some(_) => if req.method == "GET" {
-        return http.empty(302).with_header("Location", "${req.path}${query_without_token(req)}").with_cookie(token_cookie(req, host, token))
+    // A browser that came with ?token= (local servers only): keep it as a cookie, and drop it from the address.
+    if allow_query_tok {
+      match req.query("token") {
+        Some(_) => if req.method == "GET" {
+          return http.empty(302).with_header("Location", "${req.path}${query_without_token(req)}").with_cookie(token_cookie(req, host, token))
+        }
+        None => {}
       }
-      None => {}
     }
     next(req)
-  }
 }
 
 /// How long a sign-in through the form lasts (a ?token= link: the browser session).

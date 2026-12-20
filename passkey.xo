@@ -176,6 +176,7 @@ pub fn check_ceremony(
   let purpose = if want_type == "webauthn.create" { "create" } else { "get" }
   if !s.take_challenge(ambient.get_str(cd, "challenge"), purpose, now_ms) { return "the challenge is unknown or expired: try again" }
   if ambient.get_str(cd, "origin") != origin { return "the page's origin does not match this server" }
+  if ambient.get_bool(cd, "crossOrigin", false) { return "cross-origin passkey ceremony refused" }
   if auth_data.len() < 37 { return "the authenticator data is too short" }
   if auth_data[0..32] != crypto.sha256(rp_id.bytes()) { return "the passkey is for another site" }
   let flags = Int(auth_data[32])

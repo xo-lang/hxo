@@ -7,6 +7,7 @@ set -e
 mkdir -p "$HOME/.hxo"
 umask 077
 printf %s "$HXO_TOKEN" > "$HOME/.hxo/token"
-BIN="$(/usr/local/bin/hxo update pick 2>/dev/null || true)"
+chown -R hxo:hxo "$HOME" /srv/w
+BIN="$(runuser -u hxo -- /usr/local/bin/hxo update pick 2>/dev/null || true)"
 [ -x "$BIN" ] || BIN=/usr/local/bin/hxo
-exec "$BIN" hub --no-tls --addr 0.0.0.0:7781
+exec runuser -u hxo -- "$BIN" hub --no-tls --addr 0.0.0.0:7781

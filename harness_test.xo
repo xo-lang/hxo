@@ -3,6 +3,7 @@
 // Claude Code NDJSON stdio harness (`plugin_harness_claude.xo`).
 use github.com/xo-lang/ambient
 use github.com/xo-lang/hxo/tui
+use std/http
 use std/json
 use std/path
 use std/testing
@@ -690,4 +691,39 @@ test "ask_user: arrowing back to multi-select question preserves custom Other te
   expect(other_item.label) == "[x] Other"
   expect(other_item.description) == "Monkeys"
   expect(other_item.active) == true
+}
+
+test "security: hub hardening (headers, Sec-Fetch-Site, public ?token= disabled, API brute-force rate limit)" uses (clock, fs, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let mw = auth_middleware("secret-tok-123456", true, Some(o))
+    let ok_next: http.Next = fn(_r: http.Request) -> http.Response { http.text(200, "ok") }
+
+    // 1. Security headers + HSTS on HTTPS proxy responses
+    let r_ok = mw(http.new_request("GET", "https://hub.example/health", {"Authorization": "Bearer secret-tok-123456", "X-Forwarded-Proto": "https"}), ok_next)
+    expect(r_ok.status) == 200
+    expect(r_ok.header("X-Frame-Options") ?? "") == "DENY"
+    expect(r_ok.header("X-Content-Type-Options") ?? "") == "nosniff"
+    expect(r_ok.header("Referrer-Policy") ?? "") == "no-referrer"
+    expect((r_ok.header("Content-Security-Policy") ?? "").contains("frame-ancestors 'none'")) == true
+    expect((r_ok.header("Strict-Transport-Security") ?? "").contains("max-age=")) == true
+
+    // 2. ?token= query param is rejected on public hubs
+    let r_q = mw(http.new_request("GET", "https://hub.example/health?token=secret-tok-123456", {}), ok_next)
+    expect(r_q.status) == 401
+
+    // 3. Sec-Fetch-Site: cross-site is refused on mutating requests
+    let r_csrf = mw(http.new_request("POST", "https://hub.example/sessions", {"Authorization": "Bearer secret-tok-123456", "Sec-Fetch-Site": "cross-site"}), ok_next)
+    expect(r_csrf.status) == 403
+
+    // 4. Failed Bearer token attempts hit 429 rate limit after SIGNIN_TRIES_PER_CLIENT
+    var i = 0
+    while i < SIGNIN_TRIES_PER_CLIENT {
+      let r_bad = mw(http.new_request("GET", "https://hub.example/health", {"Authorization": "Bearer wrong-${i}", "Fly-Client-IP": "1.2.3.4"}), ok_next)
+      expect(r_bad.status) == 401
+      i = i + 1
+    }
+    let r_lim = mw(http.new_request("GET", "https://hub.example/health", {"Authorization": "Bearer wrong-next", "Fly-Client-IP": "1.2.3.4"}), ok_next)
+    expect(r_lim.status) == 429
+    Ok(())
+  }, os)) == 0
 }
