@@ -338,6 +338,26 @@ pub fn new_session_model(st: SessionStore, from: Str, provider: Str, model: Str,
   (provider, model, effort)
 }
 
+/// Find a connected tunnel by id or name; on a hub with empty query, pick the first live machine.
+fn resolve_machine_tunnel(tunnels: TunnelHub?, machine: Str, is_hub: Bool) -> Tunnel? uses sync {
+  let h = match tunnels {
+    Some(th) => th
+    None => return None
+  }
+  let q = machine.trim()
+  let ts = h.list()
+  if q != "" {
+    for t in ts {
+      if t.id == q || t.name == q { return Some(t) }
+    }
+    return None
+  }
+  if is_hub && !ts.is_empty() {
+    return Some(ts[0])
+  }
+  None
+}
+
 pub fn build_daemon_router(
   os: Os,
   rt: ambient.Ambient,
@@ -459,6 +479,31 @@ pub fn build_daemon_router(
 
   r.handle("GET /models", fn(req: http.Request) -> http.Response ! Str {
     let refresh = (req.query("refresh") ?? "") != ""
+    let want_machine = (req.query("machine") ?? "").trim()
+    if is_hub || want_machine != "" {
+      match tunnels {
+        Some(h) => {
+          match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
+            Some(t) => {
+              let qs = if refresh { "refresh=1" } else { "" }
+              return Ok(tunnel_call(h, t, "GET", "/models", qs, {}, b"", Duration.from_secs(30.0)))
+            }
+            None => {
+              if is_hub {
+                return Ok(json_resp(200, ambient.jobj([
+                  ("provider", ambient.jstr("")),
+                  ("api_format", ambient.jstr("")),
+                  ("providers", ambient.jlist([])),
+                  ("models", ambient.jlist([])),
+                  ("note", ambient.jstr("No machine connected")),
+                ]).encode()))
+              }
+            }
+          }
+        }
+        None => {}
+      }
+    }
     var cur = match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg
@@ -1001,6 +1046,17 @@ pub fn build_daemon_router(
       ("busy", ambient.jint(running_session_count(st))),
       ("sessions", ambient.jint(st.list_sessions().len())),
       ("relay", owners.stats_json()),
+      ("is_hub", ambient.jbool(is_hub)),
+      ("machines", ambient.jlist(match tunnels {
+        Some(h) => {
+          var mv: List[json.Value] = []
+          for t in h.list() {
+            mv.push(ambient.jobj([("id", ambient.jstr(t.id)), ("name", ambient.jstr(t.name))]))
+          }
+          mv
+        }
+        None => []
+      })),
       ("terminals", ambient.jlist(match tunnels {
         Some(h) => {
           var tv: List[json.Value] = []
@@ -1120,7 +1176,23 @@ pub fn build_daemon_router(
   // Web UI settings (the "Web UI" tab of /config), saved to ~/.hxo/config.json.
   // Projects (projects.xo): the registry at ~/.hxo/projects.json, with each
   // project's session count and last activity from this server's sessions.
-  r.handle("GET /projects", fn(_req: http.Request) -> http.Response ! Str {
+  r.handle("GET /projects", fn(req: http.Request) -> http.Response ! Str {
+    let want_machine = (req.query("machine") ?? "").trim()
+    if is_hub || want_machine != "" {
+      match tunnels {
+        Some(h) => {
+          match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
+            Some(t) => return Ok(tunnel_call(h, t, "GET", "/projects", "", {}, b"", Duration.from_secs(15.0)))
+            None => {
+              if is_hub {
+                return Ok(json_resp(200, ambient.jobj([("projects", ambient.jlist([]))]).encode()))
+              }
+            }
+          }
+        }
+        None => {}
+      }
+    }
     let reg = projects_registry_path(st.bus_dir)
     let sums = merged_session_list(os, st, owners, false, tunnels)
     var vals: List[json.Value] = []
@@ -1510,6 +1582,30 @@ pub fn build_daemon_router(
   r.handle("POST /sessions", fn(req: http.Request) -> http.Response ! Str {
     let raw = req.body.to_str_lossy().trim()
     let v = if raw == "" { ambient.jobj([]) } else { json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}")) }
+    let want_machine = ambient.get_str(v, "machine").trim()
+    if is_hub || want_machine != "" {
+      match tunnels {
+        Some(h) => {
+          match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
+            Some(t) => {
+              let resp = tunnel_call(h, t, "POST", "/sessions", "", {"Content-Type": "application/json"}, req.body, Duration.from_secs(15.0))
+              let _ = h.refresh_owned()
+              return Ok(resp)
+            }
+            None => {
+              if is_hub {
+                return Ok(json_err(503, "No machine connected to this hub. Start 'hxo daemon' on a computer linked to this hub first."))
+              }
+            }
+          }
+        }
+        None => {
+          if is_hub {
+            return Ok(json_err(503, "No machine connected to this hub."))
+          }
+        }
+      }
+    }
     let ws0 = ambient.get_str(v, "workspace").trim()
     // A relative folder is inside the server's folder, not wherever the process started.
     let ws = if ws0 != "" { anchor_path(cfg.workspace, ws0) } else { cfg.workspace }

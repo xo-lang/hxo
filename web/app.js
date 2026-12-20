@@ -831,11 +831,28 @@ function populateNewSessionOptions(health, resetDrafts) {
       state.availableModels = [health.model];
     }
     if (health.provider) state.serverProvider = health.provider;
-    setServerModel(health.model, health.effort);
-    modelsSig.value = state.availableModels.slice();
-    choicesSig.value = Array.isArray(health.model_choices) && health.model_choices.length
-      ? health.model_choices
-      : state.availableModels.map((m) => ({ provider: health.provider || '', model: m }));
+    isHubSig.value = !!health.is_hub;
+    const ms = Array.isArray(health.machines) ? health.machines : [];
+    machinesSig.value = ms;
+    if (isHubSig.value) {
+      if (ms.length && !ms.some((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value)) {
+        setSelectedMachine(ms[0].id, false);
+      } else if (!ms.length) {
+        selectedMachineSig.value = '';
+      }
+      if (ms.length && (!modelsLoadedForMachine || modelsLoadedForMachine !== selectedMachineSig.value)) {
+        loadMachineModels(selectedMachineSig.value);
+      }
+    } else {
+      setServerModel(health.model, health.effort);
+      modelsSig.value = state.availableModels.slice();
+      choicesSig.value = Array.isArray(health.model_choices) && health.model_choices.length
+        ? health.model_choices
+        : state.availableModels.map((m) => ({ provider: health.provider || '', model: m }));
+      if (!modelsLoadedForMachine) {
+        loadMachineModels('');
+      }
+    }
   }
   if (resetDrafts || !state.draftTouched) {
     state.draftModel = state.serverModel || state.draftModel || '';
@@ -3022,7 +3039,49 @@ function SessionHoverCard() {
   </div>`;
 }
 
-// ---- Projects ---------------------------------------------------------------
+// ---- Machines (hub mode) & Projects -----------------------------------------
+// On a hub, sessions always run on a connected computer (never on the hub).
+const isHubSig = signal(false);
+const machinesSig = signal([]);
+const selectedMachineSig = signal((() => { try { return localStorage.getItem('hxo_machine') || ''; } catch (_) { return ''; } })());
+let modelsLoadedForMachine = null;
+
+function setSelectedMachine(id, reload = true) {
+  selectedMachineSig.value = id || '';
+  try { localStorage.setItem('hxo_machine', selectedMachineSig.value); } catch (_) {}
+  if (reload) {
+    draftProjectSig.value = '';
+    loadMachineModels(selectedMachineSig.value);
+    loadProjects();
+  }
+}
+
+async function loadMachineModels(machineId) {
+  const key = machineId || '__local__';
+  modelsLoadedForMachine = key;
+  const qs = machineId ? `?machine=${encodeURIComponent(machineId)}` : '';
+  const r = await api(`/models${qs}`);
+  if (!r.ok || !r.data || !Array.isArray(r.data.models)) return;
+  const rows = r.data.models.map((m) => ({ provider: m.provider || '', model: m.model || '' })).filter((m) => m.model);
+  if (rows.length) {
+    choicesSig.value = rows;
+    const names = [...new Set(rows.map((m) => m.model))];
+    state.availableModels = names;
+    modelsSig.value = names;
+    if (isHubSig.value && (!state.draftTouched || !state.draftModel || state.draftModel === 'qwen4')) {
+      const curRow = r.data.models.find((m) => m.current) || rows[0];
+      if (curRow) {
+        state.serverModel = curRow.model;
+        state.serverProvider = curRow.provider || '';
+        state.draftModel = curRow.model;
+        state.draftProvider = curRow.provider || '';
+        setServerModel(curRow.model, state.serverEffort || 'high');
+        syncComposerOpts();
+      }
+    }
+  }
+}
+
 // One project per folder (server: projects.xo). The sidebar dropdown filters
 // the session list; the new chat's chip picks the folder a new session uses.
 const projectsSig = signal([]);
@@ -3031,7 +3090,8 @@ const draftProjectSig = signal(projectFilterSig.value);
 const serverWsSig = signal('');
 
 async function loadProjects() {
-  const r = await api('/projects');
+  const mq = isHubSig.value && selectedMachineSig.value ? `?machine=${encodeURIComponent(selectedMachineSig.value)}` : '';
+  const r = await api(`/projects${mq}`);
   if (!r.ok || !r.data) return;
   projectsSig.value = (r.data.projects || []).slice().sort((a, b) => (b.updated_ms || 0) - (a.updated_ms || 0));
   if (projectFilterSig.value && !projectsSig.value.some((p) => p.id === projectFilterSig.value)) setProjectFilter('');
@@ -3322,32 +3382,58 @@ function ProjectPicker() {
   </div>`;
 }
 
+const MACHINE_ICON = html`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>`;
 const FOLDER_ICON = html`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></svg>`;
+
+// Connected computer selector on a hub (sessions run on a machine, never on the hub).
+function MachineChip() {
+  const [open, setOpen] = useState(false);
+  const ref = useDismiss(open, () => setOpen(false));
+  const isHub = isHubSig.value;
+  const ms = machinesSig.value;
+  if (!isHub && !ms.length) return null;
+  const cur = ms.find((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value) || ms[0] || null;
+  const label = cur ? (cur.name || cur.id) : 'No machine connected';
+  return html`<span class="model-picker proj-chip" ref=${ref}>
+    <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? `Run session on ${label}` : 'No computer connected to this hub'}>
+      <span class="opt-icon">${MACHINE_ICON}</span><span>${label}</span><span class="dd-chev">${CHEV_DOWN}</span>
+    </button>
+    ${open ? html`<div class="pop-menu pop-down">
+      <div class="pop-head"><span>Run on machine</span></div>
+      <div class="pop-list">
+        ${ms.length ? ms.map((m) => html`<button key=${m.id} class="pop-item" onClick=${() => { setSelectedMachine(m.id, true); setOpen(false); }}>
+          <span>${m.name || m.id}</span>${cur && cur.id === m.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
+        </button>`) : html`<div class="pop-item" style="opacity:.6">No machines connected</div>`}
+      </div>
+    </div>` : null}
+  </span>`;
+}
 
 // The new chat's project: where the next session starts.
 function ProjectChip() {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
+  const isHub = isHubSig.value;
   const all = projectsSig.value;
   const live = all.filter((p) => !p.archived && !p.missing);
   const cur = projectById(draftProjectSig.value);
-  const label = cur ? projectLabel(cur, all) : workspaceDisplayLabel(serverWsSig.value);
+  const fallbackLbl = isHub ? 'Default folder' : workspaceDisplayLabel(serverWsSig.value);
+  const label = cur ? projectLabel(cur, all) : fallbackLbl;
   return html`<span class="model-picker proj-chip" ref=${ref}>
-    <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? cur.path : serverWsSig.value}>
+    <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? cur.path : fallbackLbl}>
       <span class="opt-icon">${FOLDER_ICON}</span><span>${label}</span><span class="dd-chev">${CHEV_DOWN}</span>
     </button>
     ${open ? html`<div class="pop-menu pop-down">
       <div class="pop-head"><span>Start in project</span></div>
       <div class="pop-list">
         <button class=${'pop-item'} onClick=${() => { draftProjectSig.value = ''; setOpen(false); }}>
-          <span>${workspaceDisplayLabel(serverWsSig.value)} <span class="proj-parent">· server folder</span></span>${!cur ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
+          <span>${fallbackLbl}${isHub ? '' : html` <span class="proj-parent">· server folder</span>`}</span>${!cur ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
         </button>
         ${live.map((p) => html`<button key=${p.id} class="pop-item" title=${p.path} onClick=${() => { draftProjectSig.value = p.id; setOpen(false); }}>
           <span>${projectLabel(p, all)}</span>${cur && cur.id === p.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
         </button>`)}
       </div>
-      <div class="pop-sep"></div>
-      <button class="pop-item" onClick=${() => { setOpen(false); openNewProjectDrawer(); }}><span>+ New project from folder…</span></button>
+      ${isHub ? null : html`<div class="pop-sep"></div><button class="pop-item" onClick=${() => { setOpen(false); openNewProjectDrawer(); }}><span>+ New project from folder…</span></button>`}
     </div>` : null}
   </span>`;
 }
@@ -3531,7 +3617,7 @@ async function loadSessions() {
     document.body.appendChild(hc);
     renderUI(html`<${SessionHoverCard}/>`, hc);
     renderUI(html`<${ProjectPicker}/>`, el('project-picker'));
-    renderUI(html`<${ProjectChip}/>`, el('project-chip'));
+    renderUI(html`<${MachineChip}/><${ProjectChip}/>`, el('project-chip'));
   }
   loadProjects();
   activeSidSig.value = state.sid;
@@ -3588,6 +3674,13 @@ async function ensureSession(pushUrl) {
       effort: state.draftEffort || state.serverEffort || '',
       provider: state.draftModel ? state.draftProvider || '' : '',
     };
+    if (isHubSig.value) {
+      if (!selectedMachineSig.value) {
+        state.creatingSession = null;
+        return null;
+      }
+      payload.machine = selectedMachineSig.value;
+    }
     const dp = projectById(draftProjectSig.value);
     if (dp) {
       payload.workspace = dp.path;
