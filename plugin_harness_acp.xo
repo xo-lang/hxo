@@ -23,6 +23,7 @@ pub struct AcpLiveSession {
   pub ext_session_id: Str
   pub cmd_sig: Str
   pub supports_load: Bool = false
+  pub current_model: Mutex[Str]
   pub next_id: Atomic[Int]
   pub alive: Atomic[Bool]
 }
@@ -346,6 +347,7 @@ fn acp_ensure_session(
     ext_session_id: ext_sid,
     cmd_sig: cmd_sig,
     supports_load: supports_load,
+    current_model: Mutex.new(""),
     next_id: next_id,
     alive: Atomic.new(true),
   }
@@ -354,6 +356,80 @@ fn acp_ensure_session(
     0
   })
   Ok(live)
+}
+
+/// Extract model IDs advertised by an ACP `session/new` response
+/// (`result.models.availableModels[*].modelId`, falling back to `configOptions`).
+pub fn acp_extract_available_models(res_v: json.Value) -> List[Str] {
+  var out: List[Str] = []
+  match res_v.get("models") {
+    Some(mv) => {
+      match mv.get("availableModels") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            let mid = ambient.get_str(x, "modelId").trim()
+            if mid != "" && !out.contains(mid) { out.push(mid) }
+          }
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  if !out.is_empty() { return out }
+  match res_v.get("configOptions") {
+    Some(json.Value.List(opts)) => {
+      for co in opts {
+        if ambient.get_str(co, "id").trim() == "model" {
+          match co.get("options") {
+            Some(json.Value.List(xs)) => {
+              for x in xs {
+                let val = ambient.get_str(x, "value").trim()
+                if val != "" && !out.contains(val) { out.push(val) }
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Probe the configured ACP server (`initialize` + `session/new`) to discover
+/// its live available models for `/model`.
+pub fn acp_discover_models(
+  os: Os,
+  cfg: HxoConfig,
+) -> List[Str] ! Str uses (clock, env, fs, proc) {
+  let (prog, args) = resolve_acp_command(cfg)
+  let ws = if cfg.workspace.trim() != "" { cfg.workspace.trim() } else { "." }
+  var cmd = os.proc.cmd(prog, args).dir(ws)
+  for (k, v) in cfg.env {
+    cmd = cmd.set_env(k, v)
+  }
+  let child = cmd.spawn() ?? e => return Err("spawn acp probe '${prog}': ${e}")
+  defer {
+    child.kill()
+    let _ = child.wait().ignore_err("wait acp probe child")
+  }
+  let init_params = ambient.jobj([
+    ("protocolVersion", ambient.jint(ACP_PROTOCOL_VERSION)),
+    ("clientCapabilities", ambient.jobj([])),
+    ("clientInfo", ambient.jobj([
+      ("name", ambient.jstr("hxo")),
+      ("version", ambient.jstr("0.1.0")),
+    ])),
+  ])
+  let _ = acp_rpc_call(child, os.clock, 1, "initialize", init_params, 10000)?
+  let new_params = ambient.jobj([
+    ("cwd", ambient.jstr(ws)),
+    ("mcpServers", ambient.jlist([])),
+  ])
+  let new_res = acp_rpc_call(child, os.clock, 2, "session/new", new_params, 10000)?
+  Ok(acp_extract_available_models(new_res))
 }
 
 /// Explicit `start` action for the ACP harness (initializes & creates/loads session).
@@ -528,6 +604,24 @@ pub fn run_acp_turn(
     None => Atomic.new(false)
   }
   let live = acp_ensure_session(os, st, hb, req.sid, req.workspace, req.acp_session_id, req.cfg)?
+  // Apply selected model via ACP `session/set_model` when a specific model ID is chosen.
+  let want_model = req.cfg.model.trim()
+  if want_model != "" && want_model != "antigravity" && want_model != "qwen4" {
+    let cur_m = live.current_model.with(fn(m: Str) -> Str { m })
+    if want_model != cur_m {
+      let sm_id = live.next_id.add(1)
+      let sm_params = ambient.jobj([
+        ("sessionId", ambient.jstr(live.ext_session_id)),
+        ("modelId", ambient.jstr(want_model)),
+      ])
+      match acp_rpc_call(live.child, os.clock, sm_id, "session/set_model", sm_params, 10000) {
+        Ok(_) => {
+          let _ = live.current_model.with(fn(var m: Str) -> Int { m = want_model; 0 })
+        }
+        Err(_) => {}
+      }
+    }
+  }
   let prompt_id = live.next_id.add(1)
   let prompt_params = ambient.jobj([
     ("sessionId", ambient.jstr(live.ext_session_id)),

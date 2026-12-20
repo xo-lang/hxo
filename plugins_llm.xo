@@ -270,7 +270,7 @@ pub fn claude_code_preset_plugin() -> ambient.PluginSpec {
     name: "claude-code",
     aliases: ["claudecode", "claude-sub"],
     description: "Claude Code CLI (subscription via local claude)",
-    llm_url: "",
+    llm_url: "stdio://claude",
     api_format: "harness-claude",
     model: "claude-sonnet-4-6",
     models: [
@@ -294,7 +294,7 @@ pub fn antigravity_preset_plugin() -> ambient.PluginSpec {
     name: "antigravity",
     aliases: ["agy", "acp"],
     description: "Antigravity ACP harness (via local agy acp)",
-    llm_url: "",
+    llm_url: "stdio://acp",
     api_format: "harness-acp",
     model: "antigravity",
     models: ["antigravity"],

@@ -1873,7 +1873,20 @@ pub fn discover_all_authenticated_models(
   var n_prov = 0
   let auth_ps = authenticated_llm_presets(env, cur, rt)
   for p in auth_ps {
-    if p.harness.trim() != "" { continue }
+    if p.harness.trim() != "" {
+      if p.harness == "acp" {
+        let cached_p = cur.fetched_by_provider.get(p.name) ?? []
+        if !force && !cached_p.is_empty() { continue }
+        let live = discover_harness_models(rt, cur, "acp")
+        if !live.is_empty() {
+          cur.fetched_by_provider.put(p.name, live)
+          if p.name == cur.provider { cur.fetched_models = live }
+          total = total + live.len()
+          n_prov = n_prov + 1
+        }
+      }
+      continue
+    }
     let cached_p = cur.fetched_by_provider.get(p.name) ?? []
     let already = if p.name == cur.provider {
       !cur.fetched_models.is_empty() || !cached_p.is_empty()
@@ -2330,6 +2343,16 @@ pub fn apply_login_command(
     } else {
       "active in session (HOME unset)"
     }
+    var fetched_note = ""
+    if pr.harness == "acp" {
+      let live = discover_harness_models(rt, cur, "acp")
+      if !live.is_empty() {
+        cur.fetched_models = live
+        cur.fetched_by_provider.put(pr.name, live)
+        if cur.model == "antigravity" || cur.model == "" { cur.model = live[0] }
+        fetched_note = " · discovered ${live.len()} models"
+      }
+    }
     write_cfg_box(cfg_box, cur)
     st.set_session_model(sid, cur.provider, cur.model)
     st.set_session_harness(sid, normalize_harness_name(cur.harness))
@@ -2340,7 +2363,7 @@ pub fn apply_login_command(
     } else {
       "uses local Antigravity ACP (${found_bin}); run 'agy acp --login' if not signed in; appears in /model"
     }
-    return (true, "Logged in to ${pr.name} (${hint}; ${auth_note}) · model=${cur.model}")
+    return (true, "Logged in to ${pr.name} (${hint}; ${auth_note}) · model=${cur.model}${fetched_note}")
   }
   var save_key = raw_key
   var extra_env: Map[Str, Str] = {}

@@ -597,3 +597,17 @@ test "harness: claude AskUserQuestion control_request bridges through Hxo questi
   let answers_v = updated.get("answers") ?? fault("missing answers")
   expect(ambient.get_str(answers_v, "What would you like to work on?")) == "Run tests"
 }
+
+test "harness: ACP model discovery extracts availableModels and preset llm_url uses stdio://" {
+  let raw = "{\"sessionId\":\"s1\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\",\"name\":\"Gemini Neon (High)\"},{\"modelId\":\"claude-opus-5-5-high\",\"name\":\"Claude Opus 5.5 (High)\"}]}}"
+  let v = json.parse_value(raw) ?? _ => fault("bad json")
+  expect(acp_extract_available_models(v)) == ["gemini-4-neon-high", "claude-opus-5-5-high"]
+
+  let rt = ambient.new_ambient({})
+  defer { rt.shutdown() }
+  mount_builtin_llm_presets(rt)
+  let ag = find_llm_preset(rt, "antigravity") ?? fault("missing antigravity")
+  let cl = find_llm_preset(rt, "claude-code") ?? fault("missing claude-code")
+  expect(ag.llm_url) == "stdio://acp"
+  expect(cl.llm_url) == "stdio://claude"
+}

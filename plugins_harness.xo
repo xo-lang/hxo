@@ -218,6 +218,7 @@ pub fn decode_harness_config_json(v: json.Value) -> HxoConfig {
 pub enum HarnessOp {
   SendTurn(req: HarnessTurnReq, reply: Chan[Result[HarnessTurnResult, Str]])
   Start(harness: Str, sid: Str, cfg: HxoConfig, reply: Chan[Result[json.Value, Str]])
+  DiscoverModels(harness: Str, cfg: HxoConfig, reply: Chan[Result[List[Str], Str]])
   RespondApproval(harness: Str, sid: Str, approval_id: Str, allowed: Bool, note: Str, reply: Chan[Result[json.Value, Str]])
   Cancel(harness: Str, sid: Str, reply: Chan[Result[json.Value, Str]])
   Stop
@@ -253,6 +254,20 @@ pub fn dispatch_harness_bridge_req(
     let rch: Chan[Result[json.Value, Str]] = Chan.new(1)
     hb.ch.send(HarnessOp.Start(harness: harness_name, sid: sid, cfg: cfg, reply: rch))
     return rch.recv() ?? Err("harness bridge closed")
+  }
+  if action == "discover_models" {
+    let cfg = decode_harness_config_json(req.get("config") ?? ambient.jobj([]))
+    let rch: Chan[Result[List[Str], Str]] = Chan.new(1)
+    hb.ch.send(HarnessOp.DiscoverModels(harness: harness_name, cfg: cfg, reply: rch))
+    match rch.recv() {
+      Some(Ok(ms)) => {
+        var vals: List[json.Value] = []
+        for m in ms { vals.push(ambient.jstr(m)) }
+        return Ok(ambient.jobj([("models", ambient.jlist(vals))]))
+      }
+      Some(Err(e)) => return Err(e)
+      None => return Err("harness bridge closed")
+    }
   }
   if action == "respond_approval" {
     let sid = ambient.get_str(req, "session_id")
@@ -536,6 +551,17 @@ pub fn run_harness_bridge(
             let _ = reply.try_send(Ok(ambient.jobj([("harness", ambient.jstr(h)), ("ok", ambient.jbool(true))])))
           }
         }
+        Some(HarnessOp.DiscoverModels(harness, cfg, reply)) => {
+          let h = normalize_harness_name(harness)
+          if h == "acp" {
+            sc.spawn(fn() {
+              let res = acp_discover_models(os, cfg)
+              let _ = reply.try_send(res)
+            })
+          } else {
+            let _ = reply.try_send(Ok([]))
+          }
+        }
         Some(HarnessOp.RespondApproval(_harness, sid, aid, allowed, note, reply)) => {
           let resolved_tool = st.resolve_approval(sid, aid, allowed, note)
           let _ = reply.try_send(Ok(ambient.jobj([("approval_id", ambient.jstr(aid)), ("resolved", ambient.jbool(resolved_tool != "")), ("tool", ambient.jstr(resolved_tool))])))
@@ -563,6 +589,37 @@ pub fn run_harness_bridge(
         }
       }
     }
+  }
+}
+
+/// Query a mounted harness plugin (`harness:<name>`) for its live available models.
+pub fn discover_harness_models(
+  rt: ambient.Ambient,
+  cfg: HxoConfig,
+  harness_name: Str,
+) -> List[Str] uses sync {
+  let canon = normalize_harness_name(harness_name)
+  let req = ambient.jobj([
+    ("action", ambient.jstr("discover_models")),
+    ("config", encode_harness_config_json(cfg)),
+  ])
+  match rt.call_service("${HARNESS_SERVICE_PREFIX}${canon}", req) {
+    Ok(v) => {
+      var out: List[Str] = []
+      match v.get("models") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            match x {
+              json.Value.Str(s) => if s.trim() != "" { out.push(s.trim()) }
+              _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+      out
+    }
+    Err(_) => []
   }
 }
 
