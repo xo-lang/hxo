@@ -1262,6 +1262,14 @@ pub fn build_effort_picker(current: Str, auto_level: Str = "") -> tui.PickerMenu
 }
 
 fn att_open_model_picker(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, refresh: Bool) uses (net.dial, stdio, sync) {
+  let sub = if refresh { "Refreshing live models across logged-in providers…" } else { "Discovering models across logged-in providers…" }
+  scr.set_picker(os.stdio, pal, Some(tui.PickerMenu{
+    title: "Select model",
+    subtitle: sub,
+    items: [],
+    footer_hint: "Loading…",
+    empty_label: "⠋ Loading models…",
+  }))
   let q = if refresh { "?refresh=1" } else { "" }
   match att_get(os, sh, "/models${q}", 30000) {
     Some(v) => {
@@ -1353,8 +1361,10 @@ fn att_stop_task(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared,
 }
 
 fn att_login(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, prov: Str, key: Str) uses (net.dial, stdio, sync) {
+  scr.set_activity(os.stdio, pal, "⠋ Logging in to ${prov}…", "")
   let sid = att_sid(sh)
   let (code, v) = att_post(os, sh, "/sessions/${sid}/login", ambient.jobj([("provider", ambient.jstr(prov)), ("key", ambient.jstr(key))]))
+  scr.set_activity(os.stdio, pal, "", "")
   if code == 200 {
     emit_tui_cmd_output(os.stdio, scr, pal, ambient.get_str(v, "output"), ambient.get_bool(v, "ok", true))
     att_refresh_slash(os, scr, sh)

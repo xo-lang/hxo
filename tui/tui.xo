@@ -1631,6 +1631,8 @@ pub struct PickerMenu {
   /// Optional live search bar shown above the list (e.g. `/model` filter).
   pub show_search: Bool = false
   pub search: Str = ""
+  /// Optional placeholder shown when `items` is empty (e.g. `"⠋ Loading models…"`).
+  pub empty_label: Str = ""
 }
 
 /// `s` broken at spaces into lines of at most `w` columns (a word longer
@@ -2144,7 +2146,13 @@ fn build_picker_ansi(st: TuiState, pm0: PickerMenu, pal: CliPalette) -> Str {
 
   let n = pm.items.len()
   if n == 0 {
-    let empty_msg = if pm.search != "" { "(no matches for '${picker_one_line(pm.search)}')" } else { "(no options available)" }
+    let empty_msg = if pm.empty_label != "" {
+      picker_one_line(pm.empty_label)
+    } else if pm.search != "" {
+      "(no matches for '${picker_one_line(pm.search)}')"
+    } else {
+      "(no options available)"
+    }
     sb.write("\r\n\r\x1b[2K    ${pal.muted}${empty_msg}${pal.reset}")
     lines_after_rule = lines_after_rule + 1
   } else {
