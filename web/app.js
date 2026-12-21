@@ -4056,6 +4056,8 @@ async function ensureSession(pushUrl) {
     state.creatingSession = null;
     if (!r.ok) return null;
     const sid = r.data.id;
+    state.sessMeta = r.data;
+    syncComposerOpts();
     selectSession(sid, !!pushUrl, true);
     await loadSessions();
     return sid;

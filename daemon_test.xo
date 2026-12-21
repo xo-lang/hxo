@@ -439,3 +439,43 @@ test "GET /machine/info and enriched GET /health return version, os, arch, works
   }, os)
   expect(rc) == 0
 }
+
+test "POST /sessions sets harness from provider preset (antigravity / claude-code)" uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_sess_harness_${o.clock.now().unix_millis()}"
+    let ws = "${base}/w"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let _ = rt.mount(antigravity_preset_plugin()) ?? e => fault(e)
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let st = new_session_store("${base}/sessions", base)
+    let cfg = HxoConfig{
+      workspace: ws,
+      provider: "xollm",
+      model: "mistral5-nano",
+      models: ["mistral5-nano"],
+    }
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "", None, false, None, None, None, None, false)
+
+    let resp = r.call(http.new_request(
+      "POST",
+      "http://127.0.0.1/sessions",
+      {"Content-Type": "application/json"},
+      "{\"provider\":\"antigravity\",\"model\":\"gemini-4-neon-medium\",\"effort\":\"medium\"}".bytes(),
+    ))
+    expect(resp.status) == 201
+    let v = json.parse_value(resp.body.to_str_lossy()) ?? e => fault("${e}")
+    let sid = ambient.get_str(v, "id")
+    expect(sid != "") == true
+    let s = st.get_session(sid) ?? fault("missing created session")
+    expect(s.provider) == "antigravity"
+    expect(s.model) == "gemini-4-neon-medium"
+    expect(s.harness) == "acp"
+
+    rt.shutdown()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

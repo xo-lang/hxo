@@ -197,6 +197,17 @@ pub fn (h: TunnelHub) owner_of(sid: Str, now_ms: Int, refresh: Bool = true) -> T
   h.owner_of(sid, now_ms, false)
 }
 
+/// Immediately record that tunnel `t` owns session `sid` (e.g. right after
+/// forwarding `POST /sessions` to `t`) and clear any cached miss for `sid`.
+pub fn (h: TunnelHub) claim_owned(t: Tunnel, sid: Str) uses sync {
+  let id = sid.trim()
+  if id == "" { return }
+  t.owned.with(fn(var xs: List[Str]) {
+    if !xs.contains(id) { xs.push(id) }
+  })
+  h.misses.with(fn(var m: Map[Str, Int]) { let _ = m.remove(id) })
+}
+
 /// Asks every CLI which sessions it owns; returns their summaries.
 /// When `device_names` is provided (mapping `device_id` -> approved `Device.name`),
 /// it overrides the tunnel's cached name as the authoritative `remote_control` label.
