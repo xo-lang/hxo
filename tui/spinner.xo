@@ -3,13 +3,50 @@
 // rotating contextual tips for the CLI TUI.
 
 pub const THINK_ICONS: List[Str] = ["⋆", "✴", "✺", "✻"]
+pub const WIN_THINK_ICONS: List[Str] = ["·", "+", "*", "+"]
 
 /// Spinning 6-dot Braille frames (`⠾ ⠷ ⠯ ⠟ ⠻ ⠽`) rotating clockwise around a 2x3 cell.
 pub const BRAILLE_SPINNER_FRAMES: List[Str] = ["⠾", "⠷", "⠯", "⠟", "⠻", "⠽"]
+pub const WIN_SPINNER_FRAMES: List[Str] = ["|", "/", "-", "\\"]
+
+pub fn is_windows_tui() -> Bool {
+  target.os == TargetOs.Windows
+}
+
+pub fn think_icons_for(windows: Bool) -> List[Str] {
+  if windows { WIN_THINK_ICONS } else { THINK_ICONS }
+}
+
+pub fn spinner_frames_for(windows: Bool) -> List[Str] {
+  if windows { WIN_SPINNER_FRAMES } else { BRAILLE_SPINNER_FRAMES }
+}
+
+pub fn dot_glyph_for(windows: Bool) -> Str {
+  if windows { "•" } else { "⏺" }
+}
+
+pub fn thought_glyph_for(windows: Bool) -> Str {
+  if windows { "*" } else { "✻" }
+}
+
+pub fn branch_glyph_for(windows: Bool) -> Str {
+  if windows { "└" } else { "⎿" }
+}
+
+pub fn dot_glyph() -> Str { dot_glyph_for(is_windows_tui()) }
+pub fn thought_glyph() -> Str { thought_glyph_for(is_windows_tui()) }
+pub fn branch_glyph() -> Str { branch_glyph_for(is_windows_tui()) }
+
+pub fn think_icon_glyph(frame: Int) -> Str {
+  let icons = think_icons_for(is_windows_tui())
+  let idx = (if frame < 0 { -frame } else { frame }) % icons.len()
+  icons[idx]
+}
 
 pub fn braille_spinner_glyph(frame: Int) -> Str {
-  let idx = (if frame < 0 { -frame } else { frame }) % BRAILLE_SPINNER_FRAMES.len()
-  BRAILLE_SPINNER_FRAMES[idx]
+  let frames = spinner_frames_for(is_windows_tui())
+  let idx = (if frame < 0 { -frame } else { frame }) % frames.len()
+  frames[idx]
 }
 
 pub const THINK_WORDS: List[Str] = [
@@ -197,7 +234,7 @@ pub fn format_spinner_line(
   pal: CliPalette,
   elapsed_label: Str = "",
 ) -> Str {
-  let icon = THINK_ICONS[frame % THINK_ICONS.len()]
+  let icon = think_icon_glyph(frame)
   let head = render_shimmer_text(frame, "${icon} ${word}...", pal.ansi)
   var parts: List[Str] = []
   if detail != "" {
@@ -220,7 +257,7 @@ pub fn format_tip_subline(tip: Str, pal: CliPalette) -> Str {
   if tip == "" {
     return ""
   }
-  "  ${pal.muted}⎿  Tip: ${tip}${pal.reset}"
+  "  ${pal.muted}${branch_glyph()}  Tip: ${tip}${pal.reset}"
 }
 
 /// Convert a present-participle Claude verb into its past-tense summary form
@@ -308,5 +345,5 @@ pub fn format_done_line(
   if stopped_by != "" && stopped_by != "model" && stopped_by != "canceled" {
     parts.push(stopped_by)
   }
-  "${pal.muted}✻ ${parts.join(" · ")}${pal.reset}"
+  "${pal.muted}${thought_glyph()} ${parts.join(" · ")}${pal.reset}"
 }

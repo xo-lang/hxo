@@ -829,3 +829,33 @@ test "user profile sync: hub hello_event carries profile, fills empty local firs
     Ok(())
   }, os)) == 0
 }
+
+test "windows TUI: safe glyphs, CSI-u/modifyOtherKeys Ctrl+C decoding, and Ctrl+C state machine" {
+  // 1. Windows-safe glyphs avoid emoji/dingbats (⏺, ✴, ✻, ⎿, braille).
+  expect(tui.dot_glyph_for(true)) == "•"
+  expect(tui.dot_glyph_for(false)) == "⏺"
+  expect(tui.thought_glyph_for(true)) == "*"
+  expect(tui.thought_glyph_for(false)) == "✻"
+  expect(tui.branch_glyph_for(true)) == "└"
+  expect(tui.branch_glyph_for(false)) == "⎿"
+  expect(tui.think_icons_for(true)) == ["·", "+", "*", "+"]
+  expect(tui.spinner_frames_for(true)) == ["|", "/", "-", "\\"]
+
+  // 2. Raw 0x03 and CSI-u / modifyOtherKeys Ctrl+C sequences all decode to KeyEvent.CtrlC.
+  var p = tui.RawKeyParser{}
+  for raw in ["\x03", "\x1b[99;5u", "\x1b[67;5u", "\x1b[99;5:1u", "\x1b[27;5;99~", "\x1b[27;5;67~"] {
+    let ks = p.feed(raw.bytes())
+    expect(ks.len()) == 1
+    match ks[0] {
+      tui.KeyEvent.CtrlC => {}
+      _ => fault("expected KeyEvent.CtrlC for sequence")
+    }
+  }
+
+  // 3. Ctrl+C state machine never silently does nothing.
+  expect(next_ctrlc_action(true, true, 0, 1000)) == CtrlCAction.CancelTurn
+  expect(next_ctrlc_action(false, false, 0, 1000)) == CtrlCAction.ClearEditorAndWarn
+  expect(next_ctrlc_action(false, true, 0, 1000)) == CtrlCAction.WarnExit
+  expect(next_ctrlc_action(false, true, 1000, 2200)) == CtrlCAction.Exit
+  expect(next_ctrlc_action(false, true, 1000, 5000)) == CtrlCAction.WarnExit
+}

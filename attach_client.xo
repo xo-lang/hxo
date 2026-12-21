@@ -657,6 +657,26 @@ fn att_live_done(os: Os, sh: AttShared, status: Str) uses (clock, sync) {
   })
 }
 
+pub enum CtrlCAction {
+  CancelTurn
+  ClearEditorAndWarn
+  WarnExit
+  Exit
+} derive Eq
+
+/// Pure state-machine step for Ctrl+C in the TUI so it never silently does nothing:
+/// - busy -> cancel running turn
+/// - non-empty editor -> clear editor and show "Press Ctrl+C again to exit"
+/// - empty editor -> first press warns, second press within 2500ms exits
+pub fn next_ctrlc_action(busy: Bool, editor_empty: Bool, last_ctrlc_ms: Int, now_ms: Int) -> CtrlCAction {
+  if busy { return CtrlCAction.CancelTurn }
+  if !editor_empty { return CtrlCAction.ClearEditorAndWarn }
+  if last_ctrlc_ms > 0 && now_ms - last_ctrlc_ms <= 2500 {
+    return CtrlCAction.Exit
+  }
+  CtrlCAction.WarnExit
+}
+
 fn att_live_clear(sh: AttShared) uses sync {
   let _ = sh.live.with(fn(var l: AttLive) -> Int { l = AttLive{}; 0 })
 }
@@ -763,7 +783,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
       let _ = sh.last_thinking.with(fn(var lt: (Int, Str)) -> Int { lt = (secs, txt); 0 })
     }
     let tl = format_thought_line(secs, txt != "")
-    if tl != "" { att_note(io, scr, pal, r, "${pal.muted}✻${pal.reset} ", "${pal.muted}${tl}${pal.reset}") }
+    if tl != "" { att_note(io, scr, pal, r, "${pal.muted}${tui.thought_glyph()}${pal.reset} ", "${pal.muted}${tl}${pal.reset}") }
   } else if kind == "text" {
     if !r.saw_stream && msg != "" {
       if r.after_tool {
@@ -2369,9 +2389,46 @@ fn run_attached_tui(
   }
 
   let tui_alive = Atomic.new(true)
+  let sig_ch = os.proc.notify([Signal.Interrupt])
+  defer { os.proc.stop_notify(sig_ch) }
   scope asc {
     asc.spawn(fn() { att_ticker(os, scr, pal, sh, tui_alive) })
     asc.spawn(fn() { att_event_loop(os, scr, pal, sh, tui_alive) })
+    // Fallback for consoles (notably Windows ConPTY/PowerShell) that deliver Ctrl+C
+    // as Signal.Int rather than raw 0x03 byte.
+    asc.spawn(fn() {
+      var sig_last_ms = 0
+      while tui_alive.get() {
+        select {
+          _ = sig_ch.recv() => {
+            if !tui_alive.get() { break }
+            let now = os.clock.now().unix_millis()
+            match next_ctrlc_action(sh.busy.get(), scr.editor_is_empty(), sig_last_ms, now) {
+              CtrlCAction.CancelTurn => {
+                let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${att_sid(sh)}/cancel", "{}").ignore_err("sigint cancel")
+                sig_last_ms = 0
+                if !sh.canceling.swap(true) {
+                  scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+                }
+              }
+              CtrlCAction.ClearEditorAndWarn => {
+                scr.clear_editor(os.stdio, pal)
+                sig_last_ms = now
+                scr.set_status_line2(os.stdio, pal, "Press Ctrl+C again to exit")
+              }
+              CtrlCAction.WarnExit => {
+                sig_last_ms = now
+                scr.set_status_line2(os.stdio, pal, "Press Ctrl+C again to exit")
+              }
+              CtrlCAction.Exit => {
+                att_exit_cleanly(os, scr, pal, sh, "Exited.")
+              }
+            }
+          }
+          after 100ms => {}
+        }
+      }
+    })
     // Without a daemon (which checks every 6 hours), the terminal checks for
     // updates itself, at most once a day; the banner shows it next start.
     if self_hosted && upd_mode != "off" && own_build_id() != "" && os.clock.now().unix_millis() - load_update_state(os).checked_ms > UPDATE_CLI_CHECK_EVERY_MS {
@@ -2501,23 +2558,28 @@ fn run_attached_tui(
             }
           }
           tui.KeyEvent.CtrlC => {
-            if sh.busy.get() {
-              let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")
-              last_ctrlc_ms = 0
-              if !sh.canceling.swap(true) {
-                scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+            let now = os.clock.now().unix_millis()
+            match next_ctrlc_action(sh.busy.get(), scr.editor_is_empty(), last_ctrlc_ms, now) {
+              CtrlCAction.CancelTurn => {
+                let _ = daemon_http_json(os.net, "POST", "${base_url}/sessions/${kb_sid}/cancel", "{}").ignore_err("remote cancel")
+                last_ctrlc_ms = 0
+                if !sh.canceling.swap(true) {
+                  scr.println(os.stdio, pal, "${pal.warn}✕ canceling active run...${pal.reset}")
+                }
               }
-            } else if !scr.editor_is_empty() {
-              scr.clear_editor(os.stdio, pal)
-              last_ctrlc_ms = 0
-            } else {
-              let now = os.clock.now().unix_millis()
-              if last_ctrlc_ms > 0 && now - last_ctrlc_ms <= 2500 {
+              CtrlCAction.ClearEditorAndWarn => {
+                scr.clear_editor(os.stdio, pal)
+                last_ctrlc_ms = now
+                scr.set_status_line2(os.stdio, pal, "Press Ctrl+C again to exit")
+              }
+              CtrlCAction.WarnExit => {
+                last_ctrlc_ms = now
+                scr.set_status_line2(os.stdio, pal, "Press Ctrl+C again to exit")
+              }
+              CtrlCAction.Exit => {
                 should_quit = true
                 break
               }
-              last_ctrlc_ms = now
-              scr.set_status_line2(os.stdio, pal, "ctrl+c again to exit")
             }
           }
           tui.KeyEvent.Paste(text: ptxt) => {
