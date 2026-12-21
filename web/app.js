@@ -2828,6 +2828,91 @@ function modelChoiceKey(prov, model) {
   return `${prov || ''}|${model || ''}`;
 }
 
+const EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh)$/i;
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh'];
+
+function parseEffortVariant(model) {
+  const m = String(model || '').match(EFFORT_SUFFIX_RE);
+  if (!m) return null;
+  return { base: m[1], effort: m[2].toLowerCase() };
+}
+
+function formatEffortLabel(e) {
+  const v = String(e || '').toLowerCase();
+  if (!v) return '';
+  if (v === 'xhigh') return 'XHigh';
+  return v[0].toUpperCase() + v.slice(1);
+}
+
+// Collapse sibling effort-suffixed models within each provider (e.g.
+// gemini-4-neon-{low,medium,high,xhigh} -> one "gemini-4-neon" family)
+// whenever a provider exposes 2+ effort levels for the same base model.
+function buildModelFamilies(allChoices) {
+  const rawGroups = [];
+  const byProv = {};
+  for (const c of allChoices) {
+    const k = c.provider || '';
+    if (!byProv[k]) { byProv[k] = { provider: k, models: [] }; rawGroups.push(byProv[k]); }
+    if (!byProv[k].models.includes(c.model)) byProv[k].models.push(c.model);
+  }
+  const groups = [];
+  const entryByKey = {};
+  const variantToEntry = {};
+  for (const rg of rawGroups) {
+    const prov = rg.provider;
+    const baseCounts = {};
+    for (const m of rg.models) {
+      const p = parseEffortVariant(m);
+      if (p) baseCounts[p.base] = (baseCounts[p.base] || 0) + 1;
+    }
+    const entries = [];
+    const familyByBase = {};
+    for (const m of rg.models) {
+      const p = parseEffortVariant(m);
+      if (p && baseCounts[p.base] >= 2) {
+        let fam = familyByBase[p.base];
+        if (!fam) {
+          fam = { provider: prov, base: p.base, model: p.base, variants: {}, levels: [] };
+          familyByBase[p.base] = fam;
+          entries.push(fam);
+        }
+        fam.variants[p.effort] = m;
+      } else {
+        entries.push({ provider: prov, base: m, model: m, variants: null, levels: null });
+      }
+    }
+    for (const ent of entries) {
+      if (ent.variants) {
+        ent.levels = EFFORT_ORDER.filter((lv) => !!ent.variants[lv]);
+        for (const lv of ent.levels) {
+          variantToEntry[modelChoiceKey(prov, ent.variants[lv])] = { entry: ent, effort: lv };
+        }
+      } else {
+        variantToEntry[modelChoiceKey(prov, ent.model)] = { entry: ent, effort: '' };
+      }
+      entryByKey[modelChoiceKey(prov, ent.base)] = ent;
+    }
+    groups.push({ provider: prov, entries });
+  }
+  return { groups, entryByKey, variantToEntry };
+}
+
+function pickVariantForEffort(ent, wantEff) {
+  if (!ent.variants) return { model: ent.model, effort: wantEff || '' };
+  const pref = [wantEff, 'medium', 'high', 'low', 'xhigh'].filter(Boolean);
+  for (const lv of pref) {
+    if (ent.variants[lv]) return { model: ent.variants[lv], effort: lv };
+  }
+  const lv = ent.levels[0];
+  return { model: ent.variants[lv], effort: lv };
+}
+
+function backendEffortFor(lv) {
+  if (lv === 'xhigh') return 'high';
+  if (lv === 'low' || lv === 'medium' || lv === 'high') return lv;
+  return '';
+}
+
 function ModelPicker() {
   const [open, setOpen] = useState(false);
   const [usage, setUsage] = useState(false);
@@ -2859,77 +2944,125 @@ function ModelPicker() {
   const cur = modelSig.value;
   const eff = effortSig.value;
   const curProv = providerSig.value;
-  // Group the choices by provider, keeping server order; make sure the
-  // current model shows even if the list does not have it.
-  const groups = [];
-  const byProv = {};
+  // Group choices by provider and collapse sibling effort-suffixed models.
   const choices = choicesSig.value.length ? choicesSig.value : modelsSig.value.map((m) => ({ provider: '', model: m }));
   const all = choices.some((c) => c.model === cur) || !cur ? choices : [{ provider: curProv, model: cur }, ...choices];
-  const allByKey = {};
-  for (const c of all) {
-    const k = c.provider || '';
-    if (!byProv[k]) { byProv[k] = { provider: k, models: [] }; groups.push(byProv[k]); }
-    if (!byProv[k].models.includes(c.model)) {
-      byProv[k].models.push(c.model);
-      allByKey[modelChoiceKey(k, c.model)] = { provider: k, model: c.model };
+  const { groups, entryByKey, variantToEntry } = buildModelFamilies(all);
+  const totalModels = groups.reduce((n, g) => n + g.entries.length, 0);
+
+  // Resolve the currently active model to its collapsed family (if any).
+  let activeHit = variantToEntry[modelChoiceKey(curProv, cur)];
+  if (!activeHit) {
+    for (const g of groups) {
+      const h = variantToEntry[modelChoiceKey(g.provider, cur)];
+      if (h) { activeHit = h; break; }
     }
   }
+  const activeEntry = activeHit ? activeHit.entry : null;
+  const curParsed = parseEffortVariant(cur);
+  const displayCur = activeEntry ? activeEntry.base : (curParsed ? curParsed.base : cur);
+  const activeEffort = (activeHit && activeHit.effort) || (curParsed ? curParsed.effort : '') || eff;
+  const effOptions = (activeEntry && activeEntry.levels) ? activeEntry.levels : ['low', 'medium', 'high'];
 
-  const togglePin = (key, e) => {
+  const resolveKeyToEntry = (k) => {
+    if (entryByKey[k]) return entryByKey[k];
+    if (variantToEntry[k]) return variantToEntry[k].entry;
+    return null;
+  };
+
+  const isPinnedEntry = (ent) => {
+    const baseKey = modelChoiceKey(ent.provider, ent.base);
+    if (pinned.includes(baseKey)) return true;
+    if (ent.variants) {
+      return ent.levels.some((lv) => pinned.includes(modelChoiceKey(ent.provider, ent.variants[lv])));
+    }
+    return false;
+  };
+
+  const togglePin = (ent, e) => {
     if (e) { e.stopPropagation(); e.preventDefault(); }
-    const next = pinned.includes(key) ? pinned.filter((x) => x !== key) : [key, ...pinned];
+    const baseKey = modelChoiceKey(ent.provider, ent.base);
+    const variantKeys = ent.variants ? ent.levels.map((lv) => modelChoiceKey(ent.provider, ent.variants[lv])) : [];
+    const wasPinned = isPinnedEntry(ent);
+    const cleaned = pinned.filter((x) => x !== baseKey && !variantKeys.includes(x));
+    const next = wasPinned ? cleaned : [baseKey, ...cleaned];
     setPinned(next);
     writeModelKeyList('hxo_pinned_models', next);
   };
 
-  const selectChoice = (m, prov) => {
-    const key = modelChoiceKey(prov, m);
-    const nextRecent = [key, ...recent.filter((x) => x !== key)].slice(0, 5);
+  const selectEntry = (ent) => {
+    const chosen = pickVariantForEffort(ent, activeEffort);
+    const baseKey = modelChoiceKey(ent.provider, ent.base);
+    const nextRecent = [baseKey, ...recent.filter((x) => x !== baseKey)].slice(0, 5);
     setRecent(nextRecent);
     writeModelKeyList('hxo_recent_models', nextRecent);
-    pickModel(m, '', prov);
+    pickModel(chosen.model, backendEffortFor(chosen.effort), ent.provider);
     setOpen(false);
     setUsage(false);
   };
 
+  const selectEffort = (lv) => {
+    if (activeEntry && activeEntry.variants && activeEntry.variants[lv]) {
+      pickModel(activeEntry.variants[lv], backendEffortFor(lv), activeEntry.provider);
+      return;
+    }
+    pickModel('', backendEffortFor(lv));
+  };
+
   // Build visible sections: Pinned + Recent (when unfiltered), then filtered provider groups.
   const qTerms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const matchesQuery = (prov, m) => {
+  const matchesQuery = (ent) => {
     if (!qTerms.length) return true;
-    const hay = `${prov || ''} ${m || ''}`.toLowerCase();
+    const extra = ent.variants ? Object.values(ent.variants).join(' ') : '';
+    const hay = `${ent.provider || ''} ${ent.base || ''} ${extra}`.toLowerCase();
     return qTerms.every((t) => hay.includes(t));
   };
 
   const sections = [];
   if (!qTerms.length && provFilter === 'all') {
-    const pinnedItems = pinned.map((k) => allByKey[k]).filter(Boolean);
+    const pinnedSeen = new Set();
+    const pinnedItems = [];
+    for (const k of pinned) {
+      const ent = resolveKeyToEntry(k);
+      if (!ent) continue;
+      const bk = modelChoiceKey(ent.provider, ent.base);
+      if (pinnedSeen.has(bk)) continue;
+      pinnedSeen.add(bk);
+      pinnedItems.push(ent);
+    }
     if (pinnedItems.length) {
       sections.push({ key: '__pinned__', label: 'Pinned', items: pinnedItems, showProvTag: groups.length > 1 });
     }
-    const pinnedSet = new Set(pinnedItems.map((c) => modelChoiceKey(c.provider, c.model)));
-    const recentItems = recent
-      .map((k) => allByKey[k])
-      .filter((c) => c && !pinnedSet.has(modelChoiceKey(c.provider, c.model)))
-      .slice(0, 4);
+    const recentSeen = new Set(pinnedSeen);
+    const recentItems = [];
+    for (const k of recent) {
+      const ent = resolveKeyToEntry(k);
+      if (!ent) continue;
+      const bk = modelChoiceKey(ent.provider, ent.base);
+      if (recentSeen.has(bk)) continue;
+      recentSeen.add(bk);
+      recentItems.push(ent);
+      if (recentItems.length >= 4) break;
+    }
     if (recentItems.length) {
       sections.push({ key: '__recent__', label: 'Recent', items: recentItems, showProvTag: groups.length > 1 });
     }
   }
   for (const g of groups) {
     if (provFilter !== 'all' && g.provider !== provFilter) continue;
-    const ms = g.models.filter((m) => matchesQuery(g.provider, m));
+    const ms = g.entries.filter((ent) => matchesQuery(ent));
     if (!ms.length) continue;
     sections.push({
       key: `prov:${g.provider}`,
       label: groups.length > 1 ? `${g.provider || 'default'} (${ms.length})` : '',
-      items: ms.map((m) => ({ provider: g.provider, model: m })),
+      items: ms,
       showProvTag: false,
     });
   }
 
   const flatItems = [];
   for (const sec of sections) {
-    for (const item of sec.items) flatItems.push({ ...item, secKey: sec.key });
+    for (const ent of sec.items) flatItems.push({ ent, secKey: sec.key });
   }
   const safeHi = flatItems.length ? Math.max(0, Math.min(hiIdx, flatItems.length - 1)) : -1;
 
@@ -2943,22 +3076,22 @@ function ModelPicker() {
     } else if (e.key === 'Enter') {
       if (safeHi >= 0 && flatItems[safeHi]) {
         e.preventDefault();
-        selectChoice(flatItems[safeHi].model, flatItems[safeHi].provider);
+        selectEntry(flatItems[safeHi].ent);
       }
     }
   };
 
   const u = usageSig.value;
-  const effLabel = eff ? eff[0].toUpperCase() + eff.slice(1) : '';
+  const effLabel = formatEffortLabel(activeEffort);
   let flatCounter = 0;
 
   return html`<span class="model-picker" ref=${ref}>
     <button class="composer-chip" title="Model, effort and usage" onClick=${() => { setOpen(!open); setUsage(false); }}>
-      <span>${cur || 'model'}</span>${effLabel ? html`<span class="chip-sub">${effLabel}</span>` : null}<span class="dd-chev">${CHEV_DOWN}</span>
+      <span>${displayCur || 'model'}</span>${effLabel ? html`<span class="chip-sub">${effLabel}</span>` : null}<span class="dd-chev">${CHEV_DOWN}</span>
     </button>
     ${open ? html`<div class="pop-menu">
-      <div class="pop-head"><span>Model (${all.length})</span><span>${state.sid ? 'this session' : 'new session'}</span></div>
-      ${all.length > 6 ? html`<div class="pop-search-wrap">
+      <div class="pop-head"><span>Model (${totalModels})</span><span>${state.sid ? 'this session' : 'new session'}</span></div>
+      ${totalModels > 6 ? html`<div class="pop-search-wrap">
         <input
           ref=${searchRef}
           class="pop-search"
@@ -2972,27 +3105,28 @@ function ModelPicker() {
         ${query ? html`<button type="button" class="pop-search-clear" aria-label="Clear search" onClick=${() => { setQuery(''); setHiIdx(0); if (searchRef.current) searchRef.current.focus(); }}>×</button>` : null}
       </div>` : null}
       ${groups.length > 1 ? html`<div class="pop-pills">
-        <button type="button" class=${'pop-pill' + (provFilter === 'all' ? ' active' : '')} onClick=${() => { setProvFilter('all'); setHiIdx(0); }}>All (${all.length})</button>
+        <button type="button" class=${'pop-pill' + (provFilter === 'all' ? ' active' : '')} onClick=${() => { setProvFilter('all'); setHiIdx(0); }}>All (${totalModels})</button>
         ${groups.map((g) => html`<button
           type="button"
           key=${g.provider}
           class=${'pop-pill' + (provFilter === g.provider ? ' active' : '')}
           onClick=${() => { setProvFilter(provFilter === g.provider ? 'all' : g.provider); setHiIdx(0); }}
-        >${g.provider || 'default'} (${g.models.length})</button>`)}
+        >${g.provider || 'default'} (${g.entries.length})</button>`)}
       </div>` : null}
       <div class="pop-list">${sections.length ? sections.map((sec) => html`<div key=${sec.key}>
         ${sec.label ? html`<div class="pop-group">${sec.label}</div>` : null}
-        ${sec.items.map((item) => {
+        ${sec.items.map((ent) => {
           const idx = flatCounter++;
-          const m = item.model;
-          const prov = item.provider;
-          const key = modelChoiceKey(prov, m);
-          const isPinned = pinned.includes(key);
-          const on = m === cur && (!curProv || !prov || prov === curProv);
+          const prov = ent.provider;
+          const key = modelChoiceKey(prov, ent.base);
+          const isPinned = isPinnedEntry(ent);
+          const on = activeEntry
+            ? (activeEntry.base === ent.base && activeEntry.provider === ent.provider)
+            : (ent.base === cur && (!curProv || !prov || prov === curProv));
           const isHi = qTerms.length > 0 && idx === safeHi;
-          return html`<div key=${`${sec.key}:${key}`} class=${'pop-item' + (isHi ? ' hi' : '')} role="button" tabindex="0" onClick=${() => selectChoice(m, prov)}>
-            <span class="pop-item-main" title=${m}>
-              <span>${m}${on && effLabel ? html` <span class="pop-sub-label">${effLabel}</span>` : null}</span>
+          return html`<div key=${`${sec.key}:${key}`} class=${'pop-item' + (isHi ? ' hi' : '')} role="button" tabindex="0" onClick=${() => selectEntry(ent)}>
+            <span class="pop-item-main" title=${ent.base}>
+              <span>${ent.base}${on && effLabel ? html` <span class="pop-sub-label">${effLabel}</span>` : null}</span>
             </span>
             <span class="pop-item-right">
               ${sec.showProvTag && prov ? html`<span class="pop-prov-tag">${prov}</span>` : null}
@@ -3001,15 +3135,15 @@ function ModelPicker() {
                 type="button"
                 class=${'pop-pin' + (isPinned ? ' pinned' : '')}
                 title=${isPinned ? 'Unpin model' : 'Pin model'}
-                aria-label=${isPinned ? `Unpin ${m}` : `Pin ${m}`}
-                onClick=${(e) => togglePin(key, e)}
+                aria-label=${isPinned ? `Unpin ${ent.base}` : `Pin ${ent.base}`}
+                onClick=${(e) => togglePin(ent, e)}
               >${isPinned ? '★' : '☆'}</button>
             </span>
           </div>`;
         })}
       </div>`) : html`<div class="pop-empty">No models match "${query}".</div>`}</div>
       <div class="pop-head"><span>Effort</span></div>
-      <div class="pop-row">${['low', 'medium', 'high'].map((e) => html`<button key=${e} class=${'btn btn-sm' + (e === eff ? ' btn-accent' : '')} onClick=${() => pickModel('', e)}>${e}</button>`)}</div>
+      <div class="pop-row">${effOptions.map((e) => html`<button key=${e} class=${'btn btn-sm' + (e === activeEffort ? ' btn-accent' : '')} onClick=${() => selectEffort(e)}>${e}</button>`)}</div>
       <div class="pop-sep"></div>
       <div style="position:relative;" onMouseEnter=${() => setUsage(true)} onMouseLeave=${() => setUsage(false)}>
         <button class=${'pop-item' + (usage ? ' open' : '')} onClick=${() => setUsage(!usage)}><span>◔ View usage</span><span class="pop-arrow">›</span></button>
