@@ -654,6 +654,12 @@ fn print_live_events(
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0
       os.stdio.eprintln("${pal.accent}⚙ [bg]${pal.reset} ${pal.muted}${ev.message}${pal.reset}")
+    } else if ev.kind == "phase" {
+      if ev.message.trim() != "" {
+        flush_cli_md(os, pal, md_buf, in_code)
+        streamed_turn = 0
+        os.stdio.eprintln("${pal.muted}⠋ ${ev.message}${pal.reset}")
+      }
     } else if ev.kind == "llm_retry" {
       flush_cli_md(os, pal, md_buf, in_code)
       streamed_turn = 0

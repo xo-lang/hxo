@@ -1044,16 +1044,6 @@ fn run_hxo_turn_held(
   if eff_harness != "native" {
     return run_harness_turn(os, rt, st, sid, user_prompt, cfg, eff_harness, image_paths)
   }
-  // Transparently re-launch an idle-unloaded hxo-managed `xollm serve` before sending the request.
-  if is_xollm_provider(cfg.provider, cfg) {
-    match ensure_xollm_before_turn(rt, cfg) {
-      Ok(_) => {}
-      Err(e) => {
-        st.push_event(os.clock, sid, "error", s0.turns, "xollm auto-loader: ${e}")
-        return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "xollm auto-loader: ${e}"}
-      }
-    }
-  }
   var s = s0
   s.status = "running"
   s.cancel_flag.set(false)
@@ -1083,6 +1073,32 @@ fn run_hxo_turn_held(
   }
   let _ = st.save_session_preserving_live(sid, s)
   st.push_event(os.clock, sid, "user", next_user_turn, truncate_head_tail(user_prompt, USER_EVENT_MAX_BYTES))
+
+  // Cold-start or transparently re-launch an idle-unloaded hxo-managed `xollm serve`
+  // AFTER emitting `"user"` so the TUI spinner starts immediately.
+  if is_xollm_provider(cfg.provider, cfg) {
+    let warm = xollm_is_warm_for_model(rt, cfg.model)
+    if !warm && cfg.model.trim() != "" {
+      st.push_event(os.clock, sid, "phase", next_user_turn, "Loading ${cfg.model} via xollm…")
+    }
+    match ensure_xollm_before_turn(rt, cfg) {
+      Ok(_) => {
+        if !warm && cfg.model.trim() != "" {
+          st.push_event(os.clock, sid, "phase", next_user_turn, "")
+        }
+      }
+      Err(e) => {
+        if !warm && cfg.model.trim() != "" {
+          st.push_event(os.clock, sid, "phase", next_user_turn, "")
+        }
+        s.status = "error"
+        let _ = st.save_session_preserving_live(sid, s)
+        st.push_event(os.clock, sid, "error", next_user_turn, "xollm auto-loader: ${e}")
+        st.push_event(os.clock, sid, "done", next_user_turn, "error")
+        return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "xollm auto-loader: ${e}"}
+      }
+    }
+  }
 
   // Keep Ambient spatial `mode` label synced with session mode (`ask` / `edit` / `plan`).
   rt.set_label("mode", s.mode)

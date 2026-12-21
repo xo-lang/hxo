@@ -788,6 +788,18 @@ pub fn touch_xollm_via_ambient(rt: ambient.Ambient, idle_minutes: Int = XOLLM_DE
   ])).ignore_err("touch xollm")
 }
 
+/// Fast in-memory check: true when the hxo-managed `xollm serve` is already
+/// running and serving `model` (so callers can skip emitting a "Loading..."
+/// phase indicator on warm Turn 2+).
+pub fn xollm_is_warm_for_model(rt: ambient.Ambient, model: Str) -> Bool uses sync {
+  let m = model.trim().to_lower()
+  if m == "" { return false }
+  match rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([("action", ambient.jstr("status"))])) {
+    Ok(v) => ambient.get_bool(v, "running", false) && ambient.get_str(v, "model_name").trim().to_lower() == m
+    Err(_) => false
+  }
+}
+
 /// Called right before sending a local-provider turn: if the managed `xollm serve`
 /// was unloaded due to idle timeout (or not yet started for this configured local
 /// model), transparently re-launches `xollm serve`, waits for `GET /v1/models`,

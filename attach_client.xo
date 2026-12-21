@@ -879,6 +879,14 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
     att_live_redraw(os, scr, pal, sh)
   } else if kind == "file_changes" {
     scr.println(io, pal, tui.format_file_changes_block(msg, pal, scr.cols()))
+  } else if kind == "phase" {
+    let now_ms = os.clock.now().unix_millis()
+    let line = sh.spin.with(fn(var sp: AttSpin) -> Str {
+      sp.detail = msg
+      let elapsed = if sp.start_ms > 0 { (now_ms - sp.start_ms) / 1000 } else { 0 }
+      tui.format_spinner_line(sp.frame, sp.word, sp.detail, elapsed, sp.live_tok, pal)
+    })
+    scr.set_activity(io, pal, line, "")
   } else if kind == "tool_progress" {
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = msg; 0 })
   } else if kind == "tool_done" {

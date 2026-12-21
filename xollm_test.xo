@@ -551,3 +551,82 @@ test "slash_command_timeout_ms: /model and /login allow 180s for cold local mode
   expect(slash_command_timeout_ms("/help")) == 15000
   expect(XOLLM_DEFAULT_READY_TIMEOUT_MS >= 180000) == true
 }
+
+test "xollm: xollm_is_warm_for_model tracks cold start, warm reuse, and idle unload" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_xollm_warm_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("rm tmp") }
+
+    let probe_ln = o.net.listen("127.0.0.1:0")?
+    let addr_str = probe_ln.addr()
+    probe_ln.close()
+    let colon_i = addr_str.find(":") ?? fault("bad addr")
+    let port = Int.parse(addr_str[colon_i + 1..addr_str.len()]) ?? fault("bad port")
+
+    let py_srv = [
+      "import http.server, json, os, signal, sys",
+      "args = sys.argv[1:]",
+      "host, port = args[2].split(':')",
+      "model_name = os.path.basename(args[1])",
+      "class H(http.server.BaseHTTPRequestHandler):",
+      "    def do_GET(self):",
+      "        body = json.dumps({'data': [{'id': model_name}]}).encode()",
+      "        self.send_response(200)",
+      "        self.send_header('Content-Type', 'application/json')",
+      "        self.end_headers()",
+      "        self.wfile.write(body)",
+      "    def log_message(self, *a): pass",
+      "srv = http.server.HTTPServer((host, int(port)), H)",
+      "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))",
+      "signal.signal(signal.SIGINT, lambda *a: os._exit(0))",
+      "srv.serve_forever()",
+    ].join("\n") + "\n"
+    let py_file = path.join(tmp, "mock_xollm.py")
+    let mock_bin = path.join(tmp, "mock_xollm.sh")
+    o.fs.write(py_file, py_srv.bytes())?
+    o.fs.write(mock_bin, "#!/bin/sh\nexec python3 \"${py_file}\" \"$@\"\n".bytes())?
+    let _ = o.proc.cmd("chmod", ["+x", mock_bin]).output()?
+
+    let m1_dir = path.join(tmp, "model-warm")
+    o.fs.create_dir_all(m1_dir)?
+    o.fs.write(path.join(m1_dir, "config.json"), "{}".bytes())?
+
+    let hxo_dir = path.join(tmp, "hxo-home")
+    o.fs.create_dir_all(hxo_dir)?
+
+    let rt = ambient.new_ambient({})
+    let xb = new_xollm_bridge(hxo_dir)
+    rt.mount(xollm_plugin(xb)) ?? e => fault(e)
+
+    let spec = LocalModelSpec{name: "model-warm", model_dir: m1_dir}
+    var cfg = HxoConfig{
+      provider: "xollm",
+      model: "model-warm",
+      xollm_bin: mock_bin,
+      xollm_port: port,
+      xollm_idle_minutes: 0,
+      local_models: [spec],
+    }
+
+    scope sc {
+      sc.spawn(fn() { run_xollm_bridge(o, xb, 0) })
+
+      // Before cold start: not warm -> kernel emits "Loading <model> via xollm…" phase event.
+      expect(xollm_is_warm_for_model(rt, "model-warm")) == false
+
+      let _ = ensure_xollm_before_turn(rt, cfg, 10000) ?? e => fault(e)
+      // Warm on Turn 2+: true for matching model, false for a different model.
+      expect(xollm_is_warm_for_model(rt, "model-warm")) == true
+      expect(xollm_is_warm_for_model(rt, "other-model")) == false
+
+      // After stop (or idle unload): false again.
+      expect(stop_xollm_via_ambient(rt)) == true
+      expect(xollm_is_warm_for_model(rt, "model-warm")) == false
+
+      xb.stop()
+    }
+    rt.shutdown()
+    Ok(())
+  }, os)) == 0
+}
