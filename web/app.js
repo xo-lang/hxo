@@ -4217,10 +4217,35 @@ async function resyncSession(sid) {
   }
   selectSession(sid, false, true, true);
 }
-// The phone woke up or the tab came back: a stream that ended while away is reopened.
+// The phone woke up or the tab came back: reopen any closed stream and
+// immediately refresh machines, conversations, and terminals (debounced).
+let lastResumeRefreshAt = 0;
+function refreshAppStateOnResume() {
+  if (document.visibilityState === 'hidden') return;
+  const now = Date.now();
+  if (now - lastResumeRefreshAt < 3000) return;
+  lastResumeRefreshAt = now;
+  refreshHealth();
+  loadSessions();
+  loadTerminals();
+  const activeMach = activeMachineSig.value;
+  if (activeMach) openMachineView(activeMach);
+}
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible' || !state.sid) return;
-  if (!state.es || state.es.readyState === EventSource.CLOSED) resyncSession(state.sid);
+  if (document.visibilityState !== 'visible') return;
+  refreshAppStateOnResume();
+  if (state.sid && (!state.es || state.es.readyState === EventSource.CLOSED)) {
+    resyncSession(state.sid);
+  }
+});
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) refreshAppStateOnResume();
+});
+window.addEventListener('online', () => {
+  refreshAppStateOnResume();
+  if (state.sid && (!state.es || state.es.readyState === EventSource.CLOSED)) {
+    resyncSession(state.sid);
+  }
 });
 
 // ---- Chat transcript -------------------------------------------------------
@@ -6221,8 +6246,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   const health = await refreshHealth();
   await loadSessions();
   await loadTerminals();
-  setInterval(loadSessions, 60000);
-  setInterval(loadTerminals, 15000);
+  setInterval(() => { if (document.visibilityState === 'visible') refreshHealth(); }, 30000);
+  setInterval(() => { if (document.visibilityState === 'visible') loadSessions(); }, 30000);
+  setInterval(() => { if (document.visibilityState === 'visible') loadTerminals(); }, 15000);
 
   const urlSid = readSidFromUrl();
   if (urlSid) {
