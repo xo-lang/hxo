@@ -6444,6 +6444,7 @@ let termEmu = null;
 let termRO = null;
 let termRaf = 0;
 let termResizeTimer = null;
+let termCleanupVV = null;
 
 function MachinesSection() {
   const isHub = isHubSig.value;
@@ -6528,11 +6529,12 @@ async function closeTerminal(t, ev) {
 function hideTerminalView() {
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
+  if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
   if (termRaf) { cancelAnimationFrame(termRaf); termRaf = 0; }
   clearTimeout(termResizeTimer);
   activeTermSig.value = null;
   const tv = el('term-view');
-  if (tv) { tv.hidden = true; tv.innerHTML = ''; }
+  if (tv) { tv.style.paddingBottom = ''; tv.hidden = true; tv.innerHTML = ''; }
   const mp = el('main-pane');
   if (mp) mp.classList.remove('is-terminal');
 }
@@ -6553,10 +6555,19 @@ function sendTermInput(t, str) {
   });
 }
 
-function mapTermKey(e) {
+function mapTermSpecialKey(e) {
   if (e.metaKey) return null;
   if (e.ctrlKey && !e.altKey) {
     const k = e.key.toLowerCase();
+    // Let Ctrl+V / Ctrl+Shift+V paste via the native paste event.
+    if (k === 'v') return null;
+    // Let Ctrl+C copy when text is selected; otherwise send ETX (\x03).
+    if (k === 'c') {
+      const sel = window.getSelection ? window.getSelection().toString() : '';
+      if (sel) return null;
+      return '\x03';
+    }
+    if (e.shiftKey) return null;
     if (k.length === 1 && k >= 'a' && k <= 'z') {
       return String.fromCharCode(k.charCodeAt(0) - 96);
     }
@@ -6578,8 +6589,33 @@ function mapTermKey(e) {
   if (e.key === 'Delete') return '\x1b[3~';
   if (e.key === 'PageUp') return '\x1b[5~';
   if (e.key === 'PageDown') return '\x1b[6~';
-  if (e.key.length === 1) return e.key;
   return null;
+}
+
+function normalizePastedTermText(txt) {
+  return String(txt || '').replace(/\r\n/g, '\r').replace(/\n/g, '\r');
+}
+
+async function copyTextWithFallback(txt) {
+  if (!txt) return false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;font-size:16px;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 function openTerminalView(t) {
@@ -6587,13 +6623,16 @@ function openTerminalView(t) {
   closeNarrowOverlays();
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
+  if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
   activeTermSig.value = { ...t };
   const mp = el('main-pane');
   if (mp) { mp.classList.remove('is-new-chat'); mp.classList.add('is-terminal'); }
   const tv = el('term-view');
   if (!tv) return;
+  tv.style.paddingBottom = '';
   tv.hidden = false;
   tv.innerHTML =
+    `<textarea id="term-input" class="term-input" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" enterkeyhint="send" aria-label="Terminal input"></textarea>` +
     `<div class="term-topbar">` +
       `<div class="term-topbar-left">` +
         `<span class="mach-dot"></span>` +
@@ -6606,14 +6645,45 @@ function openTerminalView(t) {
         `<button class="term-btn danger" id="term-close-btn">Close Terminal</button>` +
       `</div>` +
     `</div>` +
-    `<div id="term-body" class="term-body" tabindex="0"><pre id="term-screen" class="term-screen"></pre></div>`;
+    `<div id="term-body" class="term-body"><pre id="term-screen" class="term-screen"></pre></div>` +
+    `<div class="term-bar" id="term-bar">` +
+      `<button type="button" class="term-key" id="tk-copy" title="Copy selection or visible output">Copy</button>` +
+      `<button type="button" class="term-key" id="tk-paste" title="Paste from clipboard">Paste</button>` +
+      `<span class="term-bar-sep"></span>` +
+      `<button type="button" class="term-key" data-seq="ctrl-c" title="Send Ctrl+C">Ctrl+C</button>` +
+      `<button type="button" class="term-key" data-seq="esc" title="Send Escape">Esc</button>` +
+      `<button type="button" class="term-key" data-seq="tab" title="Send Tab">Tab</button>` +
+      `<span class="term-bar-sep"></span>` +
+      `<button type="button" class="term-key" data-seq="up" aria-label="Up arrow">↑</button>` +
+      `<button type="button" class="term-key" data-seq="down" aria-label="Down arrow">↓</button>` +
+      `<button type="button" class="term-key" data-seq="left" aria-label="Left arrow">←</button>` +
+      `<button type="button" class="term-key" data-seq="right" aria-label="Right arrow">→</button>` +
+      `<span class="term-bar-sep"></span>` +
+      `<button type="button" class="term-key" id="tk-kbd" title="Open keyboard">⌨</button>` +
+    `</div>`;
 
   el('term-back-btn').onclick = () => hideTerminalView();
   el('term-close-btn').onclick = () => closeTerminal(t);
 
+  const inputEl = el('term-input');
   const body = el('term-body');
   const screen = el('term-screen');
   termEmu = new MiniTerm(t.cols || 100, t.rows || 30);
+
+  // Keep a single sentinel space in the textarea so mobile Backspace always
+  // triggers beforeinput/input even when no characters were typed yet.
+  const SENTINEL = ' ';
+  const resetInput = () => {
+    if (!inputEl) return;
+    inputEl.value = SENTINEL;
+    try { inputEl.setSelectionRange(SENTINEL.length, SENTINEL.length); } catch (_) {}
+  };
+  const focusInput = () => {
+    if (!inputEl) return;
+    resetInput();
+    try { inputEl.focus({ preventScroll: true }); } catch (_) { inputEl.focus(); }
+  };
+  resetInput();
 
   const flushRender = () => {
     termRaf = 0;
@@ -6625,21 +6695,138 @@ function openTerminalView(t) {
     if (!termRaf) termRaf = requestAnimationFrame(flushRender);
   };
 
-  body.addEventListener('keydown', (e) => {
-    const seq = mapTermKey(e);
+  let composing = false;
+  let handledBeforeInput = false;
+
+  inputEl.addEventListener('compositionstart', () => { composing = true; });
+  inputEl.addEventListener('compositionend', () => {
+    composing = false;
+    let val = inputEl.value;
+    if (val.startsWith(SENTINEL)) val = val.slice(SENTINEL.length);
+    if (val) sendTermInput(t, normalizePastedTermText(val));
+    resetInput();
+  });
+
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const seq = mapTermSpecialKey(e);
     if (seq !== null) {
       e.preventDefault();
       sendTermInput(t, seq);
+      resetInput();
     }
   });
-  body.addEventListener('paste', (e) => {
+
+  inputEl.addEventListener('beforeinput', (e) => {
+    handledBeforeInput = false;
+    if (composing) return;
+    if (e.inputType === 'deleteContentBackward') {
+      e.preventDefault();
+      handledBeforeInput = true;
+      sendTermInput(t, '\x7f');
+      resetInput();
+      return;
+    }
+    if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') {
+      e.preventDefault();
+      handledBeforeInput = true;
+      sendTermInput(t, '\r');
+      resetInput();
+      return;
+    }
+  });
+
+  inputEl.addEventListener('input', () => {
+    if (composing) return;
+    if (handledBeforeInput) {
+      handledBeforeInput = false;
+      resetInput();
+      return;
+    }
+    let val = inputEl.value;
+    if (val === '') {
+      // Backspace deleted the sentinel space on browsers that skip beforeinput.
+      sendTermInput(t, '\x7f');
+      resetInput();
+      return;
+    }
+    if (val.startsWith(SENTINEL)) val = val.slice(SENTINEL.length);
+    if (val) sendTermInput(t, normalizePastedTermText(val));
+    resetInput();
+  });
+
+  inputEl.addEventListener('paste', (e) => {
     const txt = (e.clipboardData || window.clipboardData).getData('text');
     if (txt) {
       e.preventDefault();
-      sendTermInput(t, txt);
+      sendTermInput(t, normalizePastedTermText(txt));
+      resetInput();
     }
   });
-  body.focus();
+
+  // Focus the real textarea on tap/click unless the user is selecting text.
+  let downX = 0;
+  let downY = 0;
+  body.addEventListener('pointerdown', (e) => {
+    downX = e.clientX;
+    downY = e.clientY;
+  });
+  body.addEventListener('click', (e) => {
+    const dx = Math.abs(e.clientX - downX);
+    const dy = Math.abs(e.clientY - downY);
+    const sel = window.getSelection ? window.getSelection().toString() : '';
+    if (!sel && dx < 8 && dy < 8) {
+      focusInput();
+    }
+  });
+
+  // Accessory bar: prevent focus loss on pointerdown so the mobile keyboard stays open.
+  const bar = el('term-bar');
+  const seqMap = {
+    'ctrl-c': '\x03',
+    'esc': '\x1b',
+    'tab': '\t',
+    'up': '\x1b[A',
+    'down': '\x1b[B',
+    'left': '\x1b[D',
+    'right': '\x1b[C',
+  };
+  bar.querySelectorAll('.term-key').forEach((btn) => {
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+  });
+  bar.querySelectorAll('[data-seq]').forEach((btn) => {
+    btn.onclick = () => {
+      const seq = seqMap[btn.getAttribute('data-seq')];
+      if (seq) sendTermInput(t, seq);
+      focusInput();
+    };
+  });
+  el('tk-kbd').onclick = () => focusInput();
+  el('tk-copy').onclick = async () => {
+    const sel = window.getSelection ? window.getSelection().toString() : '';
+    const txt = sel || (screen ? screen.innerText.replace(/\n+$/, '') : '');
+    const ok = await copyTextWithFallback(txt);
+    const btn = el('tk-copy');
+    if (btn && ok) {
+      btn.textContent = 'Copied';
+      setTimeout(() => { if (el('tk-copy')) el('tk-copy').textContent = 'Copy'; }, 1200);
+    }
+  };
+  el('tk-paste').onclick = async () => {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          sendTermInput(t, normalizePastedTermText(txt));
+          focusInput();
+          return;
+        }
+      } catch (_) {}
+    }
+    focusInput();
+  };
+
+  focusInput();
 
   // Measure monospace cell dimensions and sync PTY size via ResizeObserver.
   const measureAndResize = () => {
@@ -6669,6 +6856,21 @@ function openTerminalView(t) {
   if (typeof ResizeObserver !== 'undefined') {
     termRO = new ResizeObserver(measureAndResize);
     termRO.observe(body);
+  }
+  if (window.visualViewport) {
+    const onVV = () => {
+      const vv = window.visualViewport;
+      const kb = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      tv.style.paddingBottom = kb > 40 ? `${Math.round(kb)}px` : '';
+      body.scrollTop = body.scrollHeight;
+      measureAndResize();
+    };
+    window.visualViewport.addEventListener('resize', onVV);
+    window.visualViewport.addEventListener('scroll', onVV);
+    termCleanupVV = () => {
+      window.visualViewport.removeEventListener('resize', onVV);
+      window.visualViewport.removeEventListener('scroll', onVV);
+    };
   }
   setTimeout(measureAndResize, 40);
 
