@@ -290,14 +290,14 @@ pub fn (mgr: TerminalManager) resize(id: Str, cols_in: Int, rows_in: Int) -> () 
   Ok(())
 }
 
-/// Snapshot scrollback (when `after_seq == 0`) or return live chunks after `after_seq`.
+/// Snapshot scrollback (when `want_scrollback` is true) or return live chunks after `after_seq`.
 /// Returns `(scrollback_b64_opt, chunks, alive, exit_code, latest_seq)`.
-pub fn (mgr: TerminalManager) poll_output(id: Str, after_seq: Int) -> (Str, List[TermChunk], Bool, Int, Int)? uses sync {
+pub fn (mgr: TerminalManager) poll_output(id: Str, after_seq: Int, want_scrollback: Bool = false) -> (Str, List[TermChunk], Bool, Int, Int)? uses sync {
   let ts = mgr.get(id) ?? return None
   let cur_seq = ts.next_seq.get()
   let is_alive = ts.alive.get()
   let code = ts.exit_code.get()
-  if after_seq == 0 {
+  if want_scrollback {
     let sb_bytes = ts.scrollback.with(fn(b: Bytes) -> Bytes { b })
     let sb_b64 = if !sb_bytes.is_empty() { base64.encode(sb_bytes) } else { "" }
     return Some((sb_b64, [], is_alive, code, cur_seq))

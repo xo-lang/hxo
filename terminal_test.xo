@@ -2,6 +2,7 @@
 use github.com/xo-lang/ambient
 use std/base64
 use std/http
+use std/json
 use std/testing
 
 test "terminal: allow_remote_terminal config default, /config & Web UI exposure, CLI flags, and profile parse" {
@@ -53,7 +54,7 @@ test "terminal: PTY spawn, input echo -> scrollback & live output, resize, close
       var saw_echo = false
       var waited = 0
       while waited < 3000 {
-        match mgr.poll_output(meta.id, 0) {
+        match mgr.poll_output(meta.id, 0, true) {
           Some((sb_b64, _, _, _, _)) => {
             if sb_b64 != "" {
               let raw = (base64.decode(sb_b64) ?? _ => b"").to_str_lossy()
@@ -94,6 +95,124 @@ test "terminal: PTY spawn, input echo -> scrollback & live output, resize, close
 
       rt.shutdown()
       alive.set(false)
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "terminal: end-to-end hub-tunneled POST /terminals, GET /terminals/{id}/stream SSE, and POST /terminals/{id}/input" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_term_tunnel_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup term tunnel test") }
+
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(4)
+
+    // Local computer daemon: non-hub, has its own TunnelHub (just like real daemons) and TerminalManager.
+    let mgr = new_terminal_manager(tmp, "dev-box", "${tmp}/daemon.log")
+    let st_d = new_session_store("${tmp}/d", tmp)
+    let cfg_d = HxoConfig{workspace: tmp, state_dir: tmp, allow_remote_terminal: true}
+    let d_alive = Atomic.new(true)
+    let rd = build_daemon_router(o, rt, st_d, cfg_d, jobs, None, Some(Mutex.new(cfg_d)), None, Some(d_alive), None, None, "tok-d", None, false, Some(new_tunnel_hub()), None, None, None, false, None, "", None, Some(mgr))
+    let ln_d = o.net.listen("127.0.0.1:0")?
+    let url_d = url_with_token("http://${ln_d.addr()}", "tok-d")
+
+    // Hub server: is_hub = true, no local TerminalManager.
+    let st_h = new_session_store("${tmp}/h", tmp)
+    let cfg_h = HxoConfig{workspace: tmp, state_dir: tmp}
+    let h_alive = Atomic.new(true)
+    let hub = new_tunnel_hub()
+    let rh = build_daemon_router(o, rt, st_h, cfg_h, jobs, None, Some(Mutex.new(cfg_h)), None, Some(h_alive), None, None, "tok-h", None, false, Some(hub), None, None, None, true)
+    let ln_h = o.net.listen("127.0.0.1:0")?
+    let url_h = url_with_token("http://${ln_h.addr()}", "tok-h")
+
+    let stop_d = http.stopper()
+    let stop_h = http.stopper()
+    let connected: Mutex[(Str, Str)] = Mutex.new(("", ""))
+
+    scope sc {
+      sc.spawn(fn() { run_terminal_manager(o, mgr, d_alive) })
+      sc.spawn(fn() { let _ = http.server(ln_d, rd).with_stopper(stop_d).serve().ignore_err("daemon stop") })
+      sc.spawn(fn() { let _ = http.server(ln_h, rh).with_stopper(stop_h).serve().ignore_err("hub stop") })
+
+      scope tc {
+        tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_d, "dev-box", d_alive, connected) })
+        var waited = 0
+        while tunnel_hub_url(connected) == "" && waited < 5000 {
+          o.clock.sleep(50ms)
+          waited = waited + 50
+        }
+        expect(tunnel_hub_url(connected)) == url_h
+        let ts = hub.list()
+        expect(ts.len()) == 1
+        let mid = ts[0].id
+
+        // 1. POST /terminals?machine=ID through the hub.
+        let (pc, pv) = daemon_http_json(o.net, "POST", "${url_h}/terminals?machine=${mid}", "{\"cols\":90,\"rows\":28}") ?? e => fault(e)
+        expect(pc) == 201
+        let tid = ambient.get_str(pv, "id")
+        expect(tid != "") == true
+
+        // 2. GET /terminals/{id}/stream?machine=ID through the hub: must return 200 text/event-stream.
+        let c = http.client(o.net, 10s)
+        var s = c.open(authed_request(http.new_request("GET", "${url_h}/terminals/${tid}/stream?machine=${mid}", {"Accept": "text/event-stream"}, b""))) ?? e => fault("open stream failed: ${e}")
+        expect(s.head().status) == 200
+        let ct = (header_get_ci(s.head().headers, "Content-Type") ?? "").trim().to_lower()
+        expect(ct.starts_with("text/event-stream")) == true
+
+        // 3. POST /terminals/{id}/input?machine=ID through the hub and read echoed output on the tunneled SSE stream.
+        let (ic, iv) = daemon_http_json(o.net, "POST", "${url_h}/terminals/${tid}/input?machine=${mid}", "{\"data\":\"echo HXO_TUNNEL_TERM_99887\\n\"}") ?? e => fault("post input failed: ${e}")
+        expect(ic) == 200
+        let _ = iv
+
+        var saw_echo = false
+        var sse_buf = ""
+        var reads = 0
+        while reads < 100 && !saw_echo {
+          reads = reads + 1
+          match s.read(8192) {
+            Ok(Some(b)) => {
+              sse_buf = sse_buf + b.to_str_lossy()
+              for line in sse_buf.split("\n") {
+                if line.starts_with("data: ") {
+                  match json.parse_value(line[6..line.len()]) {
+                    Ok(dv) => {
+                      let b64 = ambient.get_str(dv, "b64")
+                      if b64 != "" {
+                        let raw = (base64.decode(b64) ?? _ => b"").to_str_lossy()
+                        if raw.contains("HXO_TUNNEL_TERM_99887") {
+                          saw_echo = true
+                          break
+                        }
+                      }
+                    }
+                    Err(_) => {}
+                  }
+                }
+              }
+            }
+            Ok(None) => break
+            Err(e) => fault("read stream failed (reads=${reads}, buf_len=${sse_buf.len()}): ${e}")
+          }
+        }
+        expect(saw_echo) == true
+        s.close()
+
+        // 4. Close terminal through the hub.
+        let (dc, _) = daemon_http_json(o.net, "DELETE", "${url_h}/terminals/${tid}?machine=${mid}") ?? e => fault(e)
+        expect(dc) == 200
+
+        d_alive.set(false)
+        tunnel_goodbye(o, connected)
+        tc.cancel()
+      }
+
+      h_alive.set(false)
+      stop_d.stop()
+      stop_h.stop()
+      rt.shutdown()
     }
     Ok(())
   }, os)

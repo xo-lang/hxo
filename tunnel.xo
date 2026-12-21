@@ -304,8 +304,9 @@ fn tunnel_headers(req: http.Request) -> Map[Str, Str] {
 }
 
 /// Forward a browser's request to the CLI behind `t`: event streams as streams.
+/// Strips `?machine=` since that query param is the hub's routing selector.
 pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Response uses (clock, sync) {
-  let (rid, ch) = tunnel_open(h, t, req.method, req.path, relay_query(req), tunnel_headers(req), req.body)
+  let (rid, ch) = tunnel_open(h, t, req.method, req.path, relay_query_without(req, "machine"), tunnel_headers(req), req.body)
   let first = match tunnel_next(t, ch, 30s) {
     Some(m) => m
     None => {
@@ -662,6 +663,18 @@ fn tunnel_post(os: Os, c: http.Client, hub: Str, tid: Str, rid: Str, kind: Str, 
   }
 }
 
+fn header_get_ci(hs: Map[Str, Str], name: Str) -> Str? {
+  match hs.get(name) {
+    Some(v) => return Some(v)
+    None => {}
+  }
+  let want = name.to_lower()
+  for (k, v) in hs {
+    if k.to_lower() == want { return Some(v) }
+  }
+  None
+}
+
 /// Runs one request from the hub against this CLI's own server and sends the answer back.
 fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: Str, v: json.Value, alive: Atomic[Bool]) uses (clock, net.dial, rand, sync) {
   let rid = ambient.get_str(v, "rid")
@@ -689,13 +702,13 @@ fn tunnel_answer(os: Os, reply_c: http.Client, hub: Str, tid: Str, local_url: St
   defer { s.close() }
   let head = s.head()
   var head_hs: List[(Str, json.Value)] = []
-  for k in ["Content-Type", "Content-Disposition", "Cache-Control"] {
-    match head.headers.get(k) {
+  for k in ["Content-Type", "Content-Disposition", "Cache-Control", "X-Accel-Buffering"] {
+    match header_get_ci(head.headers, k) {
       Some(x) => head_hs.push((k, ambient.jstr(x)))
       None => {}
     }
   }
-  let ct = head.headers.get("Content-Type") ?? ""
+  let ct = (header_get_ci(head.headers, "Content-Type") ?? "").trim().to_lower()
   if !ct.starts_with("text/event-stream") {
     let all = s.read_all() ?? _ => b""
     let full = ambient.jobj([("status", ambient.jint(head.status)), ("headers", ambient.jobj(head_hs)), ("body", ambient.jstr(base64.encode(all)))])

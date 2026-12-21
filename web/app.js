@@ -834,7 +834,7 @@ function populateNewSessionOptions(health, resetDrafts) {
     isHubSig.value = !!health.is_hub;
     const ms = Array.isArray(health.machines) ? health.machines : [];
     machinesSig.value = ms;
-    if (d.computer_name) localMachineNameSig.value = d.computer_name;
+    if (health.computer_name) localMachineNameSig.value = health.computer_name;
     if (isHubSig.value) {
       if (ms.length && !ms.some((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value)) {
         setSelectedMachine(ms[0].id, false);

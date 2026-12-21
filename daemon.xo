@@ -1723,31 +1723,33 @@ pub fn build_daemon_router(
           if want_m != "" {
             match resolve_machine_tunnel(tunnels, want_m, is_hub) {
               Some(t) => return Ok(tunnel_call(h, t, "GET", "/terminals", "", {"Accept": "application/json"}, b"", 5s))
-              None => return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist([]))]).encode()))
+              None => if is_hub { return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist([]))]).encode())) }
             }
           }
-          var all: List[json.Value] = []
-          for t in h.list() {
-            if !t.alive.get() { continue }
-            let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
-            let eff_name = if dname != "" { dname } else { t.name }
-            let resp = tunnel_call(h, t, "GET", "/terminals", "", {"Accept": "application/json"}, b"", 3s)
-            if resp.status != 200 { continue }
-            match json.parse_value(resp.body.to_str_lossy()) {
-              Ok(rv) => match rv.get("terminals") {
-                Some(json.Value.List(xs)) => {
-                  for x in xs {
-                    var row = json_obj_set(x, "machine", ambient.jstr(eff_name))
-                    row = json_obj_set(row, "machine_id", ambient.jstr(t.id))
-                    all.push(row)
+          if is_hub {
+            var all: List[json.Value] = []
+            for t in h.list() {
+              if !t.alive.get() { continue }
+              let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
+              let eff_name = if dname != "" { dname } else { t.name }
+              let resp = tunnel_call(h, t, "GET", "/terminals", "", {"Accept": "application/json"}, b"", 3s)
+              if resp.status != 200 { continue }
+              match json.parse_value(resp.body.to_str_lossy()) {
+                Ok(rv) => match rv.get("terminals") {
+                  Some(json.Value.List(xs)) => {
+                    for x in xs {
+                      var row = json_obj_set(x, "machine", ambient.jstr(eff_name))
+                      row = json_obj_set(row, "machine_id", ambient.jstr(t.id))
+                      all.push(row)
+                    }
                   }
+                  _ => {}
                 }
-                _ => {}
+                Err(_) => {}
               }
-              Err(_) => {}
             }
+            return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist(all))]).encode()))
           }
-          return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist(all))]).encode()))
         }
         None => {
           if is_hub { return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist([]))]).encode())) }
@@ -1790,7 +1792,7 @@ pub fn build_daemon_router(
               }
               return Ok(resp)
             }
-            None => return Ok(json_err(503, "No connected machine found for remote terminal."))
+            None => if is_hub { return Ok(json_err(503, "No connected machine found for remote terminal.")) }
           }
         }
         None => if is_hub { return Ok(json_err(503, "No connected machine found for remote terminal.")) }
@@ -1820,7 +1822,7 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_forward(h, t, req))
-          None => return Ok(json_err(503, "Machine not connected"))
+          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
         }
         None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
       }
@@ -1851,7 +1853,7 @@ pub fn build_daemon_router(
           Some(sp) => if sp.stopped() { break }
           None => {}
         }
-        match tm.poll_output(tid, if first_pass { 0 } else { cursor }) {
+        match tm.poll_output(tid, if first_pass { 0 } else { cursor }, first_pass) {
           Some((sb_b64, chunks, alive, exit_code, latest_seq)) => {
             if first_pass {
               first_pass = false
@@ -1905,7 +1907,7 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_call(h, t, "POST", "/terminals/${tid}/input", "", {"Content-Type": "application/json"}, req.body, 10s))
-          None => return Ok(json_err(503, "Machine not connected"))
+          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
         }
         None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
       }
@@ -1934,7 +1936,7 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_call(h, t, "POST", "/terminals/${tid}/resize", "", {"Content-Type": "application/json"}, req.body, 10s))
-          None => return Ok(json_err(503, "Machine not connected"))
+          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
         }
         None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
       }
@@ -1959,7 +1961,7 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_call(h, t, "DELETE", "/terminals/${tid}", "", {"Accept": "application/json"}, b"", 10s))
-          None => return Ok(json_err(503, "Machine not connected"))
+          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
         }
         None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
       }

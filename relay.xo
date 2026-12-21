@@ -124,6 +124,15 @@ fn relay_query(req: http.Request) -> Str {
   if parts.is_empty() { "" } else { "?" + parts.join("&") }
 }
 
+fn relay_query_without(req: http.Request, drop_key: Str) -> Str {
+  var parts: List[Str] = []
+  for (k, v) in req.url.query {
+    if k == drop_key { continue }
+    parts.push("${url.query_escape(k)}=${url.query_escape(v)}")
+  }
+  if parts.is_empty() { "" } else { "?" + parts.join("&") }
+}
+
 /// Forward `req` to the owner at `base`: the event stream as a stream, any
 /// other request whole.
 pub fn relay_request(net: Net, req: http.Request, base: Str) -> http.Response uses net.dial {
