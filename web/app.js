@@ -834,6 +834,7 @@ function populateNewSessionOptions(health, resetDrafts) {
     isHubSig.value = !!health.is_hub;
     const ms = Array.isArray(health.machines) ? health.machines : [];
     machinesSig.value = ms;
+    offlineMachinesSig.value = Array.isArray(health.offline_machines) ? health.offline_machines : [];
     if (health.computer_name) localMachineNameSig.value = health.computer_name;
     if (isHubSig.value) {
       if (ms.length && !ms.some((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value)) {
@@ -3058,9 +3059,11 @@ function SessionHoverCard() {
 // On a hub, sessions always run on a connected computer (never on the hub).
 const isHubSig = signal(false);
 const machinesSig = signal([]);
+const offlineMachinesSig = signal([]);
 const localMachineNameSig = signal('');
 const terminalsSig = signal([]);
 const activeTermSig = signal(null);
+const activeMachineSig = signal(null);
 const selectedMachineSig = signal((() => { try { return localStorage.getItem('hxo_machine') || ''; } catch (_) { return ''; } })());
 let modelsLoadedForMachine = null;
 
@@ -3782,6 +3785,7 @@ function goHome(ev) {
 
 async function newSession(pushUrl) {
   hideTerminalView();
+  hideMachineView();
   closeNarrowOverlays();
   chatPinned = true;
   if (state.es) {
@@ -3817,6 +3821,7 @@ async function newSession(pushUrl) {
 
 async function selectSession(sid, pushUrl, keepDraft, resync) {
   hideTerminalView();
+  hideMachineView();
   // A resync reloads the same conversation in place: open panels stay open.
   if (!resync) closeNarrowOverlays();
   chatPinned = true;
@@ -6442,20 +6447,25 @@ let termResizeTimer = null;
 
 function MachinesSection() {
   const isHub = isHubSig.value;
-  const ms = isHub
-    ? machinesSig.value
-    : [{ id: '', name: localMachineNameSig.value || 'This computer' }];
+  const onlineMs = isHub
+    ? machinesSig.value.map((m) => ({ ...m, online: m.online !== false }))
+    : [{ id: '', device_id: '', name: localMachineNameSig.value || 'This computer', online: true }];
+  const offlineMs = isHub ? offlineMachinesSig.value.map((m) => ({ ...m, online: false })) : [];
+  const ms = [...onlineMs, ...offlineMs];
   const terms = terminalsSig.value;
   const active = activeTermSig.value;
+  const activeMach = activeMachineSig.value;
+  const machKey = (m) => (m && (m.id || m.device_id)) || '__local__';
   return html`
     <div class="sess-section-label">Machines</div>
     ${ms.length ? ms.map((m) => {
-      const mTerms = terms.filter((t) => (t.machine_id || '') === (m.id || ''));
+      const mTerms = m.online !== false ? terms.filter((t) => (t.machine_id || '') === (m.id || '')) : [];
+      const isSelected = activeMach && machKey(activeMach) === machKey(m);
       return html`
-        <div key=${m.id || '__local__'}>
-          <div class="mach-row">
-            <span class="mach-label" title=${m.name || m.id}><span class="mach-dot"></span><span>${m.name || m.id}</span></span>
-            <button class="mach-add" title=${`Open terminal on ${m.name || m.id}`} aria-label=${`Open terminal on ${m.name || m.id}`} onClick=${() => openNewTerminal(m)}>+</button>
+        <div key=${machKey(m)}>
+          <div class=${'mach-row' + (isSelected ? ' active' : '') + (m.online === false ? ' offline' : '')} onClick=${() => openMachineView(m)}>
+            <span class="mach-label" title=${m.name || m.id}><span class=${'mach-dot' + (m.online === false ? ' offline' : '')}></span><span>${m.name || m.id}</span></span>
+            ${m.online !== false ? html`<button class="mach-add" title=${`Open terminal on ${m.name || m.id}`} aria-label=${`Open terminal on ${m.name || m.id}`} onClick=${(e) => { e.stopPropagation(); openNewTerminal(m); }}>+</button>` : null}
           </div>
           ${mTerms.length ? html`<div class="mach-terms">
             ${mTerms.map((t) => html`
@@ -6510,6 +6520,7 @@ async function closeTerminal(t, ev) {
   const cur = activeTermSig.value;
   if (cur && cur.id === t.id && (cur.machine_id || '') === (t.machine_id || '')) {
     hideTerminalView();
+  hideMachineView();
   }
   await loadTerminals();
 }
@@ -6572,6 +6583,7 @@ function mapTermKey(e) {
 }
 
 function openTerminalView(t) {
+  hideMachineView();
   closeNarrowOverlays();
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
@@ -6680,5 +6692,176 @@ function openTerminalView(t) {
     es.close();
     if (termES === es) termES = null;
     loadTerminals();
+  });
+}
+
+function fmtUptime(secs) {
+  const s = Math.max(0, Number(secs || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h`;
+}
+
+function hideMachineView() {
+  activeMachineSig.value = null;
+  const mv = el('machine-view');
+  if (mv) { mv.hidden = true; mv.innerHTML = ''; }
+  const mp = el('main-pane');
+  if (mp) mp.classList.remove('is-machine');
+}
+
+async function openMachineView(m) {
+  hideTerminalView();
+  closeNarrowOverlays();
+  activeMachineSig.value = { ...m };
+  const mp = el('main-pane');
+  if (mp) { mp.classList.remove('is-new-chat'); mp.classList.add('is-machine'); }
+  const mv = el('machine-view');
+  if (!mv) return;
+  mv.hidden = false;
+  const fallbackName = (m && (m.name || m.id)) || localMachineNameSig.value || 'This computer';
+  mv.innerHTML = `<div class="md-wrap"><div class="md-head"><div class="md-title-group"><h2 class="md-title">${esc(fallbackName)}</h2></div><div class="md-actions"><button class="btn btn-sm" id="md-back-btn">Back to Chat</button></div></div><div class="md-empty">Loading machine info...</div></div>`;
+  const backInit = el('md-back-btn');
+  if (backInit) backInit.onclick = () => hideMachineView();
+
+  const targetId = (m && (m.id || m.device_id)) || '';
+  const url = targetId ? `/machines/${encodeURIComponent(targetId)}/info` : '/machine/info';
+  const [infoRes] = await Promise.all([api(url), loadTerminals()]);
+  if (!activeMachineSig.value) return;
+  const info = (infoRes.ok && infoRes.data) ? infoRes.data : {
+    id: targetId,
+    device_id: (m && m.device_id) || '',
+    name: fallbackName,
+    computer_name: fallbackName,
+    online: m ? m.online !== false : true,
+    created_ms: (m && m.created_ms) || 0,
+    last_ms: (m && m.last_ms) || 0,
+  };
+  const isOnline = info.online !== false;
+  const dispName = info.name || info.computer_name || fallbackName;
+  const osArch = [info.os, info.arch].filter(Boolean).join(' / ') || '—';
+  const modelText = [info.provider, info.model].filter(Boolean).join(' · ') || '—';
+  const updText = info.update_mode ? `${info.update_mode}${info.update_channel ? ` (${info.update_channel})` : ''}` : '—';
+  const machId = info.id || (m && m.id) || '';
+  const devId = info.device_id || (m && m.device_id) || '';
+  const mTerms = isOnline ? terminalsSig.value.filter((t) => (t.machine_id || '') === machId) : [];
+  const allSess = Array.isArray(sessionsSig.value) ? sessionsSig.value : [];
+  const mSessions = isHubSig.value
+    ? allSess.filter((s) => !s.archived && (s.remote_control === dispName || (m && m.name && s.remote_control === m.name)))
+    : allSess.filter((s) => !s.archived);
+  const recentSessions = mSessions.slice(0, 12);
+
+  mv.innerHTML =
+    `<div class="md-wrap">` +
+      `<div class="md-head">` +
+        `<div class="md-title-group">` +
+          `<h2 class="md-title">${esc(dispName)}</h2>` +
+          `<span class="md-badge ${isOnline ? 'online' : 'offline'}"><span class="mach-dot${isOnline ? '' : ' offline'}"></span>${isOnline ? 'Online' : 'Offline'}</span>` +
+        `</div>` +
+        `<div class="md-actions">` +
+          (isOnline ? `<button class="btn btn-sm btn-accent" id="md-new-term-btn">+ New Terminal</button>` : '') +
+          (isOnline ? `<button class="btn btn-sm" id="md-new-chat-btn">+ New Chat</button>` : '') +
+          (isHubSig.value && devId ? `<button class="btn btn-sm" id="md-rename-btn">Rename</button>` : '') +
+          `<button class="btn btn-sm" id="md-refresh-btn">Refresh</button>` +
+          `<button class="btn btn-sm" id="md-back-btn">Back to Chat</button>` +
+        `</div>` +
+      `</div>` +
+      `<div class="md-grid">` +
+        `<div class="md-card">` +
+          `<div class="md-card-title">Version &amp; Build</div>` +
+          `<div class="md-kv">` +
+            `<div class="md-row"><span class="md-k">hxo version</span><span class="md-v" title="${esc(info.hxo_version || '—')}">${esc(info.hxo_version || '—')}</span></div>` +
+            `<div class="md-row"><span class="md-k">Build ID</span><span class="md-v" title="${esc(info.build_id || '—')}">${esc(info.build_id || '—')}</span></div>` +
+            (info.xo_version ? `<div class="md-row"><span class="md-k">xo version</span><span class="md-v" title="${esc(info.xo_version)}">${esc(info.xo_version)}</span></div>` : '') +
+            `<div class="md-row"><span class="md-k">Update policy</span><span class="md-v">${esc(updText)}</span></div>` +
+          `</div>` +
+        `</div>` +
+        `<div class="md-card">` +
+          `<div class="md-card-title">System</div>` +
+          `<div class="md-kv">` +
+            `<div class="md-row"><span class="md-k">OS / Arch</span><span class="md-v">${esc(osArch)}</span></div>` +
+            `<div class="md-row"><span class="md-k">Hostname</span><span class="md-v" title="${esc(info.computer_name || dispName)}">${esc(info.computer_name || dispName)}</span></div>` +
+            `<div class="md-row"><span class="md-k">Uptime</span><span class="md-v">${isOnline && info.uptime_s != null ? esc(fmtUptime(info.uptime_s)) : '—'}</span></div>` +
+          `</div>` +
+        `</div>` +
+        `<div class="md-card">` +
+          `<div class="md-card-title">Environment</div>` +
+          `<div class="md-kv">` +
+            `<div class="md-row"><span class="md-k">Workspace</span><span class="md-v" title="${esc(info.workspace || '—')}">${esc(info.workspace || '—')}</span></div>` +
+            `<div class="md-row"><span class="md-k">Provider / Model</span><span class="md-v" title="${esc(modelText)}">${esc(modelText)}</span></div>` +
+            `<div class="md-row"><span class="md-k">Remote terminal</span><span class="md-v ${info.allow_remote_terminal === false ? 'off' : (isOnline ? 'ok' : 'off')}">${!isOnline ? '—' : (info.allow_remote_terminal === false ? 'Disabled' : 'Enabled')}</span></div>` +
+          `</div>` +
+        `</div>` +
+        `<div class="md-card">` +
+          `<div class="md-card-title">Connection</div>` +
+          `<div class="md-kv">` +
+            `<div class="md-row"><span class="md-k">Status</span><span class="md-v ${isOnline ? 'ok' : 'off'}">${isOnline ? 'Connected' : 'Disconnected'}</span></div>` +
+            `<div class="md-row"><span class="md-k">Connected since</span><span class="md-v">${info.created_ms ? esc(fmtWhen(info.created_ms)) : '—'}</span></div>` +
+            `<div class="md-row"><span class="md-k">Last seen</span><span class="md-v">${info.last_ms ? esc(fmtWhen(info.last_ms)) : (isOnline ? 'Now' : '—')}</span></div>` +
+            `<div class="md-row"><span class="md-k">Terminals / Chats</span><span class="md-v">${Number(info.open_terminals_count || mTerms.length)} / ${Number(info.active_sessions_count || mSessions.length)}</span></div>` +
+          `</div>` +
+        `</div>` +
+      `</div>` +
+      `<div class="md-section">` +
+        `<div class="md-section-head"><span class="md-card-title">Active Terminal Sessions (${mTerms.length})</span></div>` +
+        `<div class="md-list" id="md-term-list">` +
+          (mTerms.length
+            ? mTerms.map((t, idx) =>
+                `<div class="md-item" data-term-idx="${idx}">` +
+                  `<span class="md-item-main"><span>$_</span><span>${esc(t.shell || 'shell')} · ${esc(t.id)}${t.alive === false ? ' (exited)' : ''}</span></span>` +
+                  `<span class="md-item-meta">${esc(t.cwd || '')} <button class="mach-term-close" data-term-close="${idx}" title="Close terminal" aria-label="Close terminal">${ICONS.rowDel}</button></span>` +
+                `</div>`).join('')
+            : `<div class="md-empty">${isOnline ? 'No active terminals on this machine.' : 'Machine is offline.'}</div>`) +
+        `</div>` +
+      `</div>` +
+      `<div class="md-section">` +
+        `<div class="md-section-head"><span class="md-card-title">Recent Chat Sessions (${mSessions.length})</span></div>` +
+        `<div class="md-list" id="md-sess-list">` +
+          (recentSessions.length
+            ? recentSessions.map((s) =>
+                `<div class="md-item" data-sid="${esc(s.id)}">` +
+                  `<span class="md-item-main"><span>${esc(s.name || s.id)}</span></span>` +
+                  `<span class="md-item-meta">${esc(s.model || '')}${s.updated_ms ? ` · ${esc(fmtWhen(s.updated_ms))}` : ''}</span>` +
+                `</div>`).join('')
+            : `<div class="md-empty">No recent chats on this machine.</div>`) +
+        `</div>` +
+      `</div>` +
+    `</div>`;
+
+  el('md-back-btn').onclick = () => hideMachineView();
+  el('md-refresh-btn').onclick = () => openMachineView({ id: machId, device_id: devId, name: dispName, online: isOnline });
+  const ntBtn = el('md-new-term-btn');
+  if (ntBtn) ntBtn.onclick = () => openNewTerminal({ id: machId, device_id: devId, name: dispName, online: isOnline });
+  const ncBtn = el('md-new-chat-btn');
+  if (ncBtn) ncBtn.onclick = () => {
+    if (isHubSig.value && machId) setSelectedMachine(machId, true);
+    newSession(true);
+  };
+  const rnBtn = el('md-rename-btn');
+  if (rnBtn) rnBtn.onclick = async () => {
+    await renameDevice(devId, dispName);
+    openMachineView({ id: machId, device_id: devId, name: dispName, online: isOnline });
+  };
+  mv.querySelectorAll('[data-term-idx]').forEach((row) => {
+    const idx = Number(row.getAttribute('data-term-idx'));
+    row.onclick = () => { if (mTerms[idx]) openTerminalView(mTerms[idx]); };
+  });
+  mv.querySelectorAll('[data-term-close]').forEach((btn) => {
+    const idx = Number(btn.getAttribute('data-term-close'));
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      if (mTerms[idx]) {
+        await closeTerminal(mTerms[idx], e);
+        openMachineView({ id: machId, device_id: devId, name: dispName, online: isOnline });
+      }
+    };
+  });
+  mv.querySelectorAll('[data-sid]').forEach((row) => {
+    const sid = row.getAttribute('data-sid');
+    row.onclick = () => { if (sid) selectSession(sid, true); };
   });
 }

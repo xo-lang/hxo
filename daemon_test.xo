@@ -382,3 +382,60 @@ test "a Home Screen app's files need no sign-in; push routes do; a computer's no
   }, os)
   expect(rc) == 0
 }
+
+test "GET /machine/info and enriched GET /health return version, os, arch, workspace, allow_remote_terminal" uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_minfo_${o.clock.now().unix_millis()}"
+    let ws = "${base}/w"
+    o.fs.create_dir_all(ws)?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let st = new_session_store("${base}/sessions", base)
+    let cfg = HxoConfig{
+      workspace: ws,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      models: ["claude-sonnet-4-6"],
+      computer_name: "Studio-Mac",
+      allow_remote_terminal: false,
+    }
+    let mgr = new_terminal_manager(ws, "Studio-Mac")
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "", None, false, None, None, None, None, false, None, "", None, Some(mgr))
+
+    let resp = r.call(http.new_request("GET", "http://127.0.0.1/machine/info", {}, b""))
+    expect(resp.status) == 200
+    let v = json.parse_value(resp.body.to_str_lossy()) ?? e => fault("${e}")
+    expect(ambient.get_str(v, "computer_name")) == "Studio-Mac"
+    expect(ambient.get_str(v, "hxo_version")) == hxo_version()
+    expect(ambient.get_str(v, "build_id")) == hxo_build_id()
+    expect(ambient.get_str(v, "os")) == target_os_name()
+    expect(ambient.get_str(v, "arch")) == target_arch_name()
+    expect(ambient.get_str(v, "workspace")) == ws
+    expect(ambient.get_str(v, "provider")) == "anthropic"
+    expect(ambient.get_str(v, "model")) == "claude-sonnet-4-6"
+    expect(ambient.get_bool(v, "allow_remote_terminal", true)) == false
+    expect(ambient.get_bool(v, "online", false)) == true
+    expect(ambient.get_int(v, "open_terminals_count", -1)) == 0
+    expect(ambient.get_int(v, "active_sessions_count", -1)) == 0
+    expect(ambient.get_str(v, "update_mode") != "") == true
+
+    let hresp = r.call(http.new_request("GET", "http://127.0.0.1/health", {}, b""))
+    expect(hresp.status) == 200
+    let hv = json.parse_value(hresp.body.to_str_lossy()) ?? e => fault("${e}")
+    expect(ambient.get_str(hv, "hxo_version")) == hxo_version()
+    expect(ambient.get_str(hv, "os")) == target_os_name()
+    expect(ambient.get_str(hv, "arch")) == target_arch_name()
+    expect(ambient.get_bool(hv, "allow_remote_terminal", true)) == false
+
+    // Hub mode: unknown machine returns 404.
+    let rhub = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "", None, false, Some(new_tunnel_hub()), None, None, None, true)
+    let miss = rhub.call(http.new_request("GET", "http://127.0.0.1/machines/nonexistent/info", {}, b""))
+    expect(miss.status) == 404
+
+    rt.shutdown()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

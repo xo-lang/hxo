@@ -431,6 +431,7 @@ pub fn build_daemon_router(
   term_mgr: TerminalManager? = None,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var r = http.router()
+  let server_started_ms = os.clock.now().unix_millis()
   let web_msg_seq = Atomic.new(0)
   let owners = new_owner_cache()
   // Computers connected with `hxo daemon --hub` (device.xo): the sign-in
@@ -1099,9 +1100,76 @@ pub fn build_daemon_router(
     for mc in collect_unified_models(os.env, cur_cfg, rt) {
       choice_vals.push(ambient.jobj([("provider", ambient.jstr(mc.provider)), ("model", ambient.jstr(mc.model))]))
     }
+    let (upd_mode, upd_channel) = update_settings(os)
+    let now_ms = os.clock.now().unix_millis()
+    let uptime_s = if now_ms > server_started_ms { (now_ms - server_started_ms) / 1000 } else { 0 }
+    let open_terms_n = match term_mgr {
+      Some(tm) => tm.list().len()
+      None => 0
+    }
+    let active_sess_n = st.list_sessions().len()
+    let all_devs = if is_hub { load_devices(os.fs, devices.file) } else { [] }
+    let find_dev = fn(did: Str) -> Device? {
+      if did == "" { return None }
+      for d in all_devs { if d.id == did { return Some(d) } }
+      None
+    }
+    var online_dev_ids: List[Str] = []
+    let online_machines = match tunnels {
+      Some(h) => {
+        var mv: List[json.Value] = []
+        for t in h.list() {
+          if t.device_id != "" { online_dev_ids.push(t.device_id) }
+          let dev_opt = find_dev(t.device_id)
+          let dname = match dev_opt {
+            Some(d) => d.name
+            None => if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
+          }
+          let eff_name = if dname != "" { dname } else { t.name }
+          let created_ms = match dev_opt { Some(d) => d.created_ms; None => 0 }
+          let last_ms = match dev_opt { Some(d) => d.last_ms; None => 0 }
+          mv.push(ambient.jobj([
+            ("id", ambient.jstr(t.id)),
+            ("device_id", ambient.jstr(t.device_id)),
+            ("name", ambient.jstr(eff_name)),
+            ("online", ambient.jbool(true)),
+            ("version", ambient.jstr(if t.device_id != "" { devices.version_of(t.device_id) } else { "" })),
+            ("created_ms", ambient.jint(created_ms)),
+            ("last_ms", ambient.jint(last_ms)),
+          ]))
+        }
+        mv
+      }
+      None => []
+    }
+    var offline_machines: List[json.Value] = []
+    if is_hub {
+      for d in all_devs {
+        if online_dev_ids.contains(d.id) { continue }
+        offline_machines.push(ambient.jobj([
+          ("id", ambient.jstr(d.id)),
+          ("device_id", ambient.jstr(d.id)),
+          ("name", ambient.jstr(d.name)),
+          ("online", ambient.jbool(false)),
+          ("version", ambient.jstr(devices.version_of(d.id))),
+          ("created_ms", ambient.jint(d.created_ms)),
+          ("last_ms", ambient.jint(d.last_ms)),
+        ]))
+      }
+    }
     Ok(json_resp(200, ambient.jobj([
       ("ok", ambient.jbool(true)),
       ("version", ambient.jstr(hxo_version_line())),
+      ("hxo_version", ambient.jstr(hxo_version())),
+      ("build_id", ambient.jstr(hxo_build_id())),
+      ("xo_version", ambient.jstr(xo_version())),
+      ("os", ambient.jstr(target_os_name())),
+      ("arch", ambient.jstr(target_arch_name())),
+      ("uptime_s", ambient.jint(uptime_s)),
+      ("update_mode", ambient.jstr(upd_mode)),
+      ("update_channel", ambient.jstr(upd_channel)),
+      ("open_terminals_count", ambient.jint(open_terms_n)),
+      ("active_sessions_count", ambient.jint(active_sess_n)),
       ("provider", ambient.jstr(cur_cfg.provider)),
       ("model", ambient.jstr(cur_cfg.model)),
       ("models", ambient.jlist(model_vals)),
@@ -1115,27 +1183,13 @@ pub fn build_daemon_router(
       ("plugins", ambient.jint(rt.status().len())),
       ("build", ambient.jstr(hxo_build_id())),
       ("busy", ambient.jint(running_session_count(st))),
-      ("sessions", ambient.jint(st.list_sessions().len())),
+      ("sessions", ambient.jint(active_sess_n)),
       ("relay", owners.stats_json()),
       ("is_hub", ambient.jbool(is_hub)),
-      ("computer_name", ambient.jstr(if cfg.computer_name.trim() != "" { cfg.computer_name.trim() } else { computer_name(os) })),
-      ("allow_remote_terminal", ambient.jbool(match cfg_box { Some(cb) => read_cfg_box(cb).allow_remote_terminal; None => cfg.allow_remote_terminal })),
-      ("machines", ambient.jlist(match tunnels {
-        Some(h) => {
-          var mv: List[json.Value] = []
-          for t in h.list() {
-            let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
-            let eff_name = if dname != "" { dname } else { t.name }
-            mv.push(ambient.jobj([
-              ("id", ambient.jstr(t.id)),
-              ("device_id", ambient.jstr(t.device_id)),
-              ("name", ambient.jstr(eff_name)),
-            ]))
-          }
-          mv
-        }
-        None => []
-      })),
+      ("computer_name", ambient.jstr(if cur_cfg.computer_name.trim() != "" { cur_cfg.computer_name.trim() } else { computer_name(os) })),
+      ("allow_remote_terminal", ambient.jbool(cur_cfg.allow_remote_terminal)),
+      ("machines", ambient.jlist(online_machines)),
+      ("offline_machines", ambient.jlist(offline_machines)),
       ("terminals", ambient.jlist(match tunnels {
         Some(h) => {
           var tv: List[json.Value] = []
@@ -1148,6 +1202,158 @@ pub fn build_daemon_router(
         None => []
       })),
     ]).encode()))
+  })
+
+  let machine_info_handler = fn(req: http.Request, path_id: Str) -> http.Response ! Str {
+    let want_m = if path_id.trim() != "" { path_id.trim() } else { (req.query("machine") ?? "").trim() }
+    if is_hub {
+      let all_devs = load_devices(os.fs, devices.file)
+      // Resolve online tunnel by tunnel id, device_id, or name.
+      var found_t: Tunnel? = None
+      match tunnels {
+        Some(h) => {
+          let ts = h.list()
+          for t in ts {
+            if want_m != "" && (t.id == want_m || t.device_id == want_m || t.name == want_m) {
+              found_t = Some(t)
+              break
+            }
+          }
+          if found_t.is_none() && want_m != "" {
+            for t in ts {
+              if t.device_id != "" && devices.name_of(os.fs, t.device_id) == want_m {
+                found_t = Some(t)
+                break
+              }
+            }
+          }
+          if found_t.is_none() && want_m == "" && !ts.is_empty() {
+            found_t = Some(ts[0])
+          }
+        }
+        None => {}
+      }
+      // Find matching Device record in devices.json.
+      var found_d: Device? = None
+      let match_did = match found_t {
+        Some(t) => if t.device_id != "" { t.device_id } else { want_m }
+        None => want_m
+      }
+      for d in all_devs {
+        if d.id == match_did || (want_m != "" && d.name == want_m) {
+          found_d = Some(d)
+          break
+        }
+      }
+      match found_t {
+        Some(t) => {
+          let eff_name = match found_d {
+            Some(d) => if d.name.trim() != "" { d.name.trim() } else { t.name }
+            None => t.name
+          }
+          let created_ms = match found_d { Some(d) => d.created_ms; None => 0 }
+          let last_ms = match found_d { Some(d) => d.last_ms; None => 0 }
+          let h = match tunnels {
+            Some(x) => x
+            None => return Ok(json_err(503, "No tunnel hub available"))
+          }
+          let resp = tunnel_call(h, t, "GET", "/machine/info", "", {"Accept": "application/json"}, b"", 5s)
+          var base_obj = if resp.status == 200 {
+            json.parse_value(resp.body.to_str_lossy()) ?? _ => ambient.jobj([])
+          } else {
+            // Fallback for older daemons that only expose GET /health.
+            let hr = tunnel_call(h, t, "GET", "/health", "", {"Accept": "application/json"}, b"", 5s)
+            if hr.status == 200 {
+              match json.parse_value(hr.body.to_str_lossy()) {
+                Ok(hv) => ambient.jobj([
+                  ("computer_name", ambient.jstr(ambient.get_str(hv, "computer_name"))),
+                  ("hxo_version", ambient.jstr(ambient.get_str(hv, "version"))),
+                  ("build_id", ambient.jstr(ambient.get_str(hv, "build"))),
+                  ("workspace", ambient.jstr(ambient.get_str(hv, "workspace"))),
+                  ("provider", ambient.jstr(ambient.get_str(hv, "provider"))),
+                  ("model", ambient.jstr(ambient.get_str(hv, "model"))),
+                  ("allow_remote_terminal", ambient.jbool(ambient.get_bool(hv, "allow_remote_terminal", true))),
+                  ("active_sessions_count", ambient.jint(ambient.get_int(hv, "sessions", 0))),
+                ])
+                Err(_) => ambient.jobj([])
+              }
+            } else {
+              ambient.jobj([])
+            }
+          }
+          base_obj = json_obj_set(base_obj, "id", ambient.jstr(t.id))
+          base_obj = json_obj_set(base_obj, "device_id", ambient.jstr(t.device_id))
+          base_obj = json_obj_set(base_obj, "name", ambient.jstr(eff_name))
+          base_obj = json_obj_set(base_obj, "online", ambient.jbool(true))
+          base_obj = json_obj_set(base_obj, "created_ms", ambient.jint(created_ms))
+          base_obj = json_obj_set(base_obj, "last_ms", ambient.jint(last_ms))
+          if ambient.get_str(base_obj, "hxo_version") == "" && t.device_id != "" {
+            base_obj = json_obj_set(base_obj, "hxo_version", ambient.jstr(devices.version_of(t.device_id)))
+          }
+          return Ok(json_resp(200, base_obj.encode()))
+        }
+        None => {
+          match found_d {
+            Some(d) => {
+              return Ok(json_resp(200, ambient.jobj([
+                ("id", ambient.jstr(d.id)),
+                ("device_id", ambient.jstr(d.id)),
+                ("name", ambient.jstr(d.name)),
+                ("computer_name", ambient.jstr(d.name)),
+                ("hxo_version", ambient.jstr(devices.version_of(d.id))),
+                ("online", ambient.jbool(false)),
+                ("created_ms", ambient.jint(d.created_ms)),
+                ("last_ms", ambient.jint(d.last_ms)),
+                ("open_terminals_count", ambient.jint(0)),
+                ("active_sessions_count", ambient.jint(0)),
+              ]).encode()))
+            }
+            None => return Ok(json_err(404, "Machine not found"))
+          }
+        }
+      }
+    }
+    let cur_cfg = match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+    let (upd_mode, upd_channel) = update_settings(os)
+    let now_ms = os.clock.now().unix_millis()
+    let uptime_s = if now_ms > server_started_ms { (now_ms - server_started_ms) / 1000 } else { 0 }
+    let open_terms_n = match term_mgr {
+      Some(tm) => tm.list().len()
+      None => 0
+    }
+    let cname = if cur_cfg.computer_name.trim() != "" { cur_cfg.computer_name.trim() } else { computer_name(os) }
+    Ok(json_resp(200, ambient.jobj([
+      ("id", ambient.jstr("")),
+      ("device_id", ambient.jstr("")),
+      ("name", ambient.jstr(cname)),
+      ("computer_name", ambient.jstr(cname)),
+      ("hxo_version", ambient.jstr(hxo_version())),
+      ("build_id", ambient.jstr(hxo_build_id())),
+      ("xo_version", ambient.jstr(xo_version())),
+      ("os", ambient.jstr(target_os_name())),
+      ("arch", ambient.jstr(target_arch_name())),
+      ("uptime_s", ambient.jint(uptime_s)),
+      ("workspace", ambient.jstr(cur_cfg.workspace)),
+      ("provider", ambient.jstr(cur_cfg.provider)),
+      ("model", ambient.jstr(cur_cfg.model)),
+      ("allow_remote_terminal", ambient.jbool(cur_cfg.allow_remote_terminal)),
+      ("update_mode", ambient.jstr(upd_mode)),
+      ("update_channel", ambient.jstr(upd_channel)),
+      ("open_terminals_count", ambient.jint(open_terms_n)),
+      ("active_sessions_count", ambient.jint(st.list_sessions().len())),
+      ("online", ambient.jbool(true)),
+    ]).encode()))
+  }
+
+  r.handle("GET /machine/info", fn(req: http.Request) -> http.Response ! Str {
+    machine_info_handler(req, "")
+  })
+
+  r.handle("GET /machines/{id}/info", fn(req: http.Request) -> http.Response ! Str {
+    machine_info_handler(req, req.param("id"))
   })
 
   // The user's daemon stops on request (a newer hxo replacing it, or

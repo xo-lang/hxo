@@ -57,9 +57,9 @@ pub struct UpdateManifest {
   pub files: Map[Str, UpdateFile] = {}
 }
 
-/// This binary's platform as release files name it ("darwin-arm64").
-pub fn update_platform() -> Str {
-  let o = if target.os == TargetOs.Darwin {
+/// Short OS name for this binary ("darwin", "linux", "windows", "freebsd", "other").
+pub fn target_os_name() -> Str {
+  if target.os == TargetOs.Darwin {
     "darwin"
   } else if target.os == TargetOs.Linux {
     "linux"
@@ -70,7 +70,11 @@ pub fn update_platform() -> Str {
   } else {
     "other"
   }
-  let a = if target.arch == TargetArch.Arm64 {
+}
+
+/// Short CPU architecture name for this binary ("arm64", "amd64", "riscv64", "other").
+pub fn target_arch_name() -> Str {
+  if target.arch == TargetArch.Arm64 {
     "arm64"
   } else if target.arch == TargetArch.Amd64 {
     "amd64"
@@ -79,7 +83,11 @@ pub fn update_platform() -> Str {
   } else {
     "other"
   }
-  "${o}-${a}"
+}
+
+/// This binary's platform as release files name it ("darwin-arm64").
+pub fn update_platform() -> Str {
+  "${target_os_name()}-${target_arch_name()}"
 }
 
 /// When this binary was built (BUILD_ID), "" for a plain `xo build`.

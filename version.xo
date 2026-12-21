@@ -18,6 +18,9 @@ pub fn hxo_build_id() -> Str { if BUILD_ID == "" { VERSION } else { "${VERSION}+
 /// This binary's version alone ("v0.2.0-117-g7f49fc1", or "dev").
 pub fn hxo_version() -> Str { VERSION }
 
+/// The xo toolchain version that built this binary ("" when unstamped).
+pub fn xo_version() -> Str { XO_VERSION }
+
 /// One line naming this binary's version and the toolchain that built it.
 pub fn hxo_version_line() -> Str {
   let built = if XO_VERSION != "" { " (built with ${XO_VERSION})" } else { "" }
