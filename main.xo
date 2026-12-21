@@ -2327,6 +2327,16 @@ pub fn apply_live_model_switch(
   match find_llm_preset_for_cfg(rt, tr, cur) {
     Some(pr) => {
       apply_preset_preserving_cache(env, rt, pr, cur)
+      if pr.name == "xollm" {
+        let port = if cur.xollm_port > 0 { cur.xollm_port } else { XOLLM_DEFAULT_PORT }
+        cur.llm_url = "http://127.0.0.1:${port}/v1"
+        let specs = discover_local_models(env, fs, cur)
+        sync_local_models_into_cfg(env, fs, cur)
+        if cur.model.trim() == "" && !specs.is_empty() {
+          cur.model = specs[0].name
+          apply_local_model_budgets(specs[0], cur)
+        }
+      }
       let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
       write_cfg_box(cfg_box, cur)
       st.set_session_model(sid, cur.provider, cur.model)
@@ -2408,9 +2418,16 @@ pub fn apply_login_command(
   if pr.name == "xollm" {
     let port = if cur.xollm_port > 0 { cur.xollm_port } else { XOLLM_DEFAULT_PORT }
     cur.llm_url = "http://127.0.0.1:${port}/v1"
+    let specs = discover_local_models(env, fs, cur)
     sync_local_models_into_cfg(env, fs, cur)
-    if cur.model.trim() == "" && !cur.fetched_models.is_empty() {
-      cur.model = cur.fetched_models[0]
+    if !specs.is_empty() {
+      match find_local_model_spec(env, fs, cur, cur.model) {
+        Some(sp) => apply_local_model_budgets(sp, cur)
+        None => {
+          cur.model = specs[0].name
+          apply_local_model_budgets(specs[0], cur)
+        }
+      }
     }
   }
   if pr.name == "xollm" || pr.group == "local" {
@@ -2525,15 +2542,16 @@ pub fn apply_login_command(
   }
   // Best-effort live model auto-discovery right after login when authenticated.
   var fetched_note = ""
-  if cur.api_key.trim() != "" || pr.api_key_env == "" {
+  if pr.name != "xollm" && (cur.api_key.trim() != "" || pr.api_key_env == "") {
     match discover_models_via_ambient(rt, cur) {
       Ok(live) => {
         if !live.is_empty() {
           cur.fetched_models = live
           cur.fetched_by_provider.put(pr.name, live)
           fetched_note = " · discovered ${live.len()} models"
-          // A ChatGPT account offers only some models: one it lacks becomes its first.
-          if preset_uses_chatgpt_signin(pr) && !str_list_contains(live, cur.model) {
+          // A ChatGPT account offers only some models, and local presets have
+          // no static default model: select the first live model when needed.
+          if (preset_uses_chatgpt_signin(pr) || pr.model.trim() == "") && !str_list_contains(live, cur.model) {
             cur.model = live[0]
           }
         }
@@ -2541,6 +2559,10 @@ pub fn apply_login_command(
       Err(_) => {}
     }
   }
+  save_pr.llm_url = cur.llm_url
+  save_pr.model = cur.model
+  if cur.context_limit_tokens > 0 { save_pr.context_limit_tokens = cur.context_limit_tokens }
+  if cur.compact_budget_chars > 0 { save_pr.compact_budget_tokens = cur.compact_budget_chars / 4 }
   write_cfg_box(cfg_box, cur)
   st.set_session_model(sid, cur.provider, cur.model)
   let _ = st.persist_session_file(fs, sid).ignore_err("persist login model")

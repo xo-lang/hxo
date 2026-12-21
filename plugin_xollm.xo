@@ -13,7 +13,7 @@ use std/path
 
 pub const XOLLM_SERVICE_NAME: Str = "xollm:control"
 pub const XOLLM_DEFAULT_PORT: Int = 18789
-pub const XOLLM_DEFAULT_READY_TIMEOUT_MS: Int = 120000
+pub const XOLLM_DEFAULT_READY_TIMEOUT_MS: Int = 180000
 pub const XOLLM_DEFAULT_IDLE_MINUTES: Int = 15
 
 /// Persisted PID metadata written to `<hxo_dir>/xollm.pid` for the single
@@ -490,14 +490,38 @@ fn xollm_stop_state(os: Os, pid_file: Str, var m: XollmManaged) -> Bool uses (cl
   stopped
 }
 
+fn xollm_log_path(pid_file: Str) -> Str {
+  let d = path.dir(pid_file)
+  if d == "" || d == "." { "xollm.log" } else { path.join(d, "xollm.log") }
+}
+
+fn drain_xollm_child_log(fs: Fs, ch: Child, log_path: Str) uses (fs, proc) {
+  let dir = path.dir(log_path)
+  if dir != "" && dir != "." {
+    let _ = fs.create_dir_all(dir).ignore_err("mkdir xollm log dir")
+  }
+  while true {
+    match ch.read(4096) {
+      Ok(Some(chunk)) => {
+        if !chunk.is_empty() {
+          let _ = fs.append(log_path, chunk).ignore_err("append xollm log")
+        }
+      }
+      Ok(None) => return
+      Err(_) => return
+    }
+  }
+}
+
 fn xollm_ensure_state(
   os: Os,
   pid_file: Str,
+  log_ch: Chan[Child],
   var m: XollmManaged,
   spec: LocalModelSpec,
   cfg: HxoConfig,
   ready_timeout_ms: Int,
-) -> XollmEnsureResult ! Str uses (clock, env, fs, net.dial, proc) {
+) -> XollmEnsureResult ! Str uses (clock, env, fs, net.dial, proc, sync) {
   let port = if cfg.xollm_port > 0 { cfg.xollm_port } else { XOLLM_DEFAULT_PORT }
   let addr = "127.0.0.1:${port}"
   let now = os.clock.now().unix_millis()
@@ -545,9 +569,16 @@ fn xollm_ensure_state(
     return Err("local model directory not found: ${spec.model_dir}")
   }
 
-  // 5. Spawn `xollm serve <model_dir> 127.0.0.1:<port> [...]` and record PID.
+  // 5. Spawn `xollm serve <model_dir> 127.0.0.1:<port> [...]` with merged stderr -> xollm.log.
+  let log_path = xollm_log_path(pid_file)
+  let log_dir = path.dir(log_path)
+  if log_dir != "" && log_dir != "." {
+    let _ = os.fs.create_dir_all(log_dir).ignore_err("mkdir xollm log dir")
+  }
+  let _ = os.fs.write(log_path, "[xollm] starting ${spec.name} on ${addr}\n".bytes()).ignore_err("init xollm log")
   let args = build_xollm_serve_args(spec, addr)
-  let child = os.proc.cmd(bin, args).spawn() ?? e => return Err("spawn xollm serve: ${e}")
+  let child = os.proc.cmd(bin, args).merge_stderr().spawn() ?? e => return Err("spawn xollm serve: ${e}")
+  let _ = log_ch.try_send(child)
   let pid = child.pid()
   m.child = Some(child)
   m.pid = pid
@@ -584,13 +615,13 @@ fn xollm_ensure_state(
     }
     if pid > 0 && !is_windows() && !pid_is_alive(os.proc, pid) {
       let _ = xollm_stop_state(os, pid_file, m)
-      return Err("xollm serve exited before /v1/models became ready for '${spec.name}'")
+      return Err("xollm serve exited before /v1/models became ready for '${spec.name}' (see ${log_path})")
     }
     os.clock.sleep(Duration.from_millis(200))
   }
 
   let _ = xollm_stop_state(os, pid_file, m)
-  Err("timed out after ${eff_timeout / 1000}s waiting for xollm serve (${spec.name}) on ${addr}/v1/models")
+  Err("timed out after ${eff_timeout / 1000}s waiting for xollm serve (${spec.name}) on ${addr}/v1/models (see ${log_path})")
 }
 
 /// Background actor managing the single hxo-owned `xollm serve` process.
@@ -608,7 +639,20 @@ pub fn run_xollm_bridge(
   let slice_ms = if eff_tick_ms < 100 { eff_tick_ms } else { 100 }
   var m = XollmManaged{idle_minutes: default_idle_minutes}
   let idle_stop = Atomic.new(false)
+  let log_ch: Chan[Child] = Chan.new(8)
+  let log_path = xollm_log_path(xb.pid_file)
   scope sc {
+    // Background log drainer: streams merged stdout/stderr of each managed xollm child to ~/.hxo/xollm.log.
+    sc.spawn(fn() {
+      while true {
+        match log_ch.recv() {
+          Some(ch) => {
+            sc.spawn(fn() { drain_xollm_child_log(os.fs, ch, log_path) })
+          }
+          None => return
+        }
+      }
+    })
     // Periodic idle-timeout ticker (sleeps in short slices so shutdown is immediate).
     sc.spawn(fn() {
       var elapsed = 0
@@ -628,11 +672,13 @@ pub fn run_xollm_bridge(
         Some(XollmOp.Shutdown) => {
           idle_stop.set(true)
           let _ = xollm_stop_state(os, xb.pid_file, m)
+          log_ch.close()
           return
         }
         None => {
           idle_stop.set(true)
           let _ = xollm_stop_state(os, xb.pid_file, m)
+          log_ch.close()
           return
         }
         Some(XollmOp.StopManaged(reply)) => {
@@ -666,7 +712,7 @@ pub fn run_xollm_bridge(
           }
         }
         Some(XollmOp.EnsureModel(spec, cfg, ready_timeout_ms, reply)) => {
-          let res = xollm_ensure_state(os, xb.pid_file, m, spec, cfg, ready_timeout_ms)
+          let res = xollm_ensure_state(os, xb.pid_file, log_ch, m, spec, cfg, ready_timeout_ms)
           let _ = reply.try_send(res)
         }
         Some(XollmOp.EnsureForTurn(model_name, cfg, ready_timeout_ms, reply)) => {
@@ -687,7 +733,7 @@ pub fn run_xollm_bridge(
                 })))
               } else {
                 // Transparently re-launch (e.g. after idle unload) and wait for /v1/models.
-                match xollm_ensure_state(os, xb.pid_file, m, spec, cfg, ready_timeout_ms) {
+                match xollm_ensure_state(os, xb.pid_file, log_ch, m, spec, cfg, ready_timeout_ms) {
                   Ok(res) => { let _ = reply.try_send(Ok(Some(res))) }
                   Err(e) => { let _ = reply.try_send(Err(e)) }
                 }

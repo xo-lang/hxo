@@ -464,3 +464,90 @@ test "exit input: bare exit/quit (case-insensitive, trimmed) matches /exit and /
   expect(is_exit_input("please exit")) == false
   expect(is_exit_input("")) == false
 }
+
+test "login xollm from anthropic claude-opus-5-5 selects first local model and never keeps old model" uses (clock, env, fs, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_login_xollm_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("rm tmp") }
+
+    let m1_dir = path.join(tmp, "mistral5-nano-xo")
+    let m2_dir = path.join(tmp, "mistral5-nano-mtp")
+    o.fs.create_dir_all(m1_dir)?
+    o.fs.create_dir_all(m2_dir)?
+    o.fs.write(path.join(m1_dir, "config.json"), "{}".bytes())?
+    o.fs.write(path.join(m2_dir, "config.json"), "{}".bytes())?
+
+    let rt = ambient.new_ambient({})
+    mount_builtin_llm_presets(rt)
+    defer { rt.shutdown() }
+
+    let st = new_session_store("")
+    let s = st.create_session(o.clock, tmp, "edit")
+    var init_cfg = HxoConfig{
+      workspace: tmp,
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      llm_url: "https://api.anthropic.com/v1",
+      api_format: "anthropic",
+      local_models: [
+        LocalModelSpec{
+          name: "mistral5-nano-xo",
+          model_dir: m1_dir,
+          context_limit_tokens: 262144,
+          compact_budget_tokens: 256000,
+        },
+        LocalModelSpec{
+          name: "mistral5-nano-mtp",
+          model_dir: m2_dir,
+        },
+      ],
+    }
+    let cfg_box: Mutex[HxoConfig] = Mutex.new(init_cfg)
+    st.set_session_model(s.id, "anthropic", "claude-opus-5-5")
+
+    // Switch via /login xollm using an empty Env (never touches real ~/.hxo/config.json).
+    let empty_env = o.env.only([])
+    let (ok, msg) = apply_login_command(empty_env, o.fs, o.proc, rt, cfg_box, st, s.id, "xollm")
+    expect(ok) == true
+    expect(msg.contains("model=mistral5-nano-xo")) == true
+    expect(msg.contains("claude-opus-5-5")) == false
+
+    let after = read_cfg_box(cfg_box)
+    expect(after.provider) == "xollm"
+    expect(after.model) == "mistral5-nano-xo"
+    expect(after.context_limit_tokens) == 262144
+    expect(after.compact_budget_chars) == 256000 * 4
+
+    // Verify save_global_login_config persists provider=xollm and model=mistral5-nano-xo into tmp/.hxo/config.json.
+    var save_pr = find_llm_preset(rt, "xollm") ?? fault("missing xollm preset")
+    save_pr.llm_url = after.llm_url
+    save_pr.model = after.model
+    save_pr.context_limit_tokens = after.context_limit_tokens
+    save_pr.compact_budget_tokens = after.compact_budget_chars / 4
+    let _ = save_global_login_config(o.fs, o.proc, tmp, save_pr, "", after.fetched_models, true, {}) ?? e => fault(e)
+    let saved_raw = o.fs.read_text(path.join(path.join(tmp, ".hxo"), "config.json"))?
+    let saved_doc = parse_hxo_profile("saved", saved_raw) ?? e => fault(e)
+    expect(saved_doc.provider) == "xollm"
+    expect(saved_doc.model) == "mistral5-nano-xo"
+
+    // Switching to an offline external local preset (ollama) also clears claude-opus-5-5 / previous model.
+    let (ok_ol, msg_ol) = apply_login_command(empty_env, o.fs, o.proc, rt, cfg_box, st, s.id, "ollama")
+    expect(ok_ol) == true
+    let after_ol = read_cfg_box(cfg_box)
+    expect(after_ol.provider) == "ollama"
+    expect(after_ol.model != "mistral5-nano-xo") == true
+    expect(after_ol.model != "claude-opus-5-5") == true
+    expect(msg_ol.contains("claude-opus-5-5")) == false
+    Ok(())
+  }, os)) == 0
+}
+
+test "slash_command_timeout_ms: /model and /login allow 180s for cold local model loads" {
+  expect(slash_command_timeout_ms("/model xollm mistral5-nano-mtp")) == 180000
+  expect(slash_command_timeout_ms("/model")) == 180000
+  expect(slash_command_timeout_ms("/login xollm")) == 180000
+  expect(slash_command_timeout_ms("/compact")) == 600000
+  expect(slash_command_timeout_ms("/help")) == 15000
+  expect(XOLLM_DEFAULT_READY_TIMEOUT_MS >= 180000) == true
+}

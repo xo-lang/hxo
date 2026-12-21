@@ -277,10 +277,22 @@ pub fn is_compact_command(cmd: Str) -> Bool {
   t == "/compact" || t.starts_with("/compact ")
 }
 
-/// `/compact` waits on the model (a long conversation takes minutes); the rest 15 s.
+/// Timeout for slash commands sent over HTTP to the daemon:
+/// - `/compact` waits on the model (10 min)
+/// - `/model` and `/login` may cold-load a large local `xollm` model (3 min)
+/// - other slash commands use 15 s.
+pub fn slash_command_timeout_ms(cmd: Str) -> Int {
+  if is_compact_command(cmd) { return 600000 }
+  let t = cmd.trim()
+  if t == "/model" || t.starts_with("/model ") || t == "/login" || t.starts_with("/login ") {
+    return 180000
+  }
+  15000
+}
+
 fn attached_slash_command(net: Net, base_url: Str, sid: Str, cmd: Str, ansi: Bool = false) -> (Bool, Str, json.Value) uses net.dial {
   let cb = ambient.jobj([("command", ambient.jstr(cmd)), ("ansi", ambient.jbool(ansi))]).encode()
-  let timeout_ms = if is_compact_command(cmd) { 600000 } else { 15000 }
+  let timeout_ms = slash_command_timeout_ms(cmd)
   match daemon_http_json(net, "POST", "${base_url}/sessions/${sid}/command", cb, timeout_ms) {
     Ok((200, v)) => {
       if !ambient.get_bool(v, "handled", false) {
@@ -1363,7 +1375,7 @@ fn att_stop_task(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared,
 fn att_login(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, prov: Str, key: Str) uses (net.dial, stdio, sync) {
   scr.set_activity(os.stdio, pal, "⠋ Logging in to ${prov}…", "")
   let sid = att_sid(sh)
-  let (code, v) = att_post(os, sh, "/sessions/${sid}/login", ambient.jobj([("provider", ambient.jstr(prov)), ("key", ambient.jstr(key))]))
+  let (code, v) = att_post(os, sh, "/sessions/${sid}/login", ambient.jobj([("provider", ambient.jstr(prov)), ("key", ambient.jstr(key))]), 180000)
   scr.set_activity(os.stdio, pal, "", "")
   if code == 200 {
     emit_tui_cmd_output(os.stdio, scr, pal, ambient.get_str(v, "output"), ambient.get_bool(v, "ok", true))
@@ -1426,7 +1438,9 @@ fn att_switch_model(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShar
 
 fn att_switch_model_now(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, chosen: Str, save: Bool) uses (net.dial, stdio, sync) {
   let sid = att_sid(sh)
+  scr.set_activity(os.stdio, pal, "⠋ Switching to ${chosen} (loading local xollm if needed)…", "")
   let (ok, out, _) = attached_slash_command(os.net, sh.base_url, sid, "/model ${chosen}")
+  scr.set_activity(os.stdio, pal, "", "")
   if !ok {
     emit_tui_cmd_output(os.stdio, scr, pal, out, false)
   } else if save {

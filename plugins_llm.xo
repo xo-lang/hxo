@@ -577,10 +577,17 @@ pub fn find_llm_preset_by_url(rt: ambient.Ambient, llm_url: Str) -> LlmPreset? u
 
 /// Apply an `LlmPreset`'s defaults onto `cfg`.
 pub fn apply_llm_preset_defaults(p: LlmPreset, var cfg: HxoConfig) {
+  let prev_prov = cfg.provider
   cfg.provider = p.name
   if p.llm_url != "" { cfg.llm_url = p.llm_url }
   if p.api_format != "" { cfg.api_format = p.api_format }
-  if p.model != "" { cfg.model = p.model }
+  if p.model != "" {
+    cfg.model = p.model
+  } else if prev_prov != p.name {
+    // Never carry over the previous provider's model (e.g. claude-opus-5-5)
+    // onto a provider whose default model is discovered dynamically (xollm, ollama, ...).
+    cfg.model = ""
+  }
   var ms: List[Str] = []
   for m in p.models { ms.push(m) }
   cfg.models = ms
