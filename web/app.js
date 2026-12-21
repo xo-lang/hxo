@@ -6674,14 +6674,24 @@ async function closeTerminal(t, ev) {
   if (ev) ev.stopPropagation();
   await api(`/terminals/${encodeURIComponent(t.id)}${termQueryFor(t)}`, { method: 'DELETE' });
   const cur = activeTermSig.value;
-  if (cur && cur.id === t.id && (cur.machine_id || '') === (t.machine_id || '')) {
-    hideTerminalView();
-  hideMachineView();
-  }
+  const wasActive = !!(cur && cur.id === t.id && (cur.machine_id || '') === (t.machine_id || ''));
   await loadTerminals();
+  if (wasActive) {
+    const mid = t.machine_id || '';
+    const found = isHubSig.value
+      ? machinesSig.value.find((m) => (m.id || '') === mid)
+      : null;
+    const mach = found || {
+      id: mid,
+      device_id: (found && found.device_id) || '',
+      name: t.machine || localMachineNameSig.value || 'This computer',
+      online: true,
+    };
+    openMachineView(mach);
+  }
 }
 
-function hideTerminalView() {
+function hideTerminalView(restoreChat = false) {
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
   if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
@@ -6692,7 +6702,10 @@ function hideTerminalView() {
   const tv = el('term-view');
   if (tv) { tv.hidden = true; tv.innerHTML = ''; }
   const mp = el('main-pane');
-  if (mp) mp.classList.remove('is-terminal');
+  if (mp) {
+    mp.classList.remove('is-terminal');
+    if (restoreChat && !state.sid) mp.classList.add('is-new-chat');
+  }
 }
 
 function b64ToBytes(b64) {
@@ -6818,7 +6831,7 @@ function openTerminalView(t) {
       `<button type="button" class="term-key" id="tk-kbd" title="Open keyboard">⌨</button>` +
     `</div>`;
 
-  el('term-back-btn').onclick = () => hideTerminalView();
+  el('term-back-btn').onclick = () => hideTerminalView(true);
   el('term-close-btn').onclick = () => closeTerminal(t);
 
   const inputEl = el('term-input');
@@ -7112,12 +7125,15 @@ function fmtUptime(secs) {
   return `${d}d ${h % 24}h`;
 }
 
-function hideMachineView() {
+function hideMachineView(restoreChat = false) {
   activeMachineSig.value = null;
   const mv = el('machine-view');
   if (mv) { mv.hidden = true; mv.innerHTML = ''; }
   const mp = el('main-pane');
-  if (mp) mp.classList.remove('is-machine');
+  if (mp) {
+    mp.classList.remove('is-machine');
+    if (restoreChat && !state.sid) mp.classList.add('is-new-chat');
+  }
 }
 
 async function openMachineView(m) {
@@ -7132,7 +7148,7 @@ async function openMachineView(m) {
   const fallbackName = (m && (m.name || m.id)) || localMachineNameSig.value || 'This computer';
   mv.innerHTML = `<div class="md-wrap"><div class="md-head"><div class="md-title-group"><h2 class="md-title">${esc(fallbackName)}</h2></div><div class="md-actions"><button class="btn btn-sm" id="md-back-btn">Back to Chat</button></div></div><div class="md-empty">Loading machine info...</div></div>`;
   const backInit = el('md-back-btn');
-  if (backInit) backInit.onclick = () => hideMachineView();
+  if (backInit) backInit.onclick = () => hideMachineView(true);
 
   const targetId = (m && (m.id || m.device_id)) || '';
   const url = targetId ? `/machines/${encodeURIComponent(targetId)}/info` : '/machine/info';
@@ -7238,7 +7254,7 @@ async function openMachineView(m) {
       `</div>` +
     `</div>`;
 
-  el('md-back-btn').onclick = () => hideMachineView();
+  el('md-back-btn').onclick = () => hideMachineView(true);
   el('md-refresh-btn').onclick = () => openMachineView({ id: machId, device_id: devId, name: dispName, online: isOnline });
   const ntBtn = el('md-new-term-btn');
   if (ntBtn) ntBtn.onclick = () => openNewTerminal({ id: machId, device_id: devId, name: dispName, online: isOnline });
