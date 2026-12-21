@@ -4762,9 +4762,14 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   let public = is_public_addr(addr)
   let hxo_dir = if cfg.bus_dir != "" && cfg.bus_dir != ":memory:" { cfg.bus_dir } else { path.join(env_home(os.env) ?? ".", ".hxo") }
   // One daemon per computer (and one hub per Fly.io app) until there is a
-  // plan for several: a second refuses to start.
+  // plan for several: when `--hub` is given and a daemon is already running,
+  // pair with the hub and update/restart the login agent (or switch the live
+  // ad-hoc daemon via POST /remote-control) instead of failing.
   match second_daemon_reason(os, hxo_dir) {
     Some(why) => {
+      if !is_hub && cli.hub != "" {
+        return handle_running_daemon_hub_update(os, hxo_dir, cli.hub)
+      }
       os.stdio.eprintln("hxo daemon: ${why}")
       return 1
     }

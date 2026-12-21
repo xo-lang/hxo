@@ -79,6 +79,140 @@ pub fn systemd_unit_program(unit: Str) -> Str {
   ""
 }
 
+/// The daemon flags (`args` after `exe` and `"daemon"`) from a LaunchAgent plist.
+pub fn launchd_plist_args(plist: Str) -> List[Str] {
+  let at = plist.find("<key>ProgramArguments</key>") ?? return []
+  let rest = plist[at..plist.len()]
+  let arr_s = rest.find("<array>") ?? return []
+  let after_arr = rest[arr_s + "<array>".len()..rest.len()]
+  let arr_e = after_arr.find("</array>") ?? return []
+  let body = after_arr[0..arr_e]
+  var raw_items: List[Str] = []
+  var pos = 0
+  while pos < body.len() {
+    let sub = body[pos..body.len()]
+    let open = sub.find("<string>") ?? break
+    let after = sub[open + "<string>".len()..sub.len()]
+    let close = after.find("</string>") ?? break
+    let val = after[0..close].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+    raw_items.push(val)
+    pos = pos + open + "<string>".len() + close + "</string>".len()
+  }
+  if raw_items.len() >= 2 && raw_items[1] == "daemon" {
+    return raw_items[2..raw_items.len()]
+  }
+  if raw_items.len() >= 1 {
+    return raw_items[1..raw_items.len()]
+  }
+  []
+}
+
+/// The daemon flags (`args` after `exe` and `"daemon"`) from a systemd unit's ExecStart.
+pub fn systemd_unit_args(unit: Str) -> List[Str] {
+  for ln in unit.split("\n") {
+    let t = ln.trim()
+    if !t.starts_with("ExecStart=") { continue }
+    let v = t["ExecStart=".len()..t.len()].trim()
+    var toks: List[Str] = []
+    var i = 0
+    while i < v.len() {
+      while i < v.len() && (v[i..i + 1] == " " || v[i..i + 1] == "\t") { i = i + 1 }
+      if i >= v.len() { break }
+      if v[i..i + 1] == "\"" {
+        i = i + 1
+        var sb = StrBuilder.new()
+        while i < v.len() && v[i..i + 1] != "\"" {
+          if v[i..i + 1] == "\\" && i + 1 < v.len() {
+            i = i + 1
+          }
+          sb.write(v[i..i + 1])
+          i = i + 1
+        }
+        if i < v.len() && v[i..i + 1] == "\"" { i = i + 1 }
+        toks.push(sb.freeze())
+      } else {
+        let start = i
+        while i < v.len() && v[i..i + 1] != " " && v[i..i + 1] != "\t" { i = i + 1 }
+        toks.push(v[start..i])
+      }
+    }
+    if toks.len() >= 2 && toks[1] == "daemon" {
+      return toks[2..toks.len()]
+    }
+    if toks.len() >= 1 {
+      return toks[1..toks.len()]
+    }
+    return []
+  }
+  []
+}
+
+/// Extract `--hub URL` or `--hub=URL` from daemon CLI args ("" if absent).
+pub fn extract_hub_arg(args: List[Str]) -> Str {
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--hub" && i + 1 < args.len() {
+      return args[i + 1].trim()
+    }
+    if a.starts_with("--hub=") {
+      return a["--hub=".len()..a.len()].trim()
+    }
+    i = i + 1
+  }
+  ""
+}
+
+/// Strip any existing `--hub` flag from `args` (preserving `--workspace` and all
+/// other flags), and append `["--hub", hub]` when `hub` is non-empty and not `"off"`.
+pub fn replace_hub_arg(args: List[Str], hub: Str) -> List[Str] {
+  var out: List[Str] = []
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--hub" && i + 1 < args.len() {
+      i = i + 2
+      continue
+    }
+    if a.starts_with("--hub=") {
+      i = i + 1
+      continue
+    }
+    out.push(a)
+    i = i + 1
+  }
+  let clean = hub.trim()
+  if clean != "" && clean != "off" {
+    out.push("--hub")
+    out.push(clean)
+  }
+  out
+}
+
+/// Read the existing daemon flags from the installed login agent (preserving `--workspace`
+/// and any other flags), or fall back to `["--workspace", saved_daemon_workspace(os)]`.
+pub fn read_installed_agent_args(os: Os) -> List[Str] uses (env, fs.read) {
+  var args: List[Str] = []
+  if launchd_installed(os) {
+    let text = os.fs.read_text(agent_file(os)) ?? _ => ""
+    if text != "" {
+      if target.os == TargetOs.Darwin {
+        args = launchd_plist_args(text)
+      } else if target.os == TargetOs.Linux {
+        args = systemd_unit_args(text)
+      }
+    }
+  }
+  let (ws_in, _) = install_workspace_arg(args)
+  if ws_in == "" {
+    let saved_ws = saved_daemon_workspace(os)
+    if saved_ws != "" {
+      args = ["--workspace", saved_ws] + args
+    }
+  }
+  args
+}
+
 /// The binary the installed login agent runs, when one is installed.
 pub fn launchd_program(os: Os) -> Str? uses (env, fs.read) {
   if !launchd_installed(os) { return None }
@@ -212,7 +346,7 @@ pub fn install_workspace_arg(args: List[Str]) -> (Str, List[Str]) {
 }
 
 /// `hxo daemon install --workspace DIR [--hub URL] [daemon flags]`.
-pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
+pub fn cmd_daemon_install(os: Os, args: List[Str], skip_pair: Bool = false) -> Int uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   if target.os != TargetOs.Darwin && target.os != TargetOs.Linux && target.os != TargetOs.Windows {
     os.stdio.eprintln("hxo daemon install: macOS, Linux and Windows only")
     return 2
@@ -223,7 +357,7 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
     os.stdio.eprintln("hxo daemon install: cannot tell HOME or this hxo's path")
     return 1
   }
-  let (ws_raw, rest_args) = install_workspace_arg(args)
+  let (ws_raw, rest_args0) = install_workspace_arg(args)
   if ws_raw == "" {
     os.stdio.eprintln("hxo daemon install: give the folder its sessions start in: hxo daemon install --workspace DIR (not your home folder: macOS would ask the daemon for Desktop, Documents and iCloud Drive)")
     return 2
@@ -231,6 +365,33 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
   let ws = check_daemon_workspace(os, ws_raw) ?? e => {
     os.stdio.eprintln("hxo daemon install: --workspace ${e}")
     return 2
+  }
+  let hxo_dir = path.join(home, ".hxo")
+  let _ = os.fs.create_dir_all(hxo_dir).ignore_err("mkdir hxo dir")
+  // If --hub URL is passed on install and we have an interactive TTY, ensure this
+  // computer is paired with the hub BEFORE installing/restarting the login agent.
+  let hub_arg = extract_hub_arg(rest_args0)
+  var rest_args = rest_args0
+  if hub_arg == "off" {
+    let _ = save_cfg_value(os, "hub", ambient.jstr(""))
+    rest_args = replace_hub_arg(rest_args0, "off")
+  } else if hub_arg != "" && !skip_pair {
+    if os.stdio.stdin_is_tty() {
+      let _ = hub_login(os, hxo_dir, hub_arg, fn(line: Str) uses stdio { os.stdio.println(line) }) ?? e => {
+        os.stdio.eprintln("hxo daemon install: --hub ${hub_base(hub_arg)}: ${e}")
+        return 1
+      }
+      let _ = save_cfg_value(os, "hub", ambient.jstr(hub_base(hub_arg)))
+    } else {
+      var has_cred = false
+      for r in load_remotes(os.fs, hxo_dir) {
+        if hub_base(r.url) == hub_base(hub_arg) && is_device_credential(r.token) { has_cred = true }
+      }
+      if !has_cred {
+        os.stdio.eprintln("hxo daemon install: not yet paired with ${hub_base(hub_arg)}; run 'hxo daemon --hub ${hub_base(hub_arg)}' in an interactive terminal to approve this computer.")
+      }
+    }
+    rest_args = replace_hub_arg(rest_args0, hub_base(hub_arg))
   }
   // Linux without a user systemd (a container, some distributions): said
   // before anything is stopped or written.
@@ -244,8 +405,6 @@ pub fn cmd_daemon_install(os: Os, args: List[Str]) -> Int uses (clock, env, fs, 
       return 1
     }
   }
-  let hxo_dir = path.join(home, ".hxo")
-  let _ = os.fs.create_dir_all(hxo_dir).ignore_err("mkdir hxo dir")
   let log = path.join(hxo_dir, "daemon.log")
   let plist = agent_file(os)
   let _ = os.fs.create_dir_all(path.dir(plist)).ignore_err("mkdir agent dir")
@@ -385,4 +544,73 @@ pub fn save_daemon_workspace(os: Os, ws: Str) uses (env, fs, proc) {
 
 /// The message when no folder is saved yet.
 pub const DAEMON_WORKSPACE_HINT: Str = "the daemon needs a folder to work in: hxo daemon start --workspace DIR (saved: later starts use it; not your home folder)"
+
+/// Handles `hxo daemon --hub URL` (or `--hub off`) when a daemon is already running:
+/// 1. Ensures device pairing with `URL` (runs interactive browser approval if needed/revoked).
+/// 2. If a login agent (LaunchAgent / systemd user unit / Windows Run key) is installed,
+///    updates its `--hub` flag while preserving `--workspace` and all other flags, then
+///    cleanly reloads/restarts it.
+/// 3. If an ad-hoc daemon is running, switches its hub live via `POST /remote-control`
+///    (or prints clear restart guidance if the live switch fails).
+pub fn handle_running_daemon_hub_update(os: Os, hxo_dir: Str, hub_arg: Str) -> Int uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  let clean = hub_arg.trim()
+  if clean == "off" {
+    let _ = save_cfg_value(os, "hub", ambient.jstr(""))
+    if launchd_installed(os) {
+      let existing = read_installed_agent_args(os)
+      let updated = replace_hub_arg(existing, "off")
+      let rc = cmd_daemon_install(os, updated, true)
+      if rc != 0 { return rc }
+      os.stdio.println("Disconnected from hub; updated and restarted the login daemon.")
+      return 0
+    }
+    match discover_live_daemon(os.net, os.fs, hxo_dir) {
+      Some((url, _)) => {
+        let body = ambient.jobj([("target", ambient.jstr("off"))]).encode()
+        match daemon_http_json(os.net, "POST", "${url}/remote-control", body, 15000) {
+          Ok((200, _)) => {
+            os.stdio.println("Disconnected running daemon from hub.")
+            return 0
+          }
+          _ => {}
+        }
+      }
+      None => {}
+    }
+    os.stdio.println("Cleared saved hub. Restart the running daemon to disconnect: hxo daemon stop && hxo daemon start")
+    return 0
+  }
+
+  let base = hub_base(clean)
+  let hub_remote = hub_login(os, hxo_dir, base, fn(line: Str) uses stdio { os.stdio.println(line) }) ?? e => {
+    os.stdio.eprintln("error: --hub ${base}: ${e}")
+    return 1
+  }
+  let _ = save_cfg_value(os, "hub", ambient.jstr(base))
+
+  if launchd_installed(os) {
+    let existing = read_installed_agent_args(os)
+    let updated = replace_hub_arg(existing, base)
+    let rc = cmd_daemon_install(os, updated, true)
+    if rc != 0 { return rc }
+    os.stdio.println("Connected to ${base}; updated and restarted the login daemon.")
+    return 0
+  }
+
+  match discover_live_daemon(os.net, os.fs, hxo_dir) {
+    Some((url, _)) => {
+      let body = ambient.jobj([("target", ambient.jstr(hub_remote))]).encode()
+      match daemon_http_json(os.net, "POST", "${url}/remote-control", body, 15000) {
+        Ok((200, _)) => {
+          os.stdio.println("Connected running daemon to ${base}.")
+          return 0
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  os.stdio.println("Paired with ${base}. Restart the running daemon to connect: hxo daemon stop && hxo daemon --hub ${base}")
+  0
+}
 

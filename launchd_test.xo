@@ -19,3 +19,38 @@ test "the LaunchAgent's binary comes from its plist" {
   expect(launchd_plist_program(p)) == "/Users/me/a&b/hxo"
   expect(launchd_plist_program("<plist></plist>")) == ""
 }
+
+test "launchd & systemd hub update preserves workspace and flags, updates --hub, and strips on --hub off" {
+  // LaunchAgent plist round-trip without --hub -> add --hub -> change --hub -> --hub off.
+  let p0 = launchd_plist("/usr/local/bin/hxo", ["--workspace", "/work/repo", "--watch-inbox"], "/work/repo", "/tmp/daemon.log", "/usr/bin")
+  let a0 = launchd_plist_args(p0)
+  expect(a0) == ["--workspace", "/work/repo", "--watch-inbox"]
+  expect(extract_hub_arg(a0)) == ""
+
+  let a1 = replace_hub_arg(a0, "https://app-1.fly.dev")
+  expect(a1) == ["--workspace", "/work/repo", "--watch-inbox", "--hub", "https://app-1.fly.dev"]
+  expect(extract_hub_arg(a1)) == "https://app-1.fly.dev"
+
+  let p1 = launchd_plist("/usr/local/bin/hxo", a1, "/work/repo", "/tmp/daemon.log", "/usr/bin")
+  expect(launchd_plist_args(p1)) == ["--workspace", "/work/repo", "--watch-inbox", "--hub", "https://app-1.fly.dev"]
+
+  // Updating to a different hub replaces the old --hub without duplicating it.
+  let a2 = replace_hub_arg(launchd_plist_args(p1), "https://app-2.fly.dev")
+  expect(a2) == ["--workspace", "/work/repo", "--watch-inbox", "--hub", "https://app-2.fly.dev"]
+
+  // --hub off strips --hub while keeping --workspace and other flags intact.
+  let a3 = replace_hub_arg(a2, "off")
+  expect(a3) == ["--workspace", "/work/repo", "--watch-inbox"]
+  expect(extract_hub_arg(a3)) == ""
+
+  // --hub=URL equals syntax is also extracted and replaced cleanly.
+  expect(extract_hub_arg(["--workspace", "/w", "--hub=https://eq.fly.dev"])) == "https://eq.fly.dev"
+  expect(replace_hub_arg(["--workspace", "/w", "--hub=https://eq.fly.dev"], "off")) == ["--workspace", "/w"]
+
+  // systemd user unit round-trip preserves quoted paths and flags.
+  let u0 = systemd_unit("/usr/local/bin/hxo", ["--workspace", "/my work/repo", "--hub", "https://old.fly.dev"], "/my work/repo", "/tmp/d.log", "/usr/bin")
+  let ua0 = systemd_unit_args(u0)
+  expect(ua0) == ["--workspace", "/my work/repo", "--hub", "https://old.fly.dev"]
+  let ua1 = replace_hub_arg(ua0, "https://new.fly.dev")
+  expect(ua1) == ["--workspace", "/my work/repo", "--hub", "https://new.fly.dev"]
+}
