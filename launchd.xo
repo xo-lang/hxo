@@ -313,6 +313,50 @@ pub fn launchd_kickstart(os: Os) uses (env, fs.read, proc) {
   }
 }
 
+/// True when a `launchctl bootstrap` failure is a transient macOS bootout -> bootstrap
+/// teardown race (e.g. `5: Input/output error` or `service already loaded`) worth retrying.
+pub fn is_retryable_launchctl_bootstrap_error(code: Int, stderr: Str) -> Bool {
+  if code == 0 { return false }
+  if code == 5 || code == 37 { return true }
+  let s = stderr.trim().to_lower()
+  s.contains("input/output error") || s.contains("5:") || s.contains("37:") || s.contains("service already loaded") || s.contains("already loaded")
+}
+
+/// Wait for `launchctl bootout` to finish tearing down `service` (up to `max_wait_ms`).
+fn launchd_wait_unloaded(os: Os, service: Str, max_wait_ms: Int = 4000) uses (clock, proc) {
+  var waited = 0
+  while waited < max_wait_ms {
+    let loaded = match os.proc.cmd("launchctl", ["print", service]).output() {
+      Ok(o) => o.code == 0
+      Err(_) => false
+    }
+    if !loaded { return }
+    os.clock.sleep(150ms)
+    waited = waited + 150
+  }
+}
+
+/// Run `launchctl bootstrap` with short backoff retries for transient bootout races.
+fn launchd_bootstrap_with_retry(os: Os, domain: Str, plist: Str) -> () ! Str uses (clock, proc) {
+  let svc = "${domain}/${LAUNCHD_LABEL}"
+  var attempt = 0
+  var last_err = ""
+  while attempt < 5 {
+    let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => return Err("launchctl: ${e}")
+    if res.code == 0 { return Ok(()) }
+    last_err = res.stderr.to_str_lossy().trim()
+    if attempt < 4 && is_retryable_launchctl_bootstrap_error(res.code, last_err) {
+      let _ = os.proc.cmd("launchctl", ["bootout", svc]).output().ignore_err("retry bootout")
+      launchd_wait_unloaded(os, svc, 1500)
+      os.clock.sleep(Duration.from_millis((attempt + 1) * 250))
+      attempt = attempt + 1
+      continue
+    }
+    return Err("launchctl bootstrap failed: ${last_err}")
+  }
+  Err("launchctl bootstrap failed: ${last_err}")
+}
+
 fn launchd_domain(os: Os) -> Str ! Str uses proc {
   let out = os.proc.cmd("id", ["-u"]).output() ?? e => return Err("id -u: ${e}")
   let uid = out.stdout.to_str_lossy().trim()
@@ -412,7 +456,9 @@ pub fn cmd_daemon_install(os: Os, args: List[Str], skip_pair: Bool = false) -> I
   // An earlier agent: unloaded first, so the new one is read.
   if target.os == TargetOs.Darwin {
     domain = launchd_domain(os) ?? e => { os.stdio.eprintln("hxo daemon install: ${e}"); return 1 }
-    let _ = os.proc.cmd("launchctl", ["bootout", "${domain}/${LAUNCHD_LABEL}"]).output().ignore_err("bootout old agent")
+    let svc = "${domain}/${LAUNCHD_LABEL}"
+    let _ = os.proc.cmd("launchctl", ["bootout", svc]).output().ignore_err("bootout old agent")
+    launchd_wait_unloaded(os, svc, 4000)
   } else if target.os == TargetOs.Linux {
     let _ = os.proc.cmd("systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT]).output().ignore_err("stop old unit")
   }
@@ -436,10 +482,12 @@ pub fn cmd_daemon_install(os: Os, args: List[Str], skip_pair: Bool = false) -> I
   if target.os == TargetOs.Darwin {
     let body = launchd_plist(exe, dargs, ws, log, path_env)
     os.fs.write(plist, body.bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }
-    let res = os.proc.cmd("launchctl", ["bootstrap", domain, plist]).output() ?? e => { os.stdio.eprintln("hxo daemon install: launchctl: ${e}"); return 1 }
-    if res.code != 0 {
-      os.stdio.eprintln("hxo daemon install: launchctl bootstrap failed: ${res.stderr.to_str_lossy().trim()}")
-      return 1
+    match launchd_bootstrap_with_retry(os, domain, plist) {
+      Ok(_) => {}
+      Err(e) => {
+        os.stdio.eprintln("hxo daemon install: ${e}")
+        return 1
+      }
     }
   } else if target.os == TargetOs.Linux {
     os.fs.write(plist, systemd_unit(exe, dargs, ws, log, path_env).bytes()) ?? e => { os.stdio.eprintln("hxo daemon install: write ${plist}: ${e}"); return 1 }

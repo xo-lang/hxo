@@ -54,3 +54,13 @@ test "launchd & systemd hub update preserves workspace and flags, updates --hub,
   let ua1 = replace_hub_arg(ua0, "https://new.fly.dev")
   expect(ua1) == ["--workspace", "/my work/repo", "--hub", "https://new.fly.dev"]
 }
+
+test "launchctl bootstrap retry classification handles macOS bootout teardown races" {
+  expect(is_retryable_launchctl_bootstrap_error(5, "Bootstrap failed: 5: Input/output error")) == true
+  expect(is_retryable_launchctl_bootstrap_error(1, "Bootstrap failed: 5: Input/output error")) == true
+  expect(is_retryable_launchctl_bootstrap_error(37, "Bootstrap failed: 37: Operation already in progress")) == true
+  expect(is_retryable_launchctl_bootstrap_error(1, "service already loaded")) == true
+  expect(is_retryable_launchctl_bootstrap_error(0, "")) == false
+  expect(is_retryable_launchctl_bootstrap_error(1, "No such file or directory")) == false
+  expect(is_retryable_launchctl_bootstrap_error(1, "Permission denied")) == false
+}
