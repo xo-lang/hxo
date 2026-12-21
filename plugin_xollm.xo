@@ -1,0 +1,795 @@
+// Pure-Xo `xollm` auto-loader Ambient plugin (`plugin_xollm.xo`).
+//
+// Automatically discovers a portable `xollm` binary, surfaces configured and
+// directory-scanned local models in `/model`, starts `xollm serve` on demand,
+// waits for `GET /v1/models` readiness, and enforces single-model GPU safety
+// by stopping the previous hxo-managed `xollm serve` (tracked in
+// `~/.hxo/xollm.pid`) before starting another, when switching away to a
+// non-local provider, after an optional idle timeout, or when hxo exits.
+// Never kills an external local server that hxo did not start.
+use github.com/xo-lang/ambient
+use std/json
+use std/path
+
+pub const XOLLM_SERVICE_NAME: Str = "xollm:control"
+pub const XOLLM_DEFAULT_PORT: Int = 18789
+pub const XOLLM_DEFAULT_READY_TIMEOUT_MS: Int = 120000
+pub const XOLLM_DEFAULT_IDLE_MINUTES: Int = 15
+
+/// Persisted PID metadata written to `<hxo_dir>/xollm.pid` for the single
+/// `xollm serve` child process owned by hxo.
+pub struct XollmPidRecord {
+  pub pid: Int
+  pub model_name: Str
+  pub model_dir: Str
+  pub addr: Str
+  pub started_ms: Int = 0
+} derive Json
+
+/// Result returned when ensuring a local model is running.
+pub struct XollmEnsureResult {
+  pub model_name: Str
+  pub served_model: Str
+  pub llm_url: Str
+  pub addr: Str
+  pub pid: Int = 0
+  pub reused: Bool = false
+} derive Json
+
+fn expand_tilde_path(raw: Str, home_dir: Str) -> Str {
+  let s = raw.trim()
+  if s == "" { return "" }
+  let h = home_dir.trim()
+  if h == "" { return s }
+  if s == "~" { return h }
+  if s.starts_with("~/") { return path.join(h, s[2..s.len()]) }
+  s
+}
+
+/// Resolve the `xollm` binary in strict portable order (zero machine-specific paths):
+///   1. `xollm_bin` from `~/.hxo/config.json`
+///   2. `XOLLM_BIN` environment variable
+///   3. `xollm` on `PATH`
+///   4. Standard user-portable locations: `~/.local/bin/xollm`,
+///      `/opt/homebrew/bin/xollm`, `/usr/local/bin/xollm`
+pub fn resolve_xollm_binary(env: Env, fs: Fs, cfg_bin: Str = "") -> Str uses (env, fs.read) {
+  let home = env_home(env) ?? ""
+  let exe_name = if is_windows() { "xollm.exe" } else { "xollm" }
+
+  // 1. Config `xollm_bin`
+  let c1 = expand_tilde_path(cfg_bin, home)
+  if c1 != "" && (fs.exists(c1) ?? _ => false) {
+    return c1
+  }
+
+  // 2. `XOLLM_BIN` env var
+  match env.get("XOLLM_BIN") {
+    Some(eb) => {
+      let c2 = expand_tilde_path(eb, home)
+      if c2 != "" && (fs.exists(c2) ?? _ => false) {
+        return c2
+      }
+    }
+    None => {}
+  }
+
+  // 3. `xollm` on PATH
+  let sep = if is_windows() { ";" } else { ":" }
+  let path_val = env.get("PATH") ?? ""
+  for dir0 in path_val.split(sep) {
+    let dir = dir0.trim()
+    if dir == "" { continue }
+    let cand = path.join(dir, exe_name)
+    if fs.exists(cand) ?? _ => false {
+      return cand
+    }
+  }
+
+  // 4. Standard user-portable locations
+  if home != "" {
+    let local_cand = path.join(path.join(path.join(home, ".local"), "bin"), exe_name)
+    if fs.exists(local_cand) ?? _ => false {
+      return local_cand
+    }
+  }
+  if !is_windows() {
+    for std_dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+      let cand = path.join(std_dir, exe_name)
+      if fs.exists(cand) ?? _ => false {
+        return cand
+      }
+    }
+  }
+  ""
+}
+
+fn find_mtp_gguf_for_model(fs: Fs, parent_dir: Str, model_name: Str, model_dir: Str) -> Str uses fs.read {
+  // Check inside the model directory first (`mtp-*.gguf`).
+  match fs.read_dir(model_dir) {
+    Ok(entries) => {
+      var names: List[Str] = []
+      for ent in entries {
+        if !ent.is_dir && ent.name.starts_with("mtp-") && ent.name.ends_with(".gguf") {
+          names.push(ent.name)
+        }
+      }
+      if !names.is_empty() {
+        let sorted = names.sort()
+        return path.join(model_dir, sorted[0])
+      }
+    }
+    Err(_) => {}
+  }
+  // Check sibling `mtp-<model_name>*.gguf` in parent_dir.
+  if parent_dir != "" {
+    let prefix = "mtp-${model_name}"
+    match fs.read_dir(parent_dir) {
+      Ok(entries) => {
+        var names: List[Str] = []
+        for ent in entries {
+          if !ent.is_dir && ent.name.starts_with(prefix) && ent.name.ends_with(".gguf") {
+            names.push(ent.name)
+          }
+        }
+        if !names.is_empty() {
+          let sorted = names.sort()
+          return path.join(parent_dir, sorted[0])
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  ""
+}
+
+/// Return all configured (`cfg.local_models`) and directory-scanned
+/// (`cfg.local_models_dir`) local models, with `~/` expanded.
+/// Explicit `local_models` entries take precedence over scanned entries of the same name.
+pub fn discover_local_models(env: Env, fs: Fs, cfg: HxoConfig) -> List[LocalModelSpec] uses (env, fs.read) {
+  let home = env_home(env) ?? ""
+  var out: List[LocalModelSpec] = []
+  var seen: Map[Str, Bool] = {}
+
+  for lm in cfg.local_models {
+    let mdir = expand_tilde_path(lm.model_dir, home)
+    if mdir == "" { continue }
+    let nm = if lm.name.trim() != "" { lm.name.trim() } else { path.base(mdir) }
+    if nm == "" { continue }
+    let key = nm.to_lower()
+    if seen.get(key) ?? false { continue }
+    seen.put(key, true)
+    let mtp = expand_tilde_path(lm.mtp, home)
+    let lora = expand_tilde_path(lm.lora, home)
+    var ea: List[Str] = []
+    for a in lm.extra_args { ea.push(a) }
+    out.push(LocalModelSpec{
+      name: nm,
+      model_dir: mdir,
+      mtp: mtp,
+      lora: lora,
+      lora_scale: lm.lora_scale,
+      context_limit_tokens: lm.context_limit_tokens,
+      compact_budget_tokens: lm.compact_budget_tokens,
+      extra_args: ea,
+    })
+  }
+
+  let scan_root = expand_tilde_path(cfg.local_models_dir, home)
+  if scan_root != "" {
+    match fs.read_dir(scan_root) {
+      Ok(entries) => {
+        var dir_names: List[Str] = []
+        for ent in entries {
+          if ent.is_dir && !ent.name.starts_with(".") {
+            dir_names.push(ent.name)
+          }
+        }
+        for dn in dir_names.sort() {
+          let key = dn.to_lower()
+          if seen.get(key) ?? false { continue }
+          let full = path.join(scan_root, dn)
+          if !(fs.exists(path.join(full, "config.json")) ?? _ => false) {
+            continue
+          }
+          seen.put(key, true)
+          let mtp = find_mtp_gguf_for_model(fs, scan_root, dn, full)
+          out.push(LocalModelSpec{
+            name: dn,
+            model_dir: full,
+            mtp: mtp,
+          })
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  out
+}
+
+/// Find a configured/discovered `LocalModelSpec` by exact or case-insensitive name.
+pub fn find_local_model_spec(env: Env, fs: Fs, cfg: HxoConfig, query: Str) -> LocalModelSpec? uses (env, fs.read) {
+  let q = query.trim()
+  if q == "" { return None }
+  let ql = q.to_lower()
+  let all = discover_local_models(env, fs, cfg)
+  for m in all {
+    if m.name == q { return Some(m) }
+  }
+  for m in all {
+    if m.name.to_lower() == ql { return Some(m) }
+  }
+  None
+}
+
+/// Build `xollm serve` command-line arguments for `spec` listening on `addr`.
+pub fn build_xollm_serve_args(spec: LocalModelSpec, addr: Str) -> List[Str] {
+  var args: List[Str] = ["serve", spec.model_dir, addr]
+  if spec.mtp.trim() != "" {
+    args.push("--mtp")
+    args.push(spec.mtp.trim())
+  }
+  if spec.lora.trim() != "" {
+    args.push("--lora")
+    args.push(spec.lora.trim())
+  }
+  if spec.lora_scale > 0.0 {
+    args.push("--lora-scale")
+    args.push("${spec.lora_scale}")
+  }
+  for ea in spec.extra_args {
+    if ea.trim() != "" { args.push(ea.trim()) }
+  }
+  args
+}
+
+/// Path to the hxo-managed `xollm` PID record file (`<hxo_dir>/xollm.pid`).
+pub fn xollm_pid_path(hxo_dir: Str) -> Str {
+  let d = hxo_dir.trim()
+  if d == "" || d == ":memory:" { return "" }
+  path.join(d, "xollm.pid")
+}
+
+pub fn read_xollm_pid_record(fs: Fs, pid_file: Str) -> XollmPidRecord? uses fs.read {
+  if pid_file == "" { return None }
+  let raw = match fs.read_text(pid_file) {
+    Ok(s) => s.trim()
+    Err(_) => return None
+  }
+  if raw == "" { return None }
+  match json.decode_str[XollmPidRecord](raw) {
+    Ok(rec) => if rec.pid > 0 { Some(rec) } else { None }
+    Err(_) => match Int.parse(raw) {
+      Some(p) => if p > 0 { Some(XollmPidRecord{pid: p, model_name: "", model_dir: "", addr: ""}) } else { None }
+      None => None
+    }
+  }
+}
+
+pub fn write_xollm_pid_record(fs: Fs, pid_file: Str, rec: XollmPidRecord) uses fs {
+  if pid_file == "" { return }
+  let _ = fs.create_dir_all(path.dir(pid_file)).ignore_err("mkdir xollm pid dir")
+  let _ = fs.write(pid_file, json.encode_str(rec).bytes()).ignore_err("write xollm.pid")
+}
+
+pub fn remove_xollm_pid_file(fs: Fs, pid_file: Str) uses fs {
+  if pid_file == "" { return }
+  let _ = fs.remove(pid_file).ignore_err("remove xollm.pid")
+}
+
+/// Probe `GET http://<addr>/v1/models` and return the listed model IDs on HTTP 200,
+/// or `None` if unreachable / not ready.
+pub fn probe_xollm_models(net: Net, addr: Str, timeout_ms: Int = 1000) -> List[Str]? uses net.dial {
+  let url = "http://${addr}/v1/models"
+  let c = hxo_client(net, Duration.from_millis(timeout_ms), url)
+  let resp = match c.get(url) {
+    Ok(r) => r
+    Err(_) => return None
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return None
+  }
+  let body = resp.body.to_str_lossy()
+  var ids: List[Str] = []
+  match json.parse_value(body) {
+    Ok(v) => {
+      match v.get("data") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            let id = ambient.get_str(x, "id").trim()
+            if id != "" { ids.push(id) }
+          }
+        }
+        _ => {}
+      }
+    }
+    Err(_) => {}
+  }
+  Some(ids)
+}
+
+fn pid_is_alive(proc: Proc, pid: Int) -> Bool uses proc {
+  if pid <= 0 { return false }
+  if is_windows() { return false }
+  match proc.cmd("kill", ["-0", "${pid}"]).output() {
+    Ok(o) => o.code == 0
+    Err(_) => false
+  }
+}
+
+/// Cleanly stop a specific PID that hxo previously recorded in `xollm.pid`,
+/// waiting until it exits so GPU memory is fully released before spawning another.
+fn stop_recorded_pid(os: Os, pid: Int) uses (clock, proc) {
+  if pid <= 0 || is_windows() { return }
+  if !pid_is_alive(os.proc, pid) { return }
+  let _ = os.proc.cmd("kill", ["-TERM", "${pid}"]).output().ignore_err("kill -TERM xollm")
+  var waited = 0
+  while waited < 10000 && pid_is_alive(os.proc, pid) {
+    os.clock.sleep(Duration.from_millis(100))
+    waited = waited + 100
+  }
+  if pid_is_alive(os.proc, pid) {
+    let _ = os.proc.cmd("kill", ["-KILL", "${pid}"]).output().ignore_err("kill -KILL xollm")
+    var kwait = 0
+    while kwait < 3000 && pid_is_alive(os.proc, pid) {
+      os.clock.sleep(Duration.from_millis(100))
+      kwait = kwait + 100
+    }
+  }
+}
+
+/// Operations handled by the background `run_xollm_bridge` actor.
+pub enum XollmOp {
+  EnsureModel(spec: LocalModelSpec, cfg: HxoConfig, ready_timeout_ms: Int, reply: Chan[Result[XollmEnsureResult, Str]])
+  EnsureForTurn(model_name: Str, cfg: HxoConfig, ready_timeout_ms: Int, reply: Chan[Result[XollmEnsureResult?, Str]])
+  StopManaged(reply: Chan[Result[Bool, Str]])
+  Status(reply: Chan[json.Value])
+  Touch(idle_minutes: Int)
+  Shutdown
+}
+
+pub struct XollmBridge {
+  pub ch: Chan[XollmOp]
+  pub pid_file: Str
+}
+
+pub fn new_xollm_bridge(hxo_dir: Str = "") -> XollmBridge {
+  XollmBridge{
+    ch: Chan.new(16),
+    pid_file: xollm_pid_path(hxo_dir),
+  }
+}
+
+pub fn (xb: XollmBridge) stop() uses sync {
+  xb.ch.send(XollmOp.Shutdown)
+}
+
+/// Ambient plugin (`xollm`) registering the `xollm:control` callable service.
+pub fn xollm_plugin(xb: XollmBridge) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "xollm",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.provide_fn(XOLLM_SERVICE_NAME, fn(req: json.Value) -> json.Value ! Str uses sync {
+        let act = ambient.get_str(req, "action").trim().to_lower()
+        if act == "stop" {
+          let rch: Chan[Result[Bool, Str]] = Chan.new(1)
+          xb.ch.send(XollmOp.StopManaged(reply: rch))
+          match rch.recv() {
+            Some(Ok(stopped)) => return Ok(ambient.jobj([("stopped", ambient.jbool(stopped))]))
+            Some(Err(e)) => return Err(e)
+            None => return Err("xollm bridge closed")
+          }
+        }
+        if act == "status" {
+          let rch: Chan[json.Value] = Chan.new(1)
+          xb.ch.send(XollmOp.Status(reply: rch))
+          return Ok(rch.recv() ?? ambient.jobj([("running", ambient.jbool(false))]))
+        }
+        if act == "touch" {
+          let idle_m = ambient.get_int(req, "idle_minutes", XOLLM_DEFAULT_IDLE_MINUTES)
+          xb.ch.send(XollmOp.Touch(idle_minutes: idle_m))
+          return Ok(ambient.jobj([("ok", ambient.jbool(true))]))
+        }
+        if act == "ensure_for_turn" {
+          let model_name = ambient.get_str(req, "model").trim()
+          let cfg_v = req.get("config") ?? ambient.jobj([])
+          var local_models: List[LocalModelSpec] = []
+          match cfg_v.get("local_models") {
+            Some(v_lm) => {
+              local_models = json.decode_str[List[LocalModelSpec]](v_lm.encode()) ?? _ => []
+            }
+            None => {}
+          }
+          let cfg = HxoConfig{
+            xollm_bin: ambient.get_str(cfg_v, "xollm_bin"),
+            xollm_port: ambient.get_int(cfg_v, "xollm_port", XOLLM_DEFAULT_PORT),
+            xollm_idle_minutes: ambient.get_int(cfg_v, "xollm_idle_minutes", XOLLM_DEFAULT_IDLE_MINUTES),
+            local_models: local_models,
+            local_models_dir: ambient.get_str(cfg_v, "local_models_dir"),
+          }
+          let timeout_ms = ambient.get_int(req, "ready_timeout_ms", XOLLM_DEFAULT_READY_TIMEOUT_MS)
+          let rch: Chan[Result[XollmEnsureResult?, Str]] = Chan.new(1)
+          xb.ch.send(XollmOp.EnsureForTurn(model_name: model_name, cfg: cfg, ready_timeout_ms: timeout_ms, reply: rch))
+          match rch.recv() {
+            Some(Ok(Some(res))) => {
+              let v = json.parse_value(json.encode_str(res)) ?? _ => ambient.jobj([])
+              return Ok(ambient.jobj([("managed", ambient.jbool(true)), ("result", v)]))
+            }
+            Some(Ok(None)) => return Ok(ambient.jobj([("managed", ambient.jbool(false))]))
+            Some(Err(e)) => return Err(e)
+            None => return Err("xollm bridge closed")
+          }
+        }
+        if act == "ensure_model" {
+          let spec_v = req.get("spec") ?? ambient.jobj([])
+          let spec = json.decode_str[LocalModelSpec](spec_v.encode()) ?? e => return Err("invalid local model spec: ${e}")
+          let cfg_v = req.get("config") ?? ambient.jobj([])
+          let cfg = HxoConfig{
+            xollm_bin: ambient.get_str(cfg_v, "xollm_bin"),
+            xollm_port: ambient.get_int(cfg_v, "xollm_port", XOLLM_DEFAULT_PORT),
+            xollm_idle_minutes: ambient.get_int(cfg_v, "xollm_idle_minutes", XOLLM_DEFAULT_IDLE_MINUTES),
+          }
+          let timeout_ms = ambient.get_int(req, "ready_timeout_ms", XOLLM_DEFAULT_READY_TIMEOUT_MS)
+          let rch: Chan[Result[XollmEnsureResult, Str]] = Chan.new(1)
+          xb.ch.send(XollmOp.EnsureModel(spec: spec, cfg: cfg, ready_timeout_ms: timeout_ms, reply: rch))
+          match rch.recv() {
+            Some(Ok(res)) => {
+              let v = json.parse_value(json.encode_str(res)) ?? _ => ambient.jobj([])
+              return Ok(v)
+            }
+            Some(Err(e)) => return Err(e)
+            None => return Err("xollm bridge closed")
+          }
+        }
+        Err("unknown xollm action: ${act}")
+      }, 10)
+      Ok(())
+    },
+  }
+}
+
+struct XollmManaged {
+  child: Child? = None
+  pid: Int = 0
+  model_name: Str = ""
+  model_dir: Str = ""
+  addr: Str = ""
+  last_used_ms: Int = 0
+  idle_minutes: Int = 0
+}
+
+fn xollm_stop_state(os: Os, pid_file: Str, var m: XollmManaged) -> Bool uses (clock, fs, proc) {
+  var stopped = false
+  match m.child {
+    Some(ch) => {
+      ch.kill()
+      let _ = ch.wait().ignore_err("wait managed xollm child")
+      stopped = true
+    }
+    None => {}
+  }
+  if !stopped && m.pid > 0 {
+    stop_recorded_pid(os, m.pid)
+    stopped = true
+  }
+  // Also check pid_file in case a prior crashed hxo left an orphan managed xollm.
+  match read_xollm_pid_record(os.fs, pid_file) {
+    Some(rec) => {
+      if rec.pid > 0 && rec.pid != m.pid && pid_is_alive(os.proc, rec.pid) {
+        stop_recorded_pid(os, rec.pid)
+        stopped = true
+      }
+    }
+    None => {}
+  }
+  remove_xollm_pid_file(os.fs, pid_file)
+  m.child = None
+  m.pid = 0
+  m.model_name = ""
+  m.model_dir = ""
+  m.addr = ""
+  stopped
+}
+
+fn xollm_ensure_state(
+  os: Os,
+  pid_file: Str,
+  var m: XollmManaged,
+  spec: LocalModelSpec,
+  cfg: HxoConfig,
+  ready_timeout_ms: Int,
+) -> XollmEnsureResult ! Str uses (clock, env, fs, net.dial, proc) {
+  let port = if cfg.xollm_port > 0 { cfg.xollm_port } else { XOLLM_DEFAULT_PORT }
+  let addr = "127.0.0.1:${port}"
+  let now = os.clock.now().unix_millis()
+  if cfg.xollm_idle_minutes >= 0 { m.idle_minutes = cfg.xollm_idle_minutes }
+
+  // 1. If we already manage this exact model and it is healthy, reuse it!
+  if m.child.is_some() && m.model_name == spec.name && m.model_dir == spec.model_dir && m.addr == addr {
+    match probe_xollm_models(os.net, addr, 1500) {
+      Some(ids) => {
+        m.last_used_ms = now
+        let served = if !ids.is_empty() { ids[0] } else { spec.name }
+        return Ok(XollmEnsureResult{
+          model_name: spec.name,
+          served_model: served,
+          llm_url: "http://${addr}/v1",
+          addr: addr,
+          pid: m.pid,
+          reused: true,
+        })
+      }
+      None => {
+        // Stale managed child: clean it up before restarting.
+        let _ = xollm_stop_state(os, pid_file, m)
+      }
+    }
+  }
+
+  // 2. GPU memory safety: stop any previously managed xollm BEFORE starting a new one!
+  let _ = xollm_stop_state(os, pid_file, m)
+
+  // 3. External server preservation: never kill an unmanaged server already on `addr`.
+  match probe_xollm_models(os.net, addr, 1000) {
+    Some(_) => {
+      return Err("port ${port} (${addr}) is already in use by an external server not managed by hxo; stop it or set xollm_port in ~/.hxo/config.json")
+    }
+    None => {}
+  }
+
+  // 4. Resolve portable xollm binary and verify model directory exists.
+  let bin = resolve_xollm_binary(os.env, os.fs, cfg.xollm_bin)
+  if bin == "" {
+    return Err("xollm binary not found (set xollm_bin in ~/.hxo/config.json, XOLLM_BIN, or install xollm on PATH / ~/.local/bin/xollm)")
+  }
+  if !(os.fs.exists(spec.model_dir) ?? _ => false) {
+    return Err("local model directory not found: ${spec.model_dir}")
+  }
+
+  // 5. Spawn `xollm serve <model_dir> 127.0.0.1:<port> [...]` and record PID.
+  let args = build_xollm_serve_args(spec, addr)
+  let child = os.proc.cmd(bin, args).spawn() ?? e => return Err("spawn xollm serve: ${e}")
+  let pid = child.pid()
+  m.child = Some(child)
+  m.pid = pid
+  m.model_name = spec.name
+  m.model_dir = spec.model_dir
+  m.addr = addr
+  m.last_used_ms = now
+  write_xollm_pid_record(os.fs, pid_file, XollmPidRecord{
+    pid: pid,
+    model_name: spec.name,
+    model_dir: spec.model_dir,
+    addr: addr,
+    started_ms: now,
+  })
+
+  // 6. Poll GET /v1/models until ready or timeout/early-exit.
+  let eff_timeout = if ready_timeout_ms > 0 { ready_timeout_ms } else { XOLLM_DEFAULT_READY_TIMEOUT_MS }
+  let deadline = os.clock.now().unix_millis() + eff_timeout
+  while os.clock.now().unix_millis() < deadline {
+    match probe_xollm_models(os.net, addr, 500) {
+      Some(ids) => {
+        m.last_used_ms = os.clock.now().unix_millis()
+        let served = if !ids.is_empty() { ids[0] } else { spec.name }
+        return Ok(XollmEnsureResult{
+          model_name: spec.name,
+          served_model: served,
+          llm_url: "http://${addr}/v1",
+          addr: addr,
+          pid: pid,
+          reused: false,
+        })
+      }
+      None => {}
+    }
+    if pid > 0 && !is_windows() && !pid_is_alive(os.proc, pid) {
+      let _ = xollm_stop_state(os, pid_file, m)
+      return Err("xollm serve exited before /v1/models became ready for '${spec.name}'")
+    }
+    os.clock.sleep(Duration.from_millis(200))
+  }
+
+  let _ = xollm_stop_state(os, pid_file, m)
+  Err("timed out after ${eff_timeout / 1000}s waiting for xollm serve (${spec.name}) on ${addr}/v1/models")
+}
+
+/// Background actor managing the single hxo-owned `xollm serve` process.
+/// `idle_tick_ms` and `idle_unit_ms` default to 15s and 60s (1 minute) in
+/// production and can be shortened in tests.
+pub fn run_xollm_bridge(
+  os: Os,
+  xb: XollmBridge,
+  default_idle_minutes: Int = XOLLM_DEFAULT_IDLE_MINUTES,
+  idle_tick_ms: Int = 15000,
+  idle_unit_ms: Int = 60000,
+) uses (clock, env, fs, net.dial, proc, sync) {
+  let eff_tick_ms = if idle_tick_ms > 0 { idle_tick_ms } else { 15000 }
+  let eff_unit_ms = if idle_unit_ms > 0 { idle_unit_ms } else { 60000 }
+  let slice_ms = if eff_tick_ms < 100 { eff_tick_ms } else { 100 }
+  var m = XollmManaged{idle_minutes: default_idle_minutes}
+  let idle_stop = Atomic.new(false)
+  scope sc {
+    // Periodic idle-timeout ticker (sleeps in short slices so shutdown is immediate).
+    sc.spawn(fn() {
+      var elapsed = 0
+      while !idle_stop.get() {
+        os.clock.sleep(Duration.from_millis(slice_ms))
+        elapsed = elapsed + slice_ms
+        if elapsed >= eff_tick_ms {
+          elapsed = 0
+          if !idle_stop.get() {
+            let _ = xb.ch.try_send(XollmOp.Touch(idle_minutes: -1))
+          }
+        }
+      }
+    })
+    while true {
+      match xb.ch.recv() {
+        Some(XollmOp.Shutdown) => {
+          idle_stop.set(true)
+          let _ = xollm_stop_state(os, xb.pid_file, m)
+          return
+        }
+        None => {
+          idle_stop.set(true)
+          let _ = xollm_stop_state(os, xb.pid_file, m)
+          return
+        }
+        Some(XollmOp.StopManaged(reply)) => {
+          let stopped = xollm_stop_state(os, xb.pid_file, m)
+          let _ = reply.try_send(Ok(stopped))
+        }
+        Some(XollmOp.Status(reply)) => {
+          let v = ambient.jobj([
+            ("running", ambient.jbool(m.child.is_some())),
+            ("managed", ambient.jbool(m.child.is_some())),
+            ("pid", ambient.jint(m.pid)),
+            ("model_name", ambient.jstr(m.model_name)),
+            ("model_dir", ambient.jstr(m.model_dir)),
+            ("addr", ambient.jstr(m.addr)),
+            ("idle_minutes", ambient.jint(m.idle_minutes)),
+          ])
+          let _ = reply.try_send(v)
+        }
+        Some(XollmOp.Touch(idle_m)) => {
+          let now = os.clock.now().unix_millis()
+          if idle_m == -1 {
+            // Periodic reaper check from ticker.
+            if m.child.is_some() && m.idle_minutes > 0 && m.last_used_ms > 0 {
+              if now - m.last_used_ms >= m.idle_minutes * eff_unit_ms {
+                let _ = xollm_stop_state(os, xb.pid_file, m)
+              }
+            }
+          } else {
+            m.last_used_ms = now
+            if idle_m >= 0 { m.idle_minutes = idle_m }
+          }
+        }
+        Some(XollmOp.EnsureModel(spec, cfg, ready_timeout_ms, reply)) => {
+          let res = xollm_ensure_state(os, xb.pid_file, m, spec, cfg, ready_timeout_ms)
+          let _ = reply.try_send(res)
+        }
+        Some(XollmOp.EnsureForTurn(model_name, cfg, ready_timeout_ms, reply)) => {
+          let now = os.clock.now().unix_millis()
+          if cfg.xollm_idle_minutes >= 0 { m.idle_minutes = cfg.xollm_idle_minutes }
+          match find_local_model_spec(os.env, os.fs, cfg, model_name) {
+            Some(spec) => {
+              // Fast path: if already running this exact managed model and alive, touch and reuse.
+              if m.child.is_some() && m.model_name.to_lower() == spec.name.to_lower() && m.pid > 0 && (is_windows() || pid_is_alive(os.proc, m.pid)) {
+                m.last_used_ms = now
+                let _ = reply.try_send(Ok(Some(XollmEnsureResult{
+                  model_name: spec.name,
+                  served_model: spec.name,
+                  llm_url: "http://${m.addr}/v1",
+                  addr: m.addr,
+                  pid: m.pid,
+                  reused: true,
+                })))
+              } else {
+                // Transparently re-launch (e.g. after idle unload) and wait for /v1/models.
+                match xollm_ensure_state(os, xb.pid_file, m, spec, cfg, ready_timeout_ms) {
+                  Ok(res) => { let _ = reply.try_send(Ok(Some(res))) }
+                  Err(e) => { let _ = reply.try_send(Err(e)) }
+                }
+              }
+            }
+            None => {
+              // Not a configured/scanned local model (external server): preserve as-is.
+              let _ = reply.try_send(Ok(None))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Request `xollm:control` to start/reuse `xollm serve` for `spec`.
+pub fn ensure_xollm_model_via_ambient(
+  rt: ambient.Ambient,
+  cfg: HxoConfig,
+  spec: LocalModelSpec,
+  ready_timeout_ms: Int = XOLLM_DEFAULT_READY_TIMEOUT_MS,
+) -> XollmEnsureResult ! Str uses sync {
+  let spec_v = json.parse_value(json.encode_str(spec)) ?? _ => ambient.jobj([])
+  let req = ambient.jobj([
+    ("action", ambient.jstr("ensure_model")),
+    ("spec", spec_v),
+    ("ready_timeout_ms", ambient.jint(ready_timeout_ms)),
+    ("config", ambient.jobj([
+      ("xollm_bin", ambient.jstr(cfg.xollm_bin)),
+      ("xollm_port", ambient.jint(if cfg.xollm_port > 0 { cfg.xollm_port } else { XOLLM_DEFAULT_PORT })),
+      ("xollm_idle_minutes", ambient.jint(cfg.xollm_idle_minutes)),
+    ])),
+  ])
+  let res_v = rt.call_service(XOLLM_SERVICE_NAME, req)?
+  json.decode_str[XollmEnsureResult](res_v.encode()) ?? e => Err("decode xollm ensure result: ${e}")
+}
+
+/// Request `xollm:control` to stop any hxo-managed `xollm serve` process.
+pub fn stop_xollm_via_ambient(rt: ambient.Ambient) -> Bool uses sync {
+  match rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([("action", ambient.jstr("stop"))])) {
+    Ok(v) => ambient.get_bool(v, "stopped", false)
+    Err(_) => false
+  }
+}
+
+/// Touch the `xollm:control` idle timer when a local turn runs.
+pub fn touch_xollm_via_ambient(rt: ambient.Ambient, idle_minutes: Int = XOLLM_DEFAULT_IDLE_MINUTES) uses sync {
+  let _ = rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([
+    ("action", ambient.jstr("touch")),
+    ("idle_minutes", ambient.jint(idle_minutes)),
+  ])).ignore_err("touch xollm")
+}
+
+/// Called right before sending a local-provider turn: if the managed `xollm serve`
+/// was unloaded due to idle timeout (or not yet started for this configured local
+/// model), transparently re-launches `xollm serve`, waits for `GET /v1/models`,
+/// and updates `cfg.llm_url`. No-op if `xollm` plugin is not mounted or if the
+/// model is served by an external local server.
+pub fn ensure_xollm_before_turn(
+  rt: ambient.Ambient,
+  var cfg: HxoConfig,
+  ready_timeout_ms: Int = XOLLM_DEFAULT_READY_TIMEOUT_MS,
+) -> XollmEnsureResult? ! Str uses sync {
+  if cfg.provider != "local" || cfg.model.trim() == "" {
+    return Ok(None)
+  }
+  // Check whether the `xollm` plugin is mounted in this Ambient runtime.
+  match rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([("action", ambient.jstr("status"))])) {
+    Ok(_) => {}
+    Err(_) => return Ok(None)
+  }
+  let lm_v = json.parse_value(json.encode_str(cfg.local_models)) ?? _ => ambient.jlist([])
+  let req = ambient.jobj([
+    ("action", ambient.jstr("ensure_for_turn")),
+    ("model", ambient.jstr(cfg.model)),
+    ("ready_timeout_ms", ambient.jint(ready_timeout_ms)),
+    ("config", ambient.jobj([
+      ("xollm_bin", ambient.jstr(cfg.xollm_bin)),
+      ("xollm_port", ambient.jint(if cfg.xollm_port > 0 { cfg.xollm_port } else { XOLLM_DEFAULT_PORT })),
+      ("xollm_idle_minutes", ambient.jint(cfg.xollm_idle_minutes)),
+      ("local_models", lm_v),
+      ("local_models_dir", ambient.jstr(cfg.local_models_dir)),
+    ])),
+  ])
+  let res_v = rt.call_service(XOLLM_SERVICE_NAME, req)?
+  if !ambient.get_bool(res_v, "managed", false) {
+    return Ok(None)
+  }
+  let inner = res_v.get("result") ?? ambient.jobj([])
+  let res = json.decode_str[XollmEnsureResult](inner.encode()) ?? e => return Err("decode xollm turn ensure result: ${e}")
+  cfg.llm_url = res.llm_url
+  Ok(Some(res))
+}
+
+/// Apply `LocalModelSpec` token/context budgets onto `cfg` (e.g. 256K-512K for
+/// Mistral 5 Nano instead of local's 44K default).
+pub fn apply_local_model_budgets(spec: LocalModelSpec, var cfg: HxoConfig) {
+  if spec.context_limit_tokens > 0 {
+    cfg.context_limit_tokens = spec.context_limit_tokens
+  }
+  if spec.compact_budget_tokens > 0 {
+    cfg.compact_budget_chars = spec.compact_budget_tokens * 4
+  }
+}

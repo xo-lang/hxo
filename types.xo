@@ -2,6 +2,18 @@
 use github.com/xo-lang/ambient
 use std/json
 
+/// One local model entry for the `xollm` auto-loader plugin (`plugin_xollm.xo`).
+pub struct LocalModelSpec {
+  pub name: Str
+  pub model_dir: Str
+  pub mtp: Str = ""
+  pub lora: Str = ""
+  pub lora_scale: Float = 0.0
+  pub context_limit_tokens: Int = 0
+  pub compact_budget_tokens: Int = 0
+  pub extra_args: List[Str] = []
+} derive Json
+
 pub struct HxoConfig {
   pub provider: Str = ""
   pub llm_url: Str = "http://127.0.0.1:18789/v1"
@@ -120,6 +132,16 @@ pub struct HxoConfig {
   pub computer_name: Str = ""
   /// Optional CLAUDE_CONFIG_DIR passed to the Claude Code harness subprocess.
   pub claude_config_dir: Str = ""
+  /// Optional explicit path to the `xollm` binary (portable resolution fallback).
+  pub xollm_bin: Str = ""
+  /// Configured local models managed on demand by `plugin_xollm.xo`.
+  pub local_models: List[LocalModelSpec] = []
+  /// Optional directory scanned for model subdirs containing `config.json`.
+  pub local_models_dir: Str = ""
+  /// Loopback port for hxo-managed `xollm serve` (default 18789).
+  pub xollm_port: Int = 18789
+  /// Idle timeout in minutes to stop hxo-managed `xollm serve` (default 15; 0 = disabled).
+  pub xollm_idle_minutes: Int = 15
 }
 
 pub fn (c: HxoConfig) clone_config() -> HxoConfig {
@@ -143,6 +165,21 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
   for d in c.disallowed_dirs { disallowed_copy.push(d) }
   var acp_cmd_copy: List[Str] = []
   for a in c.acp_command { acp_cmd_copy.push(a) }
+  var local_models_copy: List[LocalModelSpec] = []
+  for lm in c.local_models {
+    var ea: List[Str] = []
+    for a in lm.extra_args { ea.push(a) }
+    local_models_copy.push(LocalModelSpec{
+      name: lm.name,
+      model_dir: lm.model_dir,
+      mtp: lm.mtp,
+      lora: lm.lora,
+      lora_scale: lm.lora_scale,
+      context_limit_tokens: lm.context_limit_tokens,
+      compact_budget_tokens: lm.compact_budget_tokens,
+      extra_args: ea,
+    })
+  }
   HxoConfig{
     provider: c.provider,
     llm_url: c.llm_url,
@@ -214,6 +251,11 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     claude_command: c.claude_command,
     claude_config_dir: c.claude_config_dir,
     computer_name: c.computer_name,
+    xollm_bin: c.xollm_bin,
+    local_models: local_models_copy,
+    local_models_dir: c.local_models_dir,
+    xollm_port: c.xollm_port,
+    xollm_idle_minutes: c.xollm_idle_minutes,
   }
 }
 

@@ -36,6 +36,16 @@ pub struct HxoProfileDoc {
   pub claude_config_dir: Str = ""
   pub has_computer_name: Bool = false
   pub computer_name: Str = ""
+  pub has_xollm_bin: Bool = false
+  pub xollm_bin: Str = ""
+  pub has_local_models: Bool = false
+  pub local_models: List[LocalModelSpec] = []
+  pub has_local_models_dir: Bool = false
+  pub local_models_dir: Str = ""
+  pub has_xollm_port: Bool = false
+  pub xollm_port: Int = 18789
+  pub has_xollm_idle_minutes: Bool = false
+  pub xollm_idle_minutes: Int = 15
   pub env: Map[Str, Str] = {}
   pub has_model: Bool = false
   pub model: Str = ""
@@ -186,6 +196,65 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   if ambient.get_str(v, "computer_name").trim() != "" {
     doc.has_computer_name = true
     doc.computer_name = ambient.get_str(v, "computer_name").trim()
+  }
+  if ambient.get_str(v, "xollm_bin").trim() != "" {
+    doc.has_xollm_bin = true
+    doc.xollm_bin = ambient.get_str(v, "xollm_bin").trim()
+  }
+  if ambient.get_str(v, "local_models_dir").trim() != "" {
+    doc.has_local_models_dir = true
+    doc.local_models_dir = ambient.get_str(v, "local_models_dir").trim()
+  }
+  if v.get("xollm_port").is_some() {
+    let xp = ambient.get_int(v, "xollm_port", 18789)
+    if xp > 0 {
+      doc.has_xollm_port = true
+      doc.xollm_port = xp
+    }
+  }
+  if v.get("xollm_idle_minutes").is_some() {
+    doc.has_xollm_idle_minutes = true
+    doc.xollm_idle_minutes = ambient.get_int(v, "xollm_idle_minutes", 15)
+  }
+  match v.get("local_models") {
+    Some(json.Value.List(xs)) => {
+      doc.has_local_models = true
+      for x in xs {
+        let mdir = ambient.get_str(x, "model_dir").trim()
+        if mdir == "" { continue }
+        var nm = ambient.get_str(x, "name").trim()
+        if nm == "" { nm = ambient.get_str(x, "id").trim() }
+        if nm == "" { nm = path.base(mdir) }
+        var ea: List[Str] = []
+        match x.get("extra_args") {
+          Some(json.Value.List(exs)) => {
+            for e0 in exs {
+              match e0 {
+                json.Value.Str(es) => if es.trim() != "" { ea.push(es.trim()) }
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+        let lscale = match x.get("lora_scale") {
+          Some(json.Value.Num(f)) => f
+          Some(json.Value.Int(n)) => Float(n)
+          _ => 0.0
+        }
+        doc.local_models.push(LocalModelSpec{
+          name: nm,
+          model_dir: mdir,
+          mtp: ambient.get_str(x, "mtp").trim(),
+          lora: ambient.get_str(x, "lora").trim(),
+          lora_scale: lscale,
+          context_limit_tokens: ambient.get_int(x, "context_limit_tokens", 0),
+          compact_budget_tokens: ambient.get_int(x, "compact_budget_tokens", 0),
+          extra_args: ea,
+        })
+      }
+    }
+    _ => {}
   }
   match v.get("env") {
     Some(json.Value.Object(entries)) => {
@@ -572,6 +641,15 @@ pub fn apply_profile_doc_defaults(
   if doc.has_claude_command { cfg.claude_command = doc.claude_command }
   if doc.has_claude_config_dir { cfg.claude_config_dir = doc.claude_config_dir }
   if doc.has_computer_name { cfg.computer_name = doc.computer_name }
+  if doc.has_xollm_bin { cfg.xollm_bin = doc.xollm_bin }
+  if doc.has_local_models_dir { cfg.local_models_dir = doc.local_models_dir }
+  if doc.has_xollm_port { cfg.xollm_port = doc.xollm_port }
+  if doc.has_xollm_idle_minutes { cfg.xollm_idle_minutes = doc.xollm_idle_minutes }
+  if doc.has_local_models {
+    var lms: List[LocalModelSpec] = []
+    for lm in doc.local_models { lms.push(lm) }
+    cfg.local_models = lms
+  }
   for (ek, ev) in doc.env { cfg.env.put(ek, ev) }
   if doc.has_model { cfg.model = doc.model }
   if doc.has_models {
@@ -742,6 +820,7 @@ pub struct RuntimeBridges {
   pub store: StoreBridge? = None
   pub llm: LlmBridge? = None
   pub harness: HarnessBridge? = None
+  pub xollm: XollmBridge? = None
   pub cmd: CmdBridge? = None
   pub lsp: LspBridge? = None
   pub schedule: ScheduleBridge? = None
@@ -782,6 +861,7 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
   if include_full {
     rows.push(ambient.PluginRow{name: "harness.acp", enabled: true})
     rows.push(ambient.PluginRow{name: "harness.claude", enabled: true})
+    rows.push(ambient.PluginRow{name: "xollm", enabled: true})
     rows.push(ambient.PluginRow{name: "subagent", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.webfetch", enabled: true})
     rows.push(ambient.PluginRow{name: "tools.websearch", enabled: true})
@@ -923,6 +1003,15 @@ pub fn builtin_plugin_factories(
       facs.put("harness.claude", ambient.PluginFactory{
         name: "harness.claude",
         build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_harness_plugin(hb) },
+      })
+    }
+    None => {}
+  }
+  match bridges.xollm {
+    Some(xb) => {
+      facs.put("xollm", ambient.PluginFactory{
+        name: "xollm",
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec { xollm_plugin(xb) },
       })
     }
     None => {}

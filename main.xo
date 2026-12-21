@@ -751,6 +751,11 @@ fn run_with_runtime(
   let store_bridge = new_store_bridge()
   let llm_bridge = new_llm_bridge()
   let harness_bridge = new_harness_bridge()
+  let xollm_hxo_dir = match env_home(os.env) {
+    Some(h) => if h.trim() != "" { path.join(h.trim(), ".hxo") } else { cfg.state_dir }
+    None => cfg.state_dir
+  }
+  let xollm_bridge = new_xollm_bridge(xollm_hxo_dir)
   let cmd_bridge = new_cmd_bridge()
   let lsp_bridge = new_lsp_bridge()
   let mcp_mgr = ext_mcp_mgr ?? new_mcp_manager()
@@ -836,6 +841,7 @@ fn run_with_runtime(
     store: Some(store_bridge),
     llm: Some(llm_bridge),
     harness: Some(harness_bridge),
+    xollm: Some(xollm_bridge),
     cmd: Some(cmd_bridge),
     lsp: Some(lsp_bridge),
     schedule: Some(sched_bridge),
@@ -875,6 +881,9 @@ fn run_with_runtime(
     })
     sc.spawn(fn() {
       run_harness_bridge(os, st, harness_bridge)
+    })
+    sc.spawn(fn() {
+      run_xollm_bridge(os, xollm_bridge, cfg.xollm_idle_minutes)
     })
     sc.spawn(fn() {
       run_lsp_bridge(os, cfg.workspace, eff_lsps, lsp_bridge, project_scratch_dir(cfg.state_dir), Some(fn(sid: Str) -> Map[Str, Str] uses sync { st.session_env(sid) }), Some(bridge.files))
@@ -952,6 +961,7 @@ fn run_with_runtime(
     title_bridge.stop()
     lsp_bridge.stop()
     cmd_bridge.stop()
+    xollm_bridge.stop()
     harness_bridge.stop()
     llm_bridge.stop()
     store_bridge.stop()
@@ -1826,6 +1836,9 @@ fn preset_has_credentials(env: Env, cur: HxoConfig, p: LlmPreset) -> Bool uses e
   if p.harness == "acp" {
     return cur.antigravity_signed_in
   }
+  if p.name == "local" && (!cur.local_models.is_empty() || cur.local_models_dir.trim() != "") {
+    return true
+  }
   if p.api_key_command != "" {
     for vn in url_var_names(p.llm_url) {
       if lookup_cfg_or_env(env, cur.env, vn) == "" { return false }
@@ -1962,6 +1975,11 @@ pub fn collect_unified_models(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> 
     let live_p = cur.fetched_by_provider.get(p.name) ?? []
     var cand: List[Str] = []
     for lm in live_p { cand.push(lm) }
+    if p.name == "local" {
+      for spec in cur.local_models {
+        if spec.name.trim() != "" { cand.push(spec.name.trim()) }
+      }
+    }
     if p.harness == "" || live_p.is_empty() {
       for pm in p.models { cand.push(pm) }
       if p.model.trim() != "" { cand.push(p.model.trim()) }
@@ -2066,6 +2084,15 @@ pub fn session_run_cfg(env: Env, rt: ambient.Ambient, st: SessionStore, sid: Str
       let _ = restore_session_provider_model(env, rt, None, c, s, true, true)
       if s.effort.trim() != "" { c.effort = s.effort.trim() }
       if s.harness.trim() != "" { c.harness = normalize_harness_name(s.harness) }
+      if c.provider == "local" {
+        touch_xollm_via_ambient(rt, c.xollm_idle_minutes)
+        for lm in c.local_models {
+          if lm.name.to_lower() == c.model.to_lower() {
+            apply_local_model_budgets(lm, c)
+            break
+          }
+        }
+      }
     }
     None => {}
   }
@@ -2110,6 +2137,58 @@ fn format_models_overview(env: Env, cur: HxoConfig, rt: ambient.Ambient, refresh
   lines.join("\n")
 }
 
+/// Merge configured & directory-scanned local models into `cur.fetched_by_provider["local"]`
+/// so `/model` and Web UI surface them without clobbering external live models.
+pub fn sync_local_models_into_cfg(env: Env, fs: Fs, var cur: HxoConfig) uses (env, fs.read) {
+  let specs = discover_local_models(env, fs, cur)
+  if specs.is_empty() { return }
+  var list: List[Str] = []
+  var seen: Map[Str, Bool] = {}
+  for sp in specs {
+    if sp.name != "" && !(seen.get(sp.name) ?? false) {
+      seen.put(sp.name, true)
+      list.push(sp.name)
+    }
+  }
+  for ex in cur.fetched_by_provider.get("local") ?? [] {
+    if ex.trim() != "" && !(seen.get(ex.trim()) ?? false) {
+      seen.put(ex.trim(), true)
+      list.push(ex.trim())
+    }
+  }
+  cur.fetched_by_provider.put("local", list)
+  if cur.provider == "local" {
+    cur.fetched_models = list
+  }
+}
+
+/// Start/reuse `xollm serve` when switching to a configured/scanned local model,
+/// or stop any hxo-managed `xollm serve` when switching away to a non-local provider.
+pub fn maybe_prepare_xollm_for_switch(
+  env: Env,
+  fs: Fs,
+  rt: ambient.Ambient,
+  var cur: HxoConfig,
+  target_model: Str,
+) -> Str ! Str uses (env, fs.read, sync) {
+  if cur.provider == "local" {
+    match find_local_model_spec(env, fs, cur, target_model) {
+      Some(spec) => {
+        let res = ensure_xollm_model_via_ambient(rt, cur, spec)?
+        cur.llm_url = res.llm_url
+        apply_local_model_budgets(spec, cur)
+        let how = if res.reused { "reused" } else { "started" }
+        return Ok(" · xollm serve ${how} on ${res.addr} (pid=${res.pid})")
+      }
+      None => return Ok("")
+    }
+  }
+  if stop_xollm_via_ambient(rt) {
+    return Ok(" · stopped managed xollm server")
+  }
+  Ok("")
+}
+
 pub fn apply_live_model_switch(
   env: Env,
   fs: Fs,
@@ -2122,6 +2201,7 @@ pub fn apply_live_model_switch(
 ) -> (Bool, Str) uses (env, fs, proc, sync) {
   let tr = arg.trim()
   var cur = session_run_cfg(env, rt, st, sid, read_cfg_box(cfg_box))
+  sync_local_models_into_cfg(env, fs, cur)
   if tr == "" {
     let (n_tot, n_prov) = discover_all_authenticated_models(env, rt, cur, false)
     var note = ""
@@ -2202,13 +2282,14 @@ pub fn apply_live_model_switch(
           }
         }
         cur.model = pick.model
+        let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
         write_cfg_box(cfg_box, cur)
         st.set_session_model(sid, cur.provider, cur.model)
         st.set_session_harness(sid, normalize_harness_name(cur.harness))
         let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
         reset_session_responses_cursor(st, sid)
         let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
-        return (true, "Switched to ${prov}model=${cur.model}")
+        return (true, "Switched to ${prov}model=${cur.model}${xollm_note}")
       }
       return (false, "model #${idx} out of range (1..${all_m.len()}); run /model to list")
     }
@@ -2225,12 +2306,13 @@ pub fn apply_live_model_switch(
             apply_preset_preserving_cache(env, rt, pr, cur)
           }
           if mtok != "" { cur.model = mtok }
+          let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
           write_cfg_box(cfg_box, cur)
           st.set_session_model(sid, cur.provider, cur.model)
           st.set_session_harness(sid, normalize_harness_name(cur.harness))
           let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
           reset_session_responses_cursor(st, sid)
-          return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+          return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}${xollm_note}")
         }
         None => {}
       }
@@ -2241,12 +2323,13 @@ pub fn apply_live_model_switch(
   match find_llm_preset(rt, tr) {
     Some(pr) => {
       apply_preset_preserving_cache(env, rt, pr, cur)
+      let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
       write_cfg_box(cfg_box, cur)
       st.set_session_model(sid, cur.provider, cur.model)
       st.set_session_harness(sid, normalize_harness_name(cur.harness))
       let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
       reset_session_responses_cursor(st, sid)
-      return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+      return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}${xollm_note}")
     }
     None => {}
   }
@@ -2257,12 +2340,13 @@ pub fn apply_live_model_switch(
       Some(pr) => {
         apply_preset_preserving_cache(env, rt, pr, cur)
         cur.model = tr
+        let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
         write_cfg_box(cfg_box, cur)
         st.set_session_model(sid, cur.provider, cur.model)
         st.set_session_harness(sid, normalize_harness_name(cur.harness))
         let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
         reset_session_responses_cursor(st, sid)
-        return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}")
+        return (true, "Switched to provider=${cur.provider} model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}${xollm_note}")
       }
       None => {}
     }
@@ -2278,12 +2362,13 @@ pub fn apply_live_model_switch(
     ""
   }
   cur.model = tr
+  let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
   write_cfg_box(cfg_box, cur)
   st.set_session_model(sid, cur.provider, cur.model)
   let _ = st.persist_session_file(fs, sid).ignore_err("persist model switch")
   reset_session_responses_cursor(st, sid)
   let prov = if cur.provider != "" { "provider=${cur.provider} " } else { "" }
-  (true, "Switched to ${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}${unlisted_note}")
+  (true, "Switched to ${prov}model=${cur.model} api=${cur.api_format} llm=${cur.llm_url}${unlisted_note}${xollm_note}")
 }
 
 /// Persist provider selection + optional API key to `~/.hxo/config.json` (`chmod 600`) and switch live.
@@ -2299,6 +2384,7 @@ pub fn apply_login_command(
 ) -> (Bool, Str) uses (env, fs, proc, sync) {
   let tr = arg.trim()
   var cur = session_run_cfg(env, rt, st, sid, read_cfg_box(cfg_box))
+  sync_local_models_into_cfg(env, fs, cur)
   if tr == "" {
     return (true, "${format_provider_auth_summary(env, cur, rt)}\nUsage: /login <provider> [api-key]")
   }

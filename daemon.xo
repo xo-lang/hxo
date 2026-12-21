@@ -530,6 +530,7 @@ pub fn build_daemon_router(
     let hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
     cur.claude_code_signed_in = hauth.claude_code
     cur.antigravity_signed_in = hauth.antigravity
+    sync_local_models_into_cfg(os.env, os.fs, cur)
     let (n_tot, n_prov) = discover_all_authenticated_models(os.env, rt, cur, refresh)
     if n_tot > 0 {
       match cfg_box {
@@ -1069,6 +1070,7 @@ pub fn build_daemon_router(
     let hauth = load_harness_auth(os.fs, env_home(os.env) ?? "")
     cur_cfg.claude_code_signed_in = hauth.claude_code
     cur_cfg.antigravity_signed_in = hauth.antigravity
+    sync_local_models_into_cfg(os.env, os.fs, cur_cfg)
     let asid = match active_sid_box {
       Some(m) => m.with(fn(v: Str) -> Str { v })
       None => ""
@@ -1635,6 +1637,13 @@ pub fn build_daemon_router(
         }
         let want_prov = ambient.get_str(v, "provider").trim()
         let prov = if want_prov != "" { want_prov } else { infer_provider_for_model(os.env, base, rt, next_model) }
+        var sw_cfg = base.clone_config()
+        sw_cfg.provider = prov
+        sw_cfg.model = next_model
+        match maybe_prepare_xollm_for_switch(os.env, os.fs, rt, sw_cfg, next_model) {
+          Ok(_) => {}
+          Err(e) => return Ok(json_err(500, "xollm error: ${e}"))
+        }
         st.set_session_model(only, prov, next_model)
         match find_llm_preset(rt, prov) {
           Some(pr) => st.set_session_harness(only, if pr.harness.trim() != "" { normalize_harness_name(pr.harness) } else { "native" })

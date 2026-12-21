@@ -1032,16 +1032,27 @@ fn run_hxo_turn_held(
   st: SessionStore,
   sid: Str,
   user_prompt: Str,
-  cfg: HxoConfig,
+  cfg_in: HxoConfig,
   image_paths: List[Str],
 ) -> RunOutcome uses (clock, fs, net.dial, sync) {
   let s0 = match st.get_session(sid) {
     Some(s) => s
     None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "session not found: ${sid}"}
   }
+  var cfg = cfg_in
   let eff_harness = resolve_session_harness(s0, cfg)
   if eff_harness != "native" {
     return run_harness_turn(os, rt, st, sid, user_prompt, cfg, eff_harness, image_paths)
+  }
+  // Transparently re-launch an idle-unloaded hxo-managed `xollm serve` before sending the request.
+  if cfg.provider == "local" {
+    match ensure_xollm_before_turn(rt, cfg) {
+      Ok(_) => {}
+      Err(e) => {
+        st.push_event(os.clock, sid, "error", s0.turns, "xollm auto-loader: ${e}")
+        return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "xollm auto-loader: ${e}"}
+      }
+    }
   }
   var s = s0
   s.status = "running"

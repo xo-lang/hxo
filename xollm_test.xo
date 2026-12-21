@@ -1,0 +1,373 @@
+// Unit and mock-process integration tests for the pure-Xo `xollm` auto-loader
+// plugin (`plugin_xollm.xo`). Uses a mock `xollm` script — zero GPU needed.
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/path
+use std/testing
+
+test "xollm: config parsing, directory scan with sibling mtp-*.gguf, and serve args" uses (clock, env, fs) {
+  let tmp = "/tmp/hxo_xollm_cfg_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup xollm cfg") }
+
+  // Set up a mock local_models_dir with two valid model dirs and one non-model dir.
+  let scan_dir = path.join(tmp, "models")
+  let m1_dir = path.join(scan_dir, "mistral-5-nano")
+  let m2_dir = path.join(scan_dir, "qwen4")
+  let ignore_dir = path.join(scan_dir, "not-a-model")
+  os.fs.create_dir_all(m1_dir)?
+  os.fs.create_dir_all(m2_dir)?
+  os.fs.create_dir_all(ignore_dir)?
+  os.fs.write(path.join(m1_dir, "config.json"), "{}".bytes())?
+  os.fs.write(path.join(m1_dir, "mtp-draft.gguf"), "fake".bytes())?
+  os.fs.write(path.join(m2_dir, "config.json"), "{}".bytes())?
+  os.fs.write(path.join(scan_dir, "mtp-qwen4-head.gguf"), "fake".bytes())?
+
+  let raw = ambient.jobj([
+    ("xollm_bin", ambient.jstr("/usr/local/bin/xollm")),
+    ("xollm_port", ambient.jint(18799)),
+    ("xollm_idle_minutes", ambient.jint(15)),
+    ("local_models_dir", ambient.jstr(scan_dir)),
+    ("local_models", ambient.jlist([
+      ambient.jobj([
+        ("name", ambient.jstr("mistral-5-nano")),
+        ("model_dir", ambient.jstr(m1_dir)),
+        ("mtp", ambient.jstr(path.join(m1_dir, "mtp-draft.gguf"))),
+        ("lora", ambient.jstr(path.join(tmp, "xo.lora"))),
+        ("lora_scale", json.Value.Num(0.75)),
+        ("context_limit_tokens", ambient.jint(262144)),
+        ("compact_budget_tokens", ambient.jint(256000)),
+        ("extra_args", ambient.jlist([ambient.jstr("--kv-quant"), ambient.jstr("q8")])),
+      ]),
+    ])),
+  ]).encode()
+
+  let doc = parse_hxo_profile("cfg", raw) ?? e => fault(e)
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sp: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, sp)
+
+  expect(cfg.xollm_bin) == "/usr/local/bin/xollm"
+  expect(cfg.xollm_port) == 18799
+  expect(cfg.xollm_idle_minutes) == 15
+  expect(cfg.local_models_dir) == scan_dir
+  expect(cfg.local_models.len()) == 1
+
+  let discovered = discover_local_models(os.env, os.fs, cfg)
+  expect(discovered.len()) == 2
+  // Explicit config entry comes first and retains its custom LoRA + 256K budgets.
+  expect(discovered[0].name) == "mistral-5-nano"
+  expect(discovered[0].context_limit_tokens) == 262144
+  expect(discovered[0].compact_budget_tokens) == 256000
+  expect(discovered[0].lora) == path.join(tmp, "xo.lora")
+  // Scanned entry picks up sibling mtp-qwen4-head.gguf automatically.
+  expect(discovered[1].name) == "qwen4"
+  expect(discovered[1].mtp) == path.join(scan_dir, "mtp-qwen4-head.gguf")
+
+  let args = build_xollm_serve_args(discovered[0], "127.0.0.1:18799")
+  expect(args[0]) == "serve"
+  expect(args[1]) == m1_dir
+  expect(args[2]) == "127.0.0.1:18799"
+  expect(args.contains("--mtp")) == true
+  expect(args.contains("--lora")) == true
+  expect(args.contains("--lora-scale")) == true
+  expect(args.contains("--kv-quant")) == true
+}
+
+test "xollm: portable binary discovery prefers config xollm_bin over fallback" uses (clock, env, fs) {
+  let tmp = "/tmp/hxo_xollm_bin_${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp)?
+  defer { let _ = os.fs.remove_all(tmp).ignore_err("cleanup xollm bin") }
+
+  let fake_bin = path.join(tmp, "xollm")
+  os.fs.write(fake_bin, "#!/bin/sh\nexit 0\n".bytes())?
+  expect(resolve_xollm_binary(os.env, os.fs, fake_bin)) == fake_bin
+}
+
+test "xollm: switching between two local models stops old PID before starting new, and switching to cloud stops managed PID" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_xollm_life_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup xollm life") }
+
+    let m1_dir = path.join(tmp, "mistral-5-nano")
+    let m2_dir = path.join(tmp, "qwen4")
+    o.fs.create_dir_all(m1_dir)?
+    o.fs.create_dir_all(m2_dir)?
+    o.fs.write(path.join(m1_dir, "config.json"), "{}".bytes())?
+    o.fs.write(path.join(m2_dir, "config.json"), "{}".bytes())?
+    let mtp_file = path.join(m1_dir, "mtp-draft.gguf")
+    o.fs.write(mtp_file, "fake".bytes())?
+
+    // Pick a free ephemeral port for our mock xollm server.
+    let probe_ln = o.net.listen("127.0.0.1:0")?
+    let addr_str = probe_ln.addr()
+    probe_ln.close()
+    let colon_i = addr_str.find(":") ?? fault("bad addr")
+    let port = Int.parse(addr_str[colon_i + 1..addr_str.len()]) ?? fault("bad port")
+
+    let trace_log = path.join(tmp, "xollm_trace.log")
+    let mock_xollm = path.join(tmp, "mock_xollm.sh")
+    let py_srv = [
+      "import http.server, json, os, signal, sys",
+      "args = sys.argv[1:]",
+      "host, port = args[2].split(':')",
+      "model_name = os.path.basename(args[1])",
+      "with open('${trace_log}', 'a') as f:",
+      "    f.write(f'START:{os.getpid()}:{\" \".join(args)}\\n')",
+      "class H(http.server.BaseHTTPRequestHandler):",
+      "    def do_GET(self):",
+      "        body = json.dumps({'data': [{'id': model_name}]}).encode()",
+      "        self.send_response(200)",
+      "        self.send_header('Content-Type', 'application/json')",
+      "        self.end_headers()",
+      "        self.wfile.write(body)",
+      "    def log_message(self, *a): pass",
+      "srv = http.server.HTTPServer((host, int(port)), H)",
+      "def bye(*a):",
+      "    with open('${trace_log}', 'a') as f:",
+      "        f.write(f'EXIT:{os.getpid()}\\n')",
+      "    os._exit(0)",
+      "signal.signal(signal.SIGTERM, bye)",
+      "signal.signal(signal.SIGINT, bye)",
+      "srv.serve_forever()",
+    ].join("\n") + "\n"
+    let py_file = path.join(tmp, "mock_xollm.py")
+    o.fs.write(py_file, py_srv.bytes())?
+    o.fs.write(mock_xollm, "#!/bin/sh\nexec python3 \"${py_file}\" \"$@\"\n".bytes())?
+    let _ = o.proc.cmd("chmod", ["+x", mock_xollm]).output()?
+
+    let hxo_dir = path.join(tmp, "hxo")
+    let xb = new_xollm_bridge(hxo_dir)
+    let rt = ambient.new_ambient({})
+    mount_builtin_llm_presets(rt)
+    let _ = rt.mount(xollm_plugin(xb))?
+
+    let st = new_session_store("")
+    let s = st.create_session(o.clock, tmp, "edit")
+    var cfg = HxoConfig{
+      workspace: tmp,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      xollm_bin: mock_xollm,
+      xollm_port: port,
+      local_models: [
+        LocalModelSpec{
+          name: "mistral-5-nano",
+          model_dir: m1_dir,
+          mtp: mtp_file,
+          context_limit_tokens: 262144,
+          compact_budget_tokens: 256000,
+        },
+        LocalModelSpec{
+          name: "qwen4",
+          model_dir: m2_dir,
+        },
+      ],
+    }
+    cfg.env.put("ANTHROPIC_API_KEY", "sk-ant-mock")
+    let cfg_box: Mutex[HxoConfig] = Mutex.new(cfg)
+
+    scope sc {
+      sc.spawn(fn() { run_xollm_bridge(o, xb, 0) })
+
+      // 1. Switch to mistral-5-nano -> spawns xollm serve, writes xollm.pid, applies 256K budgets.
+      let (ok1, msg1) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "local mistral-5-nano")
+      expect(ok1) == true
+      expect(msg1.contains("xollm serve started")) == true
+      let rec1 = read_xollm_pid_record(o.fs, xb.pid_file) ?? fault("missing xollm.pid after switch 1")
+      expect(rec1.model_name) == "mistral-5-nano"
+      let c1 = read_cfg_box(cfg_box)
+      expect(c1.context_limit_tokens) == 262144
+      expect(c1.compact_budget_chars) == 256000 * 4
+
+      // 2. Re-selecting mistral-5-nano reuses the same PID without restarting.
+      let (ok_re, msg_re) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "local mistral-5-nano")
+      expect(ok_re) == true
+      expect(msg_re.contains("xollm serve reused")) == true
+      let rec_re = read_xollm_pid_record(o.fs, xb.pid_file) ?? fault("missing xollm.pid after reuse")
+      expect(rec_re.pid) == rec1.pid
+
+      // 3. Switching to qwen4 MUST stop rec1.pid first before starting a new PID!
+      let (ok2, msg2) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "local qwen4")
+      expect(ok2) == true
+      expect(msg2.contains("xollm serve started")) == true
+      let rec2 = read_xollm_pid_record(o.fs, xb.pid_file) ?? fault("missing xollm.pid after switch 2")
+      expect(rec2.model_name) == "qwen4"
+      expect(rec2.pid != rec1.pid) == true
+      expect(pid_is_alive(o.proc, rec1.pid)) == false
+
+      // 4. Switching away to cloud provider (anthropic) stops managed xollm & removes xollm.pid.
+      let (ok3, msg3) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "anthropic claude-sonnet-4-6")
+      expect(ok3) == true
+      expect(msg3.contains("stopped managed xollm")) == true
+      expect(pid_is_alive(o.proc, rec2.pid)) == false
+      expect(read_xollm_pid_record(o.fs, xb.pid_file).is_none()) == true
+
+      xb.stop()
+    }
+    rt.shutdown()
+
+    let trace = o.fs.read_text(trace_log)?
+    expect(trace.contains("--mtp ${mtp_file}")) == true
+    Ok(())
+  }, os)) == 0
+}
+
+test "xollm: external server on port is preserved and never killed by hxo" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_xollm_ext_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup xollm ext") }
+
+    // Start an external local server NOT owned by XollmBridge.
+    var r = http.router()
+    r.handle("GET /v1/models", fn(_req: http.Request) -> http.Response ! Str {
+      Ok(http.text(200, "{\"data\":[{\"id\":\"external-qwen\"}]}").with_header("Content-Type", "application/json"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let ext_addr = ln.addr()
+    let colon_i = ext_addr.find(":") ?? fault("bad addr")
+    let port = Int.parse(ext_addr[colon_i + 1..ext_addr.len()]) ?? fault("bad port")
+    let stopper = http.stopper()
+
+    let xb = new_xollm_bridge(path.join(tmp, "hxo"))
+    let rt = ambient.new_ambient({})
+    let _ = rt.mount(xollm_plugin(xb))?
+
+    scope sc {
+      sc.spawn(fn() {
+        let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("ext srv")
+      })
+      sc.spawn(fn() { run_xollm_bridge(o, xb, 0) })
+
+      // Probing external server works.
+      let probed = probe_xollm_models(o.net, ext_addr, 2000) ?? fault("external server should respond")
+      expect(probed) == ["external-qwen"]
+
+      // Trying to start a managed model on the same port fails safely without killing external server.
+      let cfg = HxoConfig{xollm_port: port}
+      let spec = LocalModelSpec{name: "mistral-5-nano", model_dir: tmp}
+      let res = ensure_xollm_model_via_ambient(rt, cfg, spec, 2000)
+      expect(res.is_err()) == true
+
+      // Stopping managed xollm does NOT stop the external server.
+      expect(stop_xollm_via_ambient(rt)) == false
+      let still_up = probe_xollm_models(o.net, ext_addr, 2000) ?? fault("external server must still be alive")
+      expect(still_up) == ["external-qwen"]
+
+      xb.stop()
+      stopper.stop()
+    }
+    rt.shutdown()
+    Ok(())
+  }, os)) == 0
+}
+
+test "xollm: idle timeout defaults to 15m, unloads managed PID, transparently relaunches on next turn, and 0 disables" uses (clock, env, fs, net.dial, net.listen, proc, sync) {
+  expect(HxoConfig{}.xollm_idle_minutes) == 15
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_xollm_idle_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("rm tmp") }
+
+    let probe_ln = o.net.listen("127.0.0.1:0")?
+    let addr_str = probe_ln.addr()
+    probe_ln.close()
+    let colon_i = addr_str.find(":") ?? fault("bad addr")
+    let port = Int.parse(addr_str[colon_i + 1..addr_str.len()]) ?? fault("bad port")
+
+    let py_srv = [
+      "import http.server, json, os, signal, sys",
+      "args = sys.argv[1:]",
+      "host, port = args[2].split(':')",
+      "model_name = os.path.basename(args[1])",
+      "class H(http.server.BaseHTTPRequestHandler):",
+      "    def do_GET(self):",
+      "        body = json.dumps({'data': [{'id': model_name}]}).encode()",
+      "        self.send_response(200)",
+      "        self.send_header('Content-Type', 'application/json')",
+      "        self.end_headers()",
+      "        self.wfile.write(body)",
+      "    def log_message(self, *a): pass",
+      "srv = http.server.HTTPServer((host, int(port)), H)",
+      "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))",
+      "signal.signal(signal.SIGINT, lambda *a: os._exit(0))",
+      "srv.serve_forever()",
+    ].join("\n") + "\n"
+    let py_file = path.join(tmp, "mock_xollm.py")
+    let mock_bin = path.join(tmp, "mock_xollm.sh")
+    o.fs.write(py_file, py_srv.bytes())?
+    o.fs.write(mock_bin, "#!/bin/sh\nexec python3 \"${py_file}\" \"$@\"\n".bytes())?
+    let _ = o.proc.cmd("chmod", ["+x", mock_bin]).output()?
+
+    let m1_dir = path.join(tmp, "model-idle")
+    o.fs.create_dir_all(m1_dir)?
+    o.fs.write(path.join(m1_dir, "config.json"), "{}".bytes())?
+
+    let hxo_dir = path.join(tmp, "hxo-home")
+    o.fs.create_dir_all(hxo_dir)?
+
+    let rt = ambient.new_ambient({})
+    let xb = new_xollm_bridge(hxo_dir)
+    rt.mount(xollm_plugin(xb)) ?? e => fault(e)
+
+    let spec = LocalModelSpec{name: "model-idle", model_dir: m1_dir}
+    var cfg = HxoConfig{
+      provider: "local",
+      model: "model-idle",
+      xollm_bin: mock_bin,
+      xollm_port: port,
+      xollm_idle_minutes: 1,
+      local_models: [spec],
+    }
+
+    scope sc {
+      // Shorten tick to 40ms and 1 "minute" to 250ms so we exercise the real idle reaper quickly.
+      sc.spawn(fn() { run_xollm_bridge(o, xb, 1, 40, 250) })
+
+      // 1. Start managed model.
+      let r1 = ensure_xollm_model_via_ambient(rt, cfg, spec, 10000) ?? e => fault(e)
+      expect(r1.pid > 0) == true
+      expect(pid_is_alive(o.proc, r1.pid)) == true
+
+      // 2. Wait for idle timeout to unload the managed PID cleanly.
+      var unloaded = false
+      var w = 0
+      while w < 2000 {
+        if !pid_is_alive(o.proc, r1.pid) && read_xollm_pid_record(o.fs, xb.pid_file).is_none() {
+          unloaded = true
+          break
+        }
+        o.clock.sleep(Duration.from_millis(50))
+        w = w + 50
+      }
+      expect(unloaded) == true
+
+      // 3. Next turn on that local model transparently re-launches xollm serve and waits for /v1/models.
+      let r2_opt = ensure_xollm_before_turn(rt, cfg, 10000) ?? e => fault(e)
+      let r2 = match r2_opt {
+        Some(v) => v
+        None => fault("expected transparent relaunch")
+      }
+      expect(r2.reused) == false
+      expect(r2.pid > 0) == true
+      expect(r2.pid != r1.pid) == true
+      expect(pid_is_alive(o.proc, r2.pid)) == true
+      expect(cfg.llm_url) == "http://127.0.0.1:${port}/v1"
+
+      // 4. Setting xollm_idle_minutes = 0 disables idle unload.
+      cfg.xollm_idle_minutes = 0
+      touch_xollm_via_ambient(rt, 0)
+      o.clock.sleep(Duration.from_millis(450))
+      expect(pid_is_alive(o.proc, r2.pid)) == true
+
+      xb.stop()
+    }
+    rt.shutdown()
+    Ok(())
+  }, os)) == 0
+}
