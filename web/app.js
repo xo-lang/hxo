@@ -2811,18 +2811,51 @@ async function pickModel(model, effort, provider) {
   return false;
 }
 
+function readModelKeyList(storageKey) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(storageKey) || '[]');
+    return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string' && x) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function writeModelKeyList(storageKey, xs) {
+  try { localStorage.setItem(storageKey, JSON.stringify(xs)); } catch (_) {}
+}
+
+function modelChoiceKey(prov, model) {
+  return `${prov || ''}|${model || ''}`;
+}
+
 function ModelPicker() {
   const [open, setOpen] = useState(false);
   const [usage, setUsage] = useState(false);
+  const [query, setQuery] = useState('');
+  const [provFilter, setProvFilter] = useState('all');
+  const [hiIdx, setHiIdx] = useState(0);
+  const [pinned, setPinned] = useState(() => readModelKeyList('hxo_pinned_models'));
+  const [recent, setRecent] = useState(() => readModelKeyList('hxo_recent_models'));
   const ref = HxoUI.useRef(null);
+  const searchRef = HxoUI.useRef(null);
+
   useEffect(() => {
     if (!open) return;
+    setQuery('');
+    setProvFilter('all');
+    setHiIdx(0);
     const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setUsage(false); } };
     const onKey = (e) => { if (e.key === 'Escape') { setOpen(false); setUsage(false); } };
     document.addEventListener('mousedown', onDoc);
     document.addEventListener('keydown', onKey);
+    // Auto-focus search on desktop pointers; avoid popping the soft keyboard on touch devices.
+    const isCoarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    if (!isCoarse) {
+      setTimeout(() => { if (searchRef.current) searchRef.current.focus(); }, 0);
+    }
     return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
   }, [open]);
+
   const cur = modelSig.value;
   const eff = effortSig.value;
   const curProv = providerSig.value;
@@ -2832,28 +2865,149 @@ function ModelPicker() {
   const byProv = {};
   const choices = choicesSig.value.length ? choicesSig.value : modelsSig.value.map((m) => ({ provider: '', model: m }));
   const all = choices.some((c) => c.model === cur) || !cur ? choices : [{ provider: curProv, model: cur }, ...choices];
+  const allByKey = {};
   for (const c of all) {
     const k = c.provider || '';
     if (!byProv[k]) { byProv[k] = { provider: k, models: [] }; groups.push(byProv[k]); }
-    if (!byProv[k].models.includes(c.model)) byProv[k].models.push(c.model);
+    if (!byProv[k].models.includes(c.model)) {
+      byProv[k].models.push(c.model);
+      allByKey[modelChoiceKey(k, c.model)] = { provider: k, model: c.model };
+    }
   }
+
+  const togglePin = (key, e) => {
+    if (e) { e.stopPropagation(); e.preventDefault(); }
+    const next = pinned.includes(key) ? pinned.filter((x) => x !== key) : [key, ...pinned];
+    setPinned(next);
+    writeModelKeyList('hxo_pinned_models', next);
+  };
+
+  const selectChoice = (m, prov) => {
+    const key = modelChoiceKey(prov, m);
+    const nextRecent = [key, ...recent.filter((x) => x !== key)].slice(0, 5);
+    setRecent(nextRecent);
+    writeModelKeyList('hxo_recent_models', nextRecent);
+    pickModel(m, '', prov);
+    setOpen(false);
+    setUsage(false);
+  };
+
+  // Build visible sections: Pinned + Recent (when unfiltered), then filtered provider groups.
+  const qTerms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matchesQuery = (prov, m) => {
+    if (!qTerms.length) return true;
+    const hay = `${prov || ''} ${m || ''}`.toLowerCase();
+    return qTerms.every((t) => hay.includes(t));
+  };
+
+  const sections = [];
+  if (!qTerms.length && provFilter === 'all') {
+    const pinnedItems = pinned.map((k) => allByKey[k]).filter(Boolean);
+    if (pinnedItems.length) {
+      sections.push({ key: '__pinned__', label: 'Pinned', items: pinnedItems, showProvTag: groups.length > 1 });
+    }
+    const pinnedSet = new Set(pinnedItems.map((c) => modelChoiceKey(c.provider, c.model)));
+    const recentItems = recent
+      .map((k) => allByKey[k])
+      .filter((c) => c && !pinnedSet.has(modelChoiceKey(c.provider, c.model)))
+      .slice(0, 4);
+    if (recentItems.length) {
+      sections.push({ key: '__recent__', label: 'Recent', items: recentItems, showProvTag: groups.length > 1 });
+    }
+  }
+  for (const g of groups) {
+    if (provFilter !== 'all' && g.provider !== provFilter) continue;
+    const ms = g.models.filter((m) => matchesQuery(g.provider, m));
+    if (!ms.length) continue;
+    sections.push({
+      key: `prov:${g.provider}`,
+      label: groups.length > 1 ? `${g.provider || 'default'} (${ms.length})` : '',
+      items: ms.map((m) => ({ provider: g.provider, model: m })),
+      showProvTag: false,
+    });
+  }
+
+  const flatItems = [];
+  for (const sec of sections) {
+    for (const item of sec.items) flatItems.push({ ...item, secKey: sec.key });
+  }
+  const safeHi = flatItems.length ? Math.max(0, Math.min(hiIdx, flatItems.length - 1)) : -1;
+
+  const onSearchKeyDown = (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (flatItems.length) setHiIdx((safeHi + 1) % flatItems.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (flatItems.length) setHiIdx((safeHi - 1 + flatItems.length) % flatItems.length);
+    } else if (e.key === 'Enter') {
+      if (safeHi >= 0 && flatItems[safeHi]) {
+        e.preventDefault();
+        selectChoice(flatItems[safeHi].model, flatItems[safeHi].provider);
+      }
+    }
+  };
+
   const u = usageSig.value;
   const effLabel = eff ? eff[0].toUpperCase() + eff.slice(1) : '';
+  let flatCounter = 0;
+
   return html`<span class="model-picker" ref=${ref}>
     <button class="composer-chip" title="Model, effort and usage" onClick=${() => { setOpen(!open); setUsage(false); }}>
       <span>${cur || 'model'}</span>${effLabel ? html`<span class="chip-sub">${effLabel}</span>` : null}<span class="dd-chev">${CHEV_DOWN}</span>
     </button>
     ${open ? html`<div class="pop-menu">
-      <div class="pop-head"><span>Model</span><span>${state.sid ? 'this session' : 'new session'}</span></div>
-      <div class="pop-list">${groups.map((g) => html`<div key=${g.provider}>
-        ${groups.length > 1 ? html`<div class="pop-group">${g.provider || 'default'}</div>` : null}
-        ${g.models.map((m) => {
-          const on = m === cur && (!curProv || !g.provider || g.provider === curProv);
-          return html`<button key=${m} class="pop-item" onClick=${() => { pickModel(m, '', g.provider); setOpen(false); }}>
-            <span>${m}${on && effLabel ? html` <span class="pop-sub-label">${effLabel}</span>` : null}</span>${on ? html`<span class="pop-check">✓</span>` : null}
-          </button>`;
+      <div class="pop-head"><span>Model (${all.length})</span><span>${state.sid ? 'this session' : 'new session'}</span></div>
+      ${all.length > 6 ? html`<div class="pop-search-wrap">
+        <input
+          ref=${searchRef}
+          class="pop-search"
+          type="text"
+          value=${query}
+          placeholder="Search models or providers..."
+          aria-label="Search models"
+          onInput=${(e) => { setQuery(e.target.value); setHiIdx(0); }}
+          onKeyDown=${onSearchKeyDown}
+        />
+        ${query ? html`<button type="button" class="pop-search-clear" aria-label="Clear search" onClick=${() => { setQuery(''); setHiIdx(0); if (searchRef.current) searchRef.current.focus(); }}>×</button>` : null}
+      </div>` : null}
+      ${groups.length > 1 ? html`<div class="pop-pills">
+        <button type="button" class=${'pop-pill' + (provFilter === 'all' ? ' active' : '')} onClick=${() => { setProvFilter('all'); setHiIdx(0); }}>All (${all.length})</button>
+        ${groups.map((g) => html`<button
+          type="button"
+          key=${g.provider}
+          class=${'pop-pill' + (provFilter === g.provider ? ' active' : '')}
+          onClick=${() => { setProvFilter(provFilter === g.provider ? 'all' : g.provider); setHiIdx(0); }}
+        >${g.provider || 'default'} (${g.models.length})</button>`)}
+      </div>` : null}
+      <div class="pop-list">${sections.length ? sections.map((sec) => html`<div key=${sec.key}>
+        ${sec.label ? html`<div class="pop-group">${sec.label}</div>` : null}
+        ${sec.items.map((item) => {
+          const idx = flatCounter++;
+          const m = item.model;
+          const prov = item.provider;
+          const key = modelChoiceKey(prov, m);
+          const isPinned = pinned.includes(key);
+          const on = m === cur && (!curProv || !prov || prov === curProv);
+          const isHi = qTerms.length > 0 && idx === safeHi;
+          return html`<div key=${`${sec.key}:${key}`} class=${'pop-item' + (isHi ? ' hi' : '')} role="button" tabindex="0" onClick=${() => selectChoice(m, prov)}>
+            <span class="pop-item-main" title=${m}>
+              <span>${m}${on && effLabel ? html` <span class="pop-sub-label">${effLabel}</span>` : null}</span>
+            </span>
+            <span class="pop-item-right">
+              ${sec.showProvTag && prov ? html`<span class="pop-prov-tag">${prov}</span>` : null}
+              ${on ? html`<span class="pop-check">✓</span>` : null}
+              <button
+                type="button"
+                class=${'pop-pin' + (isPinned ? ' pinned' : '')}
+                title=${isPinned ? 'Unpin model' : 'Pin model'}
+                aria-label=${isPinned ? `Unpin ${m}` : `Pin ${m}`}
+                onClick=${(e) => togglePin(key, e)}
+              >${isPinned ? '★' : '☆'}</button>
+            </span>
+          </div>`;
         })}
-      </div>`)}</div>
+      </div>`) : html`<div class="pop-empty">No models match "${query}".</div>`}</div>
       <div class="pop-head"><span>Effort</span></div>
       <div class="pop-row">${['low', 'medium', 'high'].map((e) => html`<button key=${e} class=${'btn btn-sm' + (e === eff ? ' btn-accent' : '')} onClick=${() => pickModel('', e)}>${e}</button>`)}</div>
       <div class="pop-sep"></div>
