@@ -703,7 +703,7 @@ test "security: hub hardening (headers, Sec-Fetch-Site, public ?token= disabled,
     expect(r_ok.status) == 200
     expect(r_ok.header("X-Frame-Options") ?? "") == "DENY"
     expect(r_ok.header("X-Content-Type-Options") ?? "") == "nosniff"
-    expect(r_ok.header("Referrer-Policy") ?? "") == "no-referrer"
+    expect(r_ok.header("Referrer-Policy") ?? "") == "same-origin"
     expect((r_ok.header("Content-Security-Policy") ?? "").contains("frame-ancestors 'none'")) == true
     expect((r_ok.header("Strict-Transport-Security") ?? "").contains("max-age=")) == true
 
@@ -714,6 +714,37 @@ test "security: hub hardening (headers, Sec-Fetch-Site, public ?token= disabled,
     // 3. Sec-Fetch-Site: cross-site is refused on mutating requests
     let r_csrf = mw(http.new_request("POST", "https://hub.example/sessions", {"Authorization": "Bearer secret-tok-123456", "Sec-Fetch-Site": "cross-site"}), ok_next)
     expect(r_csrf.status) == 403
+
+    // 3b. POST /device/approve with Origin: null + Sec-Fetch-Site: same-origin succeeds
+    let r_null_ok = mw(http.new_request("POST", "https://hxo-hub.fly.dev/device/approve", {
+      "Authorization": "Bearer secret-tok-123456",
+      "X-Forwarded-Proto": "https",
+      "Origin": "null",
+      "Sec-Fetch-Site": "same-origin",
+    }), ok_next)
+    expect(r_null_ok.status) == 200
+
+    // 3c. POST /device/approve with Origin: https://hxo-hub.fly.dev + Host: hxo-hub.fly.dev:443 succeeds
+    let r_port_ok = mw(http.new_request("POST", "https://hxo-hub.fly.dev:443/device/approve", {
+      "Authorization": "Bearer secret-tok-123456",
+      "X-Forwarded-Proto": "https",
+      "Host": "hxo-hub.fly.dev:443",
+      "Origin": "https://hxo-hub.fly.dev",
+      "Sec-Fetch-Site": "same-origin",
+    }), ok_next)
+    expect(r_port_ok.status) == 200
+
+    // 3d. POST with mismatched Origin or Origin: null without Sec-Fetch-Site: same-origin is 403 refused
+    let r_evil = mw(http.new_request("POST", "https://hxo-hub.fly.dev/device/approve", {
+      "Authorization": "Bearer secret-tok-123456",
+      "Origin": "https://evil.example",
+    }), ok_next)
+    expect(r_evil.status) == 403
+    let r_null_bad = mw(http.new_request("POST", "https://hxo-hub.fly.dev/device/approve", {
+      "Authorization": "Bearer secret-tok-123456",
+      "Origin": "null",
+    }), ok_next)
+    expect(r_null_bad.status) == 403
 
     // 4. Failed Bearer token attempts hit 429 rate limit after SIGNIN_TRIES_PER_CLIENT
     var i = 0

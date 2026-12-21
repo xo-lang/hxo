@@ -179,7 +179,7 @@ pub fn with_security_headers(req: http.Request, resp0: http.Response) -> http.Re
   var resp = resp0
   if resp.header("X-Frame-Options").is_none() { resp = resp.with_header("X-Frame-Options", "DENY") }
   if resp.header("X-Content-Type-Options").is_none() { resp = resp.with_header("X-Content-Type-Options", "nosniff") }
-  if resp.header("Referrer-Policy").is_none() { resp = resp.with_header("Referrer-Policy", "no-referrer") }
+  if resp.header("Referrer-Policy").is_none() { resp = resp.with_header("Referrer-Policy", "same-origin") }
   if resp.header("Permissions-Policy").is_none() { resp = resp.with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()") }
   if resp.header("Content-Security-Policy").is_none() { resp = resp.with_header("Content-Security-Policy", DEFAULT_HUB_CSP) }
   let is_https = req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https"
@@ -187,6 +187,30 @@ pub fn with_security_headers(req: http.Request, resp0: http.Response) -> http.Re
     resp = resp.with_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
   }
   resp
+}
+
+fn normalize_origin_host(raw: Str, default_https: Bool) -> Str {
+  var s = raw.trim().to_lower()
+  var is_https = default_https
+  match s.find("://") {
+    Some(i) => {
+      let scheme = s[0..i]
+      is_https = scheme == "https"
+      s = s[i + 3..s.len()]
+    }
+    None => {}
+  }
+  match s.find("/") {
+    Some(sl) => { s = s[0..sl] }
+    None => {}
+  }
+  while s.ends_with("/") { s = s[0..s.len() - 1] }
+  if is_https && s.ends_with(":443") {
+    s = s[0..s.len() - 4]
+  } else if !is_https && s.ends_with(":80") {
+    s = s[0..s.len() - 3]
+  }
+  s
 }
 
 fn query_without_token(req: http.Request) -> Str {
@@ -243,17 +267,25 @@ fn auth_middleware_inner(
       return http.text(403, "hxo: this server answers only on this machine (127.0.0.1 or localhost)")
     }
     if req.method != "GET" && req.method != "HEAD" {
-      if (req.header("Sec-Fetch-Site") ?? "").trim().to_lower() == "cross-site" {
+      let sfs = (req.header("Sec-Fetch-Site") ?? "").trim().to_lower()
+      if sfs == "cross-site" {
         return http.text(403, "hxo: cross-site request refused")
       }
       match req.header("Origin") {
         Some(o) => {
-          let oh = plain_url(o)
-          let o_host = match oh.find("://") {
-            Some(i) => oh[i + 3..oh.len()]
-            None => oh
+          let o_tr = o.trim().to_lower()
+          if o_tr == "null" {
+            // Browsers may send `Origin: null` on same-origin HTML form POSTs;
+            // allow only when browser-enforced `Sec-Fetch-Site: same-origin` confirms it.
+            if sfs != "same-origin" {
+              return http.text(403, "hxo: cross-site request refused")
+            }
+          } else {
+            let is_https = req.tls() || (req.header("X-Forwarded-Proto") ?? "").trim().to_lower() == "https" || req.url.scheme == "https"
+            let o_host = normalize_origin_host(o, is_https)
+            let req_host = normalize_origin_host(host, is_https)
+            if o_host != req_host { return http.text(403, "hxo: cross-site request refused") }
           }
-          if o_host != host { return http.text(403, "hxo: cross-site request refused") }
         }
         None => {}
       }
