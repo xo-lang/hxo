@@ -6534,7 +6534,7 @@ function hideTerminalView() {
   clearTimeout(termResizeTimer);
   activeTermSig.value = null;
   const tv = el('term-view');
-  if (tv) { tv.style.paddingBottom = ''; tv.hidden = true; tv.innerHTML = ''; }
+  if (tv) { tv.hidden = true; tv.innerHTML = ''; }
   const mp = el('main-pane');
   if (mp) mp.classList.remove('is-terminal');
 }
@@ -6629,7 +6629,6 @@ function openTerminalView(t) {
   if (mp) { mp.classList.remove('is-new-chat'); mp.classList.add('is-terminal'); }
   const tv = el('term-view');
   if (!tv) return;
-  tv.style.paddingBottom = '';
   tv.hidden = false;
   tv.innerHTML =
     `<textarea id="term-input" class="term-input" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" enterkeyhint="send" aria-label="Terminal input"></textarea>` +
@@ -6859,17 +6858,15 @@ function openTerminalView(t) {
   }
   if (window.visualViewport) {
     const onVV = () => {
-      const vv = window.visualViewport;
-      const kb = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
-      tv.style.paddingBottom = kb > 40 ? `${Math.round(kb)}px` : '';
-      body.scrollTop = body.scrollHeight;
-      measureAndResize();
+      requestAnimationFrame(() => {
+        if (!el('term-body')) return;
+        measureAndResize();
+        body.scrollTop = body.scrollHeight;
+      });
     };
     window.visualViewport.addEventListener('resize', onVV);
-    window.visualViewport.addEventListener('scroll', onVV);
     termCleanupVV = () => {
       window.visualViewport.removeEventListener('resize', onVV);
-      window.visualViewport.removeEventListener('scroll', onVV);
     };
   }
   setTimeout(measureAndResize, 40);

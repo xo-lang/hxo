@@ -1278,6 +1278,7 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
+html.kb-open .term-bar { padding-bottom: 6px; }
 .term-bar-sep {
   width: 1px;
   height: 18px;
