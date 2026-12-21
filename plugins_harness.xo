@@ -163,6 +163,7 @@ pub fn encode_harness_config_json(cfg: HxoConfig) -> json.Value {
     ("effort", ambient.jstr(cfg.effort)),
     ("workspace", ambient.jstr(cfg.workspace)),
     ("state_dir", ambient.jstr(cfg.state_dir)),
+    ("prompts_dir", ambient.jstr(cfg.prompts_dir)),
     ("approval_mode", ambient.jstr(cfg.approval_mode)),
     ("acp_command", ambient.jlist(acp_vals)),
     ("claude_command", ambient.jstr(cfg.claude_command)),
@@ -202,6 +203,7 @@ pub fn decode_harness_config_json(v: json.Value) -> HxoConfig {
     effort: ambient.get_str(v, "effort"),
     workspace: ambient.get_str(v, "workspace"),
     state_dir: ambient.get_str(v, "state_dir"),
+    prompts_dir: ambient.get_str(v, "prompts_dir"),
     approval_mode: {
       let am = ambient.get_str(v, "approval_mode")
       if am != "" { am } else { "wait" }

@@ -1544,6 +1544,45 @@ html.kb-open .term-bar { padding-bottom: 6px; }
 .md-item-meta { font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
 .md-empty { font-size: 12.5px; color: var(--muted); padding: 4px 2px; }
 
+.qr-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0 12px;
+}
+.qr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+.qr-btn:hover { background: var(--surface-2); border-color: var(--accent); }
+.qr-btn.other { color: var(--muted); }
+.qr-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+@media (pointer: coarse) {
+  .qr-btn { min-height: 40px; font-size: 14.5px; padding: 8px 14px; }
+}
+
 .plugin-row {
   display: flex;
   align-items: center;

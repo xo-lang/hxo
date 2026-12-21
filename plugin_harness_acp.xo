@@ -12,10 +12,18 @@
 //   - Auth-required (`-32000`) error handling with actionable guidance
 //   - Auto-mounting `xo mcp` in `mcpServers` when `xo` is available
 use github.com/xo-lang/ambient
+use std/base64
 use std/json
+use std/path
 
 pub const ACP_PROTOCOL_VERSION: Int = 1
 pub const ACP_AUTH_REQUIRED_CODE: Int = -32000
+
+/// Slash command advertised by an ACP server via `available_commands_update`.
+pub struct AcpCommand {
+  pub name: Str
+  pub description: Str = ""
+} derive Json
 
 /// Persistent ACP stdio child process bound to one Hxo session.
 pub struct AcpLiveSession {
@@ -23,7 +31,19 @@ pub struct AcpLiveSession {
   pub ext_session_id: Str
   pub cmd_sig: Str
   pub supports_load: Bool = false
+  pub supports_close: Bool = false
+  pub supports_fork: Bool = false
+  pub supports_image: Bool = false
+  pub supports_http_mcp: Bool = false
+  pub supports_sys_prompt_append: Bool = false
+  pub has_config_model: Bool = false
+  pub has_config_thought: Bool = false
+  pub available_modes: List[Str] = []
+  pub thought_levels: List[Str] = []
   pub current_model: Mutex[Str]
+  pub current_mode: Mutex[Str]
+  pub current_thought: Mutex[Str]
+  pub available_commands: Mutex[List[AcpCommand]]
   pub next_id: Atomic[Int]
   pub alive: Atomic[Bool]
 }
@@ -60,20 +80,174 @@ pub fn resolve_acp_command(cfg: HxoConfig) -> (Str, List[Str]) {
   ("agy", ["acp", "--process-per-session"])
 }
 
-/// Build the ACP `mcpServers` array auto-mounting `xo mcp` when `xo_bin` is non-empty.
-pub fn acp_mcp_servers_json(xo_bin: Str) -> json.Value {
+/// Build the ACP `mcpServers` array auto-mounting `xo mcp` when `xo_bin` is non-empty,
+/// plus any enabled user MCP servers (stdio, and HTTP when `supports_http` is true).
+pub fn acp_mcp_servers_json(xo_bin: Str, user_mcps: List[McpSpec] = [], supports_http: Bool = false) -> json.Value {
+  var items: List[json.Value] = []
+  var seen: List[Str] = []
   let xb = xo_bin.trim()
-  if xb == "" {
-    return ambient.jlist([])
-  }
-  ambient.jlist([
-    ambient.jobj([
+  if xb != "" {
+    seen.push("xo")
+    items.push(ambient.jobj([
       ("name", ambient.jstr("xo")),
       ("command", ambient.jstr(xb)),
       ("args", ambient.jlist([ambient.jstr("mcp")])),
       ("env", ambient.jlist([])),
-    ]),
-  ])
+    ]))
+  }
+  for m in user_mcps {
+    if m.disabled || m.via_daemon { continue }
+    let nm = m.name.trim()
+    if nm == "" || seen.contains(nm) { continue }
+    let cmd = m.command.trim()
+    let u = m.url.trim()
+    if cmd != "" {
+      seen.push(nm)
+      var args_v: List[json.Value] = []
+      for a in m.args { args_v.push(ambient.jstr(a)) }
+      var env_v: List[json.Value] = []
+      for (ek, ev) in m.env {
+        env_v.push(ambient.jobj([("name", ambient.jstr(ek)), ("value", ambient.jstr(ev))]))
+      }
+      items.push(ambient.jobj([
+        ("name", ambient.jstr(nm)),
+        ("command", ambient.jstr(cmd)),
+        ("args", ambient.jlist(args_v)),
+        ("env", ambient.jlist(env_v)),
+      ]))
+    } else if u != "" && supports_http {
+      seen.push(nm)
+      var hdrs_v: List[json.Value] = []
+      for (hk, hv) in m.headers {
+        hdrs_v.push(ambient.jobj([("name", ambient.jstr(hk)), ("value", ambient.jstr(hv))]))
+      }
+      items.push(ambient.jobj([
+        ("type", ambient.jstr("http")),
+        ("name", ambient.jstr(nm)),
+        ("url", ambient.jstr(u)),
+        ("headers", ambient.jlist(hdrs_v)),
+      ]))
+    }
+  }
+  ambient.jlist(items)
+}
+
+/// Map Hxo's mode (`plan`, `edit`, `ask`) to an ACP session mode ID advertised
+/// by `modes.availableModes` (e.g. `plan`, `accept-edits`, `auto`, `default`).
+pub fn acp_map_hxo_mode(hxo_mode: Str, available: List[Str] = []) -> Str {
+  let m = hxo_mode.trim().to_lower()
+  if m == "plan" {
+    if available.is_empty() || available.contains("plan") { return "plan" }
+    return ""
+  }
+  if m == "edit" {
+    if available.is_empty() || available.contains("accept-edits") { return "accept-edits" }
+    if available.contains("auto") { return "auto" }
+    return ""
+  }
+  if m == "ask" {
+    if available.is_empty() || available.contains("default") { return "default" }
+    return ""
+  }
+  ""
+}
+
+/// Split an effort-suffixed model ID (`gemini-4-neon-medium`) into `(base, effort)`.
+pub fn acp_split_model_effort(model: Str) -> (Str, Str) {
+  let m = model.trim()
+  for suf in ["-xhigh", "-high", "-medium", "-low"] {
+    if m.len() > suf.len() && m.to_lower().ends_with(suf) {
+      return (m[0..m.len() - suf.len()], suf[1..suf.len()])
+    }
+  }
+  (m, "")
+}
+
+/// Infer MIME type for an image attachment path.
+pub fn acp_image_mime_type(p: Str) -> Str {
+  let lo = p.trim().to_lower()
+  if lo.ends_with(".jpg") || lo.ends_with(".jpeg") { return "image/jpeg" }
+  if lo.ends_with(".webp") { return "image/webp" }
+  if lo.ends_with(".gif") { return "image/gif" }
+  "image/png"
+}
+
+/// Build ACP `session/prompt` content blocks from prompt text and attached image paths.
+pub fn acp_build_prompt_blocks(fs: Fs, prompt: Str, image_paths: List[Str], supports_image: Bool = true) -> List[json.Value] uses fs.read {
+  var blocks: List[json.Value] = []
+  if prompt != "" {
+    blocks.push(ambient.jobj([
+      ("type", ambient.jstr("text")),
+      ("text", ambient.jstr(prompt)),
+    ]))
+  }
+  if supports_image {
+    for p0 in image_paths {
+      let p = p0.trim()
+      if p == "" { continue }
+      match fs.read(p) {
+        Ok(bs) => if !bs.is_empty() {
+          blocks.push(ambient.jobj([
+            ("type", ambient.jstr("image")),
+            ("data", ambient.jstr(base64.encode(bs))),
+            ("mimeType", ambient.jstr(acp_image_mime_type(p))),
+          ]))
+        }
+        Err(_) => {}
+      }
+    }
+  }
+  if blocks.is_empty() {
+    blocks.push(ambient.jobj([
+      ("type", ambient.jstr("text")),
+      ("text", ambient.jstr("")),
+    ]))
+  }
+  blocks
+}
+
+/// Extract clickable quick-reply choices from an ACP `ask_question` formatted
+/// markdown response (e.g. `- [1] (Recommended) Coffee`, `- [2] Tea`).
+/// Returns an empty list unless at least 2 sequential bracketed options exist.
+pub fn acp_extract_quick_replies(text: Str) -> List[Str] {
+  var opts: List[Str] = []
+  var expect_n = 1
+  for raw_ln in text.split("\n") {
+    var ln = raw_ln.trim()
+    if ln.starts_with("- ") || ln.starts_with("* ") {
+      ln = ln[2..ln.len()].trim()
+    } else if ln.starts_with("• ") {
+      ln = ln["• ".len()..ln.len()].trim()
+    }
+    let tag = "[${expect_n}]"
+    if ln.starts_with(tag) {
+      let label = ln[tag.len()..ln.len()].trim()
+      if label != "" {
+        opts.push(label)
+        expect_n = expect_n + 1
+      }
+    }
+  }
+  if opts.len() >= 2 { opts } else { [] }
+}
+
+/// Build `session/new` params, optionally attaching `_meta.antigravity.systemPrompt.append`.
+pub fn acp_session_new_params(ws: Str, mcp_servers: json.Value, append_prompt: Str = "", supports_sys_prompt_append: Bool = false) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("cwd", ambient.jstr(ws)),
+    ("mcpServers", mcp_servers),
+  ]
+  let ap = append_prompt.trim()
+  if ap != "" && supports_sys_prompt_append {
+    fields.push(("_meta", ambient.jobj([
+      ("antigravity", ambient.jobj([
+        ("systemPrompt", ambient.jobj([
+          ("append", ambient.jstr(ap)),
+        ])),
+      ])),
+    ])))
+  }
+  ambient.jobj(fields)
 }
 
 pub fn acp_req_line(id: Int, method: Str, params: json.Value) -> Str {
@@ -180,8 +354,42 @@ fn acp_rpc_call(
   Err("acp ${method} ended unexpectedly")
 }
 
+fn acp_send_session_close(ls: AcpLiveSession, clock: Clock? = None) uses (clock, proc, sync) {
+  if !ls.supports_close || ls.ext_session_id == "" { return }
+  let cid = ls.next_id.add(1)
+  match clock {
+    Some(clk) => {
+      let _ = acp_rpc_call(ls.child, clk, cid, "session/close", ambient.jobj([
+        ("sessionId", ambient.jstr(ls.ext_session_id)),
+      ]), 500).ignore_err("acp session/close")
+    }
+    None => {
+      let line = acp_req_line(cid, "session/close", ambient.jobj([
+        ("sessionId", ambient.jstr(ls.ext_session_id)),
+      ]))
+      let _ = ls.child.write(line.bytes()).ignore_err("acp session/close")
+    }
+  }
+}
+
+/// Fork a live ACP session via `session/fork` when supported by the server.
+pub fn acp_fork_session(os: Os, hb: HarnessBridge, sid: Str) -> Str ! Str uses (clock, proc, sync) {
+  let live = hb.acp_sessions.with(fn(m: Map[Str, AcpLiveSession]) -> AcpLiveSession? { m.get(sid) }) ?? return Err("no live ACP session for ${sid}")
+  if !live.supports_fork {
+    return Err("ACP server does not advertise session/fork")
+  }
+  let fid = live.next_id.add(1)
+  let res = acp_rpc_call(live.child, os.clock, fid, "session/fork", ambient.jobj([
+    ("sessionId", ambient.jstr(live.ext_session_id)),
+  ]), 10000)?
+  var forked_id = ambient.get_str(res, "sessionId").trim()
+  if forked_id == "" { forked_id = ambient.get_str(res, "session_id").trim() }
+  if forked_id == "" { return Err("acp session/fork returned empty sessionId") }
+  Ok(forked_id)
+}
+
 /// Kill and clean up all live ACP child processes managed by `HarnessBridge`.
-pub fn close_all_acp_sessions(hb: HarnessBridge) uses (proc, sync) {
+pub fn close_all_acp_sessions(hb: HarnessBridge, clock: Clock? = None) uses (clock, proc, sync) {
   let all = hb.acp_sessions.with(fn(var m: Map[Str, AcpLiveSession]) -> List[AcpLiveSession] {
     var out: List[AcpLiveSession] = []
     for (_, s) in m { out.push(s) }
@@ -190,18 +398,20 @@ pub fn close_all_acp_sessions(hb: HarnessBridge) uses (proc, sync) {
   })
   for ls in all {
     ls.alive.set(false)
+    acp_send_session_close(ls, clock)
     ls.child.kill()
     let _ = ls.child.wait().ignore_err("wait closed acp child")
   }
 }
 
-fn drop_acp_session(hb: HarnessBridge, sid: Str) uses (proc, sync) {
+fn drop_acp_session(hb: HarnessBridge, sid: Str, clock: Clock? = None) uses (clock, proc, sync) {
   let old = hb.acp_sessions.with(fn(var m: Map[Str, AcpLiveSession]) -> AcpLiveSession? {
     m.remove(sid)
   })
   match old {
     Some(ls) => {
       ls.alive.set(false)
+      acp_send_session_close(ls, clock)
       ls.child.kill()
       let _ = ls.child.wait().ignore_err("wait dropped acp child")
     }
@@ -284,13 +494,31 @@ fn acp_ensure_session(
     }
   }
   let caps = init_res.get("agentCapabilities") ?? ambient.jobj([])
-  let supports_load = ambient.get_bool(caps, "loadSession", false)
+  let supports_load = ambient.get_bool(caps, "loadSession", ambient.get_bool(caps, "load_session", false))
+  let sess_caps = caps.get("sessionCapabilities") ?? (caps.get("session_capabilities") ?? ambient.jobj([]))
+  let supports_close = sess_caps.get("close").is_some()
+  let supports_fork = sess_caps.get("fork").is_some()
+  let prompt_caps = caps.get("promptCapabilities") ?? ambient.jobj([])
+  let supports_image = ambient.get_bool(prompt_caps, "image", false)
+  let mcp_caps = caps.get("mcpCapabilities") ?? (caps.get("mcp_capabilities") ?? ambient.jobj([]))
+  let supports_http_mcp = ambient.get_bool(mcp_caps, "http", false)
+  let supports_sys_prompt_append = match caps.get("_meta") {
+    Some(mv) => match mv.get("antigravity") {
+      Some(av) => match av.get("systemPrompt") {
+        Some(spv) => ambient.get_bool(spv, "append", false)
+        None => false
+      }
+      None => false
+    }
+    None => false
+  }
 
   let xo_bin = detect_xo_mcp_binary(os)
-  let mcp_servers = acp_mcp_servers_json(xo_bin)
+  let mcp_servers = acp_mcp_servers_json(xo_bin, [], supports_http_mcp)
 
   // 2. session/load (when resuming a persisted acp_session_id) or session/new
   var ext_sid = ""
+  var session_meta = ambient.jobj([])
   let want_resume = resume_ext_sid.trim()
   if want_resume != "" {
     let load_id = next_id.add(1)
@@ -303,6 +531,7 @@ fn acp_ensure_session(
       Ok(lv) => {
         let returned_sid = ambient.get_str(lv, "sessionId").trim()
         ext_sid = if returned_sid != "" { returned_sid } else { want_resume }
+        session_meta = lv
       }
       Err(e) => {
         if e.contains("-32000") {
@@ -318,10 +547,10 @@ fn acp_ensure_session(
 
   if ext_sid == "" {
     let new_id = next_id.add(1)
-    let new_params = ambient.jobj([
-      ("cwd", ambient.jstr(ws)),
-      ("mcpServers", mcp_servers),
-    ])
+    let append_prompt = if cfg.prompts_dir.trim() != "" {
+      (os.fs.read_text(path.join(cfg.prompts_dir.trim(), "acp.md")) ?? _ => "").trim()
+    } else { "" }
+    let new_params = acp_session_new_params(ws, mcp_servers, append_prompt, supports_sys_prompt_append)
     let new_res = match acp_rpc_call(child, os.clock, new_id, "session/new", new_params) {
       Ok(v) => v
       Err(e) => {
@@ -330,6 +559,7 @@ fn acp_ensure_session(
         return Err(e)
       }
     }
+    session_meta = new_res
     ext_sid = ambient.get_str(new_res, "sessionId").trim()
     if ext_sid == "" {
       ext_sid = ambient.get_str(new_res, "session_id").trim()
@@ -341,13 +571,71 @@ fn acp_ensure_session(
     }
   }
 
+  // Parse advertised modes and configOptions (`model`, `thought_level`).
+  var avail_modes: List[Str] = []
+  var init_mode = ""
+  match session_meta.get("modes") {
+    Some(mv) => {
+      init_mode = ambient.get_str(mv, "currentModeId").trim()
+      match mv.get("availableModes") {
+        Some(json.Value.List(xs)) => {
+          for x in xs {
+            let mid = ambient.get_str(x, "id").trim()
+            if mid != "" && !avail_modes.contains(mid) { avail_modes.push(mid) }
+          }
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  var has_cfg_model = false
+  var has_cfg_thought = false
+  var init_thought = ""
+  var thought_lvs: List[Str] = []
+  match session_meta.get("configOptions") {
+    Some(json.Value.List(cos)) => {
+      for co in cos {
+        let cid = ambient.get_str(co, "id").trim()
+        if cid == "model" {
+          has_cfg_model = true
+        } else if cid == "thought_level" {
+          has_cfg_thought = true
+          init_thought = ambient.get_str(co, "currentValue").trim().to_lower()
+          match co.get("options") {
+            Some(json.Value.List(xs)) => {
+              for x in xs {
+                let lv = ambient.get_str(x, "value").trim().to_lower()
+                if lv != "" && !thought_lvs.contains(lv) { thought_lvs.push(lv) }
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+
   st.set_session_external_ids(sid, ext_sid, "")
   let live = AcpLiveSession{
     child: child,
     ext_session_id: ext_sid,
     cmd_sig: cmd_sig,
     supports_load: supports_load,
+    supports_close: supports_close,
+    supports_fork: supports_fork,
+    supports_image: supports_image,
+    supports_http_mcp: supports_http_mcp,
+    supports_sys_prompt_append: supports_sys_prompt_append,
+    has_config_model: has_cfg_model,
+    has_config_thought: has_cfg_thought,
+    available_modes: avail_modes,
+    thought_levels: thought_lvs,
     current_model: Mutex.new(""),
+    current_mode: Mutex.new(init_mode),
+    current_thought: Mutex.new(init_thought),
+    available_commands: Mutex.new([]),
     next_id: next_id,
     alive: Atomic.new(true),
   }
@@ -466,7 +754,8 @@ fn acp_extract_chunk_text(u: json.Value) -> Str {
 }
 
 /// Pick the matching ACP permission `optionId` from `params.options`.
-pub fn acp_choose_permission_option(options: List[json.Value], allowed: Bool) -> Str {
+/// When `always` is true, prefers `allow_always` / `reject_always`.
+pub fn acp_choose_permission_option(options: List[json.Value], allowed: Bool, always: Bool = false) -> Str {
   var allow_once = ""
   var allow_always = ""
   var reject_once = ""
@@ -490,18 +779,20 @@ pub fn acp_choose_permission_option(options: List[json.Value], allowed: Bool) ->
     }
   }
   if allowed {
+    if always && allow_always != "" { return allow_always }
     if allow_once != "" { return allow_once }
     if allow_always != "" { return allow_always }
     return ""
   }
+  if always && reject_always != "" { return reject_always }
   if reject_once != "" { return reject_once }
   if reject_always != "" { return reject_always }
   ""
 }
 
 /// Build the JSON-RPC `result` object for an ACP `session/request_permission` response.
-pub fn acp_permission_result_json(options: List[json.Value], allowed: Bool) -> json.Value {
-  let chosen = acp_choose_permission_option(options, allowed)
+pub fn acp_permission_result_json(options: List[json.Value], allowed: Bool, always: Bool = false) -> json.Value {
+  let chosen = acp_choose_permission_option(options, allowed, always)
   if chosen != "" {
     return ambient.jobj([
       ("outcome", ambient.jobj([
@@ -521,13 +812,15 @@ pub fn acp_permission_result_json(options: List[json.Value], allowed: Bool) -> j
 fn acp_handle_session_update(
   clock: Clock,
   st: SessionStore,
+  live: AcpLiveSession,
   sid: Str,
   turn: Int,
   params: json.Value,
   var final_text: Str,
   var tool_calls: Int,
   var tool_names: Map[Str, Str],
-) -> (Str, Int) uses (clock, sync) {
+  var usage_used: Int,
+) -> (Str, Int, Int) uses (clock, sync) {
   let u = params.get("update") ?? params
   var kind = ambient.get_str(u, "sessionUpdate").trim().to_lower()
   if kind == "" { kind = ambient.get_str(u, "type").trim().to_lower() }
@@ -588,8 +881,118 @@ fn acp_handle_session_update(
       }
       _ => {}
     }
+  } else if kind == "usage_update" {
+    let used = ambient.get_int(u, "used", 0)
+    let size = ambient.get_int(u, "size", 0)
+    if used > 0 {
+      usage_used = used
+      st.push_event(clock, sid, "usage_update", turn, ambient.jobj([
+        ("used", ambient.jint(used)),
+        ("size", ambient.jint(size)),
+      ]).encode())
+    }
+  } else if kind == "available_commands_update" {
+    match u.get("availableCommands") {
+      Some(json.Value.List(xs)) => {
+        var cmds: List[AcpCommand] = []
+        var jcmds: List[json.Value] = []
+        for x in xs {
+          let nm = ambient.get_str(x, "name").trim()
+          let desc = ambient.get_str(x, "description").trim()
+          if nm != "" {
+            cmds.push(AcpCommand{name: nm, description: desc})
+            jcmds.push(ambient.jobj([
+              ("name", ambient.jstr(nm)),
+              ("description", ambient.jstr(desc)),
+            ]))
+          }
+        }
+        let _ = live.available_commands.with(fn(var cs: List[AcpCommand]) -> Int { cs = cmds; 0 })
+        if !jcmds.is_empty() {
+          st.push_event(clock, sid, "acp_commands", turn, ambient.jlist(jcmds).encode())
+        }
+      }
+      _ => {}
+    }
   }
-  (final_text, tool_calls)
+  (final_text, tool_calls, usage_used)
+}
+
+fn acp_sync_turn_options(os: Os, live: AcpLiveSession, req: HarnessTurnReq) uses (clock, proc, sync) {
+  // 1. Sync Hxo mode (`plan` / `edit` / `ask`) -> ACP `session/set_mode`
+  // only when the server actually advertised `modes.availableModes`.
+  let want_mode = if !live.available_modes.is_empty() { acp_map_hxo_mode(req.mode, live.available_modes) } else { "" }
+  if want_mode != "" {
+    let need_mode = live.current_mode.with(fn(var m: Str) -> Bool {
+      if m == want_mode { return false }
+      m = want_mode
+      true
+    })
+    if need_mode {
+      let sm_id = live.next_id.add(1)
+      let sm_params = ambient.jobj([
+        ("sessionId", ambient.jstr(live.ext_session_id)),
+        ("modeId", ambient.jstr(want_mode)),
+      ])
+      let _ = acp_rpc_call(live.child, os.clock, sm_id, "session/set_mode", sm_params, 10000).ignore_err("acp set_mode")
+    }
+  }
+
+  // 2. Sync model + thought_level via `session/set_config_option` (preferred) or `session/set_model`.
+  let want_model = req.cfg.model.trim()
+  var want_thought = req.cfg.effort.trim().to_lower()
+  if want_thought == "auto" { want_thought = "" }
+  if want_model != "" && want_model != "antigravity" && want_model != "qwen4" {
+    let (base_m, suf_eff) = acp_split_model_effort(want_model)
+    if suf_eff != "" { want_thought = suf_eff }
+    let need_model = live.current_model.with(fn(var m: Str) -> Bool {
+      if m == want_model { return false }
+      m = want_model
+      true
+    })
+    if need_model {
+      var applied = false
+      if live.has_config_model && base_m != "" {
+        let cfg_id = live.next_id.add(1)
+        let cfg_params = ambient.jobj([
+          ("sessionId", ambient.jstr(live.ext_session_id)),
+          ("configId", ambient.jstr("model")),
+          ("value", ambient.jstr(base_m)),
+        ])
+        match acp_rpc_call(live.child, os.clock, cfg_id, "session/set_config_option", cfg_params, 10000) {
+          Ok(_) => { applied = true }
+          Err(_) => {}
+        }
+      }
+      if !applied {
+        let sm_id = live.next_id.add(1)
+        let sm_params = ambient.jobj([
+          ("sessionId", ambient.jstr(live.ext_session_id)),
+          ("modelId", ambient.jstr(want_model)),
+        ])
+        let _ = acp_rpc_call(live.child, os.clock, sm_id, "session/set_model", sm_params, 10000).ignore_err("acp set_model")
+      }
+    }
+  }
+
+  if live.has_config_thought && want_thought != "" {
+    if live.thought_levels.is_empty() || live.thought_levels.contains(want_thought) {
+      let need_thought = live.current_thought.with(fn(var th: Str) -> Bool {
+        if th == want_thought { return false }
+        th = want_thought
+        true
+      })
+      if need_thought {
+        let th_id = live.next_id.add(1)
+        let th_params = ambient.jobj([
+          ("sessionId", ambient.jstr(live.ext_session_id)),
+          ("configId", ambient.jstr("thought_level")),
+          ("value", ambient.jstr(want_thought)),
+        ])
+        let _ = acp_rpc_call(live.child, os.clock, th_id, "session/set_config_option", th_params, 10000).ignore_err("acp set_thought_level")
+      }
+    }
+  }
 }
 
 /// Execute one turn via the ACP JSON-RPC 2.0 stdio harness.
@@ -604,33 +1007,13 @@ pub fn run_acp_turn(
     None => Atomic.new(false)
   }
   let live = acp_ensure_session(os, st, hb, req.sid, req.workspace, req.acp_session_id, req.cfg)?
-  // Apply selected model via ACP `session/set_model` when a specific model ID is chosen.
-  let want_model = req.cfg.model.trim()
-  if want_model != "" && want_model != "antigravity" && want_model != "qwen4" {
-    let cur_m = live.current_model.with(fn(m: Str) -> Str { m })
-    if want_model != cur_m {
-      let sm_id = live.next_id.add(1)
-      let sm_params = ambient.jobj([
-        ("sessionId", ambient.jstr(live.ext_session_id)),
-        ("modelId", ambient.jstr(want_model)),
-      ])
-      match acp_rpc_call(live.child, os.clock, sm_id, "session/set_model", sm_params, 10000) {
-        Ok(_) => {
-          let _ = live.current_model.with(fn(var m: Str) -> Int { m = want_model; 0 })
-        }
-        Err(_) => {}
-      }
-    }
-  }
+  acp_sync_turn_options(os, live, req)
+
   let prompt_id = live.next_id.add(1)
+  let prompt_blocks = acp_build_prompt_blocks(os.fs, req.prompt, req.image_paths, live.supports_image)
   let prompt_params = ambient.jobj([
     ("sessionId", ambient.jstr(live.ext_session_id)),
-    ("prompt", ambient.jlist([
-      ambient.jobj([
-        ("type", ambient.jstr("text")),
-        ("text", ambient.jstr(req.prompt)),
-      ]),
-    ])),
+    ("prompt", ambient.jlist(prompt_blocks)),
   ])
   let pline = acp_req_line(prompt_id, "session/prompt", prompt_params)
   match live.child.write(pline.bytes()) {
@@ -646,6 +1029,7 @@ pub fn run_acp_turn(
   var in_tok = 0
   var cached_tok = 0
   var out_tok = 0
+  var usage_used = 0
   var cancel_sent = false
   var tool_names: Map[Str, Str] = {}
 
@@ -664,9 +1048,10 @@ pub fn run_acp_turn(
         if method != "" {
           let params = v.get("params") ?? ambient.jobj([])
           if method == "session/update" {
-            let (ft2, tc2) = acp_handle_session_update(os.clock, st, req.sid, req.turn, params, final_text, tool_calls, tool_names)
+            let (ft2, tc2, uu2) = acp_handle_session_update(os.clock, st, live, req.sid, req.turn, params, final_text, tool_calls, tool_names, usage_used)
             final_text = ft2
             tool_calls = tc2
+            usage_used = uu2
           } else if method == "session/request_permission" || method == "requestPermission" {
             let req_id_val = v.get("id") ?? json.Value.Null
             let tc = params.get("toolCall") ?? params
@@ -706,7 +1091,8 @@ pub fn run_acp_turn(
               }
               None => {}
             }
-            let perm_res = acp_permission_result_json(opts, allowed)
+            let always = allowed && st.is_tool_approved_for_session(req.sid, tname)
+            let perm_res = acp_permission_result_json(opts, allowed, always)
             let _ = live.child.write(acp_resp_line(req_id_val, perm_res).bytes()).ignore_err("acp permission response")
           } else {
             // Unknown server-to-client request: reply with method-not-found if it has an id.
@@ -748,8 +1134,17 @@ pub fn run_acp_turn(
             }
             None => {}
           }
+          if in_tok == 0 && usage_used > 0 {
+            in_tok = usage_used
+          }
           if final_text != "" {
             st.push_event(os.clock, req.sid, "text", req.turn, final_text)
+            let qrs = acp_extract_quick_replies(final_text)
+            if !qrs.is_empty() {
+              var jqs: List[json.Value] = []
+              for q in qrs { jqs.push(ambient.jstr(q)) }
+              st.push_event(os.clock, req.sid, "quick_replies", req.turn, ambient.jlist(jqs).encode())
+            }
           }
           let stopped = if cancel_flag.get() || stop_reason == "cancelled" || stop_reason == "canceled" {
             st.push_event(os.clock, req.sid, "canceled", req.turn, "Canceled by caller")

@@ -859,3 +859,145 @@ test "windows TUI: safe glyphs, CSI-u/modifyOtherKeys Ctrl+C decoding, and Ctrl+
   expect(next_ctrlc_action(false, true, 1000, 2200)) == CtrlCAction.Exit
   expect(next_ctrlc_action(false, true, 1000, 5000)) == CtrlCAction.WarnExit
 }
+
+test "ACP protocol: mode mapping, effort splitting, MIME types, quick replies, allow_always, user MCPs, and systemPrompt.append" {
+  // 1. Mode mapping.
+  let modes = ["default", "accept-edits", "auto", "plan"]
+  expect(acp_map_hxo_mode("plan", modes)) == "plan"
+  expect(acp_map_hxo_mode("edit", modes)) == "accept-edits"
+  expect(acp_map_hxo_mode("edit", ["default", "auto", "plan"])) == "auto"
+  expect(acp_map_hxo_mode("ask", modes)) == "default"
+
+  // 2. Model + effort splitting.
+  let (b1, e1) = acp_split_model_effort("gemini-4-neon-xhigh")
+  expect(b1) == "gemini-4-neon"
+  expect(e1) == "xhigh"
+  let (b2, e2) = acp_split_model_effort("claude-opus-4-6")
+  expect(b2) == "claude-opus-4-6"
+  expect(e2) == ""
+
+  // 3. Image MIME types.
+  expect(acp_image_mime_type("/tmp/a.png")) == "image/png"
+  expect(acp_image_mime_type("/tmp/b.JPG")) == "image/jpeg"
+  expect(acp_image_mime_type("/tmp/c.webp")) == "image/webp"
+  expect(acp_image_mime_type("/tmp/d.gif")) == "image/gif"
+
+  // 4. Quick replies extraction from ask_question formatted markdown.
+  let qr_text = "What's your go-to coding drink?\n\n- [1] (Recommended) Coffee\n- [2] Tea\n- [3] Matcha\n- [4] Water\n"
+  expect(acp_extract_quick_replies(qr_text)) == ["(Recommended) Coffee", "Tea", "Matcha", "Water"]
+  expect(acp_extract_quick_replies("Just a normal paragraph with [1] one citation.").is_empty()) == true
+
+  // 5. Permission allow_always / reject_always selection.
+  let opts = [
+    ambient.jobj([("optionId", ambient.jstr("o1")), ("kind", ambient.jstr("allow_once"))]),
+    ambient.jobj([("optionId", ambient.jstr("o2")), ("kind", ambient.jstr("allow_always"))]),
+    ambient.jobj([("optionId", ambient.jstr("o3")), ("kind", ambient.jstr("reject_once"))]),
+    ambient.jobj([("optionId", ambient.jstr("o4")), ("kind", ambient.jstr("reject_always"))]),
+  ]
+  expect(acp_choose_permission_option(opts, true, false)) == "o1"
+  expect(acp_choose_permission_option(opts, true, true)) == "o2"
+  expect(acp_choose_permission_option(opts, false, false)) == "o3"
+  expect(acp_choose_permission_option(opts, false, true)) == "o4"
+
+  // 6. User MCP servers (stdio + HTTP gated on supports_http).
+  let user_mcps = [
+    McpSpec{name: "fs-tool", command: "/usr/bin/fs-mcp", args: ["--ro"]},
+    McpSpec{name: "remote-api", url: "https://mcp.example.com/sse"},
+    McpSpec{name: "off-srv", command: "/bin/false", disabled: true},
+  ]
+  let no_http = acp_mcp_servers_json("/bin/xo", user_mcps, false).encode()
+  expect(no_http.contains("\"name\":\"xo\"")) == true
+  expect(no_http.contains("\"name\":\"fs-tool\"")) == true
+  expect(no_http.contains("\"name\":\"remote-api\"")) == false
+  expect(no_http.contains("\"name\":\"off-srv\"")) == false
+  let with_http = acp_mcp_servers_json("/bin/xo", user_mcps, true).encode()
+  expect(with_http.contains("\"name\":\"remote-api\"")) == true
+  expect(with_http.contains("\"type\":\"http\"")) == true
+
+  // 7. System prompt append metadata.
+  let p_off = acp_session_new_params("/w", ambient.jlist([]), "Be brief.", false).encode()
+  expect(p_off.contains("_meta")) == false
+  let p_on = acp_session_new_params("/w", ambient.jlist([]), "Be brief.", true).encode()
+  expect(p_on.contains("\"append\":\"Be brief.\"")) == true
+}
+
+test "ACP protocol: end-to-end mode sync, configOptions, image blocks, usage_update, commands, quick_replies, fork, and close" uses (clock, env, fs, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_acp_full_${o.clock.now().unix_millis()}"
+    let prompts_dir = path.join(tmp, "prompts")
+    o.fs.create_dir_all(prompts_dir)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup acp full test") }
+
+    o.fs.write(path.join(prompts_dir, "acp.md"), "Follow Hxo rules.".bytes())?
+    let img_path = path.join(tmp, "shot.png")
+    o.fs.write(img_path, b"\x89PNG\r\n\x1a\nFAKEPNG")?
+    let trace_log = path.join(tmp, "trace.log")
+    let mock_sh = path.join(tmp, "mock_acp_full.sh")
+    let script = "#!/bin/sh\nLOG=\"$1\"\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$LOG\"\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*)\n      id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true},\"sessionCapabilities\":{\"close\":{},\"fork\":{}},\"mcpCapabilities\":{\"http\":true},\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}}}}'\n      ;;\n    *'\"method\":\"session/new\"'*)\n      id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{\"sessionId\":\"acp-full-1\",\"modes\":{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\"},{\"id\":\"accept-edits\"},{\"id\":\"plan\"}]},\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\",\"options\":[{\"value\":\"gemini-4-neon\"}]},{\"id\":\"thought_level\",\"currentValue\":\"high\",\"options\":[{\"value\":\"low\"},{\"value\":\"medium\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}'\n      ;;\n    *'\"method\":\"session/set_mode\"'*|*'\"method\":\"session/set_config_option\"'*)\n      id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{}}'\n      ;;\n    *'\"method\":\"session/prompt\"'*)\n      id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-full-1\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"goal\",\"description\":\"Run goal\"}]}}}'\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-full-1\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":4200,\"size\":1048576}}}'\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-full-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Pick one:\\n- [1] Coffee\\n- [2] Tea\\n\"}}}}'\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{\"stopReason\":\"end_turn\"}}'\n      ;;\n    *'\"method\":\"session/fork\"'*)\n      id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":'\"$id\"',\"result\":{\"sessionId\":\"acp-forked-99\"}}'\n      ;;\n    *'\"method\":\"session/close\"'*)\n      exit 0\n      ;;\n  esac\ndone\n"
+    o.fs.write(mock_sh, script.bytes())?
+    o.fs.set_mode(mock_sh, 493)?
+
+    let st = new_session_store(tmp)
+    let s = st.create_session(o.clock, tmp, "plan", "s-acp-full")
+    let hb = new_harness_bridge()
+    let cfg = HxoConfig{
+      workspace: tmp,
+      prompts_dir: prompts_dir,
+      harness: "acp",
+      model: "gemini-4-neon-xhigh",
+      effort: "high",
+      acp_command: ["/bin/sh", mock_sh, trace_log],
+    }
+    let req = HarnessTurnReq{
+      harness: "acp",
+      sid: s.id,
+      turn: 1,
+      workspace: tmp,
+      mode: "plan",
+      prompt: "Check this screenshot",
+      image_paths: [img_path],
+      cfg: cfg,
+    }
+    let res = run_acp_turn(o, st, hb, req) ?? e => fault(e)
+    expect(res.stopped_by) == "model"
+    expect(res.input_tokens) == 4200
+    expect(res.final_text.contains("[1] Coffee")) == true
+
+    // Verify TurnEvents emitted acp_commands, usage_update, and quick_replies.
+    let (evs, _) = st.events_after(s.id, 0) ?? ([], "")
+    var saw_cmds = false
+    var saw_usage = false
+    var saw_qr = false
+    for ev in evs {
+      if ev.kind == "acp_commands" && ev.message.contains("\"name\":\"goal\"") { saw_cmds = true }
+      if ev.kind == "usage_update" && ev.message.contains("\"used\":4200") { saw_usage = true }
+      if ev.kind == "quick_replies" && ev.message.contains("Coffee") && ev.message.contains("Tea") { saw_qr = true }
+    }
+    expect(saw_cmds) == true
+    expect(saw_usage) == true
+    expect(saw_qr) == true
+
+    // Verify session/fork works.
+    let forked = acp_fork_session(o, hb, s.id) ?? e => fault(e)
+    expect(forked) == "acp-forked-99"
+
+    // Close sessions cleanly -> sends session/close.
+    close_all_acp_sessions(hb, Some(o.clock))
+
+    // Verify every RPC sent to the mock ACP server.
+    let trace = o.fs.read_text(trace_log) ?? _ => ""
+    expect(trace.contains("\"append\":\"Follow Hxo rules.\"")) == true
+    expect(trace.contains("\"method\":\"session/set_mode\"")) == true
+    expect(trace.contains("\"modeId\":\"plan\"")) == true
+    expect(trace.contains("\"method\":\"session/set_config_option\"")) == true
+    expect(trace.contains("\"configId\":\"model\"")) == true
+    expect(trace.contains("\"value\":\"gemini-4-neon\"")) == true
+    expect(trace.contains("\"configId\":\"thought_level\"")) == true
+    expect(trace.contains("\"value\":\"xhigh\"")) == true
+    expect(trace.contains("\"type\":\"image\"")) == true
+    expect(trace.contains("\"mimeType\":\"image/png\"")) == true
+    expect(trace.contains("\"method\":\"session/fork\"")) == true
+    expect(trace.contains("\"method\":\"session/close\"")) == true
+    Ok(())
+  }, os)) == 0
+}

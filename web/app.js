@@ -4074,6 +4074,8 @@ function goHome(ev) {
 }
 
 async function newSession(pushUrl) {
+  acpCommandsSig.value = [];
+  quickRepliesSig.value = [];
   hideTerminalView();
   hideMachineView();
   closeNarrowOverlays();
@@ -4560,14 +4562,63 @@ el('chat').addEventListener('scroll', () => {
   chatPinned = c.scrollHeight - c.clientHeight - c.scrollTop < 60;
 }, { passive: true });
 
+const acpCommandsSig = signal([]);
+const quickRepliesSig = signal([]);
+
+function extractQuickRepliesFromText(txt) {
+  const lines = String(txt || '').split('\n');
+  const opts = [];
+  let expectN = 1;
+  for (const raw of lines) {
+    let ln = raw.trim();
+    if (ln.startsWith('- ') || ln.startsWith('* ') || ln.startsWith('• ')) {
+      ln = ln.slice(2).trim();
+    }
+    const tag = `[${expectN}]`;
+    if (ln.startsWith(tag)) {
+      const label = ln.slice(tag.length).trim();
+      if (label) {
+        opts.push(label);
+        expectN += 1;
+      }
+    }
+  }
+  return opts.length >= 2 ? opts : [];
+}
+
+function pickQuickReply(label) {
+  quickRepliesSig.value = [];
+  const ta = el('prompt-input');
+  if (!ta) return;
+  ta.value = label;
+  autoGrow();
+  sendPrompt();
+}
+
 function Chat() {
   const items = chatSig.value;
+  const liveQR = quickRepliesSig.value;
   useEffect(() => {
     const c = el('chat');
     if (chatPinned) c.scrollTop = c.scrollHeight;
     renderMermaidBlocks(c);
   });
-  return items.map((item) => html`<${ChatItem} key=${item.id} item=${item} />`);
+  let qrOpts = [];
+  if (!turnRunningNow() && items.length) {
+    // Only show quick replies when the last substantive message is from the assistant.
+    let lastMsg = null;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.type === 'user' || it.type === 'assistant') { lastMsg = it; break; }
+    }
+    if (lastMsg && lastMsg.type === 'assistant') {
+      qrOpts = liveQR.length ? liveQR : extractQuickRepliesFromText(lastMsg.raw || lastMsg.text || '');
+    }
+  }
+  return html`${items.map((item) => html`<${ChatItem} key=${item.id} item=${item} />`)}${qrOpts.length ? html`<div class="qr-bar" role="group" aria-label="Quick replies">
+    ${qrOpts.map((opt, idx) => html`<button type="button" key=${idx} class="qr-btn" onClick=${() => pickQuickReply(opt)}><span class="qr-num">${idx + 1}</span><span>${opt}</span></button>`)}
+    <button type="button" class="qr-btn other" onClick=${() => { const ta = el('prompt-input'); if (ta) ta.focus(); }}>Other…</button>
+  </div>` : null}`;
 }
 
 renderUI(html`<${Chat} />`, el('chat'));
@@ -4756,6 +4807,27 @@ function renderEvent(ev) {
   } else if (ev.kind === 'llm_retry') {
     chatAdd({ type: 'card', label: '↻ Retry:', color: '#f2cc60', text: ev.message });
     showThinking();
+  } else if (ev.kind === 'usage_update') {
+    try {
+      const u = JSON.parse(ev.message || '{}');
+      if (u && typeof u.used === 'number' && u.used > 0) {
+        usageSig.value = { ...usageSig.value, input: u.used };
+      }
+    } catch (_) {}
+  } else if (ev.kind === 'acp_commands') {
+    try {
+      const xs = JSON.parse(ev.message || '[]');
+      if (Array.isArray(xs)) {
+        acpCommandsSig.value = xs
+          .filter((c) => c && c.name)
+          .map((c) => ({ name: c.name.startsWith('/') ? c.name : `/${c.name}`, desc: c.description || 'ACP command', needsArg: true }));
+      }
+    } catch (_) {}
+  } else if (ev.kind === 'quick_replies') {
+    try {
+      const xs = JSON.parse(ev.message || '[]');
+      if (Array.isArray(xs) && xs.length >= 2) quickRepliesSig.value = xs;
+    } catch (_) {}
   } else if (ev.kind === 'todo_update') {
     let steps = [];
     try { steps = JSON.parse(ev.message || '[]'); } catch (_) {}
@@ -4944,17 +5016,20 @@ function updateSlashMenu() {
     return;
   }
   const q = val.toLowerCase();
+  const seenNames = new Set(WEB_SLASH_CMDS.map((c) => c.name.toLowerCase()));
+  const extraAcp = acpCommandsSig.value.filter((c) => !seenNames.has(c.name.toLowerCase()));
+  const allCmds = extraAcp.length ? [...WEB_SLASH_CMDS, ...extraAcp] : WEB_SLASH_CMDS;
   if (q === '/') {
-    slashMatches = WEB_SLASH_CMDS.slice();
+    slashMatches = allCmds.slice();
   } else {
     // Prefer exact & prefix command-name matches so `/context` never matches `/compact` or `/clear` via description.
-    const prefix = WEB_SLASH_CMDS.filter((c) => c.name.toLowerCase().startsWith(q));
+    const prefix = allCmds.filter((c) => c.name.toLowerCase().startsWith(q));
     if (prefix.length) {
       prefix.sort((a, b) => (a.name.toLowerCase() === q ? -1 : b.name.toLowerCase() === q ? 1 : 0));
       slashMatches = prefix;
     } else {
       const needle = q.slice(1);
-      slashMatches = WEB_SLASH_CMDS.filter(
+      slashMatches = allCmds.filter(
         (c) => c.name.toLowerCase().includes(needle) || c.desc.toLowerCase().includes(needle)
       );
     }
@@ -5199,6 +5274,7 @@ function scrollChatToBottom() {
 }
 
 async function sendPrompt() {
+  quickRepliesSig.value = [];
   const ta = el('prompt-input');
   const typed = ta.value.trim();
   const imgs = pendingImages.slice();
