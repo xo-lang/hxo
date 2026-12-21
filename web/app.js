@@ -6445,6 +6445,7 @@ let termRO = null;
 let termRaf = 0;
 let termResizeTimer = null;
 let termCleanupVV = null;
+let termCleanupSel = null;
 
 function MachinesSection() {
   const isHub = isHubSig.value;
@@ -6530,6 +6531,7 @@ function hideTerminalView() {
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
   if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
+  if (termCleanupSel) { termCleanupSel(); termCleanupSel = null; }
   if (termRaf) { cancelAnimationFrame(termRaf); termRaf = 0; }
   clearTimeout(termResizeTimer);
   activeTermSig.value = null;
@@ -6624,6 +6626,7 @@ function openTerminalView(t) {
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
   if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
+  if (termCleanupSel) { termCleanupSel(); termCleanupSel = null; }
   activeTermSig.value = { ...t };
   const mp = el('main-pane');
   if (mp) { mp.classList.remove('is-new-chat'); mp.classList.add('is-terminal'); }
@@ -6684,15 +6687,37 @@ function openTerminalView(t) {
   };
   resetInput();
 
+  const isTermTextSelected = () => {
+    if (!window.getSelection) return false;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString()) return false;
+    return !!(body && (body.contains(sel.anchorNode) || body.contains(sel.focusNode)));
+  };
+
+  let dirtyWhileSelected = false;
   const flushRender = () => {
     termRaf = 0;
     if (!termEmu || !screen) return;
+    // Do not replace DOM nodes while the user is selecting text (preserves iOS/Android copy menu).
+    if (isTermTextSelected()) {
+      dirtyWhileSelected = true;
+      return;
+    }
+    dirtyWhileSelected = false;
     screen.innerHTML = termEmu.renderHtml();
     body.scrollTop = body.scrollHeight;
   };
   const scheduleRender = () => {
     if (!termRaf) termRaf = requestAnimationFrame(flushRender);
   };
+  const onSelectionChange = () => {
+    if (dirtyWhileSelected && !isTermTextSelected()) {
+      dirtyWhileSelected = false;
+      scheduleRender();
+    }
+  };
+  document.addEventListener('selectionchange', onSelectionChange);
+  termCleanupSel = () => document.removeEventListener('selectionchange', onSelectionChange);
 
   let composing = false;
   let handledBeforeInput = false;
@@ -6763,23 +6788,27 @@ function openTerminalView(t) {
     }
   });
 
-  // Focus the real textarea on tap/click unless the user is selecting text.
+  // Focus the real textarea on a short tap/click unless the user is selecting text
+  // or long-pressing (iOS/Android long-press opens the native selection/Copy menu).
   let downX = 0;
   let downY = 0;
+  let downAt = 0;
   body.addEventListener('pointerdown', (e) => {
     downX = e.clientX;
     downY = e.clientY;
+    downAt = Date.now();
   });
   body.addEventListener('click', (e) => {
     const dx = Math.abs(e.clientX - downX);
     const dy = Math.abs(e.clientY - downY);
-    const sel = window.getSelection ? window.getSelection().toString() : '';
-    if (!sel && dx < 8 && dy < 8) {
+    const dt = Date.now() - downAt;
+    if (!isTermTextSelected() && dx < 8 && dy < 8 && dt < 350) {
       focusInput();
     }
   });
 
-  // Accessory bar: prevent focus loss on pointerdown so the mobile keyboard stays open.
+  // Accessory bar: prevent focus loss on BOTH touchstart and mousedown so the
+  // iOS virtual keyboard stays up when tapping keys like Ctrl+C, Copy, Paste.
   const bar = el('term-bar');
   const seqMap = {
     'ctrl-c': '\x03',
@@ -6790,18 +6819,43 @@ function openTerminalView(t) {
     'left': '\x1b[D',
     'right': '\x1b[C',
   };
-  bar.querySelectorAll('.term-key').forEach((btn) => {
+  const bindTermKey = (btn, handler) => {
+    if (!btn) return;
+    let tx = 0;
+    let ty = 0;
+    let lastTouchAt = 0;
     btn.addEventListener('mousedown', (e) => e.preventDefault());
-  });
+    btn.addEventListener('touchstart', (e) => {
+      if (e.touches && e.touches[0]) {
+        tx = e.touches[0].clientX;
+        ty = e.touches[0].clientY;
+      }
+      e.preventDefault();
+    }, { passive: false });
+    btn.addEventListener('touchend', (e) => {
+      e.preventDefault();
+      const ct = e.changedTouches && e.changedTouches[0];
+      if (ct && (Math.abs(ct.clientX - tx) > 12 || Math.abs(ct.clientY - ty) > 12)) return;
+      lastTouchAt = Date.now();
+      handler();
+    }, { passive: false });
+    btn.addEventListener('click', (e) => {
+      if (Date.now() - lastTouchAt < 500) {
+        e.preventDefault();
+        return;
+      }
+      handler();
+    });
+  };
   bar.querySelectorAll('[data-seq]').forEach((btn) => {
-    btn.onclick = () => {
+    bindTermKey(btn, () => {
       const seq = seqMap[btn.getAttribute('data-seq')];
       if (seq) sendTermInput(t, seq);
-      focusInput();
-    };
+      if (document.activeElement !== inputEl) focusInput();
+    });
   });
-  el('tk-kbd').onclick = () => focusInput();
-  el('tk-copy').onclick = async () => {
+  bindTermKey(el('tk-kbd'), () => focusInput());
+  bindTermKey(el('tk-copy'), async () => {
     const sel = window.getSelection ? window.getSelection().toString() : '';
     const txt = sel || (screen ? screen.innerText.replace(/\n+$/, '') : '');
     const ok = await copyTextWithFallback(txt);
@@ -6810,20 +6864,19 @@ function openTerminalView(t) {
       btn.textContent = 'Copied';
       setTimeout(() => { if (el('tk-copy')) el('tk-copy').textContent = 'Copy'; }, 1200);
     }
-  };
-  el('tk-paste').onclick = async () => {
+  });
+  bindTermKey(el('tk-paste'), async () => {
     if (navigator.clipboard && navigator.clipboard.readText) {
       try {
         const txt = await navigator.clipboard.readText();
         if (txt) {
           sendTermInput(t, normalizePastedTermText(txt));
-          focusInput();
           return;
         }
       } catch (_) {}
     }
-    focusInput();
-  };
+    if (document.activeElement !== inputEl) focusInput();
+  });
 
   focusInput();
 
