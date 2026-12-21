@@ -1,0 +1,344 @@
+// Pure-Xo PTY terminal manager (`terminal.xo`) using `std/pty`.
+//
+// Spawns interactive user shells on macOS/Linux (POSIX PTY) and Windows (ConPTY),
+// maintains a bounded 128 KiB scrollback ring buffer per terminal for instant
+// replay on reconnect/refresh, streams live output chunks over SSE, supports
+// raw input + resize + clean teardown, and logs open/close audit events to
+// `~/.hxo/daemon.log`.
+use std/base64
+use std/path
+use std/pty
+
+pub const TERM_SCROLLBACK_MAX: Int = 131072
+pub const TERM_MAX_CHUNKS: Int = 512
+
+pub struct TermChunk {
+  pub seq: Int
+  pub data_b64: Str
+  pub ts_ms: Int
+}
+
+pub struct TermMeta {
+  pub id: Str
+  pub machine: Str = ""
+  pub machine_id: Str = ""
+  pub shell: Str
+  pub cwd: Str
+  pub cols: Int = 80
+  pub rows: Int = 24
+  pub alive: Bool = true
+  pub exit_code: Int = 0
+  pub created_ms: Int = 0
+} derive Json
+
+pub struct TermSession {
+  pub id: Str
+  pub shell: Str
+  pub cwd: Str
+  pub cols: Atomic[Int]
+  pub rows: Atomic[Int]
+  pub alive: Atomic[Bool]
+  pub exit_code: Atomic[Int]
+  pub created_ms: Int
+  pub p: pty.Pty
+  pub child: Child
+  pub scrollback: Mutex[Bytes]
+  pub chunks: Mutex[List[TermChunk]]
+  pub next_seq: Atomic[Int]
+}
+
+pub struct TerminalManager {
+  pub terms: Mutex[Map[Str, TermSession]]
+  pub seq: Atomic[Int]
+  pub spawn_ch: Chan[TermSession]
+  pub default_cwd: Str
+  pub machine_name: Str
+  pub audit_log: Str
+}
+
+pub fn new_terminal_manager(default_cwd: Str, machine_name: Str = "", audit_log: Str = "") -> TerminalManager {
+  TerminalManager{
+    terms: Mutex.new({}),
+    seq: Atomic.new(0),
+    spawn_ch: Chan.new(32),
+    default_cwd: default_cwd,
+    machine_name: machine_name,
+    audit_log: audit_log,
+  }
+}
+
+/// Detect the interactive user shell for the current OS.
+/// macOS/Linux: `SHELL` env var -> `/bin/zsh` -> `/bin/bash` -> `/bin/sh`.
+/// Windows: `pwsh.exe` -> `powershell.exe` -> `cmd.exe`.
+pub fn detect_user_shell(env: Env, fs: Fs) -> (Str, List[Str]) uses (env, fs.read) {
+  if target.os == TargetOs.Windows {
+    let comspec = (env.get("COMSPEC") ?? "").trim()
+    for cand in ["pwsh.exe", "powershell.exe"] {
+      if find_in_path(env, fs, cand) != "" {
+        return (cand, ["-NoLogo"])
+      }
+    }
+    if comspec != "" { return (comspec, []) }
+    return ("cmd.exe", [])
+  }
+  let sh_env = (env.get("SHELL") ?? "").trim()
+  if sh_env != "" && (fs.exists(sh_env) ?? _ => false) {
+    return (sh_env, ["-l"])
+  }
+  for cand in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+    if fs.exists(cand) ?? _ => false {
+      let args = if cand == "/bin/sh" { [] } else { ["-l"] }
+      return (cand, args)
+    }
+  }
+  ("/bin/sh", [])
+}
+
+fn find_in_path(env: Env, fs: Fs, name: Str) -> Str uses (env, fs.read) {
+  let path_env = env.get("PATH") ?? ""
+  let sep = if target.os == TargetOs.Windows { ";" } else { ":" }
+  for dir in path_env.split(sep) {
+    let d = dir.trim()
+    if d == "" { continue }
+    let cand = path.join(d, name)
+    if fs.exists(cand) ?? _ => false { return cand }
+  }
+  ""
+}
+
+fn append_term_audit(fs: Fs, clock: Clock, log_path: Str, line: Str) uses (clock, fs) {
+  if log_path.trim() == "" { return }
+  let ts = clock.now().unix_millis()
+  let _ = fs.append(log_path, "[${ts}] [terminal] ${line}\n".bytes()).ignore_err("audit terminal")
+}
+
+pub fn (ts: TermSession) meta(machine_name: Str = "", machine_id: Str = "") -> TermMeta {
+  TermMeta{
+    id: ts.id,
+    machine: machine_name,
+    machine_id: machine_id,
+    shell: path.base(ts.shell),
+    cwd: ts.cwd,
+    cols: ts.cols.get(),
+    rows: ts.rows.get(),
+    alive: ts.alive.get(),
+    exit_code: ts.exit_code.get(),
+    created_ms: ts.created_ms,
+  }
+}
+
+fn append_scrollback(scrollback: Mutex[Bytes], chunk: Bytes) uses sync {
+  if chunk.is_empty() { return }
+  let _ = scrollback.with(fn(var buf: Bytes) -> Int {
+    let combined = if buf.is_empty() { chunk } else { Bytes.join([buf, chunk], b"") }
+    if combined.len() > TERM_SCROLLBACK_MAX {
+      buf = combined[combined.len() - TERM_SCROLLBACK_MAX..combined.len()]
+    } else {
+      buf = combined
+    }
+    0
+  })
+}
+
+fn push_term_chunk(ts: TermSession, clock: Clock, data: Bytes) uses (clock, sync) {
+  if data.is_empty() { return }
+  append_scrollback(ts.scrollback, data)
+  let b64 = base64.encode(data)
+  let seq = ts.next_seq.add(1)
+  let now = clock.now().unix_millis()
+  let _ = ts.chunks.with(fn(var xs: List[TermChunk]) -> Int {
+    xs.push(TermChunk{seq: seq, data_b64: b64, ts_ms: now})
+    if xs.len() > TERM_MAX_CHUNKS {
+      xs = xs[xs.len() - TERM_MAX_CHUNKS..xs.len()]
+    }
+    0
+  })
+}
+
+fn drain_pty_session(os: Os, ts: TermSession, audit_log: Str) uses (clock, fs, proc, sync) {
+  while true {
+    match ts.p.read(8192) {
+      Ok(Some(chunk)) => {
+        if !chunk.is_empty() {
+          push_term_chunk(ts, os.clock, chunk)
+        }
+      }
+      Ok(None) => break
+      Err(_) => break
+    }
+  }
+  let code = ts.child.wait() ?? _ => 0
+  ts.exit_code.set(code)
+  ts.alive.set(false)
+  ts.p.close()
+  append_term_audit(os.fs, os.clock, audit_log, "exited id=${ts.id} shell=${ts.shell} code=${code}")
+}
+
+/// Structured-concurrency background loop that owns every spawned PTY reader
+/// goroutine. Call inside the daemon's `scope sc`.
+pub fn run_terminal_manager(os: Os, mgr: TerminalManager, alive: Atomic[Bool]) uses (clock, fs, proc, sync) {
+  scope sc {
+    while alive.get() {
+      select {
+        ts_opt = mgr.spawn_ch.recv() => match ts_opt {
+          Some(ts) => {
+            sc.spawn(fn() { drain_pty_session(os, ts, mgr.audit_log) })
+          }
+          None => break
+        }
+        after 100ms => {}
+      }
+    }
+    mgr.close_all(os)
+  }
+}
+
+/// Spawn a new interactive PTY shell session.
+pub fn (mgr: TerminalManager) spawn(
+  os: Os,
+  cols_in: Int = 80,
+  rows_in: Int = 24,
+  cwd_in: Str = "",
+  shell_override: Str = "",
+  args_override: List[Str] = [],
+) -> TermMeta ! Str uses (clock, env, fs, proc, sync) {
+  let cols = if cols_in >= 10 && cols_in <= 500 { cols_in } else { 80 }
+  let rows = if rows_in >= 4 && rows_in <= 200 { rows_in } else { 24 }
+  let eff_cwd = if cwd_in.trim() != "" { cwd_in.trim() } else { mgr.default_cwd }
+  let (sh_prog, sh_args) = if shell_override.trim() != "" {
+    (shell_override.trim(), args_override)
+  } else {
+    detect_user_shell(os.env, os.fs)
+  }
+  var cmd = os.proc.cmd(sh_prog, sh_args).set_env("TERM", "xterm-256color").set_env("COLORTERM", "truecolor")
+  if eff_cwd != "" && (os.fs.exists(eff_cwd) ?? _ => false) {
+    cmd = cmd.dir(eff_cwd)
+  }
+  let (p, ch) = pty.start(os.proc, cmd, pty.Attach.All, Some(pty.Size{rows: rows, cols: cols})) ?? e => return Err("pty start '${sh_prog}': ${e}")
+  let n = mgr.seq.add(1)
+  let id = "term-${n}"
+  let now = os.clock.now().unix_millis()
+  let ts = TermSession{
+    id: id,
+    shell: sh_prog,
+    cwd: eff_cwd,
+    cols: Atomic.new(cols),
+    rows: Atomic.new(rows),
+    alive: Atomic.new(true),
+    exit_code: Atomic.new(0),
+    created_ms: now,
+    p: p,
+    child: ch,
+    scrollback: Mutex.new(b""),
+    chunks: Mutex.new([]),
+    next_seq: Atomic.new(0),
+  }
+  let _ = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> Int { m.put(id, ts); 0 })
+  let _ = mgr.spawn_ch.try_send(ts)
+  append_term_audit(os.fs, os.clock, mgr.audit_log, "opened id=${id} shell=${sh_prog} cwd=${eff_cwd} size=${cols}x${rows}")
+  Ok(ts.meta(mgr.machine_name, ""))
+}
+
+fn sort_term_metas(xs: List[TermMeta]) -> List[TermMeta] {
+  var res: List[TermMeta] = []
+  for x in xs { res.push(x) }
+  var i = 1
+  while i < res.len() {
+    let cur = res[i]
+    var j = i - 1
+    while j >= 0 && res[j].created_ms > cur.created_ms {
+      res[j + 1] = res[j]
+      j = j - 1
+    }
+    res[j + 1] = cur
+    i = i + 1
+  }
+  res
+}
+
+pub fn (mgr: TerminalManager) list() -> List[TermMeta] uses sync {
+  let out = mgr.terms.with(fn(m: Map[Str, TermSession]) -> List[TermMeta] {
+    var xs: List[TermMeta] = []
+    for (_, ts) in m {
+      xs.push(ts.meta(mgr.machine_name, ""))
+    }
+    xs
+  })
+  sort_term_metas(out)
+}
+
+pub fn (mgr: TerminalManager) get(id: Str) -> TermSession? uses sync {
+  mgr.terms.with(fn(m: Map[Str, TermSession]) -> TermSession? { m.get(id) })
+}
+
+pub fn (mgr: TerminalManager) write_input(id: Str, data: Bytes) -> () ! Str uses (proc, sync) {
+  let ts = mgr.get(id) ?? return Err("terminal not found: ${id}")
+  if !ts.alive.get() { return Err("terminal already exited: ${id}") }
+  ts.p.write(data) ?? e => return Err("pty write: ${e}")
+  Ok(())
+}
+
+pub fn (mgr: TerminalManager) resize(id: Str, cols_in: Int, rows_in: Int) -> () ! Str uses (proc, sync) {
+  let ts = mgr.get(id) ?? return Err("terminal not found: ${id}")
+  let cols = if cols_in >= 10 && cols_in <= 500 { cols_in } else { 80 }
+  let rows = if rows_in >= 4 && rows_in <= 200 { rows_in } else { 24 }
+  ts.cols.set(cols)
+  ts.rows.set(rows)
+  if ts.alive.get() {
+    ts.p.set_size(pty.Size{rows: rows, cols: cols}) ?? e => return Err("pty resize: ${e}")
+  }
+  Ok(())
+}
+
+/// Snapshot scrollback (when `after_seq == 0`) or return live chunks after `after_seq`.
+/// Returns `(scrollback_b64_opt, chunks, alive, exit_code, latest_seq)`.
+pub fn (mgr: TerminalManager) poll_output(id: Str, after_seq: Int) -> (Str, List[TermChunk], Bool, Int, Int)? uses sync {
+  let ts = mgr.get(id) ?? return None
+  let cur_seq = ts.next_seq.get()
+  let is_alive = ts.alive.get()
+  let code = ts.exit_code.get()
+  if after_seq == 0 {
+    let sb_bytes = ts.scrollback.with(fn(b: Bytes) -> Bytes { b })
+    let sb_b64 = if !sb_bytes.is_empty() { base64.encode(sb_bytes) } else { "" }
+    return Some((sb_b64, [], is_alive, code, cur_seq))
+  }
+  let xs = ts.chunks.with(fn(all: List[TermChunk]) -> List[TermChunk] {
+    var out: List[TermChunk] = []
+    for c in all {
+      if c.seq > after_seq { out.push(c) }
+    }
+    out
+  })
+  Some(("", xs, is_alive, code, cur_seq))
+}
+
+pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, proc, sync) {
+  let ts_opt = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> TermSession? {
+    let found = m.get(id)
+    if found.is_some() { let _ = m.remove(id) }
+    found
+  })
+  match ts_opt {
+    Some(ts) => {
+      if ts.alive.get() {
+        ts.child.kill()
+      }
+      ts.p.close()
+      ts.alive.set(false)
+      append_term_audit(os.fs, os.clock, mgr.audit_log, "closed id=${id} shell=${ts.shell}")
+      true
+    }
+    None => false
+  }
+}
+
+pub fn (mgr: TerminalManager) close_all(os: Os) uses (clock, fs, proc, sync) {
+  let ids = mgr.terms.with(fn(m: Map[Str, TermSession]) -> List[Str] {
+    var ks: List[Str] = []
+    for (k, _) in m { ks.push(k) }
+    ks
+  })
+  for id in ids {
+    let _ = mgr.close(os, id)
+  }
+}

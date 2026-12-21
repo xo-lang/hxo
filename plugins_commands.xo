@@ -1163,6 +1163,29 @@ fn run_cmd_bridge_loop(
           }
         } else if name == "version" {
           cmd_ok(hxo_version_line())
+        } else if name == "terminal" {
+          let sub = arg.trim().to_lower()
+          let cur_c = read_cfg_box(cfg_box)
+          if sub == "" || sub == "status" {
+            let st_s = if cur_c.allow_remote_terminal { "on" } else { "off" }
+            cmd_ok("allow_remote_terminal=${st_s} (use '/terminal on' or '/terminal off' to toggle)")
+          } else if sub == "on" || sub == "true" || sub == "off" || sub == "false" {
+            let next_val = sub == "on" || sub == "true"
+            let val_s = if next_val { "true" } else { "false" }
+            match config_with(cur_c, "allow_remote_terminal", val_s) {
+              Ok(next_cfg) => {
+                write_cfg_box(cfg_box, next_cfg)
+                let home_t = env_home(os.env) ?? ""
+                match save_global_config_value(os.fs, os.proc, home_t, "allow_remote_terminal", ambient.jbool(next_val)) {
+                  Ok(cp) => cmd_ok("allow_remote_terminal=${if next_val { "on" } else { "off" }} (saved to ${cp})")
+                  Err(e) => cmd_ok("allow_remote_terminal=${if next_val { "on" } else { "off" }} (active in session; save warning: ${e})")
+                }
+              }
+              Err(e) => cmd_err("[terminal] ${e}")
+            }
+          } else {
+            cmd_err("Usage: /terminal [on|off|status]")
+          }
         } else if name == "config" {
           let toks = arg.trim().split(" ")
           if arg.trim() == "" {
@@ -1266,6 +1289,7 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
         ("schedule", "Create, list, or cancel timers and cron jobs (/schedule [in|every|cron|list|cancel|clear])", false),
         ("skills", "List, inspect, or reload discovered skills (/skills [list|show <name>|reload])", false),
         ("status", "Show session ID, title, model, effort, cache %, cost, mode, and counts", false),
+        ("terminal", "View or toggle remote terminal access live (/terminal [on|off|status])", false),
         ("title", "View, set, or auto-summarize the current thread title (/title [<text>|auto])", false),
         ("config", "Change settings in tabs, saved to ~/.hxo/config.json (/config [set KEY VALUE])", false),
         ("version", "Show the hxo version of this terminal and of the server", false),

@@ -399,6 +399,15 @@ pub fn run_setup(os: Os, ui: SetupUi, all: Bool) -> Bool uses (clock, env, fs, n
         }
       }
       let _ = save_cfg_value(os, "hub", ambient.jstr(hub))
+      let rt_cur = match global_cfg_root(os).get("allow_remote_terminal") {
+        Some(json.Value.Bool(b)) => if b { 0 } else { 1 }
+        _ => -1
+      }
+      let rt_pick = ui_choose(os, ui, "Allow remote terminal access to this computer?", "Let signed-in Web UI / hub sessions open an interactive shell on this computer (toggle later with /terminal on|off or Settings).", [
+        SetupOption{label: "Allow remote terminals", description: "Open interactive shells on this computer from the Web UI / hub."},
+        SetupOption{label: "Block remote terminals", description: "Only AI chat sessions are allowed; interactive shell access is disabled."},
+      ], if rt_cur == 1 { 1 } else { 0 }, rt_cur) ?? return false
+      let _ = save_cfg_value(os, "allow_remote_terminal", ambient.jbool(rt_pick == 0))
     }
   }
 

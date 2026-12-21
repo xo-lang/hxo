@@ -39,6 +39,7 @@
           <span>New Conversation</span>
         </button>
       </nav>
+      <div id="machines-section" class="machines-section"></div>
       <div id="project-picker" class="project-picker-host"></div>
       <div class="sess-section-label">Sessions</div>
       <div id="sess-list" class="sess-list"></div>
@@ -53,6 +54,7 @@
 
     <main id="main-pane" class="main is-new-chat">
       <div id="overview-card" class="overview-card"></div>
+      <section id="term-view" class="term-view" hidden></section>
       <section id="chat" class="chat"></section>
       <button id="jump-top" class="jump-btn jump-top" onclick="jumpChat(-1)" title="Top of the conversation" aria-label="Top of the conversation"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
       <button id="jump-bottom" class="jump-btn jump-bottom" onclick="jumpChat(1)" title="End of the conversation" aria-label="End of the conversation"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg></button>

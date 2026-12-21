@@ -427,6 +427,8 @@ pub fn build_daemon_router(
   /// the link to its catalog loop.
   mcp_catalog_file: Str = "",
   mcp_catalog: McpCatalogLink? = None,
+  /// Interactive PTY terminal manager (`terminal.xo`); None on hub-only routers.
+  term_mgr: TerminalManager? = None,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var r = http.router()
   let web_msg_seq = Atomic.new(0)
@@ -1116,6 +1118,8 @@ pub fn build_daemon_router(
       ("sessions", ambient.jint(st.list_sessions().len())),
       ("relay", owners.stats_json()),
       ("is_hub", ambient.jbool(is_hub)),
+      ("computer_name", ambient.jstr(if cfg.computer_name.trim() != "" { cfg.computer_name.trim() } else { computer_name(os) })),
+      ("allow_remote_terminal", ambient.jbool(match cfg_box { Some(cb) => read_cfg_box(cb).allow_remote_terminal; None => cfg.allow_remote_terminal })),
       ("machines", ambient.jlist(match tunnels {
         Some(h) => {
           var mv: List[json.Value] = []
@@ -1540,7 +1544,7 @@ pub fn build_daemon_router(
     let home_s = os.env.get("HOME") ?? ""
     let cfg_path = global_config_path(home_s) ?? _ => ""
     let cfg_short = if home_s != "" && cfg_path.starts_with(home_s + "/") { "~" + cfg_path[home_s.len()..cfg_path.len()] } else { cfg_path }
-    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("config_path", ambient.jstr(cfg_path)), ("config_path_short", ambient.jstr(cfg_short)), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links)), ("archive_closes_terminals", ambient.jbool(cur.archive_closes_terminals))]).encode()))
+    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("config_path", ambient.jstr(cfg_path)), ("config_path_short", ambient.jstr(cfg_short)), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links)), ("archive_closes_terminals", ambient.jbool(cur.archive_closes_terminals)), ("allow_remote_terminal", ambient.jbool(cur.allow_remote_terminal))]).encode()))
   })
 
   r.handle("POST /web/settings", fn(req: http.Request) -> http.Response ! Str {
@@ -1695,6 +1699,273 @@ pub fn build_daemon_router(
       }
       None => Ok(json_err(400, "live model switching not configured"))
     }
+  })
+
+  // ---- Interactive remote terminals (`terminal.xo`) ----
+  let term_allowed = fn() -> Bool {
+    match cfg_box {
+      Some(cb) => read_cfg_box(cb).allow_remote_terminal
+      None => cfg.allow_remote_terminal
+    }
+  }
+
+  r.handle("GET /terminals", fn(req: http.Request) -> http.Response ! Str {
+    let want_m = (req.query("machine") ?? "").trim()
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => {
+          if want_m != "" {
+            match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+              Some(t) => return Ok(tunnel_call(h, t, "GET", "/terminals", "", {"Accept": "application/json"}, b"", 5s))
+              None => return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist([]))]).encode()))
+            }
+          }
+          var all: List[json.Value] = []
+          for t in h.list() {
+            if !t.alive.get() { continue }
+            let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
+            let eff_name = if dname != "" { dname } else { t.name }
+            let resp = tunnel_call(h, t, "GET", "/terminals", "", {"Accept": "application/json"}, b"", 3s)
+            if resp.status != 200 { continue }
+            match json.parse_value(resp.body.to_str_lossy()) {
+              Ok(rv) => match rv.get("terminals") {
+                Some(json.Value.List(xs)) => {
+                  for x in xs {
+                    var row = json_obj_set(x, "machine", ambient.jstr(eff_name))
+                    row = json_obj_set(row, "machine_id", ambient.jstr(t.id))
+                    all.push(row)
+                  }
+                }
+                _ => {}
+              }
+              Err(_) => {}
+            }
+          }
+          return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist(all))]).encode()))
+        }
+        None => {
+          if is_hub { return Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist([]))]).encode())) }
+        }
+      }
+    }
+    match term_mgr {
+      Some(tm) => {
+        var rows: List[json.Value] = []
+        for m in tm.list() {
+          rows.push(json.parse_value(json.encode_str(m)) ?? _ => ambient.jobj([]))
+        }
+        Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist(rows))]).encode()))
+      }
+      None => Ok(json_resp(200, ambient.jobj([("terminals", ambient.jlist([]))]).encode()))
+    }
+  })
+
+  r.handle("POST /terminals", fn(req: http.Request) -> http.Response ! Str {
+    let raw = req.body.to_str_lossy().trim()
+    let v = if raw == "" { ambient.jobj([]) } else { json.parse_value(raw) ?? e => return Ok(json_err(400, "invalid JSON: ${e}")) }
+    let want_m = if (req.query("machine") ?? "").trim() != "" { (req.query("machine") ?? "").trim() } else { ambient.get_str(v, "machine").trim() }
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => {
+          match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+            Some(t) => {
+              let resp = tunnel_call(h, t, "POST", "/terminals", "", {"Content-Type": "application/json"}, req.body, 15s)
+              if resp.status >= 200 && resp.status < 300 {
+                let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
+                let eff_name = if dname != "" { dname } else { t.name }
+                match json.parse_value(resp.body.to_str_lossy()) {
+                  Ok(rv) => {
+                    var row = json_obj_set(rv, "machine", ambient.jstr(eff_name))
+                    row = json_obj_set(row, "machine_id", ambient.jstr(t.id))
+                    return Ok(json_resp(resp.status, row.encode()))
+                  }
+                  Err(_) => {}
+                }
+              }
+              return Ok(resp)
+            }
+            None => return Ok(json_err(503, "No connected machine found for remote terminal."))
+          }
+        }
+        None => if is_hub { return Ok(json_err(503, "No connected machine found for remote terminal.")) }
+      }
+    }
+    if !term_allowed() {
+      return Ok(json_err(403, "Remote terminal access is disabled on this computer (enable with /terminal on, --allow-terminal, or Settings)."))
+    }
+    match term_mgr {
+      Some(tm) => {
+        let cols = ambient.get_int(v, "cols", 80)
+        let rows = ambient.get_int(v, "rows", 24)
+        let cwd_in = ambient.get_str(v, "cwd").trim()
+        match tm.spawn(os, cols, rows, cwd_in) {
+          Ok(meta) => Ok(json_resp(201, json.encode_str(meta)))
+          Err(e) => Ok(json_err(500, e))
+        }
+      }
+      None => Ok(json_err(503, "Terminal manager is not enabled in this process."))
+    }
+  })
+
+  r.handle("GET /terminals/{id}/stream", fn(req: http.Request) -> http.Response ! Str {
+    let tid = req.param("id")
+    let want_m = (req.query("machine") ?? "").trim()
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+          Some(t) => return Ok(tunnel_forward(h, t, req))
+          None => return Ok(json_err(503, "Machine not connected"))
+        }
+        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+      }
+    }
+    let tm = match term_mgr {
+      Some(m) => m
+      None => return Ok(json_err(503, "Terminal manager unavailable"))
+    }
+    if tm.get(tid).is_none() {
+      return Ok(json_err(404, "terminal not found: ${tid}"))
+    }
+    let start_after = Int.parse(req.query("after") ?? "0") ?? 0
+    Ok(http.stream(200, fn(w) -> () ! IoErr {
+      w.set_header("Content-Type", "text/event-stream")
+      w.set_header("Cache-Control", "no-cache")
+      w.set_header("X-Accel-Buffering", "no")
+      let _ = w.write(": connected\n\n".bytes())?
+      w.flush()?
+      var cursor = start_after
+      var first_pass = start_after == 0
+      var idle_ticks = 0
+      while true {
+        match server_alive {
+          Some(al) => if !al.get() { break }
+          None => {}
+        }
+        match stopper {
+          Some(sp) => if sp.stopped() { break }
+          None => {}
+        }
+        match tm.poll_output(tid, if first_pass { 0 } else { cursor }) {
+          Some((sb_b64, chunks, alive, exit_code, latest_seq)) => {
+            if first_pass {
+              first_pass = false
+              cursor = latest_seq
+              if sb_b64 != "" {
+                let ev = "event: data\ndata: ${ambient.jobj([("b64", ambient.jstr(sb_b64)), ("seq", ambient.jint(cursor))]).encode()}\n\n"
+                let _ = w.write(ev.bytes())?
+                w.flush()?
+                idle_ticks = 0
+              }
+            } else if !chunks.is_empty() {
+              idle_ticks = 0
+              for c in chunks {
+                if c.seq > cursor { cursor = c.seq }
+                let ev = "event: data\ndata: ${ambient.jobj([("b64", ambient.jstr(c.data_b64)), ("seq", ambient.jint(c.seq))]).encode()}\n\n"
+                let _ = w.write(ev.bytes())?
+              }
+              w.flush()?
+            } else {
+              idle_ticks = idle_ticks + 1
+              if idle_ticks >= 400 {
+                idle_ticks = 0
+                let _ = w.write(": ping\n\n".bytes())?
+                w.flush()?
+              }
+            }
+            if !alive {
+              let ev = "event: exit\ndata: ${ambient.jobj([("code", ambient.jint(exit_code))]).encode()}\n\n"
+              let _ = w.write(ev.bytes())?
+              w.flush()?
+              break
+            }
+          }
+          None => {
+            let ev = "event: exit\ndata: ${ambient.jobj([("code", ambient.jint(0))]).encode()}\n\n"
+            let _ = w.write(ev.bytes())?
+            w.flush()?
+            break
+          }
+        }
+        os.clock.sleep(25ms)
+      }
+      Ok(())
+    }))
+  })
+
+  r.handle("POST /terminals/{id}/input", fn(req: http.Request) -> http.Response ! Str {
+    let tid = req.param("id")
+    let want_m = (req.query("machine") ?? "").trim()
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+          Some(t) => return Ok(tunnel_call(h, t, "POST", "/terminals/${tid}/input", "", {"Content-Type": "application/json"}, req.body, 10s))
+          None => return Ok(json_err(503, "Machine not connected"))
+        }
+        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+      }
+    }
+    let tm = match term_mgr {
+      Some(m) => m
+      None => return Ok(json_err(503, "Terminal manager unavailable"))
+    }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let b64 = ambient.get_str(v, "b64")
+    let data_bytes = if b64 != "" {
+      base64.decode(b64) ?? _ => return Ok(json_err(400, "invalid base64"))
+    } else {
+      ambient.get_str(v, "data").bytes()
+    }
+    match tm.write_input(tid, data_bytes) {
+      Ok(_) => Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true))]).encode()))
+      Err(e) => Ok(json_err(404, e))
+    }
+  })
+
+  r.handle("POST /terminals/{id}/resize", fn(req: http.Request) -> http.Response ! Str {
+    let tid = req.param("id")
+    let want_m = (req.query("machine") ?? "").trim()
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+          Some(t) => return Ok(tunnel_call(h, t, "POST", "/terminals/${tid}/resize", "", {"Content-Type": "application/json"}, req.body, 10s))
+          None => return Ok(json_err(503, "Machine not connected"))
+        }
+        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+      }
+    }
+    let tm = match term_mgr {
+      Some(m) => m
+      None => return Ok(json_err(503, "Terminal manager unavailable"))
+    }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    let cols = ambient.get_int(v, "cols", 80)
+    let rows = ambient.get_int(v, "rows", 24)
+    match tm.resize(tid, cols, rows) {
+      Ok(_) => Ok(json_resp(200, ambient.jobj([("ok", ambient.jbool(true)), ("cols", ambient.jint(cols)), ("rows", ambient.jint(rows))]).encode()))
+      Err(e) => Ok(json_err(404, e))
+    }
+  })
+
+  r.handle("DELETE /terminals/{id}", fn(req: http.Request) -> http.Response ! Str {
+    let tid = req.param("id")
+    let want_m = (req.query("machine") ?? "").trim()
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+          Some(t) => return Ok(tunnel_call(h, t, "DELETE", "/terminals/${tid}", "", {"Accept": "application/json"}, b"", 10s))
+          None => return Ok(json_err(503, "Machine not connected"))
+        }
+        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+      }
+    }
+    let tm = match term_mgr {
+      Some(m) => m
+      None => return Ok(json_err(503, "Terminal manager unavailable"))
+    }
+    if !tm.close(os, tid) {
+      return Ok(json_err(404, "terminal not found: ${tid}"))
+    }
+    Ok(json_resp(200, ambient.jobj([("closed", ambient.jbool(true)), ("id", ambient.jstr(tid))]).encode()))
   })
 
   r.handle("GET /sessions", fn(req: http.Request) -> http.Response ! Str {
@@ -2607,7 +2878,7 @@ fn subseq_match(s: Str, q: Str) -> Bool {
 /// The settings the Web UI's settings page shows and saves: its own tab, and
 /// the ones it shares with the terminal.
 pub fn is_web_setting(s: ConfigSetting) -> Bool {
-  s.tab == "Web UI" || s.key == "file_links" || s.key == "archive_closes_terminals" || s.key == "mcp_update"
+  s.tab == "Web UI" || s.key == "file_links" || s.key == "archive_closes_terminals" || s.key == "allow_remote_terminal" || s.key == "mcp_update"
 }
 
 /// Settings that only mean something on a computer whose terminals run

@@ -834,6 +834,7 @@ function populateNewSessionOptions(health, resetDrafts) {
     isHubSig.value = !!health.is_hub;
     const ms = Array.isArray(health.machines) ? health.machines : [];
     machinesSig.value = ms;
+    if (d.computer_name) localMachineNameSig.value = d.computer_name;
     if (isHubSig.value) {
       if (ms.length && !ms.some((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value)) {
         setSelectedMachine(ms[0].id, false);
@@ -914,6 +915,8 @@ async function refreshHealth() {
   if (r.ok) {
     usageSig.value = { ...usageSig.value, tools: Number(r.data.active_tools || 0), plugins: Number(r.data.plugins || 0) };
     state.serverMode = r.data.mode;
+    if (r.data.computer_name) localMachineNameSig.value = r.data.computer_name;
+    loadTerminals();
     state.activeCliSid = r.data.active_sid || null;
     populateNewSessionOptions(r.data, false);
     return r.data;
@@ -3055,6 +3058,9 @@ function SessionHoverCard() {
 // On a hub, sessions always run on a connected computer (never on the hub).
 const isHubSig = signal(false);
 const machinesSig = signal([]);
+const localMachineNameSig = signal('');
+const terminalsSig = signal([]);
+const activeTermSig = signal(null);
 const selectedMachineSig = signal((() => { try { return localStorage.getItem('hxo_machine') || ''; } catch (_) { return ''; } })());
 let modelsLoadedForMachine = null;
 
@@ -3775,6 +3781,7 @@ function goHome(ev) {
 }
 
 async function newSession(pushUrl) {
+  hideTerminalView();
   closeNarrowOverlays();
   chatPinned = true;
   if (state.es) {
@@ -3809,6 +3816,7 @@ async function newSession(pushUrl) {
 }
 
 async function selectSession(sid, pushUrl, keepDraft, resync) {
+  hideTerminalView();
   // A resync reloads the same conversation in place: open panels stay open.
   if (!resync) closeNarrowOverlays();
   chatPinned = true;
@@ -4981,13 +4989,15 @@ const SETTING_CHOICE_LABELS = {
   web_collapse: { true: 'Grouped', false: 'Inline' },
   file_links: { true: 'On', false: 'Off' },
   archive_closes_terminals: { true: 'On', false: 'Off' },
+  allow_remote_terminal: { true: 'On', false: 'Off' },
   remote_control: { off: 'Off', local: 'This computer' },
 };
-const SETTING_TITLES = { remote_control: 'Publish to', mcp_update: 'MCP catalog', archive_closes_terminals: 'Archive closes terminals' };
+const SETTING_TITLES = { remote_control: 'Publish to', mcp_update: 'MCP catalog', archive_closes_terminals: 'Archive closes terminals', allow_remote_terminal: 'Remote terminal' };
 const SETTING_HELP = {
   mcp_update: 'Auto: starts, swaps and stops servers as the hub\'s catalog says. Notify: only says what would change (Apply below applies it). Off: ignores the catalog.',
   file_links: 'File names in replies link to their files: a click opens them here, and in the terminal a Cmd or Ctrl click opens them. Shared with the terminal (/config). Reload to relink the open conversation.',
   archive_closes_terminals: 'On: archiving a session cleanly exits attached hxo terminals. Off: attached terminals stay open with a notice. Shared with the terminal (/config).',
+  allow_remote_terminal: 'On: allow opening interactive shell terminals on this computer from the Web UI / hub. Off: block remote terminal creation. Shared with /terminal on|off and --allow-terminal / --no-terminal.',
   web_collapse: 'Grouped folds thinking and tool calls under one "Worked" line per turn; Inline shows each one. Reload to regroup the open conversation.',
   remote_control: 'Off: each terminal serves its own Web UI. This computer: terminals publish their sessions to the daemon here, so one Web UI shows them all. Applies to terminals started after the change.',
 };
@@ -5139,7 +5149,7 @@ function renderSettings() {
   };
   if (!settingsData && settingsPage !== 'appearance') body += '<p class="set-sub">Could not load settings from the server.</p>';
   if (settingsPage === 'general') {
-    body += settingsGroup('Conversation display', row('web_collapse') + (byKey.file_links ? row('file_links') : '') + (byKey.archive_closes_terminals ? row('archive_closes_terminals') : ''));
+    body += settingsGroup('Conversation display', row('web_collapse') + (byKey.file_links ? row('file_links') : '') + (byKey.archive_closes_terminals ? row('archive_closes_terminals') : '') + (byKey.allow_remote_terminal ? row('allow_remote_terminal') : ''));
     const rc = byKey.remote_control;
     if (rc) {
       const cur = rc.value && rc.value !== 'off' && rc.value !== 'local' ? rc.value : '';
@@ -5150,7 +5160,7 @@ function renderSettings() {
         'Each terminal runs its own sessions; with Remote Control on it also shows them in a hub\'s Web UI.');
     }
     // Any other Web UI setting the server adds.
-    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'archive_closes_terminals' && k !== 'remote_control' && k !== 'web_palette' && k !== 'mcp_update');
+    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'archive_closes_terminals' && k !== 'allow_remote_terminal' && k !== 'remote_control' && k !== 'web_palette' && k !== 'mcp_update');
     if (rest.length) body += settingsGroup('Other', rest.map(row).join(''));
   } else if (settingsPage === 'appearance') {
     const pal = state.palette === 'light' ? 'light' : 'dark';
@@ -5832,7 +5842,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   await loadWebSettings();
   const health = await refreshHealth();
   await loadSessions();
+  await loadTerminals();
   setInterval(loadSessions, 60000);
+  setInterval(loadTerminals, 15000);
 
   const urlSid = readSidFromUrl();
   if (urlSid) {
@@ -6165,5 +6177,503 @@ async function showInstallHelp() {
     message: steps + '\n\nIt then opens full screen like an app, without the browser bars. Sign in once there: it keeps its own sign-in.',
     okLabel: 'Got it',
     cancelLabel: '',
+  });
+}
+
+// ---- Machines sidebar & zero-CDN VT100/ANSI interactive remote terminals ----
+const ANSI_16 = [
+  '#0d1017', '#f85149', '#3fb950', '#d29922', '#58a6ff', '#bc8cff', '#39c5cf', '#b1bac4',
+  '#6e7681', '#ff7b72', '#56d364', '#e3b341', '#79c0ff', '#d2a8ff', '#56d4dd', '#f0f6fc',
+];
+
+function ansi256Color(n) {
+  if (n < 0 || n > 255) return '';
+  if (n < 16) return ANSI_16[n];
+  if (n >= 232) {
+    const v = 8 + (n - 232) * 10;
+    return `rgb(${v},${v},${v})`;
+  }
+  const idx = n - 16;
+  const r = Math.floor(idx / 36);
+  const g = Math.floor((idx % 36) / 6);
+  const b = idx % 6;
+  const lv = [0, 95, 135, 175, 215, 255];
+  return `rgb(${lv[r]},${lv[g]},${lv[b]})`;
+}
+
+class MiniTerm {
+  constructor(cols, rows) {
+    this.cols = Math.max(10, cols || 80);
+    this.rows = Math.max(4, rows || 24);
+    this.scrollback = [];
+    this.maxScrollback = 800;
+    this.grid = this._makeGrid(this.cols, this.rows);
+    this.altSaved = null;
+    this.r = 0;
+    this.c = 0;
+    this.savedCursor = [0, 0];
+    this.showCursor = true;
+    this.attr = { fg: '', bg: '', bold: false, dim: false, italic: false, ul: false, inv: false };
+    this.state = 0; // 0=text, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC
+    this.csi = '';
+    this.decoder = new TextDecoder('utf-8', { fatal: false });
+  }
+  _blankCell() { return { ch: ' ', fg: '', bg: '', bold: false, dim: false, italic: false, ul: false, inv: false }; }
+  _makeRow(cols) { const row = new Array(cols); for (let i = 0; i < cols; i++) row[i] = this._blankCell(); return row; }
+  _makeGrid(cols, rows) { const g = new Array(rows); for (let i = 0; i < rows; i++) g[i] = this._makeRow(cols); return g; }
+  resize(cols, rows) {
+    const nc = Math.max(10, cols || 80);
+    const nr = Math.max(4, rows || 24);
+    if (nc === this.cols && nr === this.rows) return;
+    const ng = this._makeGrid(nc, nr);
+    const mr = Math.min(this.rows, nr);
+    const mc = Math.min(this.cols, nc);
+    for (let r = 0; r < mr; r++) {
+      for (let c = 0; c < mc; c++) ng[r][c] = this.grid[r][c];
+    }
+    this.grid = ng;
+    this.cols = nc;
+    this.rows = nr;
+    if (this.r >= nr) this.r = nr - 1;
+    if (this.c >= nc) this.c = nc - 1;
+  }
+  _scrollUp() {
+    const top = this.grid.shift();
+    if (!this.altSaved) {
+      this.scrollback.push(top);
+      if (this.scrollback.length > this.maxScrollback) this.scrollback.shift();
+    }
+    this.grid.push(this._makeRow(this.cols));
+  }
+  _newline() {
+    if (this.r + 1 >= this.rows) this._scrollUp();
+    else this.r++;
+  }
+  _putChar(ch) {
+    if (this.c >= this.cols) {
+      this.c = 0;
+      this._newline();
+    }
+    const a = this.attr;
+    this.grid[this.r][this.c] = { ch, fg: a.fg, bg: a.bg, bold: a.bold, dim: a.dim, italic: a.italic, ul: a.ul, inv: a.inv };
+    this.c++;
+  }
+  writeBytes(bytes) {
+    const text = this.decoder.decode(bytes, { stream: true });
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const code = text.charCodeAt(i);
+      if (this.state === 0) {
+        if (code === 0x1b) { this.state = 1; continue; }
+        if (code === 0x0d) { this.c = 0; continue; }
+        if (code === 0x0a || code === 0x0b || code === 0x0c) { this._newline(); continue; }
+        if (code === 0x08) { if (this.c > 0) this.c--; continue; }
+        if (code === 0x09) { const next = (Math.floor(this.c / 8) + 1) * 8; this.c = Math.min(this.cols - 1, next); continue; }
+        if (code < 0x20 || code === 0x7f) continue;
+        this._putChar(ch);
+      } else if (this.state === 1) {
+        if (ch === '[') { this.state = 2; this.csi = ''; }
+        else if (ch === ']') { this.state = 3; }
+        else if (ch === '7') { this.savedCursor = [this.r, this.c]; this.state = 0; }
+        else if (ch === '8') { this.r = Math.min(this.rows - 1, this.savedCursor[0]); this.c = Math.min(this.cols - 1, this.savedCursor[1]); this.state = 0; }
+        else if (ch === 'c') { this.grid = this._makeGrid(this.cols, this.rows); this.r = 0; this.c = 0; this.state = 0; }
+        else { this.state = 0; }
+      } else if (this.state === 2) {
+        if (code >= 0x40 && code <= 0x7e) {
+          this._execCsi(this.csi, ch);
+          this.state = 0;
+        } else {
+          this.csi += ch;
+        }
+      } else if (this.state === 3) {
+        if (code === 0x07) this.state = 0;
+        else if (code === 0x1b) this.state = 4;
+      } else if (this.state === 4) {
+        this.state = 0;
+      }
+    }
+  }
+  _execCsi(raw, cmd) {
+    const priv = raw.startsWith('?');
+    const clean = priv ? raw.slice(1) : raw;
+    const nums = clean === '' ? [] : clean.split(';').map((x) => parseInt(x, 10) || 0);
+    const n1 = nums[0] || 1;
+    if (priv) {
+      if (cmd === 'h' || cmd === 'l') {
+        const on = cmd === 'h';
+        for (const p of nums) {
+          if (p === 25) this.showCursor = on;
+          else if (p === 1049 || p === 47) {
+            if (on && !this.altSaved) {
+              this.altSaved = { grid: this.grid, r: this.r, c: this.c };
+              this.grid = this._makeGrid(this.cols, this.rows);
+              this.r = 0; this.c = 0;
+            } else if (!on && this.altSaved) {
+              this.grid = this.altSaved.grid;
+              this.r = Math.min(this.rows - 1, this.altSaved.r);
+              this.c = Math.min(this.cols - 1, this.altSaved.c);
+              this.altSaved = null;
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (cmd === 'A') this.r = Math.max(0, this.r - n1);
+    else if (cmd === 'B') this.r = Math.min(this.rows - 1, this.r + n1);
+    else if (cmd === 'C') this.c = Math.min(this.cols - 1, this.c + n1);
+    else if (cmd === 'D') this.c = Math.max(0, this.c - n1);
+    else if (cmd === 'G') this.c = Math.max(0, Math.min(this.cols - 1, (nums[0] || 1) - 1));
+    else if (cmd === 'd') this.r = Math.max(0, Math.min(this.rows - 1, (nums[0] || 1) - 1));
+    else if (cmd === 'H' || cmd === 'f') {
+      this.r = Math.max(0, Math.min(this.rows - 1, (nums[0] || 1) - 1));
+      this.c = Math.max(0, Math.min(this.cols - 1, (nums[1] || 1) - 1));
+    } else if (cmd === 'J') {
+      const m = nums[0] || 0;
+      if (m === 2 || m === 3) {
+        this.grid = this._makeGrid(this.cols, this.rows);
+        if (m === 3) this.scrollback = [];
+      } else if (m === 0) {
+        for (let c = this.c; c < this.cols; c++) this.grid[this.r][c] = this._blankCell();
+        for (let r = this.r + 1; r < this.rows; r++) this.grid[r] = this._makeRow(this.cols);
+      } else if (m === 1) {
+        for (let r = 0; r < this.r; r++) this.grid[r] = this._makeRow(this.cols);
+        for (let c = 0; c <= this.c; c++) this.grid[this.r][c] = this._blankCell();
+      }
+    } else if (cmd === 'K') {
+      const m = nums[0] || 0;
+      if (m === 0) { for (let c = this.c; c < this.cols; c++) this.grid[this.r][c] = this._blankCell(); }
+      else if (m === 1) { for (let c = 0; c <= this.c; c++) this.grid[this.r][c] = this._blankCell(); }
+      else if (m === 2) { this.grid[this.r] = this._makeRow(this.cols); }
+    } else if (cmd === 'P') {
+      const row = this.grid[this.r];
+      row.splice(this.c, n1);
+      while (row.length < this.cols) row.push(this._blankCell());
+    } else if (cmd === '@') {
+      const row = this.grid[this.r];
+      for (let i = 0; i < n1; i++) row.splice(this.c, 0, this._blankCell());
+      if (row.length > this.cols) row.length = this.cols;
+    } else if (cmd === 's') {
+      this.savedCursor = [this.r, this.c];
+    } else if (cmd === 'u') {
+      this.r = Math.min(this.rows - 1, this.savedCursor[0]);
+      this.c = Math.min(this.cols - 1, this.savedCursor[1]);
+    } else if (cmd === 'm') {
+      const ps = nums.length ? nums : [0];
+      for (let i = 0; i < ps.length; i++) {
+        const p = ps[i];
+        if (p === 0) this.attr = { fg: '', bg: '', bold: false, dim: false, italic: false, ul: false, inv: false };
+        else if (p === 1) this.attr.bold = true;
+        else if (p === 2) this.attr.dim = true;
+        else if (p === 3) this.attr.italic = true;
+        else if (p === 4) this.attr.ul = true;
+        else if (p === 7) this.attr.inv = true;
+        else if (p === 22) { this.attr.bold = false; this.attr.dim = false; }
+        else if (p === 23) this.attr.italic = false;
+        else if (p === 24) this.attr.ul = false;
+        else if (p === 27) this.attr.inv = false;
+        else if (p >= 30 && p <= 37) this.attr.fg = ANSI_16[p - 30];
+        else if (p === 39) this.attr.fg = '';
+        else if (p >= 40 && p <= 47) this.attr.bg = ANSI_16[p - 40];
+        else if (p === 49) this.attr.bg = '';
+        else if (p >= 90 && p <= 97) this.attr.fg = ANSI_16[p - 90 + 8];
+        else if (p >= 100 && p <= 107) this.attr.bg = ANSI_16[p - 100 + 8];
+        else if ((p === 38 || p === 48) && i + 1 < ps.length) {
+          const isFg = p === 38;
+          if (ps[i + 1] === 5 && i + 2 < ps.length) {
+            const col = ansi256Color(ps[i + 2]);
+            if (isFg) this.attr.fg = col; else this.attr.bg = col;
+            i += 2;
+          } else if (ps[i + 1] === 2 && i + 4 < ps.length) {
+            const col = `rgb(${ps[i + 2]},${ps[i + 3]},${ps[i + 4]})`;
+            if (isFg) this.attr.fg = col; else this.attr.bg = col;
+            i += 4;
+          }
+        }
+      }
+    }
+  }
+  _rowHtml(row, cursorCol) {
+    let end = row.length - 1;
+    while (end >= 0 && end !== cursorCol && row[end].ch === ' ' && !row[end].bg && !row[end].inv) end--;
+    let out = '';
+    for (let c = 0; c <= end; c++) {
+      const cell = row[c];
+      const ch = esc(cell.ch);
+      const isCur = c === cursorCol;
+      let st = '';
+      const fg = cell.inv ? (cell.bg || '#0d1017') : cell.fg;
+      const bg = cell.inv ? (cell.fg || '#e6edf3') : cell.bg;
+      if (fg && !isCur) st += `color:${fg};`;
+      if (bg && !isCur) st += `background:${bg};`;
+      if (cell.bold) st += 'font-weight:700;';
+      if (cell.dim) st += 'opacity:0.65;';
+      if (cell.italic) st += 'font-style:italic;';
+      if (cell.ul) st += 'text-decoration:underline;';
+      if (isCur) out += `<span class="term-cursor">${ch}</span>`;
+      else if (st) out += `<span style="${st}">${ch}</span>`;
+      else out += ch;
+    }
+    return out;
+  }
+  renderHtml() {
+    const lines = [];
+    if (!this.altSaved) {
+      for (const row of this.scrollback) lines.push(this._rowHtml(row, -1));
+    }
+    for (let r = 0; r < this.rows; r++) {
+      const curCol = (this.showCursor && r === this.r) ? this.c : -1;
+      lines.push(this._rowHtml(this.grid[r], curCol));
+    }
+    return lines.join('\n');
+  }
+}
+
+let termES = null;
+let termEmu = null;
+let termRO = null;
+let termRaf = 0;
+let termResizeTimer = null;
+
+function MachinesSection() {
+  const isHub = isHubSig.value;
+  const ms = isHub
+    ? machinesSig.value
+    : [{ id: '', name: localMachineNameSig.value || 'This computer' }];
+  const terms = terminalsSig.value;
+  const active = activeTermSig.value;
+  return html`
+    <div class="sess-section-label">Machines</div>
+    ${ms.length ? ms.map((m) => {
+      const mTerms = terms.filter((t) => (t.machine_id || '') === (m.id || ''));
+      return html`
+        <div key=${m.id || '__local__'}>
+          <div class="mach-row">
+            <span class="mach-label" title=${m.name || m.id}><span class="mach-dot"></span><span>${m.name || m.id}</span></span>
+            <button class="mach-add" title=${`Open terminal on ${m.name || m.id}`} aria-label=${`Open terminal on ${m.name || m.id}`} onClick=${() => openNewTerminal(m)}>+</button>
+          </div>
+          ${mTerms.length ? html`<div class="mach-terms">
+            ${mTerms.map((t) => html`
+              <div key=${`${t.machine_id || ''}:${t.id}`} class=${'mach-term-row' + (active && active.id === t.id && (active.machine_id || '') === (t.machine_id || '') ? ' active' : '')} onClick=${() => openTerminalView(t)}>
+                <span class="mach-term-name"><span>$_</span><span>${t.shell || 'shell'} · ${t.id}${t.alive === false ? ' (exited)' : ''}</span></span>
+                <button class="mach-term-close" title="Close terminal" aria-label="Close terminal" onClick=${(e) => closeTerminal(t, e)} dangerouslySetInnerHTML=${{ __html: ICONS.rowDel }}></button>
+              </div>`)}
+          </div>` : null}
+        </div>`;
+    }) : html`<div class="mach-empty">No machines connected.</div>`}
+  `;
+}
+
+let machinesMounted = false;
+async function loadTerminals() {
+  const host = el('machines-section');
+  if (host && !machinesMounted) {
+    renderUI(html`<${MachinesSection}/>`, host);
+    machinesMounted = true;
+  }
+  const r = await api('/terminals');
+  if (r.ok && r.data && Array.isArray(r.data.terminals)) {
+    terminalsSig.value = r.data.terminals;
+  }
+}
+
+function termQueryFor(t) {
+  return t && t.machine_id ? `?machine=${encodeURIComponent(t.machine_id)}` : '';
+}
+
+async function openNewTerminal(m) {
+  const qs = m && m.id ? `?machine=${encodeURIComponent(m.id)}` : '';
+  const r = await api(`/terminals${qs}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cols: 100, rows: 30 }),
+  });
+  if (!r.ok || !r.data || !r.data.id) {
+    uiAlert('Could not open terminal', (r.data && r.data.error) || 'Remote terminal request failed.');
+    return;
+  }
+  const t = r.data;
+  if (!t.machine) t.machine = (m && m.name) || localMachineNameSig.value || 'This computer';
+  if (!t.machine_id && m && m.id) t.machine_id = m.id;
+  await loadTerminals();
+  openTerminalView(t);
+}
+
+async function closeTerminal(t, ev) {
+  if (ev) ev.stopPropagation();
+  await api(`/terminals/${encodeURIComponent(t.id)}${termQueryFor(t)}`, { method: 'DELETE' });
+  const cur = activeTermSig.value;
+  if (cur && cur.id === t.id && (cur.machine_id || '') === (t.machine_id || '')) {
+    hideTerminalView();
+  }
+  await loadTerminals();
+}
+
+function hideTerminalView() {
+  if (termES) { termES.close(); termES = null; }
+  if (termRO) { termRO.disconnect(); termRO = null; }
+  if (termRaf) { cancelAnimationFrame(termRaf); termRaf = 0; }
+  clearTimeout(termResizeTimer);
+  activeTermSig.value = null;
+  const tv = el('term-view');
+  if (tv) { tv.hidden = true; tv.innerHTML = ''; }
+  const mp = el('main-pane');
+  if (mp) mp.classList.remove('is-terminal');
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function sendTermInput(t, str) {
+  if (!str) return;
+  api(`/terminals/${encodeURIComponent(t.id)}/input${termQueryFor(t)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ data: str }),
+  });
+}
+
+function mapTermKey(e) {
+  if (e.metaKey) return null;
+  if (e.ctrlKey && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k.length === 1 && k >= 'a' && k <= 'z') {
+      return String.fromCharCode(k.charCodeAt(0) - 96);
+    }
+    if (k === '[') return '\x1b';
+    if (k === '\\') return '\x1c';
+    if (k === ']') return '\x1d';
+    return null;
+  }
+  if (e.key === 'Enter') return '\r';
+  if (e.key === 'Backspace') return '\x7f';
+  if (e.key === 'Tab') return '\t';
+  if (e.key === 'Escape') return '\x1b';
+  if (e.key === 'ArrowUp') return '\x1b[A';
+  if (e.key === 'ArrowDown') return '\x1b[B';
+  if (e.key === 'ArrowRight') return '\x1b[C';
+  if (e.key === 'ArrowLeft') return '\x1b[D';
+  if (e.key === 'Home') return '\x1b[H';
+  if (e.key === 'End') return '\x1b[F';
+  if (e.key === 'Delete') return '\x1b[3~';
+  if (e.key === 'PageUp') return '\x1b[5~';
+  if (e.key === 'PageDown') return '\x1b[6~';
+  if (e.key.length === 1) return e.key;
+  return null;
+}
+
+function openTerminalView(t) {
+  closeNarrowOverlays();
+  if (termES) { termES.close(); termES = null; }
+  if (termRO) { termRO.disconnect(); termRO = null; }
+  activeTermSig.value = { ...t };
+  const mp = el('main-pane');
+  if (mp) { mp.classList.remove('is-new-chat'); mp.classList.add('is-terminal'); }
+  const tv = el('term-view');
+  if (!tv) return;
+  tv.hidden = false;
+  tv.innerHTML =
+    `<div class="term-topbar">` +
+      `<div class="term-topbar-left">` +
+        `<span class="mach-dot"></span>` +
+        `<span class="term-machine-pill">${esc(t.machine || localMachineNameSig.value || 'This computer')}</span>` +
+        `<span class="term-shell-pill">${esc(t.shell || 'shell')} · ${esc(t.id)}</span>` +
+        `<span id="term-status-pill" class="term-status ${t.alive === false ? 'exited' : 'alive'}">${t.alive === false ? 'exited' : 'running'}</span>` +
+      `</div>` +
+      `<div class="term-topbar-actions">` +
+        `<button class="term-btn" id="term-back-btn">Back to Chat</button>` +
+        `<button class="term-btn danger" id="term-close-btn">Close Terminal</button>` +
+      `</div>` +
+    `</div>` +
+    `<div id="term-body" class="term-body" tabindex="0"><pre id="term-screen" class="term-screen"></pre></div>`;
+
+  el('term-back-btn').onclick = () => hideTerminalView();
+  el('term-close-btn').onclick = () => closeTerminal(t);
+
+  const body = el('term-body');
+  const screen = el('term-screen');
+  termEmu = new MiniTerm(t.cols || 100, t.rows || 30);
+
+  const flushRender = () => {
+    termRaf = 0;
+    if (!termEmu || !screen) return;
+    screen.innerHTML = termEmu.renderHtml();
+    body.scrollTop = body.scrollHeight;
+  };
+  const scheduleRender = () => {
+    if (!termRaf) termRaf = requestAnimationFrame(flushRender);
+  };
+
+  body.addEventListener('keydown', (e) => {
+    const seq = mapTermKey(e);
+    if (seq !== null) {
+      e.preventDefault();
+      sendTermInput(t, seq);
+    }
+  });
+  body.addEventListener('paste', (e) => {
+    const txt = (e.clipboardData || window.clipboardData).getData('text');
+    if (txt) {
+      e.preventDefault();
+      sendTermInput(t, txt);
+    }
+  });
+  body.focus();
+
+  // Measure monospace cell dimensions and sync PTY size via ResizeObserver.
+  const measureAndResize = () => {
+    const probe = document.createElement('span');
+    probe.textContent = 'MMMMMMMMMM';
+    probe.style.cssText = 'position:absolute;visibility:hidden;font:inherit;white-space:pre;';
+    body.appendChild(probe);
+    const rect = probe.getBoundingClientRect();
+    probe.remove();
+    const cw = (rect.width / 10) || 8;
+    const ch = rect.height || 18;
+    const cols = Math.max(20, Math.floor((body.clientWidth - 28) / cw));
+    const rows = Math.max(8, Math.floor((body.clientHeight - 20) / ch));
+    if (termEmu && (cols !== termEmu.cols || rows !== termEmu.rows)) {
+      termEmu.resize(cols, rows);
+      scheduleRender();
+      clearTimeout(termResizeTimer);
+      termResizeTimer = setTimeout(() => {
+        api(`/terminals/${encodeURIComponent(t.id)}/resize${termQueryFor(t)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cols, rows }),
+        });
+      }, 120);
+    }
+  };
+  if (typeof ResizeObserver !== 'undefined') {
+    termRO = new ResizeObserver(measureAndResize);
+    termRO.observe(body);
+  }
+  setTimeout(measureAndResize, 40);
+
+  // Connect SSE output stream (scrollback replay + live chunks + exit).
+  const es = new EventSource(`/terminals/${encodeURIComponent(t.id)}/stream${termQueryFor(t)}`);
+  termES = es;
+  es.addEventListener('data', (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg && msg.b64 && termEmu) {
+        termEmu.writeBytes(b64ToBytes(msg.b64));
+        scheduleRender();
+      }
+    } catch (_) {}
+  });
+  es.addEventListener('exit', (ev) => {
+    let code = 0;
+    try { code = JSON.parse(ev.data).code || 0; } catch (_) {}
+    const pill = el('term-status-pill');
+    if (pill) { pill.className = 'term-status exited'; pill.textContent = `exited (${code})`; }
+    es.close();
+    if (termES === es) termES = null;
+    loadTerminals();
   });
 }

@@ -1081,6 +1081,162 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
   color: var(--fg);
 }
 
+/* ---- Machines & interactive remote terminals ---- */
+.machines-section { padding: 2px 6px 4px; }
+.mach-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--fg);
+}
+.mach-row:hover { background: var(--surface-2); }
+.mach-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.mach-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex-shrink: 0;
+}
+.mach-add {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.mach-add:hover { background: var(--surface); color: var(--fg); }
+.mach-terms { padding-left: 16px; display: flex; flex-direction: column; gap: 2px; margin-bottom: 4px; }
+.mach-term-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.mach-term-row:hover { background: var(--surface-2); color: var(--fg); }
+.mach-term-row.active { background: var(--accent-soft); color: var(--fg); }
+.mach-term-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.mach-term-close {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.7;
+}
+.mach-term-close:hover { color: var(--err); opacity: 1; }
+.mach-empty { padding: 4px 10px 6px; font-size: 12px; color: var(--muted); }
+
+.main.is-terminal #chat,
+.main.is-terminal .composer-wrap,
+.main.is-terminal .jump-btn,
+.main.is-terminal #overview-card { display: none !important; }
+.term-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  background: #0d1017;
+  color: #e6edf3;
+}
+.term-view[hidden] { display: none !important; }
+.term-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: #161b22;
+  border-bottom: 1px solid #2b313c;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+.term-topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.term-machine-pill { font-weight: 600; color: #f0f6fc; }
+.term-shell-pill { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #8b949e; }
+.term-status {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.term-status.alive { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+.term-status.exited { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+.term-topbar-actions { display: flex; align-items: center; gap: 6px; }
+.term-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #30363d;
+  background: #21262d;
+  color: #e6edf3;
+  font-size: 12px;
+  cursor: pointer;
+}
+.term-btn:hover { background: #30363d; }
+.term-btn.danger:hover { border-color: #f85149; color: #f85149; }
+.term-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 14px;
+  outline: none;
+  cursor: text;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 1.38;
+}
+.term-screen {
+  margin: 0;
+  white-space: pre;
+  font: inherit;
+  color: inherit;
+}
+.term-cursor {
+  background: #e6edf3;
+  color: #0d1017;
+  border-radius: 1px;
+}
+
 .plugin-row {
   display: flex;
   align-items: center;

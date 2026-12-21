@@ -1,0 +1,101 @@
+// Unit and PTY integration tests for `terminal.xo` and `allow_remote_terminal`.
+use github.com/xo-lang/ambient
+use std/base64
+use std/http
+use std/testing
+
+test "terminal: allow_remote_terminal config default, /config & Web UI exposure, CLI flags, and profile parse" {
+  expect(HxoConfig{}.allow_remote_terminal) == true
+  match find_config_setting("allow_remote_terminal") {
+    Some(s) => expect(is_web_setting(s)) == true
+    None => expect("allow_remote_terminal setting") == "found"
+  }
+  expect(config_value(HxoConfig{}, "allow_remote_terminal")) == "true"
+  match config_with(HxoConfig{}, "allow_remote_terminal", "false") {
+    Ok(off) => expect(off.allow_remote_terminal) == false
+    Err(e) => expect(e) == ""
+  }
+  expect(config_json_value("allow_remote_terminal", "false").encode()) == "false"
+
+  let doc = parse_hxo_profile("cfg", "{\"allow_remote_terminal\":false}") ?? e => fault(e)
+  expect(doc.has_allow_remote_terminal) == true
+  expect(doc.allow_remote_terminal) == false
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sp: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, sp)
+  expect(cfg.allow_remote_terminal) == false
+}
+
+test "terminal: PTY spawn, input echo -> scrollback & live output, resize, close, and allow_remote_terminal=false rejection" uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_term_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup term test") }
+
+    let mgr = new_terminal_manager(tmp, "test-mac", "${tmp}/daemon.log")
+    let alive = Atomic.new(true)
+
+    scope sc {
+      sc.spawn(fn() { run_terminal_manager(o, mgr, alive) })
+
+      // 1. Spawn a real PTY shell via TerminalManager.
+      let meta = mgr.spawn(o, 90, 28, tmp, "/bin/sh", []) ?? e => fault(e)
+      expect(meta.id) == "term-1"
+      expect(meta.cols) == 90
+      expect(meta.rows) == 28
+      expect(meta.alive) == true
+      expect(mgr.list().len()) == 1
+
+      // 2. Write echo command to PTY stdin and verify output arrives in scrollback.
+      mgr.write_input(meta.id, "echo HXO_PTY_OK_12345\n".bytes()) ?? e => fault(e)
+      var saw_echo = false
+      var waited = 0
+      while waited < 3000 {
+        match mgr.poll_output(meta.id, 0) {
+          Some((sb_b64, _, _, _, _)) => {
+            if sb_b64 != "" {
+              let raw = (base64.decode(sb_b64) ?? _ => b"").to_str_lossy()
+              if raw.contains("HXO_PTY_OK_12345") {
+                saw_echo = true
+                break
+              }
+            }
+          }
+          None => break
+        }
+        o.clock.sleep(50ms)
+        waited = waited + 50
+      }
+      expect(saw_echo) == true
+
+      // 3. Resize PTY updates cols & rows.
+      mgr.resize(meta.id, 120, 40) ?? e => fault(e)
+      let after_rs = mgr.get(meta.id) ?? fault("missing terminal")
+      expect(after_rs.cols.get()) == 120
+      expect(after_rs.rows.get()) == 40
+
+      // 4. Close removes terminal and writes open/close entries to audit log.
+      expect(mgr.close(o, meta.id)) == true
+      expect(mgr.list().len()) == 0
+      let audit = o.fs.read_text("${tmp}/daemon.log") ?? _ => ""
+      expect(audit.contains("opened id=term-1")) == true
+      expect(audit.contains("closed id=term-1")) == true
+
+      // 5. Daemon HTTP POST /terminals returns 403 when allow_remote_terminal = false.
+      let rt = ambient.new_ambient({"mode": "edit"})
+      let st = new_session_store(tmp)
+      let jobs: Chan[WorkJob] = Chan.new(4)
+      let cfg_off = HxoConfig{workspace: tmp, state_dir: tmp, allow_remote_terminal: false}
+      let r = build_daemon_router(o, rt, st, cfg_off, jobs, None, None, None, None, None, None, "", None, false, None, None, None, None, false, None, "", None, Some(mgr))
+      let denied = r.call(http.new_request("POST", "http://x/terminals", {}, "{}".bytes()))
+      expect(denied.status) == 403
+
+      rt.shutdown()
+      alive.set(false)
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
