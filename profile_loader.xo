@@ -895,7 +895,14 @@ pub fn default_profile_layer(include_full: Bool = false) -> ambient.ProfileLayer
     rows.push(ambient.PluginRow{name: "llm.preset.vertex", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.claude-code", enabled: true})
     rows.push(ambient.PluginRow{name: "llm.preset.antigravity", enabled: true})
-    rows.push(ambient.PluginRow{name: "llm.preset.local", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.xollm", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.ollama", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.omlx", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.mlx", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.lmstudio", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.llamacpp", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.vllm", enabled: true})
+    rows.push(ambient.PluginRow{name: "llm.preset.custom", enabled: true})
   }
   ambient.ProfileLayer{label: "base", rows: rows}
 }
@@ -1089,9 +1096,41 @@ pub fn builtin_plugin_factories(
     name: "llm.preset.openai",
     build: fn(_cfg: json.Value) -> ambient.PluginSpec { openai_preset_plugin() },
   })
+  facs.put("llm.preset.xollm", ambient.PluginFactory{
+    name: "llm.preset.xollm",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { xollm_preset_plugin() },
+  })
+  facs.put("llm.preset.ollama", ambient.PluginFactory{
+    name: "llm.preset.ollama",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { ollama_preset_plugin() },
+  })
+  facs.put("llm.preset.omlx", ambient.PluginFactory{
+    name: "llm.preset.omlx",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { omlx_preset_plugin() },
+  })
+  facs.put("llm.preset.mlx", ambient.PluginFactory{
+    name: "llm.preset.mlx",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { mlx_preset_plugin() },
+  })
+  facs.put("llm.preset.lmstudio", ambient.PluginFactory{
+    name: "llm.preset.lmstudio",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { lmstudio_preset_plugin() },
+  })
+  facs.put("llm.preset.llamacpp", ambient.PluginFactory{
+    name: "llm.preset.llamacpp",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { llamacpp_preset_plugin() },
+  })
+  facs.put("llm.preset.vllm", ambient.PluginFactory{
+    name: "llm.preset.vllm",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { vllm_preset_plugin() },
+  })
+  facs.put("llm.preset.custom", ambient.PluginFactory{
+    name: "llm.preset.custom",
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { custom_preset_plugin() },
+  })
   facs.put("llm.preset.local", ambient.PluginFactory{
     name: "llm.preset.local",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { local_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec { ollama_preset_plugin() },
   })
   let agents_txt = bridges.agents_md
   facs.put("prompt.agents_md", ambient.PluginFactory{

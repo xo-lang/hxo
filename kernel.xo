@@ -1045,7 +1045,7 @@ fn run_hxo_turn_held(
     return run_harness_turn(os, rt, st, sid, user_prompt, cfg, eff_harness, image_paths)
   }
   // Transparently re-launch an idle-unloaded hxo-managed `xollm serve` before sending the request.
-  if cfg.provider == "local" {
+  if is_xollm_provider(cfg.provider, cfg) {
     match ensure_xollm_before_turn(rt, cfg) {
       Ok(_) => {}
       Err(e) => {

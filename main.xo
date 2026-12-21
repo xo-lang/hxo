@@ -428,7 +428,9 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[amb
   var layers: List[ambient.ProfileLayer] = [default_profile_layer(true)]
   for doc in docs {
     if doc.has_provider {
-      match find_llm_preset(preset_rt, doc.provider) {
+      let has_local_xollm = !cfg.local_models.is_empty() || cfg.local_models_dir.trim() != "" || !doc.local_models.is_empty() || doc.local_models_dir.trim() != ""
+      let eff_prov = if doc.provider.trim().to_lower() == "local" && has_local_xollm { "xollm" } else { doc.provider }
+      match find_llm_preset(preset_rt, eff_prov) {
         Some(pr) => apply_llm_preset_defaults(pr, cfg)
         None => {}
       }
@@ -457,7 +459,7 @@ fn resolve_cli_and_profiles(os: Os, cli: CliParsed) -> (HxoConfig, Str, List[amb
     q
   })
   if cli.set_provider {
-    match find_llm_preset(preset_rt, cli.cfg.provider) {
+    match find_llm_preset_for_cfg(preset_rt, cli.cfg.provider, cfg) {
       Some(pr) => {
         apply_llm_preset_defaults(pr, cfg)
         if !cli.set_api_key { cfg.api_key = "" }
@@ -1809,7 +1811,8 @@ fn format_provider_auth_summary(env: Env, cur: HxoConfig, rt: ambient.Ambient) -
         "${p.api_key_env}=unset"
       }
     }
-    lines.push("  ${mark} ${idx + 1}. ${p.name} (${p.api_format} · ${p.model}) [${key_status}]")
+    let model_part = if p.model.trim() != "" { " · ${p.model}" } else { "" }
+    lines.push("  ${mark} ${idx + 1}. ${p.name} (${p.api_format}${model_part}) [${key_status}]")
   }
   lines.join("\n")
 }
@@ -1836,7 +1839,7 @@ fn preset_has_credentials(env: Env, cur: HxoConfig, p: LlmPreset) -> Bool uses e
   if p.harness == "acp" {
     return cur.antigravity_signed_in
   }
-  if p.name == "local" && (!cur.local_models.is_empty() || cur.local_models_dir.trim() != "") {
+  if p.name == "xollm" && (!cur.local_models.is_empty() || cur.local_models_dir.trim() != "") {
     return true
   }
   if p.api_key_command != "" {
@@ -1975,7 +1978,7 @@ pub fn collect_unified_models(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> 
     let live_p = cur.fetched_by_provider.get(p.name) ?? []
     var cand: List[Str] = []
     for lm in live_p { cand.push(lm) }
-    if p.name == "local" {
+    if p.name == "xollm" {
       for spec in cur.local_models {
         if spec.name.trim() != "" { cand.push(spec.name.trim()) }
       }
@@ -2084,7 +2087,7 @@ pub fn session_run_cfg(env: Env, rt: ambient.Ambient, st: SessionStore, sid: Str
       let _ = restore_session_provider_model(env, rt, None, c, s, true, true)
       if s.effort.trim() != "" { c.effort = s.effort.trim() }
       if s.harness.trim() != "" { c.harness = normalize_harness_name(s.harness) }
-      if c.provider == "local" {
+      if is_xollm_provider(c.provider, c) {
         touch_xollm_via_ambient(rt, c.xollm_idle_minutes)
         for lm in c.local_models {
           if lm.name.to_lower() == c.model.to_lower() {
@@ -2137,8 +2140,8 @@ fn format_models_overview(env: Env, cur: HxoConfig, rt: ambient.Ambient, refresh
   lines.join("\n")
 }
 
-/// Merge configured & directory-scanned local models into `cur.fetched_by_provider["local"]`
-/// so `/model` and Web UI surface them without clobbering external live models.
+/// Merge configured & directory-scanned local models into `cur.fetched_by_provider["xollm"]`
+/// so `/model` and Web UI surface them under provider `xollm` without clobbering external live models.
 pub fn sync_local_models_into_cfg(env: Env, fs: Fs, var cur: HxoConfig) uses (env, fs.read) {
   let specs = discover_local_models(env, fs, cur)
   if specs.is_empty() { return }
@@ -2150,20 +2153,21 @@ pub fn sync_local_models_into_cfg(env: Env, fs: Fs, var cur: HxoConfig) uses (en
       list.push(sp.name)
     }
   }
-  for ex in cur.fetched_by_provider.get("local") ?? [] {
+  for ex in cur.fetched_by_provider.get("xollm") ?? [] {
     if ex.trim() != "" && !(seen.get(ex.trim()) ?? false) {
       seen.put(ex.trim(), true)
       list.push(ex.trim())
     }
   }
-  cur.fetched_by_provider.put("local", list)
-  if cur.provider == "local" {
+  cur.fetched_by_provider.put("xollm", list)
+  if is_xollm_provider(cur.provider, cur) {
     cur.fetched_models = list
   }
 }
 
-/// Start/reuse `xollm serve` when switching to a configured/scanned local model,
-/// or stop any hxo-managed `xollm serve` when switching away to a non-local provider.
+/// Start/reuse `xollm serve` when switching to a configured/scanned `xollm` model,
+/// or stop any hxo-managed `xollm serve` when switching away to another provider
+/// (including `ollama` or any cloud provider).
 pub fn maybe_prepare_xollm_for_switch(
   env: Env,
   fs: Fs,
@@ -2171,7 +2175,7 @@ pub fn maybe_prepare_xollm_for_switch(
   var cur: HxoConfig,
   target_model: Str,
 ) -> Str ! Str uses (env, fs.read, sync) {
-  if cur.provider == "local" {
+  if is_xollm_provider(cur.provider, cur) {
     match find_local_model_spec(env, fs, cur, target_model) {
       Some(spec) => {
         let res = ensure_xollm_model_via_ambient(rt, cur, spec)?
@@ -2300,7 +2304,7 @@ pub fn apply_live_model_switch(
     Some(sp) => {
       let ptok = tr[0..sp].trim()
       let mtok = tr[sp + 1..tr.len()].trim()
-      match find_llm_preset(rt, ptok) {
+      match find_llm_preset_for_cfg(rt, ptok, cur) {
         Some(pr) => {
           if pr.name != cur.provider {
             apply_preset_preserving_cache(env, rt, pr, cur)
@@ -2320,7 +2324,7 @@ pub fn apply_live_model_switch(
     None => {}
   }
   // Single-token `<provider>` switches provider preset live.
-  match find_llm_preset(rt, tr) {
+  match find_llm_preset_for_cfg(rt, tr, cur) {
     Some(pr) => {
       apply_preset_preserving_cache(env, rt, pr, cur)
       let xollm_note = maybe_prepare_xollm_for_switch(env, fs, rt, cur, cur.model) ?? e => return (false, "xollm error: ${e}")
@@ -2392,7 +2396,7 @@ pub fn apply_login_command(
     Some(sp) => (tr[0..sp].trim(), tr[sp + 1..tr.len()].trim())
     None => (tr, "")
   }
-  let pr = match find_llm_preset(rt, ptok) {
+  let pr = match find_llm_preset_for_cfg(rt, ptok, cur) {
     Some(p) => p
     None => {
       var names: List[Str] = []
@@ -2401,6 +2405,20 @@ pub fn apply_login_command(
     }
   }
   apply_preset_preserving_cache(env, rt, pr, cur)
+  if pr.name == "xollm" {
+    let port = if cur.xollm_port > 0 { cur.xollm_port } else { XOLLM_DEFAULT_PORT }
+    cur.llm_url = "http://127.0.0.1:${port}/v1"
+    sync_local_models_into_cfg(env, fs, cur)
+    if cur.model.trim() == "" && !cur.fetched_models.is_empty() {
+      cur.model = cur.fetched_models[0]
+    }
+  }
+  if pr.name == "xollm" || pr.group == "local" {
+    // Switching default provider via /login to a local backend stops any stale managed xollm when moving to an external server.
+    if pr.name != "xollm" {
+      let _ = stop_xollm_via_ambient(rt)
+    }
+  }
   if pr.harness == "claude" || pr.harness == "acp" {
     let home = (env_home(env) ?? "").trim()
     let bin_needed = if pr.harness == "claude" {
@@ -2451,9 +2469,31 @@ pub fn apply_login_command(
     }
     return (true, "Logged in to ${pr.name} (${hint}; ${auth_note}) · model=${cur.model}${fetched_note}")
   }
+  var save_pr = pr
   var save_key = raw_key
   var extra_env: Map[Str, Str] = {}
-  if pr.name == "vertex" {
+  if pr.name == "custom" {
+    let rk = raw_key.trim()
+    var custom_url = if cur.llm_url.trim() != "" { cur.llm_url.trim() } else { pr.llm_url }
+    var custom_key = ""
+    if rk != "" {
+      match rk.find(" ") {
+        Some(sp) => {
+          custom_url = rk[0..sp].trim()
+          custom_key = rk[sp + 1..rk.len()].trim()
+        }
+        None => {
+          custom_url = rk
+        }
+      }
+    }
+    if custom_url != "" {
+      cur.llm_url = custom_url
+      save_pr.llm_url = custom_url
+    }
+    save_key = custom_key
+    cur.api_key = custom_key
+  } else if pr.name == "vertex" {
     save_key = ""
     let (arg_proj, arg_acct) = parse_vertex_login_args(raw_key)
     let cur_proj = lookup_cfg_or_env(env, cur.env, "GOOGLE_CLOUD_PROJECT")
@@ -2505,9 +2545,10 @@ pub fn apply_login_command(
   st.set_session_model(sid, cur.provider, cur.model)
   let _ = st.persist_session_file(fs, sid).ignore_err("persist login model")
   reset_session_responses_cursor(st, sid)
+  let set_as_default = pr.name == "xollm" || pr.group == "local"
   let home = (env_home(env) ?? "").trim()
   let save_note = if home != "" {
-    match save_global_login_config(fs, proc, home, pr, save_key, [], false, extra_env) {
+    match save_global_login_config(fs, proc, home, save_pr, save_key, cur.fetched_models, set_as_default, extra_env) {
       Ok(p) => "saved to ${p} [chmod 600]"
       Err(e) => "active in session (config save warning: ${e})"
     }
@@ -2699,6 +2740,9 @@ pub fn build_ask_review_picker(qs: AskQuestionState) -> tui.PickerMenu {
 
 enum TuiOverlay {
   PickProvider
+  PickLocalProvider
+  CustomServerUrl(buf: Str)
+  CustomServerKey(url: Str, buf: Str)
   PasteKey(provider: Str, env_name: Str, buf: Str)
   PickModel(all: tui.PickerMenu, query: Str)
   PickEffort
@@ -4169,7 +4213,7 @@ fn run_chat_plain(
         None => break
       }
       if raw_ln == "" { continue }
-      if raw_ln == "/quit" || raw_ln == "/exit" {
+      if is_exit_input(raw_ln) {
         let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist on exit")
         print_resume_hint(os, pal, sid)
         break
@@ -4230,6 +4274,22 @@ fn run_chat_plain(
                 if eff_proj != "" { parts.push(eff_proj) }
                 if eff_acct != "" { parts.push(eff_acct) }
                 let (_, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, parts.join(" "))
+                os.stdio.eprintln(msg)
+              }
+              Some(pr) if pr.name == "custom" => {
+                os.stdio.print("Base URL for custom OpenAI-compatible server [http://127.0.0.1:8000/v1]: ")
+                let raw_u = match (os.stdio.read_line() ?? _ => None) {
+                  Some(s) => s.trim()
+                  None => ""
+                }
+                let eff_u = if raw_u != "" { raw_u } else { pr.llm_url }
+                os.stdio.print("Optional API key for ${eff_u} (leave blank for none): ")
+                let raw_k = match (os.stdio.read_line() ?? _ => None) {
+                  Some(s) => s.trim()
+                  None => ""
+                }
+                let login_arg = if raw_k != "" { "custom ${eff_u} ${raw_k}" } else { "custom ${eff_u}" }
+                let (_, msg) = apply_login_command(os.env, os.fs, os.proc, rt, cfg_box, st, sid, login_arg)
                 os.stdio.eprintln(msg)
               }
               Some(pr) => {
@@ -4998,9 +5058,10 @@ pub fn build_init_config_json(
   if key_clean != "" {
     key_hint = "saved in config (chmod 600)"
   }
-  var mlist: List[Str] = [model]
+  var mlist: List[Str] = []
+  if model.trim() != "" { mlist.push(model.trim()) }
   for m in pr.models {
-    if !str_list_contains(mlist, m) { mlist.push(m) }
+    if m.trim() != "" && !str_list_contains(mlist, m) { mlist.push(m) }
   }
   var mjson_lines: List[Str] = []
   for m in mlist { mjson_lines.push("    ${json.encode_str(m)}") }
@@ -5077,7 +5138,7 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio, sync) {
       }
       provider = if raw_choice == "" { presets[0].name } else { raw_choice }
     } else {
-      provider = "local"
+      provider = "xollm"
     }
   }
   if interactive && !is_project && api_key_ovr == "" {

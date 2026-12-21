@@ -54,8 +54,19 @@ unified GPU memory.
 - Explicit `local_models` entries override scanned entries of the same name and
   can set per-model `context_limit_tokens` / `compact_budget_tokens` (e.g.
   256K–512K for Mistral 5 Nano instead of `local`'s 44K default).
-- Configured and scanned models surface automatically in `/model` under
-  provider `local`.
+- Configured and scanned models surface automatically in `/model` and Web UI
+  under provider `xollm` (`llm.preset.xollm`).
+- Top-level `/login` lists cloud providers, harnesses (`claude-code`,
+  `antigravity`), first-class `xollm` (auto-managed on demand, default port
+  `18789`, no key needed), and a `local ->` submenu for external OpenAI-compatible
+  local servers (`ollama`, `omlx`, `mlx`, `lmstudio`, `llamacpp`, `vllm`,
+  `custom`) — all also selectable directly via `/login <name>` or
+  `--provider <name>`.
+- Loopback `/v1/models` probes use a fast 800ms timeout so offline external
+  local servers never stall `/model`.
+- Legacy `"provider": "local"` remains a backwards-compatible alias: it maps to
+  `xollm` when `local_models` or `local_models_dir` is configured, and to
+  `ollama` otherwise.
 
 ### 3. Single-Model GPU Safety & External Server Preservation
 
@@ -64,10 +75,11 @@ unified GPU memory.
 - Before starting a new local model, Hxo stops the previous managed process and
   waits for it to exit completely so two large models are never resident on the
   GPU at the same time.
-- Switching away to any non-local provider (`anthropic`, `claude-code`,
-  `antigravity`, `gemini`, `openai`, etc.), hitting `xollm_idle_minutes`
-  (defaults to `15`; set `0` to disable idle unload), or exiting Hxo cleanly
-  stops the managed `xollm serve` and removes `~/.hxo/xollm.pid`.
+- Switching away to any non-`xollm` provider (`ollama`, `anthropic`,
+  `claude-code`, `antigravity`, `gemini`, `openai`, etc.), hitting
+  `xollm_idle_minutes` (defaults to `15`; set `0` to disable idle unload), or
+  exiting Hxo cleanly stops the managed `xollm serve` and removes
+  `~/.hxo/xollm.pid`.
 - When a managed `xollm serve` has been unloaded due to idle timeout, the next
   turn on that local model transparently re-launches `xollm serve` and waits
   for `GET /v1/models` before sending the request.

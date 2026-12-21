@@ -752,7 +752,7 @@ pub fn ensure_xollm_before_turn(
   var cfg: HxoConfig,
   ready_timeout_ms: Int = XOLLM_DEFAULT_READY_TIMEOUT_MS,
 ) -> XollmEnsureResult? ! Str uses sync {
-  if cfg.provider != "local" || cfg.model.trim() == "" {
+  if !is_xollm_provider(cfg.provider, cfg) || cfg.model.trim() == "" {
     return Ok(None)
   }
   // Check whether the `xollm` plugin is mounted in this Ambient runtime.

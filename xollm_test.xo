@@ -174,25 +174,28 @@ test "xollm: switching between two local models stops old PID before starting ne
     scope sc {
       sc.spawn(fn() { run_xollm_bridge(o, xb, 0) })
 
-      // 1. Switch to mistral-5-nano -> spawns xollm serve, writes xollm.pid, applies 256K budgets.
-      let (ok1, msg1) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "local mistral-5-nano")
+      // 1. Switch to xollm mistral-5-nano -> spawns xollm serve, writes xollm.pid, applies 256K budgets.
+      let (ok1, msg1) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "xollm mistral-5-nano")
       expect(ok1) == true
+      expect(msg1.contains("provider=xollm")) == true
       expect(msg1.contains("xollm serve started")) == true
       let rec1 = read_xollm_pid_record(o.fs, xb.pid_file) ?? fault("missing xollm.pid after switch 1")
       expect(rec1.model_name) == "mistral-5-nano"
       let c1 = read_cfg_box(cfg_box)
+      expect(c1.provider) == "xollm"
       expect(c1.context_limit_tokens) == 262144
       expect(c1.compact_budget_chars) == 256000 * 4
 
-      // 2. Re-selecting mistral-5-nano reuses the same PID without restarting.
+      // 2. Re-selecting mistral-5-nano via legacy "local" alias routes to xollm and reuses PID.
       let (ok_re, msg_re) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "local mistral-5-nano")
       expect(ok_re) == true
+      expect(msg_re.contains("provider=xollm")) == true
       expect(msg_re.contains("xollm serve reused")) == true
       let rec_re = read_xollm_pid_record(o.fs, xb.pid_file) ?? fault("missing xollm.pid after reuse")
       expect(rec_re.pid) == rec1.pid
 
       // 3. Switching to qwen4 MUST stop rec1.pid first before starting a new PID!
-      let (ok2, msg2) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "local qwen4")
+      let (ok2, msg2) = apply_live_model_switch(o.env, o.fs, o.proc, rt, cfg_box, st, s.id, "xollm qwen4")
       expect(ok2) == true
       expect(msg2.contains("xollm serve started")) == true
       let rec2 = read_xollm_pid_record(o.fs, xb.pid_file) ?? fault("missing xollm.pid after switch 2")
@@ -317,7 +320,7 @@ test "xollm: idle timeout defaults to 15m, unloads managed PID, transparently re
 
     let spec = LocalModelSpec{name: "model-idle", model_dir: m1_dir}
     var cfg = HxoConfig{
-      provider: "local",
+      provider: "xollm",
       model: "model-idle",
       xollm_bin: mock_bin,
       xollm_port: port,
@@ -370,4 +373,94 @@ test "xollm: idle timeout defaults to 15m, unloads managed PID, transparently re
     rt.shutdown()
     Ok(())
   }, os)) == 0
+}
+
+test "xollm & ollama presets: separate providers in /login and /model, no Qwen4 wording, backwards-compat local alias" uses (clock, env, fs, sync) {
+  let rt = ambient.new_ambient({})
+  mount_builtin_llm_presets(rt)
+  defer { rt.shutdown() }
+
+  let xp = find_llm_preset(rt, "xollm") ?? fault("missing xollm preset")
+  expect(xp.name) == "xollm"
+  expect(xp.api_key_env) == ""
+  expect(xp.llm_url) == "http://127.0.0.1:18789/v1"
+  expect(xp.description.to_lower().contains("xollm")) == true
+
+  let op = find_llm_preset(rt, "ollama") ?? fault("missing ollama preset")
+  expect(op.name) == "ollama"
+  expect(op.api_key_env) == ""
+  expect(op.llm_url) == "http://127.0.0.1:11434/v1"
+  expect(op.description.to_lower().contains("qwen")) == false
+  expect(op.model.to_lower().contains("qwen")) == false
+  expect(op.description.to_lower().contains("ollama")) == true
+
+  // Both appear in /login provider_list_json with "no key needed".
+  let empty_cfg = HxoConfig{}
+  let pv = provider_list_json(os.env, empty_cfg, rt)
+  let plist = pv.encode()
+  expect(plist.contains("\"name\":\"xollm\"")) == true
+  expect(plist.contains("\"name\":\"ollama\"")) == true
+  expect(plist.contains("\"name\":\"local\"")) == false
+  expect(plist.to_lower().contains("qwen4")) == false
+
+  // Top-level /login picker has xollm + "local ->" submenu, collapsing external local backends.
+  let top_menu = provider_picker_from_json(pv)
+  var top_vals: List[Str] = []
+  for it in top_menu.items { top_vals.push(it.value) }
+  expect(str_list_contains(top_vals, "xollm")) == true
+  expect(str_list_contains(top_vals, "__group:local")) == true
+  expect(str_list_contains(top_vals, "ollama")) == false
+  expect(str_list_contains(top_vals, "omlx")) == false
+  expect(str_list_contains(top_vals, "custom")) == false
+
+  // Inside "local ->" submenu: all 7 OpenAI-compatible local backends + "<- back".
+  let local_menu = local_provider_picker_from_json(pv)
+  var local_vals: List[Str] = []
+  for it in local_menu.items { local_vals.push(it.value) }
+  for expected_local in ["ollama", "omlx", "mlx", "lmstudio", "llamacpp", "vllm", "custom", "__back"] {
+    expect(str_list_contains(local_vals, expected_local)) == true
+  }
+
+  // Direct alias lookup for local backends.
+  expect((find_llm_preset(rt, "llama-server") ?? fault("llama-server")).name) == "llamacpp"
+  expect((find_llm_preset(rt, "llama.cpp") ?? fault("llama.cpp")).name) == "llamacpp"
+  expect((find_llm_preset(rt, "mlx_lm") ?? fault("mlx_lm")).name) == "mlx"
+  expect((find_llm_preset(rt, "lm-studio") ?? fault("lm-studio")).name) == "lmstudio"
+
+  // Backwards-compatible "local" alias: maps to ollama when no local_models/local_models_dir,
+  // and to xollm when local_models or local_models_dir is configured.
+  let p_no_lm = find_llm_preset_for_cfg(rt, "local", HxoConfig{}) ?? fault("local -> ollama")
+  expect(p_no_lm.name) == "ollama"
+
+  var cfg_with_lm = HxoConfig{
+    local_models: [LocalModelSpec{name: "mistral-5-nano", model_dir: "/tmp/fake-model"}],
+  }
+  let p_with_lm = find_llm_preset_for_cfg(rt, "local", cfg_with_lm) ?? fault("local -> xollm")
+  expect(p_with_lm.name) == "xollm"
+
+  // Local models surface under provider "xollm" in /model (collect_unified_models).
+  sync_local_models_into_cfg(os.env, os.fs, cfg_with_lm)
+  let unified = collect_unified_models(os.env, cfg_with_lm, rt)
+  var saw_xollm_model = false
+  for mc in unified {
+    if mc.provider == "xollm" && mc.model == "mistral-5-nano" {
+      saw_xollm_model = true
+    }
+  }
+  expect(saw_xollm_model) == true
+}
+
+test "exit input: bare exit/quit (case-insensitive, trimmed) matches /exit and /quit" {
+  expect(is_exit_input("exit")) == true
+  expect(is_exit_input("EXIT")) == true
+  expect(is_exit_input("  Exit  ")) == true
+  expect(is_exit_input("quit")) == true
+  expect(is_exit_input("  QUIT\n")) == true
+  expect(is_exit_input("/exit")) == true
+  expect(is_exit_input("/quit")) == true
+  expect(is_exit_input("/EXIT")) == true
+  expect(is_exit_input("exit now")) == false
+  expect(is_exit_input("quit this")) == false
+  expect(is_exit_input("please exit")) == false
+  expect(is_exit_input("")) == false
 }

@@ -9,7 +9,7 @@
 //       `llm.provider.responses`  (Responses API `/v1/responses`)
 //   - Vendor preset plugins (`llm:preset:<name>`):
 //       `llm.preset.subconscious`, `llm.preset.anthropic`,
-//       `llm.preset.openai`, `llm.preset.chatgpt`, `llm.preset.gemini`, `llm.preset.vertex`, `llm.preset.local`
+//       `llm.preset.openai`, `llm.preset.chatgpt`, `llm.preset.gemini`, `llm.preset.vertex`, `llm.preset.xollm`, `llm.preset.ollama`
 //
 // Custom or external stdio plugins can register `llm:preset:<vendor>` and/or
 // `llm:provider:<custom>`, or shadow built-ins at higher priority (> 10).
@@ -42,6 +42,8 @@ pub struct LlmPreset {
   /// Optional TurnDriver harness plugin name ("claude" / "acp") when this
   /// preset delegates turns to an external harness instead of the native loop.
   pub harness: Str = ""
+  /// Optional UI grouping for `/login` ("" = top-level, "local" = `local ->` submenu).
+  pub group: Str = ""
   pub order: Int = 100
 }
 
@@ -68,6 +70,7 @@ pub fn encode_llm_preset_json(p: LlmPreset) -> json.Value {
     ("context_limit_tokens", ambient.jint(p.context_limit_tokens)),
     ("warn_limit_tokens", ambient.jint(p.warn_limit_tokens)),
     ("harness", ambient.jstr(p.harness)),
+    ("group", ambient.jstr(p.group)),
     ("order", ambient.jint(p.order)),
   ])
 }
@@ -121,6 +124,7 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
     context_limit_tokens: ambient.get_int(v, "context_limit_tokens", 0),
     warn_limit_tokens: ambient.get_int(v, "warn_limit_tokens", 0),
     harness: ambient.get_str(v, "harness").trim().to_lower(),
+    group: ambient.get_str(v, "group").trim().to_lower(),
     order: ambient.get_int(v, "order", 100),
   }
 }
@@ -245,23 +249,169 @@ pub fn chatgpt_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn local_preset_plugin() -> ambient.PluginSpec {
-  llm_preset_plugin("llm.preset.local", LlmPreset{
-    name: "local",
-    aliases: ["qwen", "qwen4", "ollama"],
-    description: "Local Qwen4 / Ollama server on 127.0.0.1:18789",
+pub fn xollm_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.xollm", LlmPreset{
+    name: "xollm",
+    aliases: ["xollm-local"],
+    description: "Local xollm engine (auto-managed on demand)",
     llm_url: "http://127.0.0.1:18789/v1",
     api_format: "anthropic",
-    model: "qwen4",
-    models: ["qwen4"],
+    model: "",
+    models: [],
     models_endpoint: "/models",
     api_key_env: "",
     responses_stateful: false,
     request_compression: "none",
     max_tokens: 8192,
     compact_budget_tokens: 44000,
-    order: 4,
+    group: "",
+    order: 27,
   })
+}
+
+pub fn ollama_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.ollama", LlmPreset{
+    name: "ollama",
+    aliases: ["local"],
+    description: "Local Ollama server on 127.0.0.1:11434",
+    llm_url: "http://127.0.0.1:11434/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 30,
+  })
+}
+
+pub fn omlx_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.omlx", LlmPreset{
+    name: "omlx",
+    aliases: [],
+    description: "Local oMLX server on 127.0.0.1:8000",
+    llm_url: "http://127.0.0.1:8000/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 31,
+  })
+}
+
+pub fn mlx_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.mlx", LlmPreset{
+    name: "mlx",
+    aliases: ["mlx_lm", "mlx-lm"],
+    description: "Local mlx_lm.server on 127.0.0.1:8080",
+    llm_url: "http://127.0.0.1:8080/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 32,
+  })
+}
+
+pub fn lmstudio_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.lmstudio", LlmPreset{
+    name: "lmstudio",
+    aliases: ["lm-studio"],
+    description: "Local LM Studio server on 127.0.0.1:1234",
+    llm_url: "http://127.0.0.1:1234/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 33,
+  })
+}
+
+pub fn llamacpp_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.llamacpp", LlmPreset{
+    name: "llamacpp",
+    aliases: ["llama-server", "llama.cpp", "llama-cpp"],
+    description: "Local llama-server on 127.0.0.1:8080",
+    llm_url: "http://127.0.0.1:8080/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 34,
+  })
+}
+
+pub fn vllm_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.vllm", LlmPreset{
+    name: "vllm",
+    aliases: [],
+    description: "Local vLLM server on 127.0.0.1:8000",
+    llm_url: "http://127.0.0.1:8000/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 35,
+  })
+}
+
+pub fn custom_preset_plugin() -> ambient.PluginSpec {
+  llm_preset_plugin("llm.preset.custom", LlmPreset{
+    name: "custom",
+    aliases: ["custom-local", "openai-compat"],
+    description: "Custom OpenAI-compatible server (URL + optional key)",
+    llm_url: "http://127.0.0.1:8000/v1",
+    api_format: "openai",
+    model: "",
+    models: [],
+    models_endpoint: "/models",
+    api_key_env: "",
+    responses_stateful: false,
+    request_compression: "none",
+    max_tokens: 8192,
+    compact_budget_tokens: 44000,
+    group: "local",
+    order: 36,
+  })
+}
+
+/// Backwards-compatible wrapper for callers referencing `local_preset_plugin()`.
+pub fn local_preset_plugin() -> ambient.PluginSpec {
+  ollama_preset_plugin()
 }
 
 /// Mount all built-in vendor preset plugins into a runtime (used by `hxo init` and config resolution).
@@ -318,7 +468,14 @@ pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
   let _ = rt.mount(vertex_preset_plugin()).ignore_err("mount vertex preset")
   let _ = rt.mount(claude_code_preset_plugin()).ignore_err("mount claude-code preset")
   let _ = rt.mount(antigravity_preset_plugin()).ignore_err("mount antigravity preset")
-  let _ = rt.mount(local_preset_plugin()).ignore_err("mount local preset")
+  let _ = rt.mount(xollm_preset_plugin()).ignore_err("mount xollm preset")
+  let _ = rt.mount(ollama_preset_plugin()).ignore_err("mount ollama preset")
+  let _ = rt.mount(omlx_preset_plugin()).ignore_err("mount omlx preset")
+  let _ = rt.mount(mlx_preset_plugin()).ignore_err("mount mlx preset")
+  let _ = rt.mount(lmstudio_preset_plugin()).ignore_err("mount lmstudio preset")
+  let _ = rt.mount(llamacpp_preset_plugin()).ignore_err("mount llamacpp preset")
+  let _ = rt.mount(vllm_preset_plugin()).ignore_err("mount vllm preset")
+  let _ = rt.mount(custom_preset_plugin()).ignore_err("mount custom preset")
 }
 
 /// Discover all mounted `llm:preset:*` plugins sorted by `(order, name)`.
@@ -355,6 +512,29 @@ pub fn list_llm_presets(rt: ambient.Ambient) -> List[LlmPreset] uses sync {
     i = i + 1
   }
   out
+}
+
+/// True when `provider` should be handled by the auto-managed `xollm` plugin.
+/// `"xollm"` always matches; `"local"` is kept as a backwards-compatible alias
+/// that routes to `xollm` when `local_models` or `local_models_dir` is configured.
+pub fn is_xollm_provider(provider: Str, cfg: HxoConfig) -> Bool {
+  let p = provider.trim().to_lower()
+  if p == "xollm" { return true }
+  p == "local" && (!cfg.local_models.is_empty() || cfg.local_models_dir.trim() != "")
+}
+
+/// Look up a mounted `llm:preset:*` plugin, resolving legacy `"local"` to
+/// `"xollm"` when `local_models` or `local_models_dir` is configured, or to
+/// `"ollama"` otherwise.
+pub fn find_llm_preset_for_cfg(rt: ambient.Ambient, query: Str, cfg: HxoConfig) -> LlmPreset? uses sync {
+  let q = query.trim().to_lower()
+  if q == "local" && (!cfg.local_models.is_empty() || cfg.local_models_dir.trim() != "") {
+    match find_llm_preset(rt, "xollm") {
+      Some(p) => return Some(p)
+      None => {}
+    }
+  }
+  find_llm_preset(rt, query)
 }
 
 /// Look up a mounted `llm:preset:*` plugin by name, alias, or 1-based list index.

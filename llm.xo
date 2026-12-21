@@ -1672,6 +1672,13 @@ pub fn parse_models_list_json(raw: Str) -> List[Str] ! Str {
   Ok(out)
 }
 
+fn is_loopback_http_url(url: Str) -> Bool {
+  let u = url.trim().to_lower()
+  u.starts_with("http://127.0.0.1") || u.starts_with("https://127.0.0.1") ||
+    u.starts_with("http://localhost") || u.starts_with("https://localhost") ||
+    u.starts_with("http://[::1]") || u.starts_with("https://[::1]")
+}
+
 /// Auto-discover available models from a provider's `/models` HTTP endpoint.
 pub fn fetch_provider_models(
   net: Net,
@@ -1709,7 +1716,13 @@ pub fn fetch_provider_models(
       hdrs.put("Authorization", "Bearer ${api_key.trim()}")
     }
   }
-  let c = http.client(net, Duration.from_secs_int(if timeout_s > 0 { timeout_s } else { 5 }))
+  // Keep loopback model discovery snappy so offline local servers never stall /model.
+  let timeout_dur = if is_loopback_http_url(url) {
+    Duration.from_millis(800)
+  } else {
+    Duration.from_secs_int(if timeout_s > 0 { timeout_s } else { 5 })
+  }
+  let c = http.client(net, timeout_dur)
   let req = http.new_request("GET", url, hdrs, b"")
   let resp = c.send(req) ?? e => return Err("GET ${url}: ${e}")
   let body = resp.body.to_str_lossy()

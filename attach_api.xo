@@ -260,21 +260,81 @@ pub fn provider_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> json
       ("api_format", ambient.jstr(p.api_format)),
       ("api_key_env", ambient.jstr(p.api_key_env)),
       ("key_status", ambient.jstr(key_status)),
+      ("group", ambient.jstr(p.group)),
+      ("llm_url", ambient.jstr(p.llm_url)),
       ("current", ambient.jbool(cur.provider == p.name)),
     ]))
   }
   ambient.jobj([("providers", ambient.jlist(rows))])
 }
 
-/// Builds the `/login` provider picker from `provider_list_json` data (both terminal modes).
+/// Builds the top-level `/login` provider picker from `provider_list_json` data.
+/// Local external backends (`group == "local"`) are collapsed into a `local ->` submenu.
 pub fn provider_picker_from_json(v: json.Value) -> tui.PickerMenu {
+  var items: List[tui.PickerItem] = []
+  var sel = 0
+  var local_names: List[Str] = []
+  var any_local_cur = false
+  match v.get("providers") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        let grp = ambient.get_str(x, "group").trim().to_lower()
+        let is_cur = ambient.get_bool(x, "current", false)
+        let nm = ambient.get_str(x, "name")
+        if grp == "local" {
+          local_names.push(nm)
+          if is_cur { any_local_cur = true }
+          continue
+        }
+        if is_cur { sel = items.len() }
+        let d0 = ambient.get_str(x, "description")
+        let ks = ambient.get_str(x, "key_status")
+        let desc = if d0 != "" { "${d0} · ${ks}" } else { "${ambient.get_str(x, "api_format")} · ${ks}" }
+        items.push(tui.PickerItem{value: nm, label: nm, description: desc, active: is_cur})
+      }
+    }
+    _ => {}
+  }
+  if !local_names.is_empty() {
+    if any_local_cur { sel = items.len() }
+    items.push(tui.PickerItem{
+      value: "__group:local",
+      label: "local ->",
+      description: "Other local servers (${local_names.join(", ")})",
+      active: any_local_cur,
+    })
+  }
+  let hint = if items.len() > 1 {
+    "↑/↓ to navigate · 1-${items.len()} to jump · Enter to select · Esc to cancel"
+  } else {
+    "Enter to select · Esc to cancel"
+  }
+  tui.PickerMenu{
+    title: "Select provider",
+    subtitle: "Saves default provider/key to ~/.hxo/config.json and switches this session (all logged-in models appear in /model).",
+    items: items,
+    selected: sel,
+    footer_hint: hint,
+  }
+}
+
+/// True when user prompt input should exit hxo cleanly: `/quit`, `/exit`, or
+/// bare `quit` / `exit` (trimmed, case-insensitive, exact match).
+pub fn is_exit_input(raw: Str) -> Bool {
+  let l = raw.trim().to_lower()
+  l == "/quit" || l == "/exit" || l == "quit" || l == "exit"
+}
+
+/// Builds the `/login` -> `local ->` submenu picker for external local backends.
+pub fn local_provider_picker_from_json(v: json.Value) -> tui.PickerMenu {
   var items: List[tui.PickerItem] = []
   var sel = 0
   match v.get("providers") {
     Some(json.Value.List(xs)) => {
-      for (idx, x) in xs.indexed() {
+      for x in xs {
+        if ambient.get_str(x, "group").trim().to_lower() != "local" { continue }
         let is_cur = ambient.get_bool(x, "current", false)
-        if is_cur { sel = idx }
+        if is_cur { sel = items.len() }
         let d0 = ambient.get_str(x, "description")
         let ks = ambient.get_str(x, "key_status")
         let desc = if d0 != "" { "${d0} · ${ks}" } else { "${ambient.get_str(x, "api_format")} · ${ks}" }
@@ -284,14 +344,20 @@ pub fn provider_picker_from_json(v: json.Value) -> tui.PickerMenu {
     }
     _ => {}
   }
+  items.push(tui.PickerItem{
+    value: "__back",
+    label: "<- back",
+    description: "Return to main provider list",
+    active: false,
+  })
   let hint = if items.len() > 1 {
-    "↑/↓ to navigate · 1-${items.len()} to jump · Enter to select · Esc to cancel"
+    "↑/↓ to navigate · 1-${items.len()} to jump · Enter to select · Esc back"
   } else {
-    "Enter to select · Esc to cancel"
+    "Enter to select · Esc back"
   }
   tui.PickerMenu{
-    title: "Select provider",
-    subtitle: "Saves API key to ~/.hxo/config.json and switches this session (all logged-in models appear in /model).",
+    title: "Select local server",
+    subtitle: "OpenAI-compatible local servers (GET /v1/models discovery · no API key needed unless custom).",
     items: items,
     selected: sel,
     footer_hint: hint,

@@ -1373,8 +1373,27 @@ fn att_login(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, pro
   }
 }
 
-/// Chooses a provider for `/login`: a key paste prompt when it needs one, else log in now.
+/// Chooses a provider for `/login`: opens `local ->` submenu, custom URL prompt,
+/// a key paste prompt when it needs one, or logs in immediately.
 fn att_login_provider(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, prov: Str) uses (net.dial, stdio, sync) {
+  if prov == "__group:local" {
+    match att_get(os, sh, "/providers") {
+      Some(pv) => {
+        att_set_overlay(sh, Some(TuiOverlay.PickLocalProvider))
+        scr.set_picker(os.stdio, pal, Some(local_provider_picker_from_json(pv)))
+      }
+      None => {
+        att_set_overlay(sh, None)
+        emit_tui_cmd_output(os.stdio, scr, pal, "[login] failed to load local providers", false)
+      }
+    }
+    return
+  }
+  if prov == "custom" {
+    att_set_overlay(sh, Some(TuiOverlay.CustomServerUrl(buf: "")))
+    scr.set_approval_prompt(os.stdio, pal, "Custom server base URL (Enter next, blank uses http://127.0.0.1:8000/v1, Esc cancels): ")
+    return
+  }
   let env_name = match att_get(os, sh, "/providers") {
     Some(pv) => provider_key_env(pv, prov)
     None => ""
@@ -1594,6 +1613,101 @@ fn att_overlay_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShare
           }
         }
         _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
+    TuiOverlay.PickLocalProvider => {
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          scr.set_picker(io, pal, None)
+          match att_get(os, sh, "/providers") {
+            Some(pv) => {
+              att_set_overlay(sh, Some(TuiOverlay.PickProvider))
+              scr.set_picker(io, pal, Some(provider_picker_from_json(pv)))
+            }
+            None => {
+              att_set_overlay(sh, None)
+              emit_tui_cmd_output(io, scr, pal, "[login] canceled")
+            }
+          }
+        }
+        tui.KeyEvent.Enter => {
+          let chosen = scr.picker_selected_value() ?? ""
+          scr.set_picker(io, pal, None)
+          if chosen == "" {
+            att_set_overlay(sh, None)
+          } else if chosen == "__back" {
+            match att_get(os, sh, "/providers") {
+              Some(pv) => {
+                att_set_overlay(sh, Some(TuiOverlay.PickProvider))
+                scr.set_picker(io, pal, Some(provider_picker_from_json(pv)))
+              }
+              None => att_set_overlay(sh, None)
+            }
+          } else {
+            att_login_provider(os, scr, pal, sh, chosen)
+          }
+        }
+        _ => { let _ = att_picker_nav(io, scr, pal, k, 9) }
+      }
+    }
+    TuiOverlay.CustomServerUrl(buf: b) => {
+      var nb = b
+      var changed = false
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_approval_prompt(io, pal, "")
+          emit_tui_cmd_output(io, scr, pal, "[login] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          let eff_url = if b.trim() != "" { b.trim() } else { "http://127.0.0.1:8000/v1" }
+          att_set_overlay(sh, Some(TuiOverlay.CustomServerKey(url: eff_url, buf: "")))
+          scr.set_approval_prompt(io, pal, "Optional API key for ${eff_url} (Enter saves, blank for none, Esc cancels): ")
+        }
+        tui.KeyEvent.Backspace => { nb = pop_last_ascii_or_utf8(b); changed = true }
+        tui.KeyEvent.CtrlU => { nb = ""; changed = true }
+        tui.KeyEvent.Char(s: ch) => { nb = b + strip_newlines_single(ch); changed = true }
+        tui.KeyEvent.Paste(text: ptxt) => { nb = b + strip_newlines_single(ptxt); changed = true }
+        tui.KeyEvent.CtrlV => {
+          let add = strip_newlines_single(try_read_clipboard_text(os))
+          if add != "" { nb = b + add; changed = true }
+        }
+        _ => {}
+      }
+      if changed {
+        att_set_overlay(sh, Some(TuiOverlay.CustomServerUrl(buf: nb)))
+        scr.set_approval_prompt(io, pal, "Custom server base URL (Enter next, blank uses http://127.0.0.1:8000/v1, Esc cancels): ${nb}")
+      }
+    }
+    TuiOverlay.CustomServerKey(url: u, buf: b) => {
+      var nb = b
+      var changed = false
+      match k {
+        tui.KeyEvent.Esc | tui.KeyEvent.CtrlC => {
+          att_set_overlay(sh, None)
+          scr.set_approval_prompt(io, pal, "")
+          emit_tui_cmd_output(io, scr, pal, "[login] canceled")
+        }
+        tui.KeyEvent.Enter => {
+          att_set_overlay(sh, None)
+          scr.set_approval_prompt(io, pal, "")
+          let key_s = b.trim()
+          let payload = if key_s != "" { "${u} ${key_s}" } else { u }
+          att_login(os, scr, pal, sh, "custom", payload)
+        }
+        tui.KeyEvent.Backspace => { nb = pop_last_ascii_or_utf8(b); changed = true }
+        tui.KeyEvent.CtrlU => { nb = ""; changed = true }
+        tui.KeyEvent.Char(s: ch) => { nb = b + strip_newlines_single(ch); changed = true }
+        tui.KeyEvent.Paste(text: ptxt) => { nb = b + strip_newlines_single(ptxt); changed = true }
+        tui.KeyEvent.CtrlV => {
+          let add = strip_newlines_single(try_read_clipboard_text(os))
+          if add != "" { nb = b + add; changed = true }
+        }
+        _ => {}
+      }
+      if changed {
+        att_set_overlay(sh, Some(TuiOverlay.CustomServerKey(url: u, buf: nb)))
+        scr.set_approval_prompt(io, pal, "Optional API key for ${u} (Enter saves, blank for none, Esc cancels): ${mask_dots(nb.len())}")
       }
     }
     TuiOverlay.PasteKey(provider: prov, env_name: en, buf: b) => {
@@ -2403,7 +2517,7 @@ fn run_attached_tui(
               Some(sp) => {
                 let tr_disp = sp.display.trim()
                 let tr_exp = sp.expanded.trim()
-                if tr_exp == "/quit" || tr_exp == "/exit" {
+                if is_exit_input(tr_exp) {
                   should_quit = true
                   break
                 }
