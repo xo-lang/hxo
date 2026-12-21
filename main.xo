@@ -4873,6 +4873,9 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     if is_hub {
       let saved = load_hub_mcp_catalog(os.fs, mcp_cat_file)
       thub.set_mcp_catalog(if saved != "" { saved } else { "{\"revision\":0,\"mcpServers\":{}}" })
+      if cfg.user_name.trim() != "" || cfg.time_zone.trim() != "" {
+        thub.set_user_profile(cfg.user_name, cfg.time_zone)
+      }
     }
     let local_cname = if cfg.computer_name.trim() != "" { cfg.computer_name.trim() } else { computer_name(os) }
     let term_mgr = new_terminal_manager(cfg.workspace, local_cname, path.join(hxo_dir, "daemon.log"))
@@ -4938,8 +4941,20 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       } else {
         computer_name(os)
       }
-      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push), if is_hub { None } else { Some(mcp_link.inbox) }) })
+      let profile_inbox: Chan[Str] = Chan.new(8)
+      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push), if is_hub { None } else { Some(mcp_link.inbox) }, if is_hub { None } else { Some(profile_inbox) }) })
       if !is_hub {
+        wsc.spawn(fn() {
+          while waker_alive.get() {
+            select {
+              raw_opt = profile_inbox.recv() => match raw_opt {
+                Some(raw) => { let _ = apply_hub_user_profile(os.env, os.fs, os.proc, cfg_box, raw) }
+                None => break
+              }
+              after 200ms => {}
+            }
+          }
+        })
         wsc.spawn(fn() {
           run_mcp_catalog_loop(os, daemon_mcp, hxo_dir, rc_name, fn() -> Str uses (env, fs, sync) {
             // The saved setting (a terminal's /config writes it), else this daemon's.

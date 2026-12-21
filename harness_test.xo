@@ -7,6 +7,7 @@ use std/http
 use std/json
 use std/path
 use std/testing
+use std/time
 
 fn test_wait_and_resolve_approval(
   o: Os,
@@ -793,6 +794,38 @@ test "device naming: Windows COMPUTERNAME / plain hostname and live /device/rena
     let pg_body = pg.body.to_str_lossy()
     expect(pg_body.contains("<a href=\"/\">open the hub</a>")) == true
     expect(pg_body.contains("a { color: var(--accent, #60a5fa);")) == true
+    Ok(())
+  }, os)) == 0
+}
+
+test "user profile sync: hub hello_event carries profile, fills empty local first_name/tz, skips onboarding, preserves overrides" uses (clock, env, fs, proc, sync) {
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    // 1. Hub includes user_profile in tunnel hello_event and broadcasts on update.
+    let hub = new_tunnel_hub()
+    hub.set_user_profile("Joseph", "America/New_York")
+    let hello = hub.hello_event("t1")
+    expect(hello.contains("\"user_profile\"")) == true
+    expect(hello.contains("\"first_name\":\"Joseph\"")) == true
+    expect(hello.contains("\"time_zone\":\"America/New_York\"")) == true
+
+    // 2. Newly connected computer with empty user_name & time_zone receives profile -> needs_setup becomes false.
+    let cfg_box = Mutex.new(HxoConfig{})
+    expect(ambient.get_bool(user_info_json(read_cfg_box(cfg_box), time.utc(), o.clock.now()), "needs_setup", true)) == true
+
+    // Use isolated empty env so we never write to real ~/.hxo/config.json.
+    let changed = apply_hub_user_profile(o.env.only([]), o.fs, o.proc, cfg_box, hub.user_profile_text())
+    expect(changed) == true
+    let after = read_cfg_box(cfg_box)
+    expect(after.user_name) == "Joseph"
+    expect(after.time_zone != "") == true
+    expect(ambient.get_bool(user_info_json(after, time.utc(), o.clock.now()), "needs_setup", true)) == false
+
+    // 3. Explicit local override is preserved when hub sends another profile.
+    let cfg_local = Mutex.new(HxoConfig{user_name: "LocalUser", time_zone: "UTC"})
+    let changed2 = apply_hub_user_profile(o.env.only([]), o.fs, o.proc, cfg_local, hub.user_profile_text())
+    expect(changed2) == false
+    expect(read_cfg_box(cfg_local).user_name) == "LocalUser"
+    expect(read_cfg_box(cfg_local).time_zone) == "UTC"
     Ok(())
   }, os)) == 0
 }

@@ -5436,9 +5436,14 @@ syncBadge();
 // Computers connected with `hxo daemon --hub URL` (device.xo): each may
 // publish its sessions here; removing one refuses it at once.
 async function loadDevices() {
-  const r = await api('/device/list');
   const host = el('set-devices');
   if (!host || settingsPage !== 'access') return;
+  if (!isHubSig.value) {
+    host.innerHTML = settingsGroup('Connected computers <span class="set-badge">Hub only</span>',
+      settingsRow('Local computer daemon', 'Connected computers are managed on a hub (for example on Fly.io). This server is a local computer daemon.', ''), '');
+    return;
+  }
+  const r = await api('/device/list');
   if (!r.ok) { host.innerHTML = ''; return; }
   const when = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'never';
   const list = r.data.devices || [];

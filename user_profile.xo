@@ -69,3 +69,68 @@ pub fn user_info_json(cfg: HxoConfig, system: time.Zone, now: Time) -> json.Valu
     ("user", clock_json(now, user_zone(cfg, system))),
   ])
 }
+
+/// Apply a hub-synced user profile JSON (`{"first_name": ..., "time_zone": ...}`)
+/// to a connected computer's live `cfg_box` and `~/.hxo/config.json` when local
+/// fields are not yet set (never overwrites an explicit local override).
+/// For `time_zone`, prefers the local OS timezone when valid, falling back to
+/// the hub's timezone. Returns `true` when any field was populated.
+pub fn apply_hub_user_profile(
+  env: Env,
+  fs: Fs,
+  proc: Proc,
+  cfg_box: Mutex[HxoConfig],
+  raw_json: Str,
+) -> Bool uses (env, fs, proc, sync) {
+  let v = match json.parse_value(raw_json) {
+    Ok(x) => x
+    Err(_) => return false
+  }
+  let hub_name = match clean_user_name(ambient.get_str(v, "first_name")) {
+    Ok(n) => n
+    Err(_) => ""
+  }
+  let hub_tz = match clean_time_zone(ambient.get_str(v, "time_zone")) {
+    Ok(z) => z
+    Err(_) => ""
+  }
+  let cur = read_cfg_box(cfg_box)
+  var next = cur.clone_config()
+  var changed_name = false
+  var changed_tz = false
+  if next.user_name.trim() == "" && hub_name != "" {
+    next.user_name = hub_name
+    changed_name = true
+  }
+  if next.time_zone.trim() == "" && (changed_name || next.user_name.trim() != "") {
+    let sys_tz = match time.local(env) {
+      Ok(z) => {
+        let zn = z.name().trim()
+        if zn != "" && zn != "Local" {
+          match clean_time_zone(zn) {
+            Ok(ok_z) => ok_z
+            Err(_) => ""
+          }
+        } else { "" }
+      }
+      Err(_) => ""
+    }
+    let eff_tz = if sys_tz != "" { sys_tz } else { hub_tz }
+    if eff_tz != "" {
+      next.time_zone = eff_tz
+      changed_tz = true
+    }
+  }
+  if !changed_name && !changed_tz { return false }
+  write_cfg_box(cfg_box, next)
+  let home = env_home(env) ?? ""
+  if home != "" {
+    if changed_name {
+      let _ = save_global_config_value(fs, proc, home, "user_name", ambient.jstr(next.user_name)).ignore_err("save synced user_name")
+    }
+    if changed_tz {
+      let _ = save_global_config_value(fs, proc, home, "time_zone", ambient.jstr(next.time_zone)).ignore_err("save synced time_zone")
+    }
+  }
+  true
+}

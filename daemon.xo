@@ -1605,6 +1605,12 @@ pub fn build_daemon_router(
     let home = env_home(os.env) ?? ""
     let _ = save_global_config_value(os.fs, os.proc, home, "user_name", ambient.jstr(name)) ?? e => return Ok(json_err(500, "applied, but saving failed: ${e}"))
     let _ = save_global_config_value(os.fs, os.proc, home, "time_zone", ambient.jstr(zone)) ?? e => return Ok(json_err(500, "applied, but saving failed: ${e}"))
+    if is_hub {
+      match tunnels {
+        Some(h) => h.set_user_profile(name, zone)
+        None => {}
+      }
+    }
     let sys = time.local(os.env) ?? _ => time.utc()
     Ok(json_resp(200, user_info_json(next, sys, os.clock.now()).encode()))
   })

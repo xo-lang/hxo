@@ -55,10 +55,13 @@ pub struct TunnelHub {
   /// connects and to every connected one when it changes. "" before the
   /// hub loads it (a hub that sends none leaves computers as they are).
   mcp_catalog: Mutex[Str]
+  /// Hub user profile (`{"first_name":...,"time_zone":...}`), synced to
+  /// connected computers on connect and on update.
+  user_profile: Mutex[Str]
 }
 
 pub fn new_tunnel_hub() -> TunnelHub {
-  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false), mcp_catalog: Mutex.new("")}
+  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false), mcp_catalog: Mutex.new(""), user_profile: Mutex.new("")}
 }
 
 /// The hub's update state, sent to each computer as it connects.
@@ -86,11 +89,30 @@ pub fn (h: TunnelHub) set_mcp_catalog(text: Str) uses sync {
   for t in h.list() { let _ = t.outbox.try_send(ev) }
 }
 
+pub fn (h: TunnelHub) user_profile_text() -> Str uses sync {
+  h.user_profile.with(fn(p: Str) -> Str { p })
+}
+
+pub fn (h: TunnelHub) set_user_profile(first_name: Str, time_zone: Str) uses sync {
+  let fn_tr = first_name.trim()
+  let tz_tr = time_zone.trim()
+  if fn_tr == "" && tz_tr == "" { return }
+  let prof = ambient.jobj([("first_name", ambient.jstr(fn_tr)), ("time_zone", ambient.jstr(tz_tr))])
+  let text = prof.encode()
+  let _ = h.user_profile.with(fn(var p: Str) -> Int { p = text; 0 })
+  let ev = ambient.jobj([("t", ambient.jstr("user_profile")), ("profile", prof)]).encode()
+  for t in h.list() { let _ = t.outbox.try_send(ev) }
+}
+
 fn (h: TunnelHub) hello_event(tid: Str) -> Str uses sync {
   let mode = h.upd_mode.with(fn(m: Str) -> Str { m })
   var fields = [("t", ambient.jstr("hello")), ("tid", ambient.jstr(tid))]
   match json.parse_value(h.mcp_catalog_text()) {
     Ok(cat) => fields.push(("mcp_catalog", cat))
+    Err(_) => {}
+  }
+  match json.parse_value(h.user_profile_text()) {
+    Ok(prof) => fields.push(("user_profile", prof))
     Err(_) => {}
   }
   if mode != "" {
@@ -458,12 +480,12 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
 /// `hub_of()` before each attempt, so a restarted hub is found) and answers
 /// what comes down it from its own server at `local_url`. Returns when
 /// `alive` goes false. `connected` holds the hub's URL while connected.
-pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var backoff = 1000
   while alive.get() {
     let hub = hub_of()
     if hub != "" {
-      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel, push, mcp_catalog)
+      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel, push, mcp_catalog, user_profile_ch)
       connected.with(fn(var s: (Str, Str)) { s = ("", "") })
       if ok { backoff = 1000 }
     }
@@ -485,7 +507,7 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
 }
 
 /// One connection to the hub, until it drops; true when it was made.
-fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None) -> Bool uses (clock, net.dial, rand, sync) {
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None) -> Bool uses (clock, net.dial, rand, sync) {
   let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
   // One client for every reply of this connection: its pool keeps the TLS
   // connections to the hub open between replies (a new one per reply costs
@@ -531,6 +553,7 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                   connected.with(fn(var s: (Str, Str)) { s = (hub, my_tid) })
                   note_hub_release(hub_rel, v, false, os.clock.now().unix_millis())
                   note_mcp_catalog(mcp_catalog, v.get("mcp_catalog"))
+                  note_user_profile(user_profile_ch, v.get("user_profile"))
                   match push {
                     Some(p) => {
                       p.set_forward(true)
@@ -542,6 +565,8 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                   note_hub_release(hub_rel, v, true, os.clock.now().unix_millis())
                 } else if kind == "mcp_catalog" {
                   note_mcp_catalog(mcp_catalog, v.get("catalog"))
+                } else if kind == "user_profile" {
+                  note_user_profile(user_profile_ch, v.get("profile"))
                 } else if kind == "req" && tid != "" {
                   let my_tid = tid
                   sc.spawn(fn() { tunnel_answer(os, reply_c, hub, my_tid, local_url, v, alive) })
@@ -590,6 +615,14 @@ fn tunnel_client_ip(req: http.Request) -> Str {
     None => {}
   }
   req.remote_ip
+}
+
+fn note_user_profile(ch: Chan[Str]?, prof: json.Value?) uses sync {
+  let (c, p) = match (ch, prof) {
+    (Some(c), Some(p)) => (c, p)
+    _ => return
+  }
+  let _ = c.try_send(p.encode())
 }
 
 /// Hands the hub's MCP catalog to the daemon's catalog loop (mcp_catalog.xo).
