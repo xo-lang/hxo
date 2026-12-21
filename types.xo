@@ -46,6 +46,8 @@ pub struct HxoConfig {
   pub web_collapse: Bool = true
   /// File names in replies' code spans link to their files (terminal and Web UI).
   pub file_links: Bool = true
+  /// When true, archiving a session cleanly closes attached terminal clients.
+  pub archive_closes_terminals: Bool = true
   /// The Web UI's palette: "dark", "light", or "" for the theme's own.
   pub web_palette: Str = ""
   /// MCP servers of a connected terminal: "daemon" (the default since
@@ -205,6 +207,7 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     prompt_caching: c.prompt_caching,
     web_collapse: c.web_collapse,
     file_links: c.file_links,
+    archive_closes_terminals: c.archive_closes_terminals,
     web_palette: c.web_palette,
     mcp_servers: c.mcp_servers,
     mcp_update: c.mcp_update,

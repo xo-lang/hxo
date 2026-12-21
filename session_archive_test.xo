@@ -1,0 +1,127 @@
+// Unit and daemon route tests for session archiving and `archive_closes_terminals`.
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+test "session archive: archive_closes_terminals config default, /config & Web UI exposure, and profile parse" {
+  expect(HxoConfig{}.archive_closes_terminals) == true
+  match find_config_setting("archive_closes_terminals") {
+    Some(s) => expect(is_web_setting(s)) == true
+    None => expect("archive_closes_terminals setting") == "found"
+  }
+  expect(config_value(HxoConfig{}, "archive_closes_terminals")) == "true"
+  match config_with(HxoConfig{}, "archive_closes_terminals", "false") {
+    Ok(off) => expect(off.archive_closes_terminals) == false
+    Err(e) => expect(e) == ""
+  }
+  expect(config_json_value("archive_closes_terminals", "false").encode()) == "false"
+
+  let doc = parse_hxo_profile("cfg", "{\"archive_closes_terminals\":false}") ?? e => fault(e)
+  expect(doc.has_archive_closes_terminals) == true
+  expect(doc.archive_closes_terminals) == false
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sp: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, sp)
+  expect(cfg.archive_closes_terminals) == false
+}
+
+test "session archive: persistence round-trip and backward-compatible default false" {
+  // Legacy session JSON without `archived` defaults to false.
+  let legacy_v = json.parse_value("{\"id\":\"s-legacy\",\"workspace\":\"/tmp/ws\",\"mode\":\"edit\"}") ?? e => fault("${e}")
+  let s_legacy = decode_session_value(legacy_v)
+  expect(s_legacy.archived) == false
+  expect(s_legacy.summary().archived) == false
+
+  // Persisted `archived: true` round-trips cleanly.
+  var s = s_legacy
+  s.archived = true
+  let enc = encode_session_value(s)
+  expect(ambient.get_bool(enc, "archived", false)) == true
+  let dec = decode_session_value(enc)
+  expect(dec.archived) == true
+  expect(dec.summary().archived) == true
+}
+
+test "session archive: PATCH /sessions/{id}, GET /sessions, SSE events, auto-unarchive on message, and DELETE event" uses (clock, env, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_archive_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup archive test") }
+
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store(tmp)
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let cfg = HxoConfig{workspace: tmp, state_dir: tmp, archive_closes_terminals: true}
+    let cfg_box = Mutex.new(cfg)
+    let r = build_daemon_router(o, rt, st, cfg, jobs, None, Some(cfg_box))
+
+    // Create a session with a message so it persists cleanly.
+    let s0 = st.create_session(o.clock, tmp, "edit", "arch-test-1")
+    let _ = st.persist_session_file(o.fs, s0.id).ignore_err("persist")
+
+    // 1. PATCH /sessions/{id} {archived: true} archives, persists, and emits session_archived (close_terminals: true).
+    let p1 = r.call(http.new_request("PATCH", "http://x/sessions/${s0.id}", {}, "{\"archived\":true}".bytes()))
+    expect(p1.status) == 200
+    let p1v = json.parse_value(p1.body.to_str_lossy()) ?? _ => ambient.jobj([])
+    expect(ambient.get_bool(p1v, "archived", false)) == true
+
+    // GET /sessions/{id} reflects archived: true.
+    let g1 = r.call(http.new_request("GET", "http://x/sessions/${s0.id}", {}, b""))
+    expect(g1.status) == 200
+    let g1v = json.parse_value(g1.body.to_str_lossy()) ?? _ => ambient.jobj([])
+    expect(ambient.get_bool(g1v, "archived", false)) == true
+
+    // Verify SSE event `session_archived` carries close_terminals: true.
+    let (evs1, _) = st.events_after(s0.id, 0) ?? fault("missing events")
+    var saw_arch_close = false
+    var max_seq = 0
+    for ev in evs1 {
+      if ev.seq > max_seq { max_seq = ev.seq }
+      if ev.kind == "session_archived" {
+        let mv = json.parse_value(ev.message) ?? _ => ambient.jobj([])
+        if ambient.get_bool(mv, "close_terminals", false) { saw_arch_close = true }
+      }
+    }
+    expect(saw_arch_close) == true
+
+    // 2. Sending a new message to an archived session auto-unarchives it!
+    let m1 = r.call(http.new_request("POST", "http://x/sessions/${s0.id}/messages", {}, "{\"prompt\":\"hello again\"}".bytes()))
+    expect(m1.status) == 202
+    let after_msg = st.get_session(s0.id) ?? fault("missing session")
+    expect(after_msg.archived) == false
+
+    let (evs2, _) = st.events_after(s0.id, max_seq) ?? fault("missing events after msg")
+    var saw_unarch = false
+    for ev in evs2 {
+      if ev.seq > max_seq { max_seq = ev.seq }
+      if ev.kind == "session_unarchived" { saw_unarch = true }
+    }
+    expect(saw_unarch) == true
+
+    // 3. With archive_closes_terminals = false, session_archived carries close_terminals: false.
+    let _ = cfg_box.with(fn(var c: HxoConfig) -> Int { c.archive_closes_terminals = false; 0 })
+    let p2 = r.call(http.new_request("PATCH", "http://x/sessions/${s0.id}", {}, "{\"archived\":true}".bytes()))
+    expect(p2.status) == 200
+    let (evs3, _) = st.events_after(s0.id, max_seq) ?? fault("missing events after archive 2")
+    var saw_arch_keep = false
+    for ev in evs3 {
+      if ev.kind == "session_archived" {
+        let mv = json.parse_value(ev.message) ?? _ => ambient.jobj([])
+        if !ambient.get_bool(mv, "close_terminals", true) { saw_arch_keep = true }
+      }
+    }
+    expect(saw_arch_keep) == true
+
+    // 4. DELETE /sessions/{id} succeeds and removes the session cleanly.
+    let del = r.call(http.new_request("DELETE", "http://x/sessions/${s0.id}", {}, b""))
+    expect(del.status) == 200
+    expect(st.get_session(s0.id).is_none()) == true
+
+    rt.shutdown()
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

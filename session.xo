@@ -53,6 +53,7 @@ pub struct Session {
   pub acp_session_id: Str = ""
   pub claude_session_id: Str = ""
   pub auto_named: Bool = false
+  pub archived: Bool = false
   pub turns: Int = 0
   pub tool_calls: Int = 0
   pub input_tokens: Int = 0
@@ -142,6 +143,7 @@ pub struct SessionSummary {
   pub acp_session_id: Str = ""
   pub claude_session_id: Str = ""
   pub project_id: Str = ""
+  pub archived: Bool = false
   /// Messages in the conversation (0: nothing said yet).
   pub messages: Int = 0
   /// The worktree folder name when the session started in a git worktree of
@@ -417,6 +419,7 @@ pub fn (s: Session) summary() -> SessionSummary {
     acp_session_id: s.acp_session_id,
     claude_session_id: s.claude_session_id,
     project_id: s.project_id,
+    archived: s.archived,
     messages: s.messages.len(),
   }
 }
@@ -807,6 +810,21 @@ pub fn (st: SessionStore) pending_steer_previews(sid: Str) -> List[Str] {
 }
 
 /// Rename a session so users and peer agents can refer to it by human name.
+/// Archive or unarchive a session in memory.
+pub fn (st: SessionStore) set_archived(sid: Str, archived: Bool) -> Session? {
+  st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
+    match m.get(sid) {
+      Some(s0) => {
+        var s = s0
+        s.archived = archived
+        m.put(sid, s)
+        Some(s)
+      }
+      None => None
+    }
+  })
+}
+
 pub fn (st: SessionStore) rename_session(sid: Str, new_name: Str) -> Session? {
   let clean = new_name.trim()
   st.sessions.with(fn(var m: Map[Str, Session]) -> Session? {
@@ -1569,6 +1587,7 @@ pub fn encode_session_value(s: Session) -> json.Value {
     ("cost_usd", json.Value.Num(s.cost_usd)),
     ("effort", ambient.jstr(s.effort)),
     ("auto_named", ambient.jbool(s.auto_named)),
+    ("archived", ambient.jbool(s.archived)),
     ("created_ms", ambient.jint(s.created_ms)),
     ("updated_ms", ambient.jint(s.updated_ms)),
     ("messages", ambient.jlist(msg_vals)),
@@ -1988,6 +2007,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
     },
     effort: ambient.get_str(v, "effort"),
     auto_named: ambient.get_bool(v, "auto_named", false),
+    archived: ambient.get_bool(v, "archived", false),
     created_ms: ambient.get_int(v, "created_ms", 0),
     updated_ms: upd_ms,
     messages: msgs,

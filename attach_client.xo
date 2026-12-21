@@ -44,6 +44,8 @@ struct AttShared {
   file_links: Mutex[Map[Str, Str]]
   /// The file_links setting (the server's, from its telemetry).
   file_links_on: Atomic[Bool]
+  /// Whether archiving a session closes attached terminals cleanly.
+  archive_closes_terminals: Atomic[Bool]
   state_dir: Str
   /// The local zone, read once at startup, for times /resume prints.
   zone: time.Zone
@@ -432,6 +434,7 @@ fn att_sync_telemetry(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttSh
     Some(v) => {
       scr.set_status_hint(os.stdio, pal, ambient.get_str(v, "hint"))
       sh.file_links_on.set(ambient.get_bool(v, "file_links", true))
+      sh.archive_closes_terminals.set(ambient.get_bool(v, "archive_closes_terminals", true))
       let bt = ambient.get_int(v, "bash_timeout_s", 0)
       if bt > 0 { sh.bash_timeout_s.set(bt) }
       scr.set_session_name(os.stdio, pal, ambient.get_str(v, "name"))
@@ -658,7 +661,20 @@ fn att_live_clear(sh: AttShared) uses sync {
   let _ = sh.live.with(fn(var l: AttLive) -> Int { l = AttLive{}; 0 })
 }
 
-fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, net.dial, stdio, sync) {
+fn att_exit_cleanly(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, notice: Str) -> Never uses (fs, net.dial, proc, stdio, sync) {
+  let sid = att_sid(sh)
+  if sh.busy.get() {
+    let _ = daemon_http_json(os.net, "POST", "${sh.base_url}/sessions/${sid}/cancel", "{}").ignore_err("cancel before exit")
+  }
+  att_leave_presence(os, sh, sid)
+  save_cli_history(os.fs, sh.state_dir, scr.history_entries())
+  scr.stop(os.stdio)
+  let _ = os.stdio.raw_input(false)
+  os.stdio.eprintln("${pal.muted}${notice}${pal.reset}")
+  os.proc.exit(0)
+}
+
+fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvRender, sh: AttShared, ev: json.Value) uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let io = os.stdio
   let kind = ambient.get_str(ev, "kind")
   // File names in the agent's code spans link to their files.
@@ -963,6 +979,18 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
   } else if kind == "login" {
     // A ChatGPT sign-in finished in the background (chatgpt_login.xo).
     att_note(io, scr, pal, r, "${pal.muted}✳${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
+  } else if kind == "session_archived" {
+    let close_t = match json.parse_value(msg) {
+      Ok(v) => ambient.get_bool(v, "close_terminals", sh.archive_closes_terminals.get())
+      Err(_) => sh.archive_closes_terminals.get()
+    }
+    if close_t {
+      att_exit_cleanly(os, scr, pal, sh, "Session archived; exiting.")
+    } else {
+      att_note(io, scr, pal, r, "${pal.muted}✳${pal.reset} ", "${pal.muted}Session archived (send a message to unarchive, or /new for a fresh chat)${pal.reset}")
+    }
+  } else if kind == "session_deleted" {
+    att_exit_cleanly(os, scr, pal, sh, "Session deleted; exiting.")
   } else if kind == "session_reloaded" {
     att_note(io, scr, pal, r, "${pal.muted}↻${pal.reset} ", "${pal.muted}${msg}${pal.reset}")
   } else if kind == "compacted" || kind == "auto_continue" || kind == "verify_nudge" {
@@ -1022,7 +1050,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
 
 /// Reads the SSE stream until it ends, fails, or the session switches.
 /// Returns 0 on a session switch or shutdown, 1 on a failure (retry later).
-fn att_stream_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, alive: Atomic[Bool], sid: Str, epoch: Int) -> Int uses (clock, env, net.dial, stdio, sync) {
+fn att_stream_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, alive: Atomic[Bool], sid: Str, epoch: Int) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let c = hxo_client(os.net, Duration.from_secs_int(3600), sh.base_url)
   let url = "${sh.base_url}/sessions/${sid}/stream?after=${sh.ev_cursor.get()}&ping_ms=1000"
   let req = authed_request(http.new_request("GET", url, {"Accept": "text/event-stream"}, b""))
@@ -1079,7 +1107,7 @@ fn att_stream_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRen
 }
 
 /// One `/events` poll, for servers whose stream fails.
-fn att_poll_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, sid: Str) uses (clock, env, net.dial, stdio, sync) {
+fn att_poll_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRender, sh: AttShared, sid: Str) uses (clock, env, fs, net.dial, proc, stdio, sync) {
   let after = sh.ev_cursor.get()
   match daemon_http_json(os.net, "GET", "${sh.base_url}/sessions/${sid}/events?after=${after}", "", 2000) {
     Ok((200, v)) => match v.get("events") {
@@ -1098,7 +1126,7 @@ fn att_poll_once(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, var r: EvRende
   }
 }
 
-fn att_event_loop(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, alive: Atomic[Bool]) uses (clock, env, net.dial, stdio, sync) {
+fn att_event_loop(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, sh: AttShared, alive: Atomic[Bool]) uses (clock, env, fs, net.dial, proc, stdio, sync) {
   var r = EvRender{}
   var fails = 0
   while alive.get() {
@@ -2297,6 +2325,7 @@ fn run_attached_tui(
     bash_timeout_s: Atomic.new(HxoConfig{}.bash_timeout_s),
     file_links: file_links0,
     file_links_on: Atomic.new(cfg.file_links),
+    archive_closes_terminals: Atomic.new(cfg.archive_closes_terminals),
     pending_ap: Mutex.new(None),
     perm_rows: Mutex.new([]),
     pending_ask: Mutex.new(None),

@@ -1046,6 +1046,7 @@ fn run_hxo_turn_held(
   }
   var s = s0
   s.status = "running"
+  s.archived = false
   s.cancel_flag.set(false)
   // Keys from the config never reach the model through a tool result
   // (a `cat ~/.hxo/config.json` sent them to the provider on 2026-12-15).

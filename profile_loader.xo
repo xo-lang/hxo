@@ -88,6 +88,8 @@ pub struct HxoProfileDoc {
   pub web_collapse: Bool = true
   pub has_file_links: Bool = false
   pub file_links: Bool = true
+  pub has_archive_closes_terminals: Bool = false
+  pub archive_closes_terminals: Bool = true
   pub stream: Bool = true
   pub has_responses_stateful: Bool = false
   pub responses_stateful: Bool = false
@@ -378,6 +380,10 @@ pub fn parse_hxo_profile(label: Str, raw_json: Str, workdir: Str = "") -> HxoPro
   }
   match v.get("file_links") {
     Some(json.Value.Bool(b)) => { doc.has_file_links = true; doc.file_links = b }
+    _ => {}
+  }
+  match v.get("archive_closes_terminals") {
+    Some(json.Value.Bool(b)) => { doc.has_archive_closes_terminals = true; doc.archive_closes_terminals = b }
     _ => {}
   }
   match v.get("stream") {
@@ -681,6 +687,7 @@ pub fn apply_profile_doc_defaults(
   if doc.has_stream { cfg.stream = doc.stream }
   if doc.has_web_collapse { cfg.web_collapse = doc.web_collapse }
   if doc.has_file_links { cfg.file_links = doc.file_links }
+  if doc.has_archive_closes_terminals { cfg.archive_closes_terminals = doc.archive_closes_terminals }
   if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
   if doc.mcp_servers != "" { cfg.mcp_servers = doc.mcp_servers }
   if doc.mcp_update != "" { cfg.mcp_update = doc.mcp_update }

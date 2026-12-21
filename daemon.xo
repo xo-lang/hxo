@@ -676,6 +676,7 @@ pub fn build_daemon_router(
       ("effort_effective", ambient.jstr(effective_effort(cur.model, cur.effort))),
       ("bash_timeout_s", ambient.jint(cur.bash_timeout_s)),
       ("file_links", ambient.jbool(cur.file_links)),
+      ("archive_closes_terminals", ambient.jbool(cur.archive_closes_terminals)),
       ("steer", ambient.jlist(steer)),
       ("name", ambient.jstr(name)),
       ("inbox", ambient.jlist(inbox)),
@@ -1274,7 +1275,7 @@ pub fn build_daemon_router(
       var n = 0
       var last = 0
       for sm in sums {
-        if ambient.get_str(sm, "project_id") == p.id {
+        if ambient.get_str(sm, "project_id") == p.id && !ambient.get_bool(sm, "archived", false) {
           n = n + 1
           let u = ambient.get_int(sm, "updated_ms", 0)
           if u > last { last = u }
@@ -1524,7 +1525,7 @@ pub fn build_daemon_router(
     let home_s = os.env.get("HOME") ?? ""
     let cfg_path = global_config_path(home_s) ?? _ => ""
     let cfg_short = if home_s != "" && cfg_path.starts_with(home_s + "/") { "~" + cfg_path[home_s.len()..cfg_path.len()] } else { cfg_path }
-    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("config_path", ambient.jstr(cfg_path)), ("config_path_short", ambient.jstr(cfg_short)), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links))]).encode()))
+    Ok(json_resp(200, ambient.jobj([("settings", ambient.jlist(items)), ("role", ambient.jstr(server_role(is_hub, stopper.is_some()))), ("config_path", ambient.jstr(cfg_path)), ("config_path_short", ambient.jstr(cfg_short)), ("collapse", ambient.jbool(cur.web_collapse)), ("file_links", ambient.jbool(cur.file_links)), ("archive_closes_terminals", ambient.jbool(cur.archive_closes_terminals))]).encode()))
   })
 
   r.handle("POST /web/settings", fn(req: http.Request) -> http.Response ! Str {
@@ -1821,8 +1822,60 @@ pub fn build_daemon_router(
     }
   })
 
+  r.handle("PATCH /sessions/{id}", fn(req: http.Request) -> http.Response ! Str {
+    let sid = req.param("id")
+    let s0 = match ensure_session_loaded(os, st, sid) {
+      Some(s) => s
+      None => return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    var updated = s0
+    match v.get("name") {
+      Some(json.Value.Str(nm)) => {
+        match st.rename_session(sid, nm) {
+          Some(s1) => { updated = s1 }
+          None => {}
+        }
+      }
+      _ => {}
+    }
+    var changed_arch = false
+    var next_arch = s0.archived
+    match v.get("archived") {
+      Some(json.Value.Bool(b)) => {
+        changed_arch = b != s0.archived
+        next_arch = b
+        match st.set_archived(sid, b) {
+          Some(s2) => { updated = s2 }
+          None => {}
+        }
+      }
+      _ => {}
+    }
+    let _ = st.persist_session_file(os.fs, sid).ignore_err("persist patched session")
+    if changed_arch {
+      let cur_cfg = match cfg_box {
+        Some(cb) => read_cfg_box(cb)
+        None => cfg
+      }
+      if next_arch {
+        let payload = ambient.jobj([
+          ("archived", ambient.jbool(true)),
+          ("close_terminals", ambient.jbool(cur_cfg.archive_closes_terminals)),
+        ]).encode()
+        st.push_event(os.clock, sid, "session_archived", updated.turns, payload)
+      } else {
+        st.push_event(os.clock, sid, "session_unarchived", updated.turns, "Session unarchived")
+      }
+    }
+    Ok(json_resp(200, json.encode_str(updated.summary())))
+  })
+
   r.handle("DELETE /sessions/{id}", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
+    if st.get_session(sid).is_some() {
+      st.push_event(os.clock, sid, "session_deleted", 0, "Session deleted")
+    }
     if !st.delete_session(os.fs, sid) {
       return Ok(json_err(404, "session not found: ${sid}"))
     }
@@ -1915,7 +1968,13 @@ pub fn build_daemon_router(
               last_live_tok = 0
             }
           }
-          None => break
+          None => {
+            // Session was deleted while this client was subscribed: notify before closing stream.
+            let del_ev = TurnEvent{seq: cursor + 1, kind: "session_deleted", turn: 0, ts_ms: os.clock.now().unix_millis(), message: "Session deleted"}
+            let _ = w.write("data: ${json.encode_str(del_ev)}\n\n".bytes()).ignore_err("write session_deleted")
+            let _ = w.flush().ignore_err("flush session_deleted")
+            break
+          }
         }
         os.clock.sleep(25ms)
       }
@@ -1925,8 +1984,14 @@ pub fn build_daemon_router(
 
   r.handle("POST /sessions/{id}/messages", fn(req: http.Request) -> http.Response ! Str {
     let sid = req.param("id")
-    if st.get_session(sid).is_none() {
-      return Ok(json_err(404, "session not found: ${sid}"))
+    let s_msg = match ensure_session_loaded(os, st, sid) {
+      Some(s) => s
+      None => return Ok(json_err(404, "session not found: ${sid}"))
+    }
+    if s_msg.archived {
+      let _ = st.set_archived(sid, false)
+      let _ = st.persist_session_file(os.fs, sid).ignore_err("persist auto-unarchive")
+      st.push_event(os.clock, sid, "session_unarchived", s_msg.turns, "Session unarchived")
     }
     let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
     let prompt = ambient.get_str(v, "prompt").trim()
@@ -2527,7 +2592,7 @@ fn subseq_match(s: Str, q: Str) -> Bool {
 /// The settings the Web UI's settings page shows and saves: its own tab, and
 /// the ones it shares with the terminal.
 pub fn is_web_setting(s: ConfigSetting) -> Bool {
-  s.tab == "Web UI" || s.key == "file_links" || s.key == "mcp_update"
+  s.tab == "Web UI" || s.key == "file_links" || s.key == "archive_closes_terminals" || s.key == "mcp_update"
 }
 
 /// Settings that only mean something on a computer whose terminals run

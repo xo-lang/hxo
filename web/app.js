@@ -1002,6 +1002,8 @@ const svg = (w, body, extra = '') => `<svg width="${w}" height="${w}" viewBox="0
 const ICONS = {
   check: '<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>',
   rowEdit: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>',
+  rowArchive: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
+  rowUnarchive: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M12 16v-5m-2.5 2.5L12 11l2.5 2.5"/></svg>',
   rowMore: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>',
   rowDel: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   rowCheck: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
@@ -2965,28 +2967,38 @@ function setSessPill(name, rc) {
   }
 }
 const activeSidSig = signal(null);
+const showArchivedSessionsSig = signal(false);
 
 function SessionList() {
   const active = activeSidSig.value;
   const filter = projectFilterSig.value;
+  const showArch = showArchivedSessionsSig.value;
   const visible = sessionsSig.value.filter((s) => {
     if (filter) return s.project_id === filter;
     const p = projectById(s.project_id);
     return !p || !p.archived;
   });
-  if (!visible.length) return html`<div class="sess-empty">No sessions${filter ? ' in this project' : ''} yet.</div>`;
-  return visible.map((s) => html`
-    <div key=${s.id} class=${'sess-item' + (s.id === active ? ' active' : '')} onClick=${() => { sessHoverOut(); selectSession(s.id, true); }}
+  const live = visible.filter((s) => !s.archived);
+  const arch = visible.filter((s) => !!s.archived);
+  if (!live.length && !arch.length) return html`<div class="sess-empty">No sessions${filter ? ' in this project' : ''} yet.</div>`;
+  const renderRow = (s) => html`
+    <div key=${s.id} class=${'sess-item' + (s.id === active ? ' active' : '') + (s.archived ? ' archived' : '')} onClick=${() => { sessHoverOut(); selectSession(s.id, true); }}
       onMouseEnter=${(e) => sessHoverIn(s.id, e.currentTarget)} onMouseLeave=${sessHoverOut}>
       <span class="sess-title-cell">${s.name || s.id}${s.worktree ? html` <span class="sess-wt">⑂ ${s.worktree}</span>` : null}${s.remote_control ? html` <span class="sess-rc">▣ ${rcShort(s.remote_control)}</span>` : null}</span>
       <span class="sess-meta">
         <span class="sess-age">${fmtAge(s.updated_ms)}</span>
         <span class="sess-actions">
-          <button class="sess-del" title="Rename session" aria-label="Rename session" onClick=${(e) => renameSessionPrompt(s.id, s.name || '', e)} dangerouslySetInnerHTML=${{ __html: ICONS.rowEdit }}></button>
+          <button class="sess-del sess-act" title="Rename session" aria-label="Rename session" onClick=${(e) => renameSessionPrompt(s.id, s.name || '', e)} dangerouslySetInnerHTML=${{ __html: ICONS.rowEdit }}></button>
+          <button class="sess-del sess-act" title=${s.archived ? 'Unarchive session' : 'Archive session'} aria-label=${s.archived ? 'Unarchive session' : 'Archive session'} onClick=${(e) => archiveSession(s.id, !s.archived, e)} dangerouslySetInnerHTML=${{ __html: s.archived ? ICONS.rowUnarchive : ICONS.rowArchive }}></button>
           <button class="sess-del" title="Delete session" aria-label="Delete session" onClick=${(e) => deleteSession(s.id, e)} dangerouslySetInnerHTML=${{ __html: ICONS.rowDel }}></button>
         </span>
       </span>
-    </div>`);
+    </div>`;
+  return html`
+    ${live.length ? live.map(renderRow) : html`<div class="sess-empty">No active sessions${filter ? ' in this project' : ''}.</div>`}
+    ${arch.length ? html`<button class="sess-arch-toggle" onClick=${() => { showArchivedSessionsSig.value = !showArch; }}>${showArch ? 'Hide' : 'Show'} archived (${arch.length})</button>` : null}
+    ${showArch && arch.length ? arch.map(renderRow) : null}
+  `;
 }
 
 // Hovering a session in the sidebar shows a card beside it with more about it.
@@ -3361,7 +3373,7 @@ function ProjectPicker() {
   const live = all.filter((p) => !p.archived);
   const arch = all.filter((p) => p.archived);
   const cur = projectById(projectFilterSig.value);
-  const total = sessionsSig.value.filter((s) => { const p = projectById(s.project_id); return !p || !p.archived; }).length;
+  const total = sessionsSig.value.filter((s) => { if (s.archived) return false; const p = projectById(s.project_id); return !p || !p.archived; }).length;
   const pick = (p) => { setProjectFilter(p ? p.id : ''); setOpen(false); };
   return html`<div class="proj-picker" ref=${ref}>
     <button class="proj-btn" onClick=${() => setOpen(!open)} title=${cur ? cur.path : 'Sessions from every project'}>
@@ -3678,6 +3690,21 @@ async function renameSessionPrompt(sid, curName, ev) {
     body: JSON.stringify({ name: next.trim() }),
   });
   if (r.ok) {
+    await loadSessions();
+  }
+}
+
+async function archiveSession(sid, archived, ev) {
+  if (ev) ev.stopPropagation();
+  const r = await api(`/sessions/${encodeURIComponent(sid)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ archived: !!archived }),
+  });
+  if (!r.ok) return;
+  if (archived && state.sid === sid && !showArchivedSessionsSig.value) {
+    await newSession();
+  } else {
     await loadSessions();
   }
 }
@@ -4313,6 +4340,11 @@ function renderEvent(ev) {
       // Prompt originated from CLI or another connected client: start live thinking indicator.
       showThinking();
     }
+  } else if (ev.kind === 'session_archived' || ev.kind === 'session_unarchived') {
+    loadSessions();
+  } else if (ev.kind === 'session_deleted') {
+    if (state.sid) newSession();
+    else loadSessions();
   } else if (ev.kind === 'mode_changed') {
     if (ev.message) {
       state.sessMeta = { ...(state.sessMeta || {}), mode: ev.message };
@@ -4948,12 +4980,14 @@ const SETTINGS_PAGES = [
 const SETTING_CHOICE_LABELS = {
   web_collapse: { true: 'Grouped', false: 'Inline' },
   file_links: { true: 'On', false: 'Off' },
+  archive_closes_terminals: { true: 'On', false: 'Off' },
   remote_control: { off: 'Off', local: 'This computer' },
 };
-const SETTING_TITLES = { remote_control: 'Publish to', mcp_update: 'MCP catalog' };
+const SETTING_TITLES = { remote_control: 'Publish to', mcp_update: 'MCP catalog', archive_closes_terminals: 'Archive closes terminals' };
 const SETTING_HELP = {
   mcp_update: 'Auto: starts, swaps and stops servers as the hub\'s catalog says. Notify: only says what would change (Apply below applies it). Off: ignores the catalog.',
   file_links: 'File names in replies link to their files: a click opens them here, and in the terminal a Cmd or Ctrl click opens them. Shared with the terminal (/config). Reload to relink the open conversation.',
+  archive_closes_terminals: 'On: archiving a session cleanly exits attached hxo terminals. Off: attached terminals stay open with a notice. Shared with the terminal (/config).',
   web_collapse: 'Grouped folds thinking and tool calls under one "Worked" line per turn; Inline shows each one. Reload to regroup the open conversation.',
   remote_control: 'Off: each terminal serves its own Web UI. This computer: terminals publish their sessions to the daemon here, so one Web UI shows them all. Applies to terminals started after the change.',
 };
@@ -5105,7 +5139,7 @@ function renderSettings() {
   };
   if (!settingsData && settingsPage !== 'appearance') body += '<p class="set-sub">Could not load settings from the server.</p>';
   if (settingsPage === 'general') {
-    body += settingsGroup('Conversation display', row('web_collapse') + (byKey.file_links ? row('file_links') : ''));
+    body += settingsGroup('Conversation display', row('web_collapse') + (byKey.file_links ? row('file_links') : '') + (byKey.archive_closes_terminals ? row('archive_closes_terminals') : ''));
     const rc = byKey.remote_control;
     if (rc) {
       const cur = rc.value && rc.value !== 'off' && rc.value !== 'local' ? rc.value : '';
@@ -5116,7 +5150,7 @@ function renderSettings() {
         'Each terminal runs its own sessions; with Remote Control on it also shows them in a hub\'s Web UI.');
     }
     // Any other Web UI setting the server adds.
-    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'remote_control' && k !== 'web_palette' && k !== 'mcp_update');
+    const rest = Object.keys(byKey).filter((k) => k !== 'web_collapse' && k !== 'file_links' && k !== 'archive_closes_terminals' && k !== 'remote_control' && k !== 'web_palette' && k !== 'mcp_update');
     if (rest.length) body += settingsGroup('Other', rest.map(row).join(''));
   } else if (settingsPage === 'appearance') {
     const pal = state.palette === 'light' ? 'light' : 'dark';
