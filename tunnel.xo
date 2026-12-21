@@ -116,6 +116,28 @@ pub fn (h: TunnelHub) list() -> List[Tunnel] uses sync {
   h.tunnels.with(fn(ts: List[Tunnel]) -> List[Tunnel] { ts })
 }
 
+/// Update the live display name of any connected tunnel belonging to `device_id`.
+/// Returns the number of tunnels updated.
+pub fn (h: TunnelHub) rename_device(device_id: Str, new_name: Str) -> Int uses sync {
+  let did = device_id.trim()
+  let nm = new_name.trim()
+  if did == "" || nm == "" { return 0 }
+  h.tunnels.with(fn(var ts: List[Tunnel]) -> Int {
+    var n = 0
+    var i = 0
+    while i < ts.len() {
+      if ts[i].device_id == did {
+        var t = ts[i]
+        t.name = nm
+        ts[i] = t
+        n = n + 1
+      }
+      i = i + 1
+    }
+    n
+  })
+}
+
 fn (h: TunnelHub) add(name: Str, device_id: Str = "") -> Tunnel uses sync {
   let id = "t${h.seq.add(1)}"
   let t = Tunnel{id: id, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([])}
@@ -154,10 +176,14 @@ pub fn (h: TunnelHub) owner_of(sid: Str, now_ms: Int, refresh: Bool = true) -> T
 }
 
 /// Asks every CLI which sessions it owns; returns their summaries.
-pub fn (h: TunnelHub) refresh_owned() -> List[json.Value] uses (clock, sync) {
+/// When `device_names` is provided (mapping `device_id` -> approved `Device.name`),
+/// it overrides the tunnel's cached name as the authoritative `remote_control` label.
+pub fn (h: TunnelHub) refresh_owned(device_names: Map[Str, Str] = {}) -> List[json.Value] uses (clock, sync) {
   var all: List[json.Value] = []
   for t in h.list() {
     if !t.alive.get() { continue }
+    let dname = if t.device_id != "" { (device_names.get(t.device_id) ?? "").trim() } else { "" }
+    let eff_name = if dname != "" { dname } else { t.name }
     let resp = tunnel_call(h, t, "GET", "/sessions", "?live=1", {"Accept": "application/json"}, b"", 3s)
     if resp.status != 200 { continue }
     match json.parse_value(resp.body.to_str_lossy()) {
@@ -167,7 +193,7 @@ pub fn (h: TunnelHub) refresh_owned() -> List[json.Value] uses (clock, sync) {
           let id = ambient.get_str(x, "id")
           if id != "" {
             ids.push(id)
-            all.push(json_obj_set(x, "remote_control", ambient.jstr(t.name)))
+            all.push(json_obj_set(x, "remote_control", ambient.jstr(eff_name)))
           }
         }
         t.owned.with(fn(var o: List[Str]) { o = ids })
@@ -317,15 +343,18 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
     let computer = req.header(DEVICE_HEADER) ?? ""
     let version = req.query("version") ?? ""
     // A computer (not this machine's own terminals) is logged as it comes and goes.
+    var eff_name = name
     let who = match devices {
       Some(d) => {
         d.note_version(computer, version)
-        if computer != "" { tunnel_who(d.name_of(os.fs, computer), name, tunnel_client_ip(req), version) } else { "" }
+        let dname = if computer != "" { d.name_of(os.fs, computer) } else { "" }
+        if dname != "" { eff_name = dname }
+        if computer != "" { tunnel_who(dname, name, tunnel_client_ip(req), version) } else { "" }
       }
       None => ""
     }
     if who != "" { os.stdio.println("hub: computer connected: ${who}") }
-    let t = h.add(name, computer)
+    let t = h.add(eff_name, computer)
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
         if who != "" { os.stdio.println("hub: computer disconnected: ${who}") }

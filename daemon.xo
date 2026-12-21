@@ -147,7 +147,7 @@ fn load_all_sessions(os: Os, st: SessionStore, skip_dirs: Map[Str, Bool] = {}) u
 /// Every folder's sessions as summaries: those this server handles from its
 /// own store, and those of folders with their own live server as that
 /// server reports them (`owned_only`: just this server's own folder).
-fn merged_session_list(os: Os, st: SessionStore, owners: OwnerCache, owned_only: Bool, tunnels: TunnelHub? = None) -> List[json.Value] uses (clock, fs, net.dial, sync) {
+fn merged_session_list(os: Os, st: SessionStore, owners: OwnerCache, owned_only: Bool, tunnels: TunnelHub? = None, devices: DeviceState? = None) -> List[json.Value] uses (clock, fs, net.dial, sync) {
   // Terminals connected by Remote Control come first: theirs is the live copy.
   var out: List[json.Value] = []
   var ids: Map[Str, Bool] = {}
@@ -155,7 +155,19 @@ fn merged_session_list(os: Os, st: SessionStore, owners: OwnerCache, owned_only:
     match tunnels {
       Some(h) => {
         h.last_refresh.set(os.clock.now().unix_millis())
-        for v in h.refresh_owned() {
+        var dev_names: Map[Str, Str] = {}
+        match devices {
+          Some(d) => {
+            for t in h.list() {
+              if t.device_id != "" {
+                let dn = d.name_of(os.fs, t.device_id)
+                if dn != "" { dev_names.put(t.device_id, dn) }
+              }
+            }
+          }
+          None => {}
+        }
+        for v in h.refresh_owned(dev_names) {
           let id = ambient.get_str(v, "id")
           if id == "" || (ids.get(id) ?? false) { continue }
           ids.put(id, true)
@@ -422,7 +434,7 @@ pub fn build_daemon_router(
   // Computers connected with `hxo daemon --hub` (device.xo): the sign-in
   // checks their credential, the tunnel ends a removed one's connection.
   let devices = new_device_state(devices_file(env_home(os.env) ?? ""))
-  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(env_home(os.env) ?? ""), if is_hub { Some(devices) } else { None }))
+  r.wrap(auth_middleware(auth_token, public_listen, Some(os), passkey_file(env_home(os.env) ?? ""), if is_hub { Some(devices) } else { None }, tunnels))
   // Sessions someone is watching here (an open event stream): with the ones
   // running a turn, what this process claims when a hub asks (?live=1).
   let watched: Mutex[Map[Str, Int]] = Mutex.new({})
@@ -1123,7 +1135,10 @@ pub fn build_daemon_router(
       ("terminals", ambient.jlist(match tunnels {
         Some(h) => {
           var tv: List[json.Value] = []
-          for t in h.list() { tv.push(ambient.jstr(t.name)) }
+          for t in h.list() {
+            let dname = if t.device_id != "" { devices.name_of(os.fs, t.device_id) } else { "" }
+            tv.push(ambient.jstr(if dname != "" { dname } else { t.name }))
+          }
           tv
         }
         None => []
@@ -1706,7 +1721,7 @@ pub fn build_daemon_router(
       for sm in merged_session_list(os, st, owners, true) { own.push(sm) }
       return Ok(json_resp(200, ambient.jlist(own).encode()))
     }
-    Ok(json_resp(200, ambient.jlist(merged_session_list(os, st, owners, false, tunnels)).encode()))
+    Ok(json_resp(200, ambient.jlist(merged_session_list(os, st, owners, false, tunnels, if is_hub { Some(devices) } else { None })).encode()))
   })
 
   r.handle("POST /sessions", fn(req: http.Request) -> http.Response ! Str {

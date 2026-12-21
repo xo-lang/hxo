@@ -227,7 +227,7 @@ fn query_without_token(req: http.Request) -> Str {
 /// served (DNS rebinding finds no token there: the cookie is the real name's).
 /// `passkeys`: the file of the server's passkeys (passkey.xo), "" for none.
 /// `devices`: the file of the computers connected to this hub (device.xo), "" for none.
-pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkeys: Str = "", devices: DeviceState? = None) -> fn(http.Request, http.Next) -> http.Response uses (clock, fs, sync) {
+pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkeys: Str = "", devices: DeviceState? = None, tunnels: TunnelHub? = None) -> fn(http.Request, http.Next) -> http.Response uses (clock, fs, sync) {
   let limiter = new_signin_limiter()
   let device_limiter = new_signin_limiter()
   let pk = new_passkey_state(match os { Some(_) => passkeys
@@ -237,7 +237,7 @@ pub fn auth_middleware(token: Str, public: Bool = false, os: Os? = None, passkey
     _ => new_device_state("")
   }
   fn(req0: http.Request, next: http.Next) -> http.Response {
-    let resp = auth_middleware_inner(token, public, os, limiter, device_limiter, pk, dv, req0, next)
+    let resp = auth_middleware_inner(token, public, os, limiter, device_limiter, pk, dv, tunnels, req0, next)
     with_security_headers(req0, resp)
   }
 }
@@ -250,6 +250,7 @@ fn auth_middleware_inner(
   device_limiter: SigninLimiter,
   pk: PasskeyState,
   dv: DeviceState,
+  tunnels: TunnelHub?,
   req0: http.Request,
   next: http.Next,
 ) -> http.Response uses (clock, fs, sync) {
@@ -412,7 +413,7 @@ fn auth_middleware_inner(
     // Approving computers and listing them: signed-in browsers only.
     match os {
       Some(o) => if dv.file != "" && (req.path == "/device" || req.path.starts_with("/device/")) {
-        return device_manage(o, dv, req, token)
+        return device_manage(o, dv, req, token, tunnels)
       }
       None => {}
     }

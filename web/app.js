@@ -5617,6 +5617,7 @@ async function renameDevice(id, name) {
   if (!r.ok) { uiAlert('Could not rename computer', (r.data && r.data.error) || ''); return; }
   loadDevices();
   refreshHealth();
+  loadSessions();
 }
 async function removeDevice(id, name) {
   if (!(await uiConfirm(`Remove ${name}?`, 'It can no longer publish its sessions here. To connect it again, run hxo daemon --hub on it and approve it.', { okLabel: 'Remove', danger: true }))) return;

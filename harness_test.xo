@@ -758,3 +758,35 @@ test "security: hub hardening (headers, Sec-Fetch-Site, public ?token= disabled,
     Ok(())
   }, os)) == 0
 }
+
+test "device naming: Windows COMPUTERNAME / plain hostname and live /device/rename updates active tunnel" uses (clock, env, fs, sync) {
+  expect(short_hostname("SYNERGY-WIN.corp.local")) == "SYNERGY-WIN"
+  expect(short_hostname("  mbp-intel  ")) == "mbp-intel"
+  expect(short_hostname("")) == ""
+
+  expect(testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_dev_rename_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup dev rename") }
+
+    // Empty env falls back to "A computer".
+    expect(computer_name_from_env(o.env.only([]))) == "A computer"
+
+    // Seed an approved device in devices.json + an active tunnel for that device ID.
+    let dev_file = path.join(tmp, "devices.json")
+    let ds = new_device_state(dev_file)
+    let _ = save_devices(o.fs, dev_file, [Device{id: "dev-win-1", name: "A computer", pubkey: "fake-pub", created_ms: 1, last_ms: 1}])
+    let hub = new_tunnel_hub()
+    let t0 = hub.add("A computer", "dev-win-1")
+    expect(t0.name) == "A computer"
+
+    // POST /device/rename updates devices.json AND the active tunnel's live display name without reconnecting.
+    let req = http.new_request("POST", "https://hub.example/device/rename", {"Content-Type": "application/json"}, "{\"id\":\"dev-win-1\",\"name\":\"Synergy Win\"}".bytes())
+    let resp = device_manage(o, ds, req, "tok", Some(hub))
+    expect(resp.status) == 200
+    expect(ds.name_of(o.fs, "dev-win-1")) == "Synergy Win"
+    let t_after = hub.find(t0.id) ?? fault("tunnel missing after rename")
+    expect(t_after.name) == "Synergy Win"
+    Ok(())
+  }, os)) == 0
+}

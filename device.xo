@@ -510,7 +510,7 @@ pub fn device_credential_route(os: Os, s: DeviceState, req: http.Request, next: 
 ///   GET  /device/check         (with the token) {ok}
 ///   GET  /device/list          {devices: [{id, name, created_ms, last_ms}]}
 ///   POST /device/remove        {id}
-pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str) -> http.Response uses (clock, fs, sync) {
+pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str, tunnels: TunnelHub? = None) -> http.Response uses (clock, fs, sync) {
   let now = os.clock.now().unix_millis()
   if req.method == "GET" && req.path == "/device" {
     let code = (req.query("code") ?? "").trim().to_upper()
@@ -553,6 +553,10 @@ pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str) -> 
     let name = ambient.get_str(body, "name").trim()
     if id == "" || name == "" { return passkey_err(400, "Both 'id' and 'name' are required.") }
     if !s.rename(os.fs, id, name) { return passkey_err(404, "No such computer.") }
+    match tunnels {
+      Some(h) => { let _ = h.rename_device(id, name) }
+      None => {}
+    }
     return passkey_json(200, ambient.jobj([("ok", ambient.jbool(true)), ("id", ambient.jstr(id)), ("name", ambient.jstr(name))]))
   }
   if req.method == "POST" && req.path == "/device/remove" {
@@ -576,18 +580,47 @@ fn device_page(status: Int, title: Str, body_html: Str) -> http.Response {
 
 // ---- The computer's side: `hxo daemon --hub URL` ----
 
+/// Strip any `.domain` suffix from a plain hostname (keeping IP-like strings intact).
+pub fn short_hostname(raw: Str) -> Str {
+  let s = raw.trim()
+  if s == "" { return "" }
+  match s.find(".") {
+    Some(i) => if i > 0 { s[0..i] } else { s }
+    None => s
+  }
+}
+
+/// Resolve computer name from standard environment variables (`COMPUTERNAME` on Windows,
+/// `HOSTNAME` on Unix), returning `fallback` when none are set.
+pub fn computer_name_from_env(env: Env, fallback: Str = "A computer") -> Str uses env {
+  let cn = (env.get("COMPUTERNAME") ?? "").trim()
+  if cn != "" { return short_hostname(cn) }
+  let hn = (env.get("HOSTNAME") ?? "").trim()
+  if hn != "" { return short_hostname(hn) }
+  fallback
+}
+
 /// This computer's name as the hub shows it.
 pub fn computer_name(os: Os) -> Str uses (env, proc) {
-  // macOS: the name in System Settings ("Joe's MacBook Pro"), else the host name.
+  // macOS: the name in System Settings ("Joe's MacBook Pro").
   match os.proc.cmd("scutil", ["--get", "ComputerName"]).output() {
     Ok(o) => if o.code == 0 && o.stdout.to_str_lossy().trim() != "" { return o.stdout.to_str_lossy().trim() }
     Err(_) => {}
   }
+  // Unix/Linux/macOS short hostname.
   match os.proc.cmd("hostname", ["-s"]).output() {
     Ok(o) => if o.code == 0 && o.stdout.to_str_lossy().trim() != "" { return o.stdout.to_str_lossy().trim() }
     Err(_) => {}
   }
-  os.env.get("HOSTNAME") ?? "A computer"
+  // Windows & POSIX plain `hostname` (Windows hostname.exe rejects `-s`).
+  match os.proc.cmd("hostname", []).output() {
+    Ok(o) => {
+      let h = short_hostname(o.stdout.to_str_lossy())
+      if o.code == 0 && h != "" { return h }
+    }
+    Err(_) => {}
+  }
+  computer_name_from_env(os.env)
 }
 
 /// A name for a saved remote from the hub's address: its first label
