@@ -787,6 +787,12 @@ test "device naming: Windows COMPUTERNAME / plain hostname and live /device/rena
     expect(ds.name_of(o.fs, "dev-win-1")) == "Synergy Win"
     let t_after = hub.find(t0.id) ?? fault("tunnel missing after rename")
     expect(t_after.name) == "Synergy Win"
+
+    // Connected confirmation page links back to the hub ("/") with styled <a>.
+    let pg = device_page(200, "Connected", "<p><b>Synergy Win</b> is connected. Its sessions show up here in a few seconds. You can close this page or <a href=\"/\">open the hub</a>.</p>")
+    let pg_body = pg.body.to_str_lossy()
+    expect(pg_body.contains("<a href=\"/\">open the hub</a>")) == true
+    expect(pg_body.contains("a { color: var(--accent, #60a5fa);")) == true
     Ok(())
   }, os)) == 0
 }

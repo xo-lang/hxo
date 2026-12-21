@@ -530,7 +530,7 @@ pub fn device_manage(os: Os, s: DeviceState, req: http.Request, secret: Str, tun
     let approve = (form.get("approve") ?? "") == "1"
     return match s.decide(os.fs, secret, form.get("code") ?? "", approve, now) {
       Some(name) => if approve {
-        device_page(200, "Connected", "<p><b>${html_esc(name)}</b> is connected. Its sessions show up here in a few seconds. You can close this page.</p>")
+        device_page(200, "Connected", "<p><b>${html_esc(name)}</b> is connected. Its sessions show up here in a few seconds. You can close this page or <a href=\"/\">open the hub</a>.</p>")
       } else {
         device_page(200, "Denied", "<p><b>${html_esc(name)}</b> was not connected.</p>")
       }
@@ -573,7 +573,7 @@ fn device_page(status: Int, title: Str, body_html: Str) -> http.Response {
     None => "<!doctype html><html><head>"
   }
   let page = head.replace("<title>Sign in to Hxo</title>", "<title>${html_esc(title)} · Hxo</title>")
-    .replace("</style>", "  .code { font: 600 28px ui-monospace, Menlo, monospace; letter-spacing: 3px; text-align:center; padding:14px; border:1px dashed var(--border); border-radius:12px; margin:0 0 6px; }\n  .deny { background:transparent; color:var(--text); border:1px solid var(--border); margin-top:10px; }\n  b { color: var(--text); }\n</style>") +
+    .replace("</style>", "  .code { font: 600 28px ui-monospace, Menlo, monospace; letter-spacing: 3px; text-align:center; padding:14px; border:1px dashed var(--border); border-radius:12px; margin:0 0 6px; }\n  .deny { background:transparent; color:var(--text); border:1px solid var(--border); margin-top:10px; }\n  b { color: var(--text); }\n  a { color: var(--accent, #60a5fa); text-decoration: underline; }\n</style>") +
     "<body><main class=\"card\"><h1>${html_esc(title)}</h1>${body_html}</main></body></html>\n"
   http.text(status, page).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-store")
 }
