@@ -2219,13 +2219,18 @@ pub fn build_daemon_router(
           match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
             Some(t) => {
               let resp = tunnel_call(h, t, "POST", "/sessions", "", {"Content-Type": "application/json"}, req.body, Duration.from_secs(15.0))
+              var new_sid = ""
               if resp.status >= 200 && resp.status < 300 {
                 match json.parse_value(resp.body.to_str_lossy()) {
-                  Ok(rv) => h.claim_owned(t, ambient.get_str(rv, "id"))
+                  Ok(rv) => {
+                    new_sid = ambient.get_str(rv, "id")
+                    h.claim_owned(t, new_sid)
+                  }
                   Err(_) => {}
                 }
               }
               let _ = h.refresh_owned()
+              if new_sid != "" { h.claim_owned(t, new_sid) }
               return Ok(resp)
             }
             None => {

@@ -479,3 +479,13 @@ test "POST /sessions sets harness from provider preset (antigravity / claude-cod
   }, os)
   expect(rc) == 0
 }
+
+test "TunnelHub.claim_owned keeps newly-created blank session routable" uses (clock, sync) {
+  let h = new_tunnel_hub()
+  let t = h.add("mac-studio", "dev-1")
+  h.claim_owned(t, "warm-narwhal-56")
+  match h.owner_of("warm-narwhal-56", 1000, false) {
+    Some(got) => expect(got.id) == t.id
+    None => fault("expected tunnel to own newly claimed session")
+  }
+}

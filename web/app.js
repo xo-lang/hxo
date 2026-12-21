@@ -4423,7 +4423,7 @@ function Work({ item }) {
 function Bar({ b }) {
   if (!b) return null;
   if (b.kind === 'sending') return html`<div class="turn-bar"><span>Sending…</span></div>`;
-  if (b.kind === 'failed') return html`<div class="turn-bar"><span style="color:var(--err)">Send failed</span></div>`;
+  if (b.kind === 'failed') return html`<div class="turn-bar"><span style="color:var(--err)">${b.error ? `Send failed: ${b.error}` : 'Send failed'}</span></div>`;
   if (b.kind === 'steer') return html`<div class="turn-bar"><span>↳ Steered at turn ${b.turn}</span></div>`;
   return null;
 }
@@ -5241,7 +5241,9 @@ async function sendPrompt() {
   });
   if (!res.ok) {
     hideThinking();
-    chatUpdate(userId, (i) => ({ ...i, bar: { kind: 'failed' } }));
+    setTurnRunning(false);
+    const errMsg = (res.data && res.data.error) || '';
+    chatUpdate(userId, (i) => ({ ...i, bar: { kind: 'failed', error: errMsg } }));
     state.pendingUser = null;
     state.pendingId = null;
   }
