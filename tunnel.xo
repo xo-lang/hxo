@@ -326,7 +326,7 @@ pub fn (h: TunnelHub) refresh_owned(device_names: Map[Str, Str] = {}) -> List[js
       if !owner.contains(id) { owner.put(id, t.key) }
       if owner.get(id) != Some(t.key) { continue }
       ids.push(id)
-      all.push(json_obj_set(x, "remote_control", ambient.jstr(eff_name)))
+      all.push(json_obj_set(json_obj_set(x, "remote_control", ambient.jstr(eff_name)), "machine_id", ambient.jstr(t.id)))
     }
     // Preserve recently-created blank sessions that GET /sessions?live=1 omits
     // until their first turn lands; drop from `claimed` once listed.

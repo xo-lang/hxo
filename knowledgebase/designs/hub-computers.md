@@ -15,3 +15,5 @@ Status: Built
 - A request that names no computer goes to the only one connected. With
   several, reads go to the first and changes get 409.
 - The Web UI keeps the chosen computer while it is offline and shows it so.
+- Each listed session names its computer (`machine_id`). Computers that share
+  a name show the start of their id after it (`mac · 221c`).

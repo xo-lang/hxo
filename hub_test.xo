@@ -73,6 +73,7 @@ test "a session stays with the computer that has it when another lists its id" u
     sc.spawn(fn() { list_sessions_as(mine, ["s1", "s2"]) })
     let rows = h.refresh_owned()
     expect(rows.len()) == 2
+    for r in rows { expect(ambient.get_str(r, "machine_id")) == if ambient.get_str(r, "id") == "s1" { "dev-m" } else { "dev-t" } }
     thief.outbox.close()
     mine.outbox.close()
   }

@@ -845,8 +845,10 @@ function populateNewSessionOptions(health, resetDrafts) {
     if (health.provider) state.serverProvider = health.provider;
     isHubSig.value = !!health.is_hub;
     const ms = Array.isArray(health.machines) ? health.machines : [];
+    const offMs = Array.isArray(health.offline_machines) ? health.offline_machines : [];
+    labelMachines(ms.concat(offMs));
     machinesSig.value = ms;
-    offlineMachinesSig.value = Array.isArray(health.offline_machines) ? health.offline_machines : [];
+    offlineMachinesSig.value = offMs;
     if (health.computer_name) localMachineNameSig.value = health.computer_name;
     if (isHubSig.value) {
       const next = pickMachine(selectedMachineSig.value, ms, offlineMachinesSig.value);
@@ -3285,7 +3287,7 @@ function SessionList() {
   const renderRow = (s) => html`
     <div key=${s.id} class=${'sess-item' + (s.id === active ? ' active' : '') + (s.archived ? ' archived' : '')} onClick=${() => { sessHoverOut(); selectSession(s.id, true); }}
       onMouseEnter=${(e) => sessHoverIn(s.id, e.currentTarget)} onMouseLeave=${sessHoverOut}>
-      <span class="sess-title-cell">${s.name || s.id}${s.worktree ? html` <span class="sess-wt">⑂ ${s.worktree}</span>` : null}${s.remote_control ? html` <span class="sess-rc">▣ ${rcShort(s.remote_control)}</span>` : null}</span>
+      <span class="sess-title-cell">${s.name || s.id}${s.worktree ? html` <span class="sess-wt">⑂ ${s.worktree}</span>` : null}${s.remote_control ? html` <span class="sess-rc">▣ ${rcShort(sessionPlace(s))}</span>` : null}</span>
       <span class="sess-meta">
         <span class="sess-age">${fmtAge(s.updated_ms)}</span>
         <span class="sess-actions">
@@ -3348,7 +3350,7 @@ function SessionHoverCard() {
     ${s.updated_ms ? html`<div class="sh-row">${HC_CLOCK}<span>Updated ${fmtWhen(s.updated_ms)}</span></div>` : null}
     ${s.turns ? html`<div class="sh-row">${HC_CHAT}<span>${s.turns} turn${s.turns === 1 ? '' : 's'}${s.tool_calls ? `, ${s.tool_calls} tool call${s.tool_calls === 1 ? '' : 's'}` : ''}</span></div>` : null}
     ${model ? html`<div class="sh-row">${HC_MODEL}<span>${model}</span></div>` : null}
-    ${s.remote_control ? html`<div class="sh-row">${HC_TERM}<span>Running in the terminal ${s.remote_control}</span></div>` : null}
+    ${s.remote_control ? html`<div class="sh-row">${HC_TERM}<span>Running in the terminal ${sessionPlace(s)}</span></div>` : null}
   </div>`;
 }
 
@@ -3368,6 +3370,24 @@ let modelsLoadedForMachine = null;
 // on its computers: '.' sends none, and the computer uses its own.
 function defaultWorkspace(isHub, serverWorkspace) {
   return isHub ? '.' : serverWorkspace || '.';
+}
+
+// Sets each computer's label: its name, plus the start of its id when another
+// has the same name.
+function labelMachines(all) {
+  for (const m of all) {
+    const twins = all.filter((o) => o.name === m.name && o.id !== m.id);
+    let n = 4;
+    while (n < m.id.length && twins.some((o) => o.id.slice(0, n) === m.id.slice(0, n))) n++;
+    m.label = !m.name ? m.id : twins.length ? `${m.name} · ${m.id.slice(0, n)}` : m.name;
+  }
+}
+
+// Where a session runs, as shown: its computer's label, or the name it came with.
+function sessionPlace(s) {
+  if (!s || !s.remote_control) return '';
+  const m = s.machine_id && machinesSig.value.concat(offlineMachinesSig.value).find((x) => x.id === s.machine_id);
+  return m && m.name === s.remote_control ? m.label : s.remote_control;
 }
 
 // The computer to use after a health answer. A chosen one that is offline stays
@@ -3732,7 +3752,7 @@ function MachineChip() {
   if (!isHub && !ms.length) return null;
   const off = offlineMachinesSig.value.find((m) => m.id === selectedMachineSig.value);
   const cur = ms.find((m) => m.id === selectedMachineSig.value) || off || ms[0] || null;
-  const label = cur ? (cur.name || cur.id) + (cur === off ? ' (offline)' : '') : 'No machine connected';
+  const label = cur ? (cur.label || cur.name || cur.id) + (cur === off ? ' (offline)' : '') : 'No machine connected';
   return html`<span class="model-picker proj-chip" ref=${ref}>
     <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? `Run session on ${label}` : 'No computer connected to this hub'}>
       <span class="opt-icon">${MACHINE_ICON}</span><span>${label}</span><span class="dd-chev">${CHEV_DOWN}</span>
@@ -3742,7 +3762,7 @@ function MachineChip() {
       <div class="pop-list">
         ${ms.length ? ms.map((m) => html`<div key=${m.id} class="pop-item" style="display:flex;align-items:center;gap:6px">
           <button style="flex:1;display:flex;align-items:center;justify-content:space-between;background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer;text-align:left" onClick=${() => { setSelectedMachine(m.id, true); setOpen(false); }}>
-            <span>${m.name || m.id}</span>${cur && cur.id === m.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
+            <span>${m.label || m.name || m.id}</span>${cur && cur.id === m.id ? html`<span class="pop-check row-ic" dangerouslySetInnerHTML=${{ __html: ICONS.rowCheck }}></span>` : null}
           </button>
           ${m.device_id ? html`<button class="sess-del" title="Rename computer" aria-label="Rename computer" onClick=${(e) => { e.stopPropagation(); setOpen(false); renameDevice(m.device_id, m.name || m.id); }} dangerouslySetInnerHTML=${{ __html: ICONS.rowEdit }}></button>` : null}
         </div>`) : html`<div class="pop-item" style="opacity:.6">No machines connected</div>`}
@@ -3795,7 +3815,7 @@ function pickFolder(start = '~/') {
     let curMachine = isHubSig.value ? (selectedMachineSig.value || (ms[0] ? ms[0].id : '')) : '';
     const machineSelectHtml = isHubSig.value && ms.length
       ? `<select class="fp-machine" style="margin-right:auto;background:var(--bg2);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:2px 6px;font-size:12px">` +
-        ms.map((m) => `<option value="${esc(m.id)}"${m.id === curMachine ? ' selected' : ''}>${esc(m.name || m.id)}</option>`).join('') +
+        ms.map((m) => `<option value="${esc(m.id)}"${m.id === curMachine ? ' selected' : ''}>${esc(m.label || m.name || m.id)}</option>`).join('') +
         `</select>`
       : '';
     wrap.innerHTML = '<div class="fp" role="dialog" aria-modal="true">' +
@@ -3994,7 +4014,7 @@ async function loadSessions() {
   sessionsSig.value = list;
   const cur = list.find((s) => s.id === state.sid);
   if (cur) {
-    setSessPill(cur.name || cur.id, cur.remote_control);
+    setSessPill(cur.name || cur.id, sessionPlace(cur));
     if (cur.status === 'running') setTurnRunning(true);
     state.sessMeta = { model: cur.model, effort: cur.effort, mode: cur.mode, provider: cur.provider };
     syncComposerOpts();
@@ -4170,7 +4190,7 @@ async function selectSession(sid, pushUrl, keepDraft, resync) {
   chatClear();
   const known = sessionsSig.value.find((x) => x.id === sid);
   setTurnRunning(known && known.status === 'running');
-  setSessPill(known ? (known.name || sid) : sid, known && known.remote_control);
+  setSessPill(known ? (known.name || sid) : sid, sessionPlace(known));
   paneSessionChanged();
   state.sessMeta = known ? { model: known.model, effort: known.effort, mode: known.mode, provider: known.provider } : null;
   syncComposerOpts();
@@ -5888,9 +5908,10 @@ async function loadDevices() {
   if (!r.ok) { host.innerHTML = ''; return; }
   const when = (ms) => ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'never';
   const list = r.data.devices || [];
-  const rows = list.map((d) => settingsRow(esc(d.name),
+  labelMachines(list);
+  const rows = list.map((d) => settingsRow(esc(d.label),
     `Connected ${esc(when(d.created_ms))} · last seen ${esc(when(d.last_ms))}${d.version ? ` · ${esc(d.version)}` : ''}`,
-    `<span class="set-inline"><button class="btn btn-sm" onclick="renameDevice(${jsArg(d.id)},${jsArg(d.name)})">Rename</button><button class="btn btn-sm btn-danger" onclick="removeDevice(${jsArg(d.id)},${jsArg(d.name)})">Remove</button></span>`)).join('') ||
+    `<span class="set-inline"><button class="btn btn-sm" onclick="renameDevice(${jsArg(d.id)},${jsArg(d.name)})">Rename</button><button class="btn btn-sm btn-danger" onclick="removeDevice(${jsArg(d.id)},${jsArg(d.label)})">Remove</button></span>`)).join('') ||
     settingsRow('None yet', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code> and approve it here.`, '');
   host.innerHTML = settingsGroup('Connected computers', rows, 'Computers that publish their sessions to this server. They can do nothing else here.');
 }
@@ -6903,8 +6924,8 @@ function MachinesSection() {
       return html`
         <div key=${machKey(m)}>
           <div class=${'mach-row' + (isSelected ? ' active' : '') + (m.online === false ? ' offline' : '')} onClick=${() => openMachineView(m)}>
-            <span class="mach-label" title=${m.name || m.id}><span class=${'mach-dot' + (m.online === false ? ' offline' : '')}></span><span>${m.name || m.id}</span></span>
-            ${m.online !== false ? html`<button class="mach-add" title=${`Open terminal on ${m.name || m.id}`} aria-label=${`Open terminal on ${m.name || m.id}`} onClick=${(e) => { e.stopPropagation(); openNewTerminal(m); }}>+</button>` : null}
+            <span class="mach-label" title=${m.label || m.name || m.id}><span class=${'mach-dot' + (m.online === false ? ' offline' : '')}></span><span>${m.label || m.name || m.id}</span></span>
+            ${m.online !== false ? html`<button class="mach-add" title=${`Open terminal on ${m.label || m.name || m.id}`} aria-label=${`Open terminal on ${m.label || m.name || m.id}`} onClick=${(e) => { e.stopPropagation(); openNewTerminal(m); }}>+</button>` : null}
           </div>
           ${mTerms.length ? html`<div class="mach-terms">
             ${mTerms.map((t) => html`
@@ -7456,7 +7477,7 @@ async function openMachineView(m) {
   const mTerms = isOnline ? terminalsSig.value.filter((t) => (t.machine_id || '') === machId) : [];
   const allSess = Array.isArray(sessionsSig.value) ? sessionsSig.value : [];
   const mSessions = isHubSig.value
-    ? allSess.filter((s) => !s.archived && (s.remote_control === dispName || (m && m.name && s.remote_control === m.name)))
+    ? allSess.filter((s) => !s.archived && (s.machine_id ? s.machine_id === machId : s.remote_control === dispName || (m && m.name && s.remote_control === m.name)))
     : allSess.filter((s) => !s.archived);
   const recentSessions = mSessions.slice(0, 12);
 

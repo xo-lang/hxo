@@ -7,13 +7,13 @@ const vm = require('vm');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'web', 'app.js'), 'utf8');
 function fn(name) {
-  const a = src.indexOf(`\nfunction ${name}(`);
+  const a = Math.max(src.indexOf(`\nfunction ${name}(`), src.indexOf(`\nasync function ${name}(`));
   if (a < 0) throw new Error(`web/app.js has no function ${name}`);
   return src.slice(a, src.indexOf('\n}\n', a) + 3);
 }
 const box = { state: { fileLinks: true }, fileGlyph: () => '', splitFileRef: (r) => ({ path: r }), looksLikeFileRef: (r) => /^[\w./-]+\.(md|xo|js)$/.test(r), isImagePath: (u) => /\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(u) };
 vm.createContext(box);
-vm.runInContext(['esc', 'jsArg', 'fileLinkHtml', 'renderInline', 'pickMachine', 'defaultWorkspace'].map(fn).join('\n'), box);
+vm.runInContext(['esc', 'jsArg', 'fileLinkHtml', 'renderInline', 'pickMachine', 'defaultWorkspace', 'labelMachines', 'sessionPlace', 'ensureSession', 'sendPrompt'].map(fn).join('\n'), box);
 
 let failed = 0;
 function check(name, got, want) {
@@ -99,10 +99,45 @@ for (const [cur, online, offline, want] of [
 check('a hub sends no folder of its own', box.defaultWorkspace(true, '/data/ws'), '.');
 check('a daemon starts in its folder', box.defaultWorkspace(false, '/w'), '/w');
 
+// Computers with one name show the start of their id, as much as tells them apart.
+const labels = (...ms) => { const all = ms.map(([id, name]) => ({ id, name })); box.labelMachines(all); return all.map((m) => m.label).join(', '); };
+check('labels', labels(['aaaa1', 'mac'], ['bbbb1', 'mac'], ['cccc1', 'server'], ['dddd1', '']), 'mac · aaaa, mac · bbbb, server, dddd1');
+check('labels with a common start', labels(['aaaa1x', 'mac'], ['aaaa2x', 'mac']), 'mac · aaaa1, mac · aaaa2');
+box.machinesSig = { value: [{ id: 'a1', name: 'mac', label: 'mac · a1' }] };
+box.offlineMachinesSig = { value: [] };
+check('place of a session', box.sessionPlace({ machine_id: 'a1', remote_control: 'mac' }), 'mac · a1');
+check('place in a terminal', box.sessionPlace({ remote_control: 'mac (pid 7)' }), 'mac (pid 7)');
+check('no place', box.sessionPlace({}), '');
+
+// A message whose conversation could not start goes back in the box, and the
+// page says why.
+async function unsent(create, machine = 'a1') {
+  const ta = { value: ' hello ' };
+  const alerts = [];
+  const calls = [];
+  Object.assign(box, {
+    state: { sid: null, draftWorkspace: '.' }, ctx: { comments: [], quotes: [] }, pendingImages: [{ data: 'img' }],
+    quickRepliesSig: {}, isHubSig: { value: true }, selectedMachineSig: { value: machine }, draftProjectSig: { value: '' },
+    el: () => ta, autoGrow() {}, renderAttachBar() {}, updateSlashMenu() {}, takeCtxText: () => '', projectById: () => null,
+    trustFolderAfter: async () => false, uiAlert: (title, msg) => alerts.push(msg),
+    api: async (url) => { calls.push(url); ta.value = 'typed since'; return create(); },
+  });
+  await box.sendPrompt();
+  return JSON.stringify([ta.value, box.pendingImages.length, alerts, calls]);
+}
+
+async function unsentTests() {
+  check('unsent: offline', await unsent(() => ({ ok: false, status: 503, data: { error: 'mac is offline' } })), JSON.stringify(['hello\ntyped since', 1, ['mac is offline'], ['/sessions']]));
+  check('unsent: no answer', await unsent(() => { throw new Error('network'); }), JSON.stringify(['hello\ntyped since', 1, ['The server did not answer.'], ['/sessions']]));
+  check('unsent: no computer', await unsent(null, ''), JSON.stringify(['hello', 1, ['Start hxo daemon --hub on a computer, then send again.'], []]));
+}
+
 // No inline handler puts a value between its own quotes: that is jsArg's job.
 src.split('\n').forEach((ln, i) => {
   if (/on[a-z]+="[^"]*'\$\{/.test(ln) || /onclick: `[^`]*'\$\{/.test(ln)) check(`web/app.js:${i + 1} quotes a value in a handler`, ln.trim().slice(0, 120), '(use jsArg)');
 });
 
-if (failed) { console.error(`web_test: ${failed} failed`); process.exit(1); }
-console.log('ok: web_test');
+unsentTests().then(() => {
+  if (failed) { console.error(`web_test: ${failed} failed`); process.exit(1); }
+  console.log('ok: web_test');
+});
