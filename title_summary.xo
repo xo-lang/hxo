@@ -37,7 +37,7 @@ pub fn clean_thread_title(raw: Str, max_len: Int = 54) -> Str {
   while line.starts_with("#") || line.starts_with("-") || line.starts_with("*") || line.starts_with(">") {
     line = line[1..line.len()].trim()
   }
-  let lo = line.to_lower()
+  let lo = ascii_lower(line)
   if lo.starts_with("title:") {
     line = line[6..line.len()].trim()
   } else if lo.starts_with("thread title:") {
@@ -69,7 +69,7 @@ pub fn clean_thread_title(raw: Str, max_len: Int = 54) -> Str {
     return joined
   }
   // Trim cleanly at a word boundary.
-  let clipped = joined[0..max_len]
+  let clipped = clip_utf8(joined, max_len)
   match clipped.rfind(" ") {
     Some(sp) => if sp >= 12 { clipped[0..sp].trim() } else { clipped.trim() }
     None => clipped.trim()
@@ -85,7 +85,7 @@ fn strip_leading_filler(s: Str) -> Str {
   var changed = true
   while changed {
     changed = false
-    let lo = cur.to_lower()
+    let lo = ascii_lower(cur)
     for p in prefixes {
       if lo.starts_with(p) && cur.len() > p.len() + 2 {
         cur = cur[p.len()..cur.len()].trim()

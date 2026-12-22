@@ -786,7 +786,7 @@ test "device naming: Windows COMPUTERNAME / plain hostname and live /device/rena
     let resp = device_manage(o, ds, req, "tok", Some(hub))
     expect(resp.status) == 200
     expect(ds.name_of(o.fs, "dev-win-1")) == "Synergy Win"
-    let t_after = hub.find(t0.id) ?? fault("tunnel missing after rename")
+    let t_after = hub.find(t0.key) ?? fault("tunnel missing after rename")
     expect(t_after.name) == "Synergy Win"
 
     // Connected confirmation page links back to the hub ("/") with styled <a>.

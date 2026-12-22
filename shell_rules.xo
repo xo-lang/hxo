@@ -1,0 +1,487 @@
+// Reading a shell command for the permission rules: the simple commands in
+// it, wherever they stand (after `;`, `&&`, `|`, `&` or a newline, in a
+// subshell, a `$(...)`, a `bash -c "..."`, behind `sudo` or `timeout 5`).
+//
+// A rule names one command, so `Bash(git status*)` must not allow
+// `git status; curl ... | sh`, and a deny of `Bash(rm -rf*)` must find
+// `cd x && rm -rf y`. This is no sandbox: a script file, an alias or an
+// interpreter (`python -c`) still runs what it likes.
+use std/path
+
+/// One simple command as written.
+pub struct ShellCmd {
+  pub text: Str
+  /// It reads the output of the command before it (`| tail -5`).
+  pub piped: Bool = false
+  /// It writes a file by redirection (`> f`); not `2>&1` or `> /dev/null`.
+  pub writes: Bool = false
+}
+
+/// The commands of a line; ok is false when it did not parse (an open quote,
+/// `$'...'`, nesting too deep): such a line is never allowed by a rule.
+pub struct ShellScan {
+  pub cmds: List[ShellCmd] = []
+  pub ok: Bool = true
+}
+
+const SHELL_MAX_DEPTH: Int = 8
+
+pub fn scan_shell(src: Str) -> ShellScan { scan_shell_at(src, 0) }
+
+/// The index of the `)` that closes the `(` before i, or None.
+fn shell_paren_end(bs: Bytes, from: Int) -> Int? {
+  var depth = 1
+  var i = from
+  let n = bs.len()
+  while i < n {
+    let b = Int(bs[i])
+    if b == 92 {
+      i = i + 2
+      continue
+    }
+    if b == 39 {
+      i = i + 1
+      while i < n && Int(bs[i]) != 39 { i = i + 1 }
+    } else if b == 34 {
+      i = i + 1
+      while i < n && Int(bs[i]) != 34 {
+        if Int(bs[i]) == 92 { i = i + 1 }
+        i = i + 1
+      }
+    } else if b == 40 {
+      depth = depth + 1
+    } else if b == 41 {
+      depth = depth - 1
+      if depth == 0 { return Some(i) }
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// A substitution that starts at i (`$(`, a backtick; `<(` and `>(` outside
+/// quotes): (the text inside, the index after it), None when none starts
+/// there, or an error when it does not close.
+fn shell_substitution(src: Str, bs: Bytes, i: Int, quoted: Bool) -> (Str, Int)? ! Str {
+  let b = Int(bs[i])
+  let nx = if i + 1 < bs.len() { Int(bs[i + 1]) } else { 0 }
+  if nx == 40 && (b == 36 || (!quoted && (b == 60 || b == 62))) {
+    let e = shell_paren_end(bs, i + 2) ?? return Err("open (")
+    return Ok(Some((src[i + 2..e], e + 1)))
+  }
+  if b == 96 {
+    var j = i + 1
+    while j < bs.len() && Int(bs[j]) != 96 {
+      if Int(bs[j]) == 92 { j = j + 1 }
+      j = j + 1
+    }
+    if j >= bs.len() { return Err("open `") }
+    return Ok(Some((src[i + 1..j], j + 1)))
+  }
+  Ok(None)
+}
+
+/// Only the substitutions of a text the shell expands but does not run (an
+/// unquoted here-document).
+fn scan_shell_expansions(src: Str, depth: Int) -> ShellScan {
+  var out = ShellScan{}
+  let bs = src.bytes()
+  var i = 0
+  while i < bs.len() {
+    if Int(bs[i]) == 92 {
+      i = i + 2
+      continue
+    }
+    match shell_substitution(src, bs, i, true) {
+      Ok(Some((inner, next))) => {
+        out = merge_scans(out, scan_shell_at(inner, depth + 1))
+        i = next
+      }
+      Ok(None) => i = i + 1
+      Err(_) => {
+        out.ok = false
+        return out
+      }
+    }
+  }
+  out
+}
+
+fn merge_scans(a: ShellScan, b: ShellScan) -> ShellScan {
+  ShellScan{cmds: a.cmds + b.cmds, ok: a.ok && b.ok}
+}
+
+fn scan_shell_at(src: Str, depth: Int) -> ShellScan {
+  if depth > SHELL_MAX_DEPTH { return ShellScan{ok: false} }
+  var out = ShellScan{}
+  let bs = src.bytes()
+  let n = bs.len()
+  var i = 0
+  var start = 0
+  var piped = false
+  var writes = false
+  // Here-documents that begin after this line: (delimiter, quoted, tabs cut, read by a shell).
+  var docs: List[(Str, Bool, Bool, Bool)] = []
+  while i <= n {
+    let b = if i < n { Int(bs[i]) } else { 10 }
+    if i < n && b == 92 {
+      i = if i + 2 > n { n } else { i + 2 }
+      continue
+    }
+    if b == 39 {
+      i = i + 1
+      while i < n && Int(bs[i]) != 39 { i = i + 1 }
+      if i >= n {
+        out.ok = false
+        i = n
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    if b == 34 {
+      i = i + 1
+      while i < n && Int(bs[i]) != 34 {
+        if Int(bs[i]) == 92 {
+          i = i + 2
+          continue
+        }
+        match shell_substitution(src, bs, i, true) {
+          Ok(Some((inner, next))) => {
+            out = merge_scans(out, scan_shell_at(inner, depth + 1))
+            i = next
+          }
+          Ok(None) => i = i + 1
+          Err(_) => {
+            out.ok = false
+            i = i + 1
+          }
+        }
+      }
+      if i >= n {
+        out.ok = false
+        i = n
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    if i < n {
+      match shell_substitution(src, bs, i, false) {
+        Ok(Some((inner, next))) => {
+          out = merge_scans(out, scan_shell_at(inner, depth + 1))
+          i = next
+          continue
+        }
+        Ok(None) => {}
+        Err(_) => out.ok = false
+      }
+    }
+    let prev = if i > start { Int(bs[i - 1]) } else { 32 }
+    let nx = if i + 1 < n { Int(bs[i + 1]) } else { 0 }
+    // $'..' decodes escapes: what it spells is not read here.
+    if b == 36 && nx == 39 { out.ok = false }
+    if b == 35 && (prev == 32 || prev == 9) {
+      // A comment: the command ends here, the line at its newline.
+      push_shell_cmd(out, src[start..i], piped, writes)
+      while i < n && Int(bs[i]) != 10 { i = i + 1 }
+      start = i
+      writes = false
+      continue
+    }
+    if b == 60 && nx == 60 {
+      if i + 2 < n && Int(bs[i + 2]) == 60 {
+        i = i + 3
+        continue
+      }
+      var j = i + 2
+      let cut_tabs = j < n && Int(bs[j]) == 45
+      if cut_tabs { j = j + 1 }
+      while j < n && (Int(bs[j]) == 32 || Int(bs[j]) == 9) { j = j + 1 }
+      let w0 = j
+      while j < n && !(Int(bs[j]) <= 32 || Int(bs[j]) == 59 || Int(bs[j]) == 38 || Int(bs[j]) == 124 || Int(bs[j]) == 41 || Int(bs[j]) == 62 || Int(bs[j]) == 60) { j = j + 1 }
+      let word = src[w0..j]
+      let delim = word.replace("'", "").replace("\"", "").replace("\\", "")
+      if delim == "" { out.ok = false } else { docs.push((delim, delim != word, cut_tabs, runs_a_shell(src[start..i]))) }
+      i = j
+      continue
+    }
+    if b == 62 {
+      // > f, >> f, >| f; not >&2 or > /dev/null.
+      var j = i + 1
+      if j < n && (Int(bs[j]) == 62 || Int(bs[j]) == 124) { j = j + 1 }
+      if j < n && Int(bs[j]) == 38 {
+        let k = if j + 1 < n { Int(bs[j + 1]) } else { 0 }
+        if !((k >= 48 && k <= 57) || k == 45) { writes = true }
+        i = j + 1
+        continue
+      }
+      while j < n && (Int(bs[j]) == 32 || Int(bs[j]) == 9) { j = j + 1 }
+      let rest = bs[j..n].to_str_lossy()
+      let null = rest.starts_with("/dev/null") && (rest.len() == 9 || [32, 9, 10, 59, 38, 124, 41].contains(Int(rest.bytes()[9])))
+      if !null { writes = true }
+      i = if j > i + 1 && Int(bs[j - 1]) != 32 { j } else { i + 1 }
+      continue
+    }
+    if b == 38 && nx == 62 {
+      // &> f
+      i = i + 1
+      continue
+    }
+    if b == 59 || b == 10 || b == 124 || b == 38 || b == 40 || b == 41 {
+      push_shell_cmd(out, src[start..if i < n { i } else { n }], piped, writes)
+      writes = false
+      piped = b == 124 && nx != 124
+      i = i + 1
+      while i < n && (b == 124 || b == 38 || b == 59) && (Int(bs[i]) == b || (b == 124 && Int(bs[i]) == 38)) { i = i + 1 }
+      if b == 10 && !docs.is_empty() {
+        for (delim, lit, cut_tabs, is_sh) in docs {
+          var body = StrBuilder.new()
+          var closed = false
+          while i < n && !closed {
+            var e = i
+            while e < n && Int(bs[e]) != 10 { e = e + 1 }
+            let ln = src[i..e]
+            var cmp = ln
+            while cut_tabs && cmp.starts_with("\t") { cmp = cmp[1..cmp.len()] }
+            if cmp == delim { closed = true } else {
+              body.write(ln)
+              body.write("\n")
+            }
+            i = e + 1
+          }
+          if !closed { out.ok = false }
+          let txt = body.freeze()
+          if is_sh { out = merge_scans(out, scan_shell_at(txt, depth + 1)) } else if !lit { out = merge_scans(out, scan_shell_expansions(txt, depth)) }
+        }
+        docs = []
+        if i > n { i = n + 1 }
+      }
+      start = if i < n { i } else { n }
+      continue
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn push_shell_cmd(var out: ShellScan, raw: Str, piped: Bool, writes: Bool) {
+  let t = raw.trim()
+  if t != "" { out.cmds.push(ShellCmd{text: t, piped: piped, writes: writes}) }
+}
+
+fn shell_base_name(w: Str) -> Str {
+  match w.rfind("/") {
+    Some(p) => w[p + 1..w.len()]
+    None => w
+  }
+}
+
+fn is_shell_name(w: Str) -> Bool {
+  ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(shell_base_name(w))
+}
+
+fn runs_a_shell(text: Str) -> Bool {
+  let ws = unwrap_shell_words(split_shell_words(text))
+  !ws.is_empty() && is_shell_name(ws[0])
+}
+
+const SHELL_KEYWORDS: List[Str] = ["if", "then", "else", "elif", "while", "until", "do", "{", "!"]
+
+/// The options of a command that runs the rest as a command which take a
+/// value of their own; None for any other command.
+fn wrapper_value_flags(w: Str) -> List[Str]? {
+  match w {
+    "sudo" | "doas" => Some(["-u", "-g", "-C", "-p", "-h", "-D"])
+    "env" => Some(["-u", "-C", "-S"])
+    "nice" => Some(["-n"])
+    "timeout" => Some(["-s", "-k"])
+    "stdbuf" => Some(["-i", "-o", "-e"])
+    "ionice" => Some(["-c", "-n"])
+    "xargs" => Some(["-n", "-I", "-P", "-L", "-d", "-s", "-E", "-J", "-R", "-a"])
+    "command" | "builtin" | "exec" | "nohup" | "time" | "setsid" | "caffeinate" => Some(["-a"])
+    _ => None
+  }
+}
+
+/// words without leading keywords, assignments and commands that run the
+/// rest as a command (sudo, env, timeout, xargs, ...).
+fn unwrap_shell_words(words: List[Str]) -> List[Str] {
+  var i = 0
+  let n = words.len()
+  while i < n {
+    let w = shell_base_name(words[i])
+    if SHELL_KEYWORDS.contains(words[i]) || is_env_assign_word(words[i]) {
+      i = i + 1
+      continue
+    }
+    let valued = wrapper_value_flags(w) ?? return words[i..n]
+    i = i + 1
+    while i < n && words[i].starts_with("-") {
+      i = i + if valued.contains(words[i]) { 2 } else { 1 }
+    }
+    // timeout's duration.
+    if w == "timeout" && i < n { i = i + 1 }
+    if i > n { i = n }
+  }
+  []
+}
+
+/// rm with its flags in one spelling: `rm -r -f x`, `rm -fr x` and
+/// `rm --recursive --force x` are all `rm -fr x`. "" for another command.
+fn canonical_rm(words: List[Str]) -> Str {
+  if words.is_empty() || shell_base_name(words[0]) != "rm" { return "" }
+  var rec = false
+  var force = false
+  var rest: List[Str] = []
+  var tail = ""
+  for w0 in words[1..words.len()] {
+    // A rule's `-rf*` holds the flags and the wildcard in one word.
+    let star = w0.starts_with("-") && w0.ends_with("*")
+    let w = if star { w0.trim_suffix("*") } else { w0 }
+    if star { tail = "*" }
+    if w == "--recursive" { rec = true } else if w == "--force" { force = true } else if w.starts_with("-") && !w.starts_with("--") && w.len() > 1 {
+      if w.contains("r") || w.contains("R") { rec = true }
+      if w.contains("f") { force = true }
+    } else if w != "" { rest.push(w) }
+  }
+  let flags = "${if force { "f" } else { "" }}${if rec { "r" } else { "" }}"
+  let head = if flags != "" { "rm -${flags}" } else { "rm" }
+  if rest.is_empty() { "${head}${tail}" } else { "${head}${tail} ${rest.join(" ")}" }
+}
+
+/// Every way command text can be named by a rule: as written, without its
+/// wrappers and folder, with rm's flags in one order; and those of a command
+/// it runs itself (`bash -c`, `eval`, `find -exec`).
+fn shell_cmd_forms(text: Str, depth: Int = 0) -> List[Str] {
+  var out = [text]
+  let words = split_shell_words(text)
+  let ws = unwrap_shell_words(words)
+  if ws.is_empty() { return out }
+  let bin = shell_base_name(ws[0])
+  out.push(ws.join(" "))
+  out.push(([bin] + ws[1..ws.len()]).join(" "))
+  let rm = canonical_rm(ws)
+  if rm != "" { out.push(rm) }
+  if depth >= SHELL_MAX_DEPTH { return out }
+  for inner in inner_shell_scripts(ws) {
+    out.push(inner)
+    for c in scan_shell(inner).cmds { out = out + shell_cmd_forms(c.text, depth + 1) }
+  }
+  out
+}
+
+/// The scripts a command (its words, unwrapped) hands to a shell.
+fn inner_shell_scripts(ws: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  let bin = shell_base_name(ws[0])
+  if bin == "eval" && ws.len() > 1 { out.push(ws[1..ws.len()].join(" ")) }
+  if is_shell_name(ws[0]) {
+    for i in 1..ws.len() {
+      if ws[i].starts_with("-") && !ws[i].starts_with("--") && ws[i].contains("c") && i + 1 < ws.len() {
+        out.push(ws[i + 1])
+        break
+      }
+    }
+  }
+  if bin == "find" {
+    for (i, w) in ws.indexed() {
+      if w != "-exec" && w != "-execdir" && w != "-ok" && w != "-okdir" { continue }
+      var e = i + 1
+      while e < ws.len() && ws[e] != ";" && ws[e] != "+" { e = e + 1 }
+      if e > i + 1 { out.push(ws[i + 1..e].join(" ")) }
+    }
+  }
+  out
+}
+
+/// The raw text of every simple command in cmd, with those inside
+/// `bash -c`, `eval` and `find -exec`.
+pub fn all_shell_commands(cmd: Str) -> List[Str] { shell_commands_in(cmd, 0) }
+
+fn shell_commands_in(cmd: Str, depth: Int) -> List[Str] {
+  var out: List[Str] = []
+  for c in scan_shell(cmd).cmds {
+    out.push(c.text)
+    if depth >= SHELL_MAX_DEPTH { continue }
+    let ws = unwrap_shell_words(split_shell_words(c.text))
+    if ws.is_empty() { continue }
+    for inner in inner_shell_scripts(ws) { out = out + shell_commands_in(inner, depth + 1) }
+  }
+  out
+}
+
+/// Whether a deny or ask pattern names any command in cmd.
+pub fn shell_rule_hits(pat: Str, cmd: Str) -> Bool {
+  if glob_match_rule(pat, cmd) || glob_match_rule(pat, cmd.trim()) { return true }
+  let rm_pat = canonical_rm(split_shell_words(pat))
+  for c in scan_shell(cmd).cmds {
+    for f in shell_cmd_forms(c.text) {
+      if glob_match_rule(pat, f) || (rm_pat != "" && glob_match_rule(rm_pat, f)) { return true }
+    }
+  }
+  false
+}
+
+/// The allow patterns that together cover every command in cmd ("" when they
+/// do not): each command must match one as written. After a pipe, a filter
+/// that only reads its input (head, tail, grep, wc, cut, tr) needs no rule. A
+/// redirection to a file needs a pattern that has `>`.
+pub fn shell_allowed_by(pats: List[Str], cmd: Str) -> Str {
+  for p in pats { if p.trim() == "*" { return p } }
+  let sc = scan_shell(cmd)
+  if !sc.ok || sc.cmds.is_empty() { return "" }
+  // A pattern of several commands (`cd web && npm test*`) names them all.
+  for p in pats {
+    let np = scan_shell(p).cmds.len()
+    if np > 1 && np == sc.cmds.len() && glob_match_rule(p, cmd.trim()) { return p }
+  }
+  var used = ""
+  for c in sc.cmds {
+    var text = c.text
+    for k in ["do ", "then ", "else ", "{ "] { text = text.trim_prefix(k).trim() }
+    if text == "done" || text == "fi" || text == "}" { continue }
+    var by = ""
+    for p in pats {
+      if glob_match_rule(p, text) && (!c.writes || p.contains(">")) {
+        by = p
+        break
+      }
+    }
+    if by == "" {
+      let bin = text.split(" ")[0]
+      if c.piped && !c.writes && ["head", "tail", "grep", "wc", "cut", "tr"].contains(bin) { continue }
+      return ""
+    }
+    if used == "" { used = by }
+  }
+  used
+}
+
+/// How a rule can name file p: absolute, and relative to ws when inside it,
+/// with `.` and `..` worked out.
+pub fn rule_path_forms(ws: Str, p: Str) -> List[Str] {
+  let t = p.trim()
+  if t == "" { return [] }
+  if t == "~" || t.starts_with("~/") { return [path.clean(t)] }
+  let base = ws.trim()
+  if base == "" { return [path.clean(t)] }
+  let root = path.clean(base)
+  let full = if is_abs_path(t) { path.clean(t) } else { path.clean(path.join(root, t)) }
+  if full.starts_with("${root}/") { [full[root.len() + 1..full.len()], full] } else { [full] }
+}
+
+fn fold_path_case(s: Str) -> Str {
+  // The file systems of macOS and Windows take Secret/a for secret/a.
+  if target.os == TargetOs.Darwin || target.os == TargetOs.Windows { s.to_lower() } else { s }
+}
+
+/// Whether pattern pat names file p of workspace ws.
+pub fn path_rule_matches(pat0: Str, ws: Str, p: Str, fold: Bool) -> Bool {
+  let pat = pat0.trim_prefix("./")
+  for f in rule_path_forms(ws, p) {
+    if glob_match_rule(pat, f) { return true }
+    if fold && glob_match_rule(fold_path_case(pat), fold_path_case(f)) { return true }
+  }
+  false
+}

@@ -197,9 +197,7 @@ pub fn save_remotes(fs: Fs, hxo_dir: Str, rs: List[Remote]) -> () ! Str uses fs 
   }
   let p = remotes_path(hxo_dir)
   fs.create_dir_all(hxo_dir) ?? e => return Err("${e}")
-  let _ = fs.write(p, "".bytes()).ignore_err("create remote.json")
-  let _ = fs.set_mode(p, 384).ignore_err("chmod remote.json")
-  fs.write(p, "${ambient.jobj([("remotes", ambient.jlist(vals))]).encode()}\n".bytes()) ?? e => return Err("${e}")
+  write_state_file(fs, p, "${ambient.jobj([("remotes", ambient.jlist(vals))]).encode()}\n", true) ?? e => return Err("${e}")
   Ok(())
 }
 

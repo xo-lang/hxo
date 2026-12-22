@@ -177,7 +177,7 @@ pub fn (s: DeviceState) start(secret: Str, name: Str, now_ms: Int, pubkey: Str =
   let dsecret = base64.encode(s.unguessable(secret, "secret", now_ms), base64.Base64.RawUrl)
   var nm = name.trim()
   if nm == "" { nm = "A computer" }
-  if nm.len() > 60 { nm = nm[0..60] }
+  nm = clip_utf8(nm, 60)
   let entry = DeviceCode{code: code, secret_hash: sha_hex(dsecret), name: nm, expires_ms: now_ms + DEVICE_CODE_MS, pubkey: pubkey}
   s.codes.with(fn(var cs: List[DeviceCode]) {
     var keep: List[DeviceCode] = []

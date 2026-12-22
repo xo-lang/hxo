@@ -9,6 +9,7 @@ use github.com/xo-lang/ambient
 use github.com/xo-lang/hxo/tui
 use std/http
 use std/json
+use std/task
 use std/path
 use std/time
 
@@ -77,6 +78,8 @@ struct CliParsed {
   plugins: List[ambient.StdioPluginConfig] = []
   mcps: List[McpSpec] = []
   rest: List[Str] = []
+  /// What is wrong with the flags: the command prints them and exits 2.
+  errors: List[Str] = []
   set_provider: Bool = false
   set_harness: Bool = false
   set_acp_cmd: Bool = false
@@ -118,11 +121,64 @@ struct CliParsed {
   watch_inbox: Bool = true
 }
 
-fn parse_cli_flags(args: List[Str]) -> CliParsed {
-  var p = CliParsed{cfg: HxoConfig{}}
+/// The flags that take a value: `--flag VALUE` or `--flag=VALUE`.
+const CLI_VALUE_FLAGS: List[Str] = ["--workspace", "--add-dir", "--deny-dir", "--disallow-dir", "--profile", "--session", "--resume", "--name", "--addr", "--tls-cert", "--tls-key", "--host", "--attach", "--hub", "--mode", "--provider", "-p", "--harness", "--acp-cmd", "--claude-cmd", "--claude-config-dir", "--llm", "--api", "--api-key", "--model", "--effort", "--state", "--max-turns", "--max-tokens", "--compact-budget", "--approval", "--plugin", "--mcp"]
+
+/// args with `--flag=VALUE` written as two words (`--worktree=NAME` stays
+/// one: its value is optional), up to a `--`.
+fn split_flag_values(args: List[Str]) -> List[Str] {
+  var out: List[Str] = []
   var i = 0
   while i < args.len() {
     let a = args[i]
+    if a == "--" { return out + args[i..args.len()] }
+    let eq = a.find("=") ?? -1
+    if a.starts_with("-") && eq > 0 && CLI_VALUE_FLAGS.contains(a[0..eq]) {
+      out.push(a[0..eq])
+      out.push(a[eq + 1..a.len()])
+    } else {
+      out.push(a)
+      if CLI_VALUE_FLAGS.contains(a) && i + 1 < args.len() {
+        i = i + 1
+        out.push(args[i])
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Whether a word that no rule took is a mistyped flag and not a prompt: it
+/// starts with `-` and a letter (or `--`) and holds no space.
+fn looks_like_flag(a: Str) -> Bool {
+  if !a.starts_with("-") || a.len() < 2 || a.contains(" ") || a.contains("\n") { return false }
+  let c = Int(a.bytes()[1])
+  c == 45 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fn parse_cli_flags(args0: List[Str]) -> CliParsed {
+  var p = CliParsed{cfg: HxoConfig{}}
+  let args = split_flag_values(args0)
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--" {
+      // The rest is the prompt, whatever it starts with.
+      p.rest = p.rest + args[i + 1..args.len()]
+      return p
+    }
+    if CLI_VALUE_FLAGS.contains(a) {
+      let val = flag_val(args, i)
+      if i + 1 >= args.len() || CLI_VALUE_FLAGS.contains(val) || val == "--" || (val.starts_with("--") && !val.contains(" ")) {
+        p.errors.push("${a} needs a value")
+        i = i + 1
+        continue
+      }
+      if a.starts_with("--max-") || a == "--compact-budget" {
+        if (Int.parse(val.trim()) ?? -1) < 0 { p.errors.push("${a} takes a number, not '${val}'") }
+      }
+      if a == "--mode" && !is_session_mode(val.trim()) { p.errors.push("--mode is ask, edit or plan, not '${val}'") }
+    }
     if a == "--workspace" {
       p.cfg.workspace = flag_val(args, i)
       i = i + 2
@@ -206,7 +262,7 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       p.worktree_name = a[3..a.len()].trim()
       i = i + 1
     } else if a == "--mode" {
-      p.mode = flag_val(args, i)
+      p.mode = flag_val(args, i).trim()
       p.set_mode = true
       i = i + 2
     } else if a == "--provider" || a == "-p" {
@@ -262,15 +318,15 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       p.cfg.state_dir = flag_val(args, i)
       i = i + 2
     } else if a == "--max-turns" {
-      p.cfg.max_turns = Int.parse(flag_val(args, i)) ?? 0
+      p.cfg.max_turns = Int.parse(flag_val(args, i).trim()) ?? 0
       p.set_max_turns = true
       i = i + 2
     } else if a == "--max-tokens" {
-      p.cfg.max_tokens = Int.parse(flag_val(args, i)) ?? 8192
+      p.cfg.max_tokens = Int.parse(flag_val(args, i).trim()) ?? 8192
       p.set_max_tokens = true
       i = i + 2
     } else if a == "--compact-budget" {
-      p.cfg.compact_budget_chars = Int.parse(flag_val(args, i)) ?? 176000
+      p.cfg.compact_budget_chars = Int.parse(flag_val(args, i).trim()) ?? 176000
       p.set_compact_budget = true
       i = i + 2
     } else if a == "--approval" {
@@ -313,7 +369,7 @@ fn parse_cli_flags(args: List[Str]) -> CliParsed {
       }
       i = i + 2
     } else {
-      p.rest.push(a)
+      if looks_like_flag(a) { p.errors.push("unknown flag ${a} (after -- it is part of the prompt)") } else { p.rest.push(a) }
       i = i + 1
     }
   }
@@ -354,6 +410,12 @@ pub fn anchor_path(ws: Str, p: Str) -> Str {
   let t = p.trim()
   if t == "" || is_abs_path(t) || t == "~" || t.starts_with("~/") { return t }
   path.clean(path.join(ws, t))
+}
+
+/// Prints what is wrong with cli's flags; whether anything is.
+fn refuse_bad_flags(os: Os, cli: CliParsed) -> Bool uses stdio {
+  for e in cli.errors { os.stdio.eprintln("hxo: ${e}") }
+  !cli.errors.is_empty()
 }
 
 /// parse_cli_flags, then anchor_cli_paths.
@@ -612,7 +674,7 @@ fn print_live_events(
         os.stdio.eprintln("${pal.warn}[t${ev.turn} approval_required]${pal.reset} ${ev.message}")
         // No one can answer (approvals wait with no time limit): deny now.
         let av = json.parse_value(ev.message) ?? _ => ambient.jobj([])
-        let _ = st.resolve_approval(sid, ambient.get_str(av, "id"), false, "no one is at a terminal to approve it: this run is not interactive")
+        let _ = st.resolve_approval(sid, ambient.get_str(av, "id"), false, NO_ONE_TO_APPROVE)
       }
     } else if ev.kind == "question_required" {
       flush_cli_md(os, pal, md_buf, in_code)
@@ -692,7 +754,7 @@ fn run_turn_live(
   prompt: Str,
   cfg: HxoConfig,
   interactive_approvals: Bool,
-) -> (RunOutcome, Bool) uses (clock, fs, net.dial, stdio, sync) {
+) -> (RunOutcome, Bool) uses (clock, fs, net.dial, stdio, sync, env) {
   var init_seq = 0
   match st.events_after(sid, 0) {
     Some((evs, _)) => {
@@ -729,6 +791,47 @@ fn run_turn_live(
     done.set(true)
   }
   (out, streamed.get())
+}
+
+/// Why an approval is denied in a run no one watches.
+const NO_ONE_TO_APPROVE: Str = "no one is at a terminal to approve it: this run is not interactive"
+
+/// A turn no one can answer (`hxo run --json`): each approval it asks for is
+/// denied at once, since one waits with no time limit; how many were. In
+/// `--approval pause` the turn stops at the approval instead.
+pub fn run_turn_unattended(os: Os, rt: ambient.Ambient, st: SessionStore, sid: Str, prompt: Str, cfg: HxoConfig) -> (RunOutcome, Int) uses (clock, fs, net.dial, sync, env) {
+  if cfg.approval_mode == "pause" { return (run_hxo_turn(os, rt, st, sid, prompt, cfg), 0) }
+  var cursor = 0
+  match st.events_after(sid, 0) {
+    Some((evs, _)) => { for ev in evs { if ev.seq > cursor { cursor = ev.seq } } }
+    None => {}
+  }
+  let start = cursor
+  let done = Atomic.new(false)
+  let denied = Atomic.new(0)
+  var out = RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0}
+  scope sc {
+    sc.spawn(fn() {
+      var at = start
+      while !done.get() {
+        match st.events_after(sid, at) {
+          Some((evs, _)) => {
+            for ev in evs {
+              if ev.seq > at { at = ev.seq }
+              if ev.kind != "approval_required" { continue }
+              let id = ambient.get_str(json.parse_value(ev.message) ?? _ => ambient.jobj([]), "id")
+              if st.resolve_approval(sid, id, false, NO_ONE_TO_APPROVE) == "ok" { let _ = denied.add(1) }
+            }
+          }
+          None => {}
+        }
+        os.clock.sleep(30ms)
+      }
+    })
+    out = run_hxo_turn(os, rt, st, sid, prompt, cfg)
+    done.set(true)
+  }
+  (out, denied.get())
 }
 
 fn run_with_runtime(
@@ -881,7 +984,7 @@ fn run_with_runtime(
       run_os_bridge(os, st, cfg, bridge)
     })
     sc.spawn(fn() {
-      run_subagent_bridge(os, st, bridge, cfg, sub_bridge, Some(agent_bus))
+      run_subagent_bridge(os, st, bridge, cfg, sub_bridge, Some(agent_bus), Some(rt))
     })
     sc.spawn(fn() {
       run_ext_bridge(os, ext_bridge, cfg.env, Some(st))
@@ -1066,6 +1169,7 @@ fn finish_session_worktree(os: Os, wt_opt: WorktreeHandle?) uses (proc, stdio) {
 
 fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   let cli = parse_cli(os.fs, args)
+  if refuse_bad_flags(os, cli) { return 2 }
   if !start_gate(os, cli.cfg.workspace, cli.trust, false) { return 1 }
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
@@ -1121,7 +1225,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
     }
     let t0 = os.clock.now().unix_millis()
     if json_mode {
-      let out = run_hxo_turn(os, rt, st, sid, eff_prompt, run_cfg)
+      let (out, denied) = run_turn_unattended(os, rt, st, sid, eff_prompt, run_cfg)
       let elapsed_ms = os.clock.now().unix_millis() - t0
       let payload = ambient.jobj([
         ("session_id", ambient.jstr(sid)),
@@ -1131,6 +1235,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
         ("input_tokens", ambient.jint(out.input_tokens)),
         ("output_tokens", ambient.jint(out.output_tokens)),
         ("elapsed_ms", ambient.jint(elapsed_ms)),
+        ("approvals_denied", ambient.jint(denied)),
         ("error", ambient.jstr(out.error)),
         ("final_text", ambient.jstr(out.final_text)),
       ]).encode()
@@ -2921,6 +3026,25 @@ pub struct ApprovalUi {
   pub summary: Str
   /// What to tell the agent with a denial, typed into the last row.
   pub note: Str = ""
+  /// Answers count from this time (ms): a moment after the picker opened, and
+  /// after the last key held back. Keys typed for the composer must not answer.
+  pub armed_ms: Int = 0
+}
+
+/// How long the approval picker waits before a key can allow a call.
+pub const APPROVAL_ARM_MS: Int = 700
+
+/// Whether key k is likely meant for the composer the picker opened over: any
+/// letter, digit or Enter before a is armed, and letters and digits while the
+/// composer has text. Esc and Ctrl-C (deny) and the arrows always work, as does
+/// typing the note.
+pub fn approval_key_held(a: ApprovalUi, k: tui.KeyEvent, now_ms: Int, composer_empty: Bool, on_note: Bool) -> Bool {
+  if on_note && now_ms >= a.armed_ms { return false }
+  match k {
+    tui.KeyEvent.Char(_) | tui.KeyEvent.Paste(_) => now_ms < a.armed_ms || !composer_empty
+    tui.KeyEvent.Enter => now_ms < a.armed_ms
+    _ => false
+  }
 }
 
 /// The approval picker: Yes, Yes for the session, No, and No with a note
@@ -2945,7 +3069,7 @@ pub fn build_approval_picker(a: ApprovalUi, selected: Int = 0) -> tui.PickerMenu
       tui.PickerItem{value: "note", label: "No, and tell the agent", description: note_desc, active: false},
     ],
     selected: if selected < 0 { 0 } else if selected > 4 { 4 } else { selected },
-    footer_hint: "↑/↓ navigate · Enter select · y yes · a session · p project · n no · on the last row, type · Esc deny",
+    footer_hint: "↑/↓ navigate · Enter select · y yes · n no · a session, p project (then Enter) · on the last row, type · Esc deny",
     wrap: true,
   }
 }
@@ -2991,10 +3115,9 @@ fn step_approval_key(os: Os, scr: tui.TuiScreen, pal: tui.CliPalette, a0: Approv
     tui.KeyEvent.Char(s: ch) => {
       let lc = ch.to_lower()
       if lc == "y" { return (None, Some((true, "", ""))) }
-      if lc == "a" { return (None, Some((true, "session", ""))) }
-      if lc == "p" { return (None, Some((true, "project", ""))) }
       if lc == "n" { return (None, Some((false, "", ""))) }
-      match Int.parse(ch) {
+      // A lasting permission takes a second key: the letter only selects it.
+      match Int.parse(if lc == "a" { "2" } else if lc == "p" { "3" } else { ch }) {
         Some(d) => if d >= 1 && d <= 5 {
           let _ = scr.set_picker_index(os.stdio, pal, d - 1)
           scr.set_picker(os.stdio, pal, Some(build_approval_picker(a, d - 1)))
@@ -3956,6 +4079,7 @@ fn cli_default_palette() -> tui.CliPalette {
 
 fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   let cli = parse_cli(os.fs, args)
+  if refuse_bad_flags(os, cli) { return 2 }
   if !start_gate(os, cli.cfg.workspace, cli.trust, true, !cli.no_tui) { return 1 }
   let (cfg0, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
@@ -4759,6 +4883,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     if given == "" { dargs = ["--workspace", ws] + args }
   }
   let cli = parse_cli(os.fs, dargs)
+  if refuse_bad_flags(os, cli) { return 2 }
   // A word that is no subcommand (a typo such as "stats") is refused, not
   // taken as a plain hxo daemon.
   if !cli.rest.is_empty() {
@@ -4857,10 +4982,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       return 1
     }
     defer {
-      match daemon_lock.1 {
-        Some(l) => l.unlock()
-        None => {}
-      }
+      if let Some(l) = daemon_lock.1 { l.unlock() }
     }
     let waker_alive = Atomic.new(true)
     // Computers dialing in (tunnel.xo), and what this daemon's own hub said of updates.
@@ -4972,6 +5094,17 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       // A restart ends the open streams too (server_alive), so the process
       // exits at once rather than refusing connections until they time out.
       wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { waker_alive.set(false); stopper.stop() }, if is_hub { Some(thub) } else { None }, Some(hub_rel)) })
+      // So does SIGTERM (launchd, Fly.io) or Ctrl-C: serve() then waits for the
+      // open streams, a computer's tunnel among them, which end on waker_alive.
+      wsc.spawn(fn() {
+        let stop = task.stopping()
+        while waker_alive.get() {
+          select {
+            _ = stop.recv() => waker_alive.set(false)
+            after 500ms => {}
+          }
+        }
+      })
       if hub_remote != "" {
         os.stdio.println("Hub: publishing this computer's sessions to ${hub_base(hub_url)} (remote \"${hub_remote}\")")
       }
@@ -4991,6 +5124,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
 
 fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   let cli = parse_cli(os.fs, args)
+  if refuse_bad_flags(os, cli) { return 2 }
   let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
     Ok(r) => r
     Err(e) => { os.stdio.eprintln("error: ${e}"); return 2 }
@@ -5005,6 +5139,7 @@ fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, n
 
 fn cmd_sessions(os: Os, args: List[Str]) -> Int uses (env, fs.read, stdio) {
   let cli = parse_cli(os.fs, args)
+  if refuse_bad_flags(os, cli) { return 2 }
   let state_dir = if cli.cfg.state_dir != "" { cli.cfg.state_dir } else { default_project_state_dir(os.fs, os.env, cli.cfg.workspace) }
   let pal = tui.CliPalette{
     ansi: os.stdio.stdout_is_tty(),
@@ -5246,12 +5381,9 @@ fn cmd_init(os: Os, args: List[Str]) -> Int uses (env, fs, proc, stdio, sync) {
   if parent != "" && parent != "." {
     let _ = os.fs.create_dir_all(parent).ignore_err("mkdir init config parent")
   }
-  match os.fs.write(target_path, cfg_json.bytes()) {
+  match write_state_file(os.fs, target_path, cfg_json, !is_project) {
     Ok(_) => {}
     Err(e) => { os.stdio.eprintln("error: write ${target_path}: ${e}"); return 1 }
-  }
-  if !is_project {
-    let _ = os.proc.cmd("chmod", ["600", target_path]).output().ignore_err("chmod config")
   }
   os.stdio.println("Wrote ${target_path}")
   os.stdio.println("  API key: ${key_hint}")

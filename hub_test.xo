@@ -1,0 +1,132 @@
+// A hub with several computers: each answers only for itself, and a request
+// reaches the computer it names or none.
+use github.com/xo-lang/ambient
+use std/http
+use std/json
+use std/testing
+
+fn post_as(device: Str, p: Str, body: Str) -> http.Request {
+  let r = http.new_request("POST", "http://127.0.0.1${p}", {"Host": "127.0.0.1"}, body.bytes())
+  if device == "" { r } else { r.with_header(DEVICE_HEADER, device) }
+}
+
+test "a computer answers, notifies and closes only its own tunnel, and its headers are checked" uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let h = new_tunnel_hub()
+    var r = http.router()
+    mount_tunnel_routes(o, r, h, None)
+    let a = h.add("laptop", "dev-a")
+    let _b = h.add("other", "dev-b")
+    let got: Mutex[http.Response?] = Mutex.new(None)
+    scope sc {
+      sc.spawn(fn() {
+        let resp = tunnel_call(h, a, "GET", "/x", "", {}, b"", 5s)
+        got.with(fn(var g: http.Response?) { g = Some(resp) })
+      })
+      let ev = json.parse_value(a.outbox.recv() ?? fault("no request")) ?? e => fault("${e}")
+      let p = "/tunnel/${a.key}/reply/${ambient.get_str(ev, "rid")}?kind=full"
+      let body = "{\"status\":200,\"headers\":{\"content-type\":\"text/html\",\"Set-Cookie\":\"s=1\",\"Content-Security-Policy\":\"default-src *\",\"Location\":\"//evil\"},\"body\":\"aGk=\"}"
+      for d in ["dev-b", ""] {
+        expect(r.call(post_as(d, p, body)).status) == 410
+        expect(r.call(post_as(d, "/tunnel/${a.key}/notify", "{}")).status) == 410
+        let _ = r.call(post_as(d, "/tunnel/${a.key}/close", ""))
+        expect((a.alive.get(), h.find(a.key).is_some())) == (true, true)
+      }
+      expect(r.call(post_as("dev-a", p, body)).status) == 200
+    }
+    let resp = got.with(fn(g: http.Response?) -> http.Response? { g }) ?? fault("no answer")
+    expect((resp.status, resp.body.to_str_lossy())) == (200, "hi")
+    expect(resp.headers.get("Content-Type")) == Some("text/html")
+    expect(resp.headers.get("Set-Cookie").is_none() && resp.headers.get("Location").is_none()) == true
+    let csp = resp.headers.get("Content-Security-Policy") ?? ""
+    expect(csp.contains("sandbox") && !csp.contains("*")) == true
+    let _ = r.call(post_as("dev-a", "/tunnel/${a.key}/close", ""))
+    expect(h.find(a.key).is_none()) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+/// Answers t's session list with ids until its outbox closes.
+fn list_sessions_as(t: Tunnel, ids: List[Str]) uses sync {
+  var rs: List[json.Value] = []
+  for id in ids { rs.push(ambient.jobj([("id", ambient.jstr(id))])) }
+  let rows = ambient.jlist(rs).encode()
+  while true {
+    let raw = t.outbox.recv() ?? return
+    let rid = ambient.get_str(json.parse_value(raw) ?? _ => ambient.jobj([]), "rid")
+    match t.pending.with(fn(m: Map[Str, Chan[TunnelMsg]]) -> Chan[TunnelMsg]? { m.get(rid) }) {
+      Some(ch) => ch.send(TunnelMsg{kind: "full", status: 200, body: rows.bytes()})
+      None => {}
+    }
+  }
+}
+
+test "a session stays with the computer that has it when another lists its id" uses (clock, sync) {
+  let h = new_tunnel_hub()
+  let thief = h.add("thief", "dev-t")
+  let mine = h.add("mine", "dev-m")
+  h.claim_owned(mine, "blank")
+  mine.owned.with(fn(var o: List[Str]) { o.push("s1") })
+  scope sc {
+    sc.spawn(fn() { list_sessions_as(thief, ["s1", "s2", "blank"]) })
+    sc.spawn(fn() { list_sessions_as(mine, ["s1", "s2"]) })
+    let rows = h.refresh_owned()
+    expect(rows.len()) == 2
+    thief.outbox.close()
+    mine.outbox.close()
+  }
+  for (sid, want) in [("s1", "dev-m"), ("blank", "dev-m"), ("s2", "dev-t")] {
+    match h.owner_of(sid, 0, false) {
+      Some(t) => expect((sid, t.id)) == (sid, want)
+      None => fault("no owner for ${sid}")
+    }
+  }
+}
+
+test "a computer is named by its device id; no name is an answer only when one is connected" {
+  let h = new_tunnel_hub()
+  let id = fn(q: Str, any: Bool) -> Str {
+    match h.machine(q, any) {
+      Some(t) => t.id
+      None => ""
+    }
+  }
+  expect(id("", true)) == ""
+  let _ = h.add("laptop", "dev-a")
+  expect((id("", false), id("dev-a", false), id("laptop", false))) == ("dev-a", "dev-a", "dev-a")
+  // It dialed again before its old connection ended: still one computer.
+  let again = h.add("laptop", "dev-a")
+  expect(id("", false)) == "dev-a"
+  expect((h.machine("dev-a") ?? fault("none")).key) == again.key
+  let _ = h.add("laptop", "dev-b")
+  expect((id("", false), id("laptop", false), id("t1", false), id("gone", true))) == ("", "", "", "")
+  expect(id("", true) != "") == true
+}
+
+test "a hub refuses a change that names no computer when several are connected" uses (clock, env, fs, net.dial, proc, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let base = canonicalize_path(o.fs, "/tmp") + "/hxo_hub_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(base)?
+    defer { let _ = o.fs.remove_all(base).ignore_err("cleanup") }
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(8)
+    let st = new_session_store(base, base)
+    let cfg = HxoConfig{workspace: base}
+    let h = new_tunnel_hub()
+    let hub = build_daemon_router(o, rt, st, cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, Some(h), None, None, None, true)
+    let send = fn(method: Str, p: Str, body: Str) -> Int {
+      hub.call(http.new_request(method, "http://127.0.0.1${p}", {"Host": "127.0.0.1", "Authorization": "Bearer tok", "Content-Type": "application/json"}, body.bytes())).status
+    }
+    expect(send("POST", "/sessions", "{}")) == 503
+    let a = h.add("one", "dev-a")
+    let b = h.add("two", "dev-b")
+    for (m, p) in [("POST", "/sessions"), ("DELETE", "/projects/p1"), ("DELETE", "/terminals/x"), ("POST", "/terminals/x/input")] {
+      if send(m, p, "{}") != 409 { fault("${m} ${p} did not ask which computer") }
+    }
+    expect(send("DELETE", "/terminals/x?machine=t1", "")) == 503
+    expect((a.outbox.len(), b.outbox.len())) == (0, 0)
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

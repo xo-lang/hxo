@@ -596,24 +596,21 @@ fn find_tag_ci(s_lo: Str, needle: Str, start: Int) -> Int? {
 }
 
 fn strip_html_blocks(raw: Str, tag: Str) -> Str {
-  var cur = raw
   let open_tag = "<${tag}"
   let close_tag = "</${tag}>"
+  let lo = ascii_lower(raw)
+  var out = StrBuilder.new()
+  var from = 0
   while true {
-    let lo = cur.to_lower()
-    match lo.find(open_tag) {
-      Some(p1) => {
-        match find_tag_ci(lo, close_tag, p1 + open_tag.len()) {
-          Some(p2) => {
-            cur = cur[0..p1] + " " + cur[p2 + close_tag.len()..cur.len()]
-          }
-          None => break
-        }
-      }
-      None => break
-    }
+    let p1 = find_tag_ci(lo, open_tag, from) ?? break
+    let p2 = find_tag_ci(lo, close_tag, p1 + open_tag.len()) ?? break
+    out.write(raw[from..p1])
+    out.write(" ")
+    from = p2 + close_tag.len()
   }
-  cur
+  if from == 0 { return raw }
+  out.write(raw[from..raw.len()])
+  out.freeze()
 }
 
 /// Removes `<!-- ... -->` comments (their text can hold `>`, which the tag
@@ -744,7 +741,7 @@ fn exec_web_fetch_now(net: Net, args: json.Value) -> Str uses net.dial {
 /// page without <nav>, <header>, <footer> and <aside>; "" when none of those
 /// narrows it.
 pub fn html_main_part(raw: Str) -> Str {
-  let lo = raw.to_lower()
+  let lo = ascii_lower(raw)
   for tag in ["main", "article"] {
     match lo.find("<${tag}") {
       Some(a) => {

@@ -764,7 +764,7 @@ pub fn parse_openai_response(raw: Str) -> LlmReply ! Str {
         let fn_o = tc.get("function") ?? ambient.jobj([])
         let id0 = ambient.get_str(tc, "id")
         let arg_v = match fn_o.get("arguments") {
-          Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => ambient.jobj([])
+          Some(json.Value.Str(s)) => call_args(s)
           Some(other) => other
           None => ambient.jobj([])
         }
@@ -857,7 +857,7 @@ pub fn parse_responses_response(raw: Str) -> LlmReply ! Str {
           let cid0 = ambient.get_str(it, "call_id")
           let cid = if cid0 != "" { cid0 } else { ambient.get_str(it, "id") }
           let arg_v = match it.get("arguments") {
-            Some(json.Value.Str(s)) => json.parse_value(s) ?? _ => ambient.jobj([])
+            Some(json.Value.Str(s)) => call_args(s)
             Some(other) => other
             None => ambient.jobj([])
           }
@@ -905,7 +905,26 @@ struct SseBlock {
   data: Str = ""
 }
 
+/// A call's arguments. Text that is not a JSON object becomes one with
+/// BAD_ARGS_KEY, which check_tool_call refuses: run with {} instead, a tool
+/// would do something the model did not ask for.
+pub const BAD_ARGS_KEY: Str = "_unreadable_arguments"
+
+fn call_args(raw: Str) -> json.Value {
+  let t = raw.trim()
+  if t == "" || t == "null" { return ambient.jobj([]) }
+  match json.parse_value(t) {
+    Ok(json.Value.Object(ps)) => ambient.jobj(ps)
+    _ => ambient.jobj([(BAD_ARGS_KEY, ambient.jstr(truncate_head_tail(t, 400)))])
+  }
+}
+
+/// A stream that ended without its last event: the reply is a part of one
+/// (retried, as a failed connection: is_retryable_llm_error).
+pub const CUT_OFF_ERR: Str = "LLM stream cut off: the connection closed before the reply was complete"
+
 struct AnthSseState {
+  done: Bool = false
   blocks: Map[Int, SseBlock] = {}
   order: List[Int] = []
   in_tok: Int = 0
@@ -991,10 +1010,14 @@ fn (var p: AnthSseState) feed(line: Str) -> (Str, Str) ! Str {
     }
     return Ok(("", ""))
   }
+  if et == "message_stop" { p.done = true }
   if et == "message_delta" {
     let d = v.get("delta") ?? ambient.jobj([])
     let sr = ambient.get_str(d, "stop_reason")
-    if sr != "" { p.stop_reason = sr }
+    if sr != "" {
+      p.stop_reason = sr
+      p.done = true
+    }
     let u = v.get("usage") ?? ambient.jobj([])
     let it = ambient.get_int(u, "input_tokens", 0) + ambient.get_int(u, "cache_read_input_tokens", 0) + ambient.get_int(u, "cache_creation_input_tokens", 0)
     if it > 0 { p.in_tok = it }
@@ -1025,7 +1048,7 @@ fn (p: AnthSseState) finish() -> LlmReply {
             raw.push(ambient.jobj([("type", ambient.jstr("text")), ("text", ambient.jstr(b.text))]))
           }
         } else if b.kind == "tool_use" {
-          let iv = if b.input_json.trim() != "" { json.parse_value(b.input_json) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
+          let iv = call_args(b.input_json)
           let tu = ToolUse{id: if b.id != "" { b.id } else { "tc_${ord + 1}" }, name: b.name, input: iv}
           calls.push(tu)
           raw.push(ambient.jobj([("type", ambient.jstr("tool_use")), ("id", ambient.jstr(tu.id)), ("name", ambient.jstr(tu.name)), ("input", tu.input)]))
@@ -1046,6 +1069,7 @@ struct OaToolAcc {
 }
 
 struct OaSseState {
+  done: Bool = false
   thinking: Str = ""
   text: Str = ""
   /// Accumulated calls by slot; a slot is the call's position in order.
@@ -1065,6 +1089,7 @@ fn (var p: OaSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
   let tr = line.trim()
   if !tr.starts_with("data:") { return Ok([]) }
   let payload = tr[5..tr.len()].trim()
+  if payload == "[DONE]" { p.done = true }
   if payload == "" || payload == "[DONE]" { return Ok([]) }
   let v = json.parse_value(payload) ?? _ => return Ok([])
   match v.get("error") {
@@ -1089,6 +1114,7 @@ fn (var p: OaSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
   }
   let fin = ambient.get_str(choice, "finish_reason")
   if fin != "" {
+    p.done = true
     p.stop_reason = if fin == "length" { "max_tokens" } else if fin == "tool_calls" { "tool_use" } else { fin }
   }
   let delta = choice.get("delta") ?? ambient.jobj([])
@@ -1155,7 +1181,7 @@ fn (p: OaSseState) finish() -> LlmReply {
   for (ord, idx) in p.order.indexed() {
     match p.tools.get(idx) {
       Some(acc) => {
-        let iv = if acc.args.trim() != "" { json.parse_value(acc.args) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
+        let iv = call_args(acc.args)
         calls.push(ToolUse{id: if acc.id != "" { acc.id } else { "tc_${ord + 1}" }, name: acc.name, input: iv, extra_json: acc.extra})
       }
       None => {}
@@ -1172,6 +1198,7 @@ struct RespToolAcc {
 }
 
 struct ResponsesSseState {
+  done: Bool = false
   response_id: Str = ""
   thinking: Str = ""
   text: Str = ""
@@ -1266,6 +1293,7 @@ fn (var p: ResponsesSseState) feed(line: Str) -> List[(Str, Str)] ! Str {
     return Ok([])
   }
   if et == "response.completed" || et == "response.incomplete" {
+    p.done = true
     if et == "response.incomplete" {
       p.stop_reason = "max_tokens"
     }
@@ -1312,7 +1340,7 @@ fn (p: ResponsesSseState) finish() -> LlmReply {
   for (ord, idx) in p.order.indexed() {
     match p.tools.get(idx) {
       Some(acc) => {
-        let iv = if acc.args.trim() != "" { json.parse_value(acc.args) ?? _ => ambient.jobj([]) } else { ambient.jobj([]) }
+        let iv = call_args(acc.args)
         let cid = if acc.call_id != "" { acc.call_id } else if acc.item_id != "" { acc.item_id } else { "tc_${ord + 1}" }
         calls.push(ToolUse{id: cid, name: acc.name, input: iv})
       }
@@ -1528,6 +1556,7 @@ pub fn call_llm[fx: Effects](
       let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
       for d in p.feed(ln)? { on_delta(d.0, d.1) }
     }
+    if !p.done { return Err(CUT_OFF_ERR) }
     var out = p.finish()
     out.compression_fallback = comp_fallback
     return Ok(out)
@@ -1559,6 +1588,7 @@ pub fn call_llm[fx: Effects](
       let ln = if raw_ln.ends_with("\r") { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
       for d in p.feed(ln)? { on_delta(d.0, d.1) }
     }
+    if !p.done { return Err(CUT_OFF_ERR) }
     var out = p.finish()
     out.compression_fallback = comp_fallback
     return Ok(out)
@@ -1591,6 +1621,7 @@ pub fn call_llm[fx: Effects](
     let (dk, dv) = p.feed(ln)?
     if dk != "" { on_delta(dk, dv) }
   }
+  if !p.done { return Err(CUT_OFF_ERR) }
   var out = p.finish()
   out.compression_fallback = comp_fallback
   Ok(out)

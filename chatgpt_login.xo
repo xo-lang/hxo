@@ -101,8 +101,7 @@ pub fn save_chatgpt_auth(fs: Fs, home: Str, a: ChatgptAuth) -> () ! Str uses fs 
   if home == "" { return Err("HOME is not set") }
   let p = chatgpt_auth_path(home)
   let _ = fs.create_dir_all(path.dir(p)).ignore_err("mkdir ~/.hxo")
-  fs.write(p, encode_chatgpt_auth(a).bytes()) ?? e => return Err("save ${p}: ${e}")
-  let _ = fs.set_mode(p, 0o600).ignore_err("chmod chatgpt-auth.json")
+  write_state_file(fs, p, encode_chatgpt_auth(a), true) ?? e => return Err("save ${p}: ${e}")
   Ok(())
 }
 

@@ -671,7 +671,8 @@ pub fn apply_profile_doc_defaults(
   }
   if doc.has_models_strict { cfg.models_strict = doc.models_strict }
   if doc.has_effort { cfg.effort = doc.effort }
-  if doc.has_mode { mode = doc.mode }
+  // A mode hxo does not know (a typo) is ask, never the open edit mode.
+  if doc.has_mode { mode = if is_session_mode(doc.mode) { doc.mode } else { "ask" } }
   if doc.has_max_turns { cfg.max_turns = doc.max_turns }
   if doc.has_max_tokens { cfg.max_tokens = doc.max_tokens }
   if doc.has_compact_budget_chars { cfg.compact_budget_chars = doc.compact_budget_chars }
@@ -1474,14 +1475,27 @@ fn read_or_empty_config_obj(fs: Fs, cfg_path: Str) -> json.Value uses fs.read {
   }
 }
 
+/// The config file as an object, to change and save. {} when there is none;
+/// an error when it cannot be read as one: saving over it would drop every
+/// setting in it, API keys included, for one missing comma.
+fn config_obj_to_save(fs: Fs, cfg_path: Str) -> json.Value ! Str uses fs.read {
+  if !(fs.exists(cfg_path) ?? e => return Err("read ${cfg_path}: ${e}")) { return Ok(ambient.jobj([])) }
+  let raw = fs.read_text(cfg_path) ?? e => return Err("read ${cfg_path}: ${e}")
+  if raw.trim() == "" { return Ok(ambient.jobj([])) }
+  match json.parse_value(raw) {
+    Ok(json.Value.Object(es)) => Ok(ambient.jobj(es))
+    Ok(_) => Err("${cfg_path} is not a JSON object; nothing was saved. Fix the file, then try again")
+    Err(e) => Err("${cfg_path} is not valid JSON (${e}); nothing was saved. Fix the file, then try again")
+  }
+}
+
 fn write_global_config_obj(fs: Fs, proc: Proc, cfg_path: Str, obj: json.Value) -> () ! Str uses (fs, proc) {
   let parent = path.dir(cfg_path)
   if parent != "" && parent != "." {
     let _ = fs.create_dir_all(parent).ignore_err("mkdir global config parent")
   }
   let text = "${pretty_json_val(obj, 0)}\n"
-  fs.write(cfg_path, text.bytes()) ?? e => return Err("write ${cfg_path}: ${e}")
-  let _ = proc.cmd("chmod", ["600", cfg_path]).output().ignore_err("chmod config 600")
+  write_state_file(fs, cfg_path, text, true) ?? e => return Err("write ${cfg_path}: ${e}")
   Ok(())
 }
 
@@ -1501,7 +1515,7 @@ pub fn save_global_login_config(
   extra_env: Map[Str, Str] = {},
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   let existing_prov = ambient.get_str(root, "provider").trim()
   let existing_url = ambient.get_str(root, "llm_url").trim()
   let should_set_default = set_default || (existing_prov == "" && existing_url == "") || existing_prov == preset.name
@@ -1590,7 +1604,7 @@ pub fn save_global_logout_config(
   clear_direct: Bool = true,
 ) -> (Str, Bool) ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   var removed = false
   if clear_direct {
     match root.get("api_key") {
@@ -1632,7 +1646,7 @@ pub fn save_global_models_config(
   models_list: List[Str],
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   if cfg.provider.trim() != "" {
     root = json_obj_set(root, "provider", ambient.jstr(cfg.provider.trim()))
   }
@@ -1665,7 +1679,7 @@ pub fn save_global_models_config(
 /// Sets one top-level key in ~/.hxo/config.json, keeping the rest.
 pub fn save_global_config_value(fs: Fs, proc: Proc, home_dir: Str, key: Str, val: json.Value) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   root = json_obj_set(root, key, val)
   write_global_config_obj(fs, proc, cfg_path, root)?
   Ok(cfg_path)
@@ -1675,7 +1689,7 @@ pub fn save_global_config_value(fs: Fs, proc: Proc, home_dir: Str, key: Str, val
 /// in the config file at `cfg_path` (global ~/.hxo/config.json or the
 /// project's .hxo/config.json).
 pub fn save_tool_permission(fs: Fs, proc: Proc, cfg_path: Str, tool: Str, level: Str) -> () ! Str uses (fs, proc) {
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   var perms: List[(Str, json.Value)] = []
   match root.get("tool_permissions") {
     Some(json.Value.Object(es)) => {
@@ -1698,7 +1712,7 @@ pub fn save_global_effort_config(
   effort: Str,
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = global_config_path(home_dir)?
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   root = json_obj_set(root, "effort", ambient.jstr(effort.trim()))
   write_global_config_obj(fs, proc, cfg_path, root)?
   Ok(cfg_path)
@@ -1893,7 +1907,7 @@ pub fn save_mcp_config(
   spec: McpSpec,
 ) -> Str ! Str uses (fs, proc) {
   let cfg_path = mcp_config_path_for_scope(workspace, home_dir, scope)?
-  var root = read_or_empty_config_obj(fs, cfg_path)
+  var root = config_obj_to_save(fs, cfg_path)?
   var next_list: List[json.Value] = []
   var replaced = false
   match root.get("mcps") {
@@ -1916,7 +1930,7 @@ pub fn save_mcp_config(
   let sc = scope.trim().to_lower()
   if sc == "project" || sc == "local" {
     let text = "${pretty_json_val(root, 0)}\n"
-    fs.write(cfg_path, text.bytes()) ?? e => return Err("write ${cfg_path}: ${e}")
+    write_state_file(fs, cfg_path, text) ?? e => return Err("write ${cfg_path}: ${e}")
   } else {
     write_global_config_obj(fs, proc, cfg_path, root)?
   }
@@ -1981,7 +1995,7 @@ pub fn remove_mcp_config(
     if found {
       if sc == "project" || sc == "local" {
         let text = "${pretty_json_val(root, 0)}\n"
-        fs.write(cfg_path, text.bytes()) ?? e => return Err("write ${cfg_path}: ${e}")
+        write_state_file(fs, cfg_path, text) ?? e => return Err("write ${cfg_path}: ${e}")
       } else {
         write_global_config_obj(fs, proc, cfg_path, root)?
       }

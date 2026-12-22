@@ -1,0 +1,191 @@
+// Nothing the person has is lost: files that are not text, the history when a
+// compaction fails, replies cut off, and state files.
+use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/tui
+use std/http
+use std/json
+use std/testing
+
+fn tmp_dir(o: Os, name: Str) -> Str ! Error uses (clock, fs) {
+  let d = canonicalize_path(o.fs, "/tmp") + "/hxo_data_${name}_${o.clock.now().unix_millis()}"
+  o.fs.create_dir_all(d)?
+  Ok(d)
+}
+
+test "a file that is not UTF-8 is not edited as text, and rewind gives its bytes back" uses (clock, env, fs, net, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = tmp_dir(o, "bytes")?
+    defer { let _ = o.fs.remove_all(ws).ignore_err("cleanup") }
+    let latin = b"caf\xe9 one\nna\xefve two\n"
+    o.fs.write("${ws}/l.txt", latin)?
+    let st = new_session_store("${ws}/state")
+    let s = st.create_session(o.clock, ws, "edit")
+    let edit = ambient.jobj([("file_path", ambient.jstr("l.txt")), ("old_string", ambient.jstr("one")), ("new_string", ambient.jstr("1"))])
+    let out = exec_edit_file(o.fs, o.env, st, s.id, 1, ws, edit, [])
+    expect(out.starts_with("error") && out.contains("UTF-8")) == true
+    expect(o.fs.read("${ws}/l.txt")?) == latin
+    let _ = exec_write_file(o.fs, o.env, st, s.id, 1, ws, ambient.jobj([("file_path", ambient.jstr("l.txt")), ("content", ambient.jstr("new"))]), [])
+    let _ = exec_write_file(o.fs, o.env, st, s.id, 1, ws, ambient.jobj([("file_path", ambient.jstr("made.txt")), ("content", ambient.jstr("x"))]), [])
+    // Through the session file, as after a restart.
+    let back = decode_session_value(encode_session_value(st.get_session(s.id) ?? fault("no session")))
+    let bridge = new_os_bridge()
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, HxoConfig{workspace: ws}, bridge) })
+      expect(bridge.rewind_files(ws, back.snapshots) ?? e => fault("${e}")) == 2
+      bridge.stop()
+    }
+    expect(o.fs.read("${ws}/l.txt")?) == latin
+    expect(o.fs.exists("${ws}/made.txt")?) == false
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "compaction: an outage, a cancel or an empty summary leaves the history alone" {
+  var ms: List[ChatMsg] = []
+  for i in 0..8 { ms.push(ChatMsg{role: if i % 2 == 0 { "user" } else { "assistant" }, content: ambient.jstr("message ${i}")}) }
+  let cfg = HxoConfig{api_format: "openai", model: "x"}
+  let how = fn(err: Str, snippets: Bool) -> Str {
+    let (out, h, _) = checkpoint_compact(cfg, ms, 2, "", fn(_c: HxoConfig, _m: List[ChatMsg]) -> LlmReply ! Str {
+      if err == "" { Ok(LlmReply{thinking: "", text: " ", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: "end_turn"}) } else { Err(err) }
+    }, snippets)
+    if h == "" { expect(out.len()) == ms.len() }
+    h
+  }
+  for e in ["", "LLM HTTP 503: busy", "canceled", "LLM HTTP 400: no"] { expect((e, how(e, false))) == (e, "") }
+  // The context no longer fits: snippets, but not for something that passes.
+  expect((how("LLM HTTP 503: busy", true), how("canceled", true), how("LLM HTTP 400: too long", true))) == ("", "", "snippets")
+}
+
+test "a stream that ends early is an error to retry, a whole one a reply" uses (net.listen, net.dial, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let body = Mutex.new("")
+    var r = http.router()
+    for p in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+      r.handle("POST ${p}", fn(_req: http.Request) -> http.Response ! Str {
+        Ok(http.text(200, body.with(fn(b: Str) -> Str { b })).with_header("Content-Type", "text/event-stream"))
+      })
+    }
+    let ln = o.net.listen("127.0.0.1:0")?
+    let stopper = http.stopper()
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("stop") })
+      for (fmt, part, end) in [
+        ("anthropic", "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n", "data: {\"type\":\"message_stop\"}\n\n"),
+        ("openai", "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n", "data: [DONE]\n\n"),
+        ("responses", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n", "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\"}}\n\n"),
+      ] {
+        let cfg = HxoConfig{llm_url: "http://${ln.addr()}/v1", api_format: fmt, model: "m", stream: true}
+        let ask = fn() -> LlmReply ! Str { call_llm(o.net, cfg, "", "", [ChatMsg{role: "user", content: ambient.jstr("q")}], [], 0, fn(_k: Str, _t: Str) {}) }
+        body.with(fn(var b: Str) { b = part })
+        match ask() {
+          Ok(_) => fault("${fmt}: a cut reply was taken as whole")
+          Err(e) => expect((e, is_retryable_llm_error(e))) == (CUT_OFF_ERR, true)
+        }
+        body.with(fn(var b: Str) { b = part + end })
+        let whole = ask() ?? e => fault("${fmt}: ${e}")
+        expect(whole.text) == "half"
+      }
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a call whose arguments are not whole JSON is refused, not run with none" uses sync {
+  let rep = parse_openai_response("{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf bu\"}},{\"id\":\"d\",\"function\":{\"name\":\"Ls\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}") ?? e => fault(e)
+  let rt = ambient.new_ambient({"mode": "yolo"})
+  let decide = fn(inp: json.Value) -> Str { ambient.get_str(check_tool_call(rt, ambient.jobj([("tool", ambient.jstr("Bash")), ("input", inp), ("decision", ambient.jstr("allow"))])), "decision") }
+  expect((decide(rep.calls[0].input), decide(rep.calls[1].input))) == ("deny", "allow")
+}
+
+test "config: one bad comma does not cost the rest; saved whole, private, through a link" uses (clock, env, fs, net, proc, sync) {
+  if is_windows() { return }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let home = tmp_dir(o, "cfg")?
+    defer { let _ = o.fs.remove_all(home).ignore_err("cleanup") }
+    let p = global_config_path(home) ?? e => fault(e)
+    let _ = save_global_config_value(o.fs, o.proc, home, "effort", ambient.jstr("low")) ?? e => fault(e)
+    expect(o.proc.cmd("ls", ["-l", p]).output()?.stdout.to_str_lossy().starts_with("-rw-------")) == true
+    // A link to a dotfiles repository stays a link.
+    o.fs.rename(p, "${home}/real.json")?
+    o.fs.symlink("${home}/real.json", p)?
+    let _ = save_global_config_value(o.fs, o.proc, home, "model", ambient.jstr("m")) ?? e => fault(e)
+    expect(o.fs.read_link(p)?.is_some()) == true
+    let both = o.fs.read_text("${home}/real.json")?
+    expect(both.contains("low") && both.contains("\"m\"")) == true
+    let bad = "{\"api_key\": \"k\",, \"model\": \"m\"}"
+    o.fs.write(p, bad.bytes())?
+    expect(save_global_config_value(o.fs, o.proc, home, "effort", ambient.jstr("high")).is_err()) == true
+    expect(o.fs.read_text(p)?) == bad
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a session is on disk after each step, not only at the turn's end" uses (clock, env, fs, net, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = tmp_dir(o, "steps")?
+    defer { let _ = o.fs.remove_all(ws).ignore_err("cleanup") }
+    o.fs.write("${ws}/a.txt", "file body\n".bytes())?
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let st = new_session_store("${ws}/state")
+    let bridge = new_os_bridge()
+    let calls = Atomic.new(0)
+    let sid = Mutex.new("")
+    let seen: Mutex[List[Str]] = Mutex.new([])
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(_req: http.Request) -> http.Response ! Str uses (fs.read, sync) {
+      let disk = o.fs.read_text(st.session_file_path(sid.with(fn(x: Str) -> Str { x }))) ?? _ => ""
+      seen.with(fn(var xs: List[Str]) { xs.push(disk) })
+      if calls.add(1) == 1 { Ok(use_tool("t1", "Read", file_in("a.txt"))) } else { Ok(say("done")) }
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let stopper = http.stopper()
+    let cfg = HxoConfig{llm_url: "http://${ln.addr()}/v1", workspace: ws, stream: false, max_turns: 4}
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("stop") })
+      let _ = rt.mount(readonly_tools_plugin(bridge)) ?? e => fault("${e}")
+      let s = st.create_session(o.clock, ws, "edit")
+      sid.with(fn(var x: Str) { x = s.id })
+      let out = run_hxo_turn(o, rt, st, s.id, "look at a.txt", cfg)
+      expect(out.error) == ""
+      stopper.stop()
+      bridge.stop()
+      rt.shutdown()
+    }
+    let disk = seen.with(fn(xs: List[Str]) -> List[Str] { xs })
+    expect(disk.len()) == 2
+    expect((disk[0].contains("look at a.txt"), disk[1].contains("file body"))) == (true, true)
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "typing for the composer does not answer an approval" {
+  let a = ApprovalUi{aid: "a", tool: "Bash", summary: "", armed_ms: 1000}
+  let y = tui.KeyEvent.Char("y")
+  let held = fn(k: tui.KeyEvent, now: Int, empty: Bool) -> Bool { approval_key_held(a, k, now, empty, false) }
+  expect((held(y, 999, true), held(tui.KeyEvent.Enter, 999, true), held(y, 5000, false))) == (true, true, true)
+  expect((held(y, 1000, true), held(tui.KeyEvent.Enter, 1000, false), held(tui.KeyEvent.Esc, 0, false))) == (false, false, false)
+  expect(approval_key_held(a, y, 2000, false, true)) == false
+}
+
+test "a lasting permission needs Enter after its letter" uses (stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let pal = tui.CliPalette{}
+    let scr = tui.new_tui_screen(24, 80, "edit")
+    let a = ApprovalUi{aid: "a", tool: "Bash", summary: ""}
+    for (key, want) in [("a", "session"), ("p", "project")] {
+      scr.set_picker(o.stdio, pal, Some(build_approval_picker(a, 0)))
+      let (open, none) = step_approval_key(o, scr, pal, a, tui.KeyEvent.Char(key))
+      expect((open.is_some(), none.is_none())) == (true, true)
+      let (_, got) = step_approval_key(o, scr, pal, a, tui.KeyEvent.Enter)
+      expect(got) == Some((true, want, ""))
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

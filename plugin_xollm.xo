@@ -24,6 +24,12 @@ pub struct XollmPidRecord {
   pub model_dir: Str
   pub addr: Str
   pub started_ms: Int = 0
+  /// When the process started, as ps prints it: the PID names this process
+  /// only while the two agree (PIDs are used again).
+  pub start_id: Str = ""
+  /// The hxo that started it, and that process's own start.
+  pub owner_pid: Int = 0
+  pub owner_start_id: Str = ""
 } derive Json
 
 /// Result returned when ensuring a local model is running.
@@ -316,6 +322,29 @@ fn pid_is_alive(proc: Proc, pid: Int) -> Bool uses proc {
   }
 }
 
+/// One ps column for pid (POSIX ps, in the C locale and UTC so two reads
+/// agree), or "".
+fn ps_field(proc: Proc, pid: Int, field: Str) -> Str uses proc {
+  if pid <= 0 || is_windows() { return "" }
+  match proc.cmd("ps", ["-o", "${field}=", "-p", "${pid}"]).set_env("LC_ALL", "C").set_env("TZ", "UTC").output() {
+    Ok(o) => if o.code == 0 { o.stdout.to_str_lossy().trim() } else { "" }
+    Err(_) => ""
+  }
+}
+
+/// Whether rec's PID is still the xollm it was written for. A record from an
+/// hxo that did not write start_id is matched by its command line.
+pub fn xollm_record_is_live(proc: Proc, rec: XollmPidRecord) -> Bool uses proc {
+  if !pid_is_alive(proc, rec.pid) { return false }
+  if rec.start_id != "" { return ps_field(proc, rec.pid, "lstart") == rec.start_id }
+  ps_field(proc, rec.pid, "command").contains("xollm")
+}
+
+/// Whether another hxo that is still running started rec's process.
+fn xollm_record_owned_elsewhere(proc: Proc, rec: XollmPidRecord) -> Bool uses proc {
+  rec.owner_pid > 0 && rec.owner_pid != proc.pid() && rec.owner_start_id != "" && ps_field(proc, rec.owner_pid, "lstart") == rec.owner_start_id
+}
+
 /// Cleanly stop a specific PID that hxo previously recorded in `xollm.pid`,
 /// waiting until it exits so GPU memory is fully released before spawning another.
 fn stop_recorded_pid(os: Os, pid: Int) uses (clock, proc) {
@@ -457,7 +486,10 @@ struct XollmManaged {
   idle_minutes: Int = 0
 }
 
-fn xollm_stop_state(os: Os, pid_file: Str, var m: XollmManaged) -> Bool uses (clock, fs, proc) {
+/// Stops the xollm this hxo runs and one a crashed hxo left behind. One that
+/// another running hxo started is stopped only with take_over: before
+/// starting a model (one at a time fits the GPU) or when the user asks.
+fn xollm_stop_state(os: Os, pid_file: Str, var m: XollmManaged, take_over: Bool = false) -> Bool uses (clock, fs, proc) {
   var stopped = false
   match m.child {
     Some(ch) => {
@@ -474,14 +506,18 @@ fn xollm_stop_state(os: Os, pid_file: Str, var m: XollmManaged) -> Bool uses (cl
   // Also check pid_file in case a prior crashed hxo left an orphan managed xollm.
   match read_xollm_pid_record(os.fs, pid_file) {
     Some(rec) => {
-      if rec.pid > 0 && rec.pid != m.pid && pid_is_alive(os.proc, rec.pid) {
-        stop_recorded_pid(os, rec.pid)
-        stopped = true
+      if rec.pid != m.pid && xollm_record_is_live(os.proc, rec) {
+        if take_over || !xollm_record_owned_elsewhere(os.proc, rec) {
+          stop_recorded_pid(os, rec.pid)
+          stopped = true
+          remove_xollm_pid_file(os.fs, pid_file)
+        }
+      } else {
+        remove_xollm_pid_file(os.fs, pid_file)
       }
     }
-    None => {}
+    None => remove_xollm_pid_file(os.fs, pid_file)
   }
-  remove_xollm_pid_file(os.fs, pid_file)
   m.child = None
   m.pid = 0
   m.model_name = ""
@@ -550,7 +586,7 @@ fn xollm_ensure_state(
   }
 
   // 2. GPU memory safety: stop any previously managed xollm BEFORE starting a new one!
-  let _ = xollm_stop_state(os, pid_file, m)
+  let _ = xollm_stop_state(os, pid_file, m, true)
 
   // 3. External server preservation: never kill an unmanaged server already on `addr`.
   match probe_xollm_models(os.net, addr, 1000) {
@@ -592,6 +628,9 @@ fn xollm_ensure_state(
     model_dir: spec.model_dir,
     addr: addr,
     started_ms: now,
+    start_id: ps_field(os.proc, pid, "lstart"),
+    owner_pid: os.proc.pid(),
+    owner_start_id: ps_field(os.proc, os.proc.pid(), "lstart"),
   })
 
   // 6. Poll GET /v1/models until ready or timeout/early-exit.
@@ -682,7 +721,7 @@ pub fn run_xollm_bridge(
           return
         }
         Some(XollmOp.StopManaged(reply)) => {
-          let stopped = xollm_stop_state(os, xb.pid_file, m)
+          let stopped = xollm_stop_state(os, xb.pid_file, m, true)
           let _ = reply.try_send(Ok(stopped))
         }
         Some(XollmOp.Status(reply)) => {

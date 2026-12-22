@@ -365,7 +365,7 @@ pub fn scoped_rules_plugin(
           }
           let sid = ambient.get_str(v, "session_id")
           let tool = ambient.get_str(v, "tool")
-          let args = v.get("args") ?? ambient.jobj([])
+          let args = v.get("input") ?? ambient.jobj([])
           let touched = extract_touched_files_for_rules(tool, args)
           if touched.is_empty() {
             return Ok(v)

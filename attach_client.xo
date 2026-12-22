@@ -802,7 +802,7 @@ fn att_render_event(os: Os, scr: tui.TuiScreen, pal0: tui.CliPalette, var r: EvR
     let tool = ambient.get_str(av, "tool")
     let summary = ambient.get_str(av, "summary")
     let _ = sh.spin.with(fn(var sp: AttSpin) -> Int { sp.detail = "awaiting approval for ${tool}"; sp.tool_ms = 0; 0 })
-    let au = ApprovalUi{aid: aid, tool: tool, summary: summary}
+    let au = ApprovalUi{aid: aid, tool: tool, summary: summary, armed_ms: os.clock.now().unix_millis() + APPROVAL_ARM_MS}
     let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = Some(au); 0 })
     scr.set_picker(io, pal, Some(build_approval_picker(au, 0)))
   } else if kind == "plan_ready" {
@@ -2480,6 +2480,14 @@ fn run_attached_tui(
         let ap_opt = sh.pending_ap.with(fn(ap: ApprovalUi?) -> ApprovalUi? { ap })
         match ap_opt {
           Some(au) => {
+            let key_ms = os.clock.now().unix_millis()
+            if approval_key_held(au, k, key_ms, scr.editor_is_empty(), scr.picker_selected_value() == Some("note")) {
+              // Someone is typing: wait for a pause before a key can answer.
+              var held = au
+              held.armed_ms = key_ms + APPROVAL_ARM_MS
+              let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = Some(held); 0 })
+              continue
+            }
             let (next_au, decision) = step_approval_key(os, scr, pal, au, k)
             let _ = sh.pending_ap.with(fn(var ap: ApprovalUi?) -> Int { ap = next_au; 0 })
             match decision {

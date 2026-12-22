@@ -334,7 +334,7 @@ fn save_persistent_schedules(fs: Fs, state_dir: Str, items: List[ScheduleEntry])
   }
   let _ = fs.create_dir_all(state_dir).ignore_err("mkdir state_dir for schedules")
   let encoded = json.encode_str(persist) + "\n"
-  let _ = fs.write(fp, encoded.bytes()).ignore_err("write schedules.json")
+  let _ = write_state_file(fs, fp, encoded).ignore_err("write schedules.json")
 }
 
 fn add_seconds_time(base: Time, secs: Int) -> Time {

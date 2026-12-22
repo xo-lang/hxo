@@ -12,3 +12,5 @@ cause, the fix, and `Observed: YYYY-MM-DD` (it happened) or `Anticipated`
 - [lsp-test-stale-diagnostics-flake.md](lsp-test-stale-diagnostics-flake.md): post-edit diagnostics showed the previous edit's error (an older check still in flight); fixed by waiting for a hover answer after the change.
 - [mcp-catalog-command-not-on-daemon-path.md](mcp-catalog-command-not-on-daemon-path.md): a catalog server's command is found on the daemon's `PATH`, which a daemon not started from a login shell may lack; failed servers are retried every 60 s.
 - [mcp-connected-terminals-run-their-own-servers.md](mcp-connected-terminals-run-their-own-servers.md): `connection: connected` publishes a terminal's sessions to the daemon but the terminal still runs them, with its own MCP servers.
+- [str-slice-inside-a-character.md](str-slice-inside-a-character.md): `s[0..n]` inside a character faults and ends the process; cut with `clip_utf8`.
+- [std-fs-helpers-in-real-tests.md](std-fs-helpers-in-real-tests.md): `write_atomic` and `path.eval_symlinks` fail under `xo test --real`; `write_state_file` does the steps itself.

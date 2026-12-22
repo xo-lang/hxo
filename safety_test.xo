@@ -1,0 +1,154 @@
+// Regressions from the 2026-12-21 review: cuts inside a character, flags,
+// rules and plan notes through the real kernel, the xollm PID file.
+use github.com/xo-lang/ambient
+use std/http
+use std/testing
+
+test "clip_utf8 and ascii_lower keep characters whole and offsets the same" {
+  let s = "aé日🙂z"
+  for n in 0..s.len() + 2 {
+    let c = clip_utf8(s, n)
+    expect(s.starts_with(c) && c.len() <= n) == true
+  }
+  expect(clip_utf8(s, 2)) == "a"
+  expect(clip_utf8(s, 99)) == s
+  expect(ascii_lower("<P>İ É</SCRIPT>")) == "<p>İ É</script>"
+}
+
+test "names, titles and tool notes cut non-ASCII text at a character" uses sync {
+  for unit in ["é", "日", "🙂", "Привет ", "日本 "] {
+    for pad in 0..5 {
+      let t = "x".repeat(pad) + unit.repeat(40)
+      expect(heuristic_thread_title(t).len() <= 48) == true
+      expect(clean_thread_title(t).len() <= 54) == true
+      let (code, _) = new_device_state("").start("secret", t, 0)
+      expect(code != "") == true
+    }
+  }
+  expect(heuristic_thread_title("please İİİ fix the header") != "") == true
+  let rt = ambient.new_ambient({"mode": "edit"})
+  defer { rt.shutdown() }
+  let _ = rt.mount(loop_guard_plugin()) ?? e => fault("${e}")
+  for pad in 0..3 {
+    for _i in 0..6 {
+      let _ = rt.run_pipeline("after_tool", ambient.jobj([("session_id", ambient.jstr("s${pad}")), ("tool", ambient.jstr("Grep")), ("input", ambient.jobj([("pattern", ambient.jstr("x".repeat(pad) + "日".repeat(300)))])), ("output", ambient.jstr("no matches"))])) ?? e => fault(e)
+    }
+  }
+}
+
+test "a page with letters that change length in lower case is read whole" {
+  expect(strip_html_to_text("<p>İ é<script>x</script>ok</p>")) == "İ é ok"
+  expect(strip_html_to_text("a<SCRIPT>1</Script>b<script>2</script>c <script>open")) == "a b c open"
+  expect(html_main_part("İİİ<nav>m</nav><MAIN>é hi<nav>n</nav></MAIN>x")) == "<MAIN>é hi </MAIN>"
+}
+
+test "flags: --flag=value, and a mistake is an error, never edit mode" {
+  let a = parse_cli_flags(["--mode=plan", "--max-turns=3", "--worktree=w1", "fix", "it"])
+  expect(a.errors) == []
+  expect((a.mode, a.cfg.max_turns, a.worktree_name, a.rest)) == ("plan", 3, "w1", ["fix", "it"])
+  expect(parse_cli_flags(["--mcp", "a=run --x=1 -p"]).errors) == []
+  expect(parse_cli_flags(["--mode", "plan", "--", "--mode", "x"]).rest) == ["--mode", "x"]
+  expect(parse_cli_flags(["- a list item", "a - b", "-1"]).errors) == []
+  for bad in [["--mode", "pln"], ["--mode=pln"], ["--mode"], ["--mode", "--json"], ["--max-turns", "ten"], ["--max-turns", "-1"], ["--jsn", "x"], ["--unknown=1"], ["-x"], ["--model", "--mode", "plan"]] {
+    if parse_cli_flags(bad).errors.is_empty() { fault("no error for ${bad.join(" ")}") }
+  }
+}
+
+test "scoped rules, plan notes: a real turn sends them to the model" uses (clock, env, fs, net, proc, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let ws = "/tmp/hxo_rules_turn_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all("${ws}/sub")?
+    defer { let _ = o.fs.remove_all(ws).ignore_err("cleanup") }
+    o.fs.write("${ws}/sub/AGENTS.md", "Nested doc: use tabs.\n".bytes())?
+    o.fs.write("${ws}/sub/a.txt", "hello\n".bytes())?
+    let rt = ambient.new_ambient({"mode": "plan"})
+    let st = new_session_store("")
+    let bridge = new_os_bridge()
+    let calls = Atomic.new(0)
+    let bodies: Mutex[List[Str]] = Mutex.new([])
+    var r = http.router()
+    r.handle("POST /v1/messages", fn(req: http.Request) -> http.Response ! Str uses sync {
+      let n = calls.add(1)
+      let _ = bodies.with(fn(var b: List[Str]) -> Int { b.push(req.body.to_str_lossy()); 0 })
+      if n == 1 { return Ok(use_tool("t1", "Read", file_in("sub/a.txt"))) }
+      Ok(say("done"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let stopper = http.stopper()
+    let cfg = HxoConfig{llm_url: "http://${ln.addr()}/v1", workspace: ws, stream: false, max_turns: 4}
+    scope sc {
+      sc.spawn(fn() { run_os_bridge(o, st, cfg, bridge) })
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("stop") })
+      let _ = rt.mount(readonly_tools_plugin(bridge)) ?? e => fault("${e}")
+      let (_, nested) = new_rules_holder().reload(o.fs, rt, ws, "")
+      expect(nested) == 1
+      let s = st.create_session(o.clock, ws, "plan")
+      let out = run_hxo_turn(o, rt, st, s.id, "look at sub", cfg)
+      expect(out.error) == ""
+      stopper.stop()
+      bridge.stop()
+      rt.shutdown()
+    }
+    let sent = bodies.with(fn(b: List[Str]) -> List[Str] { b })
+    expect(sent.len()) == 2
+    expect(sent[0].contains("Explore read-only: Read, Grep")) == true
+    expect(sent[1].contains("Nested doc: use tabs.")) == true
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "post-edit diagnostics find the files of a patch as the tool sends it" {
+  let patch = "*** Begin Patch\n*** Update File: a.xo\n*** Add File: b.xo\n*** End Patch"
+  expect(extract_modified_files_from_tool("ApplyPatch", ambient.jobj([("input", ambient.jstr(patch))]))) == ["a.xo", "b.xo"]
+}
+
+test "xollm.pid: only the process it was written for is stopped" uses (clock, env, fs, net.dial, proc, sync) {
+  if is_windows() { return }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = "/tmp/hxo_xollm_pid_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(dir)?
+    defer { let _ = o.fs.remove_all(dir).ignore_err("cleanup") }
+    let bridge_run = fn() uses (clock, env, fs, net.dial, proc, sync) {
+      let xb = new_xollm_bridge(dir)
+      scope sc {
+        sc.spawn(fn() { run_xollm_bridge(o, xb) })
+        xb.stop()
+      }
+    }
+    let alive = fn(p: Int) -> Bool uses proc { ps_field(o.proc, p, "stat") != "" && !ps_field(o.proc, p, "stat").starts_with("Z") }
+    let file = xollm_pid_path(dir)
+    let start = fn() -> Child ! Error uses proc { Ok(o.proc.cmd("/bin/sleep", ["60"]).spawn()?) }
+
+    // Another program under that PID: an old record, then one whose start differs.
+    let other = start()?
+    defer { other.kill() }
+    write_xollm_pid_record(o.fs, file, XollmPidRecord{pid: other.pid(), model_name: "m", model_dir: "", addr: ""})
+    bridge_run()
+    expect(alive(other.pid())) == true
+    expect(o.fs.exists(file) ?? _ => true) == false
+    write_xollm_pid_record(o.fs, file, XollmPidRecord{pid: other.pid(), model_name: "m", model_dir: "", addr: "", start_id: "Mon Jan  1 00:00:00 2024"})
+    bridge_run()
+    expect(alive(other.pid())) == true
+
+    // Another running hxo's model is left alone, its record too.
+    let me = o.proc.pid()
+    let owner = start()?
+    defer { owner.kill() }
+    let rec = XollmPidRecord{pid: other.pid(), model_name: "m", model_dir: "", addr: "", start_id: ps_field(o.proc, other.pid(), "lstart"), owner_pid: owner.pid(), owner_start_id: ps_field(o.proc, owner.pid(), "lstart")}
+    write_xollm_pid_record(o.fs, file, rec)
+    bridge_run()
+    expect(alive(other.pid())) == true
+    expect(o.fs.exists(file) ?? _ => false) == true
+
+    // One a crashed hxo left (its owner is gone) is stopped.
+    var orphan = rec
+    orphan.owner_pid = me
+    orphan.owner_start_id = "Mon Jan  1 00:00:00 2024"
+    write_xollm_pid_record(o.fs, file, orphan)
+    bridge_run()
+    expect(alive(other.pid())) == false
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

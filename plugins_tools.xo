@@ -1,5 +1,6 @@
 // Built-in Ambient tool plugins for hxo (`tools.readonly` and `tools.edit`),
 // backed by a `Chan`-serialized OS bridge actor so Ambient's core stays purely `uses sync`.
+use std/base64
 use github.com/xo-lang/ambient
 use std/json
 use std/path
@@ -1151,9 +1152,23 @@ fn snapshot_before_write(fs: Fs, st: SessionStore, sid: Str, turn: Int, rel: Str
   if sid == "" {
     return
   }
-  match fs.read_text(abs_p) {
-    Ok(old_txt) => { let _ = st.record_snapshot(sid, turn, rel, true, old_txt) }
-    Err(_) => { let _ = st.record_snapshot(sid, turn, rel, false, "") }
+  match fs.read(abs_p) {
+    Ok(old) => match old.to_str() {
+      Some(txt) => { let _ = st.record_snapshot(sid, turn, rel, true, txt) }
+      None => { let _ = st.record_snapshot(sid, turn, rel, true, base64.encode(old), true) }
+    }
+    // Only a file that is not there is one to remove on /rewind.
+    Err(_) => if !(fs.exists(abs_p) ?? _ => true) { let _ = st.record_snapshot(sid, turn, rel, false, "") }
+  }
+}
+
+/// A file's text for an edit that writes it back. Reading other bytes as text
+/// replaces them, and the write would then damage every line that has one.
+fn read_text_exact(fs: Fs, abs_p: Str) -> Str ! Str uses fs.read {
+  let b = fs.read(abs_p) ?? e => return Err("${e}")
+  match b.to_str() {
+    Some(t) => Ok(t)
+    None => Err("the file is not valid UTF-8 (binary, or an encoding such as Latin-1), so editing it as text would damage it; change it with a command that keeps its bytes")
   }
 }
 
@@ -1623,7 +1638,7 @@ fn exec_edit_file(
   }
   let abs_p = resolve_tool_path(fs, env, ws, fp, allowed_dirs, disallowed_dirs) ?? e => return "error: ${e}"
   if is_read_only_path(fs, env, ws, abs_p) { return read_only_error(fp) }
-  let txt = fs.read_text(abs_p) ?? e => return "error: read ${fp}: ${e}"
+  let txt = read_text_exact(fs, abs_p) ?? e => return "error: read ${fp}: ${e}"
   let parts = txt.split(old_s)
   if parts.len() == 1 {
     return "error: old_string not found in ${fp}"
@@ -1936,7 +1951,7 @@ fn exec_apply_patch(
       let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Delete File read ${op.rel_path}: ${e}"
       plan.push(PlannedPatchCommit{kind: "delete", rel_path: op.rel_path, abs_path: abs_p, old_text: old_t})
     } else {
-      let old_t = fs.read_text(abs_p) ?? e => return "error: ApplyPatch Update File read ${op.rel_path}: ${e}${scratch_slip_hint(op.rel_path)}"
+      let old_t = read_text_exact(fs, abs_p) ?? e => return "error: ApplyPatch Update File read ${op.rel_path}: ${e}${scratch_slip_hint(op.rel_path)}"
       let new_t = if op.hunks.is_empty() {
         old_t
       } else {
@@ -3196,8 +3211,9 @@ pub fn run_os_bridge(os: Os, st: SessionStore, cfg: HxoConfig, b: OsBridge) uses
             match resolve_tool_path(os.fs, os.env, ws, sn.rel_path, cfg.allowed_dirs, cfg.disallowed_dirs) {
               Ok(abs_p) => {
                 if sn.existed {
+                  let old = if sn.base64 { base64.decode(sn.content) ?? _ => { i = i - 1; continue } } else { sn.content.bytes() }
                   let _ = os.fs.create_dir_all(path.dir(abs_p)).ignore_err("mkdir rewind parent")
-                  let _ = os.fs.write(abs_p, sn.content.bytes()).ignore_err("rewind write")
+                  let _ = os.fs.write(abs_p, old).ignore_err("rewind write")
                 } else {
                   let _ = os.fs.remove(abs_p).ignore_err("rewind remove created file")
                 }

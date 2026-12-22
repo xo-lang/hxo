@@ -205,7 +205,7 @@ pub fn verify_registration(
   if key.alg() != crypto.KeyAlg.EcdsaP256 { return Err("only P-256 keys are supported") }
   var name = ambient.get_str(body, "name").trim()
   if name == "" { name = "Passkey" }
-  if name.len() > 60 { name = name[0..60] }
+  name = clip_utf8(name, 60)
   Ok(Passkey{id: id, key: pk.to_base64(), name: name, created_ms: now_ms})
 }
 

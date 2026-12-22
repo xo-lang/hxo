@@ -223,7 +223,7 @@ fn local_command_names(src: Str, prefix: Str) -> List[Str] {
 // The commands the removed in-process TUI (run_chat_tui) handled in the
 // terminal instead of on the server. The terminal client must keep handling
 // each one itself: sent to the server they print text, not a picker.
-const TERMINAL_LOCAL_COMMANDS: List[Str] = ["/clear", "/new", "/resume", "/tasks", "/watch", "/web", "/login", "/model", "/quit", "/exit"]
+const TERMINAL_LOCAL_COMMANDS: List[Str] = ["/clear", "/new", "/resume", "/tasks", "/watch", "/web", "/login", "/model"]
 
 test "terminal client handles every command the old in-process TUI handled locally" uses fs {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
@@ -235,6 +235,10 @@ test "terminal client handles every command the old in-process TUI handled local
       if !attached.contains(nm) { missing.push(nm) }
     }
     expect(missing.join(", ")) == ""
+    // Leaving is one check for all its spellings.
+    expect(att_src.contains("is_exit_input(")) == true
+    for q in ["/quit", "/exit", "quit", " EXIT "] { expect(is_exit_input(q)) == true }
+    expect(is_exit_input("/quit now")) == false
     Ok(())
   }, os)
   expect(rc) == 0

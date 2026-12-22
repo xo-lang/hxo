@@ -578,16 +578,20 @@ fn call_llm_cancellable(
   let think_start = Atomic.new(0)
   let think_buf: Mutex[Str] = Mutex.new("")
   let think_pushed = Atomic.new(false)
-  let close_think = fn() uses (clock, sync) {
+  let close_think = fn() uses clock, sync {
     let t0 = think_start.get()
     if t0 == 0 { return }
     think_start.set(0)
-    let txt = think_buf.with(fn(var b: Str) -> Str { let o = b; b = ""; o })
+    let txt = think_buf.with(fn(var b: Str) -> Str {
+      let o = b
+      b = ""
+      o
+    })
     st.push_event(os.clock, sid, "thinking", cur_turn, thinking_event_message(os.clock.now().unix_millis() - t0, txt))
     think_pushed.set(true)
   }
   scope lsc {
-    lsc.spawn(fn() uses (clock, sync) {
+    lsc.spawn(fn() uses clock, sync {
       while !done.get() {
         if cancel_flag.get() {
           lsc.cancel()
@@ -601,7 +605,7 @@ fn call_llm_cancellable(
         os.clock.sleep(20ms)
       }
     })
-    lsc.spawn(fn() uses (clock, net.dial, sync) {
+    lsc.spawn(fn() uses clock, net.dial, sync {
       let r = call_llm(os.net, cfg, sys_prompt, reminder, msgs, tools, seed, fn(dk: Str, dv: Str) {
         if !cancel_flag.get() {
           if dk == "text" || dk == "thinking" || dk == "tool_json" {
@@ -609,7 +613,10 @@ fn call_llm_cancellable(
           }
           if dk == "thinking_start" || dk == "thinking" {
             if think_start.get() == 0 { think_start.set(os.clock.now().unix_millis()) }
-            if dv != "" { let _ = think_buf.with(fn(var b: Str) -> Int { b = b + dv; 0 }) }
+            if dv != "" { let _ = think_buf.with(fn(var b: Str) -> Int {
+              b = b + dv
+              0
+            }) }
           } else if dk == "thinking_end" {
             close_think()
           } else if dk == "text" || dk == "tool_json" {
@@ -620,7 +627,10 @@ fn call_llm_cancellable(
           }
         }
       }, prev_rid)
-      let _ = res_box.with(fn(var v: Result[LlmReply, Str]) -> Int { v = r; 0 })
+      let _ = res_box.with(fn(var v: Result[LlmReply, Str]) -> Int {
+        v = r
+        0
+      })
       done.set(true)
     })
   }
@@ -657,6 +667,8 @@ pub fn is_retryable_llm_error(err: Str) -> Bool {
     lo.contains("llm http 504") ||
     lo.contains("rate_limit_error") ||
     lo.contains("overloaded_error") ||
+    lo.contains("llm stream cut off") ||
+    lo.contains("llm sse read failed") ||
     lo.contains("http stream call to ") ||
     lo.contains("http call to ")
 }
@@ -873,6 +885,7 @@ pub fn checkpoint_compact[fx: Effects](
   keep_tail: Int,
   focus: Str,
   call: fn(HxoConfig, List[ChatMsg]) -> LlmReply ! Str uses fx,
+  snippets: Bool = false,
 ) -> (List[ChatMsg], Str, Int) uses fx {
   if msgs.is_empty() { return (msgs, "", 0) }
   let kind = native_compaction_kind(cfg)
@@ -912,13 +925,13 @@ pub fn checkpoint_compact[fx: Effects](
   sum_cfg.stream = false
   sum_cfg.responses_stateful = false
   if sum_cfg.max_tokens > 4096 { sum_cfg.max_tokens = 4096 }
-  let (sum_text, method) = match call(sum_cfg, sum_msgs) {
-    Ok(rep) => {
-      let t = rep.text.trim()
-      if t != "" { (t, "summary") } else { (fallback_extractive_summary(msgs, split_idx), "snippets") }
-    }
-    Err(_) => (fallback_extractive_summary(msgs, split_idx), "snippets")
+  let (got, passing) = match call(sum_cfg, sum_msgs) {
+    Ok(rep) => (rep.text.trim(), false)
+    // An outage or a cancel passes: the history is worth more than the request.
+    Err(e) => ("", is_retryable_llm_error(e) || e == "canceled")
   }
+  if got == "" && (!snippets || passing) { return (msgs, "", 0) }
+  let (sum_text, method) = if got != "" { (got, "summary") } else { (fallback_extractive_summary(msgs, split_idx), "snippets") }
   if split_idx < msgs.len() {
     return (apply_checkpoint_fold(msgs, split_idx, sum_text), method, split_idx)
   }
@@ -970,16 +983,59 @@ fn compact_with_llm_checkpoint(
   send_tools: List[ToolDef],
   msgs: List[ChatMsg],
   keep_tail: Int = 4,
+  snippets: Bool = false,
 ) -> (List[ChatMsg], Str, Int) uses (clock, fs.read, net.dial, sync) {
   let dummy_stream = Atomic.new(0)
-  checkpoint_compact(cfg, msgs, keep_tail, "", fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses (clock, net.dial, sync) {
-    call_llm_via_ambient(os, rt, st, sid, turn, cancel_flag, dummy_stream, c, sys_prompt, "", ms, send_tools, cfg.seed + turn, "")
-  })
+  let out = checkpoint_compact(cfg, msgs, keep_tail, "", fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses clock, net.dial, sync {
+    var tries = 0
+    while true {
+      if cancel_flag.get() { return Err("canceled") }
+      match call_llm_via_ambient(os, rt, st, sid, turn, cancel_flag, dummy_stream, c, sys_prompt, "", ms, send_tools, cfg.seed + turn, "") {
+        Ok(r) => return Ok(r)
+        Err(e) => {
+          if cancel_flag.get() { return Err("canceled") }
+          if tries >= 3 || !is_retryable_llm_error(e) { return Err(e) }
+          sleep_cancelable_ms(os, cancel_flag, compute_llm_retry_delay_ms(e, tries))
+          tries = tries + 1
+        }
+      }
+    }
+    Err("canceled")
+  }, snippets)
+  if cancel_flag.get() { (msgs, "", 0) } else { out }
 }
 
 /// Execute one multi-turn prompt inside session `sid`, delegating tool discovery,
 /// tool execution, compaction, policy, loop guards, auto-continue, and finish
 /// What plan mode asks of the agent (the first round of a turn in plan mode).
+/// Where a call's files are once symbolic links are followed, for the path
+/// rules (the policy plugin has no file system). A file inside the workspace is
+/// given under the workspace's own name, whatever links lead to that.
+pub fn real_paths_json(os: Os, ws: Str, tool: Str, inp: json.Value) -> json.Value uses (env, fs.read) {
+  var out: List[json.Value] = []
+  let root = canonicalize_path(os.fs, ws)
+  for p in permission_paths(tool, inp) {
+    let home = (env_home(os.env) ?? "").trim()
+    let t = if p.starts_with("~/") && home != "" { path.join(home, p[2..p.len()]) } else { p }
+    let real = canonicalize_path(os.fs, if is_abs_path(t) { t } else { path.join(ws, t) })
+    out.push(ambient.jstr(if real.starts_with("${root}/") { path.join(ws, real[root.len() + 1..real.len()]) } else { real }))
+  }
+  ambient.jlist(out)
+}
+
+/// The before_tool answer for a call. A plugin that fails (an extension that
+/// timed out, a hook bridge that closed) is a denial: the plugins after it did
+/// not run, so nothing says the call is allowed.
+pub fn check_tool_call(rt: ambient.Ambient, call: json.Value) -> json.Value uses sync {
+  if (call.get("input") ?? ambient.jobj([])).get(BAD_ARGS_KEY).is_some() {
+    return json_obj_set(json_obj_set(json_obj_set(call, "decision", ambient.jstr("deny")), "policy_class", ambient.jstr("bad_arguments")), "reason", ambient.jstr("the call's arguments were not a complete JSON object, so it did not run; send it again whole"))
+  }
+  match rt.run_pipeline("before_tool", call) {
+    Ok(v) => v
+    Err(e) => json_obj_set(json_obj_set(json_obj_set(call, "decision", ambient.jstr("deny")), "policy_class", ambient.jstr("check_failed")), "reason", ambient.jstr("the permission check failed (${e}), so the call did not run"))
+  }
+}
+
 pub fn plan_mode_note() -> Str {
   [
     "Plan mode is on: plan the change, do not make it.",
@@ -999,7 +1055,7 @@ pub fn run_hxo_turn(
   user_prompt: Str,
   cfg_in: HxoConfig,
   image_paths: List[Str] = [],
-) -> RunOutcome uses (clock, fs, net.dial, sync) {
+) -> RunOutcome uses (clock, fs, net.dial, sync, env) {
   // A ChatGPT model's own context window, when known (chatgpt_login.xo).
   let cfg = with_model_context(st, cfg_in)
   // One turn of a session at a time, across every hxo process (session_run_lock_path).
@@ -1014,10 +1070,7 @@ pub fn run_hxo_turn(
     return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "busy", error: msg}
   }
   defer {
-    match lk {
-      Some(l) => l.unlock()
-      None => {}
-    }
+    if let Some(l) = lk { l.unlock() }
   }
   // Used in another hxo since this one last saved it: start from that copy.
   let _ = st.reload_if_changed_on_disk(os.fs, os.clock, sid)
@@ -1034,7 +1087,7 @@ fn run_hxo_turn_held(
   user_prompt: Str,
   cfg_in: HxoConfig,
   image_paths: List[Str],
-) -> RunOutcome uses (clock, fs, net.dial, sync) {
+) -> RunOutcome uses (clock, fs, net.dial, sync, env) {
   let s0 = match st.get_session(sid) {
     Some(s) => s
     None => return RunOutcome{final_text: "", turns: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0, stopped_by: "error", error: "session not found: ${sid}"}
@@ -1073,6 +1126,7 @@ fn run_hxo_turn_held(
     st.push_event(os.clock, sid, "todo_update", next_user_turn, "[]")
   }
   let _ = st.save_session_preserving_live(sid, s)
+  let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist the prompt")
   st.push_event(os.clock, sid, "user", next_user_turn, truncate_head_tail(user_prompt, USER_EVENT_MAX_BYTES))
 
   // Cold-start or transparently re-launch an idle-unloaded hxo-managed `xollm serve`
@@ -1107,6 +1161,7 @@ fn run_hxo_turn_held(
 
   var final_text = ""
   var run_err = ""
+  var fold_failed = false
   var stopped_by = "max_turns"
   var pending_apr: ApprovalRequest? = None
   var turn_i = 0
@@ -1206,7 +1261,7 @@ fn run_hxo_turn_held(
       rt.set_label("mode", s.mode)
     }
     if s.mode == "plan" {
-      let plan_note = if turn_i == 0 { plan_mode_note() } else { "Plan mode is still on: read-only; when the plan is complete, present it with PlanReady." }
+      let plan_note = if turn_i == 1 { plan_mode_note() } else { "Plan mode is still on: read-only; when the plan is complete, present it with PlanReady." }
       reminder = if reminder == "" { plan_note } else { "${plan_note}\n\n${reminder}" }
     }
     let hook_ctx = ambient.get_str(bt_out, "hook_context").trim()
@@ -1262,13 +1317,17 @@ fn run_hxo_turn_held(
 
     // Stage-2 cache-reusing LLM checkpoint compaction if history still exceeds budget after Stage-1 pruning.
     let post_p1_chars = messages_char_len(s.messages)
-    if cfg.compact_budget_chars > 0 && post_p1_chars > cfg.compact_budget_chars && s.messages.len() >= 6 {
+    if !fold_failed && cfg.compact_budget_chars > 0 && post_p1_chars > cfg.compact_budget_chars && s.messages.len() >= 6 {
       let (folded_ms, fold_how, fold_split) = compact_with_llm_checkpoint(os, rt, st, sid, s.turns, s.cancel_flag, call_cfg, sys_prompt, send_tools, s.messages, 4)
       if fold_how != "" {
         let after_c = messages_char_len(folded_ms)
         s = keep_compacted(st, sid, s, folded_ms, fold_split, compaction_method_label(call_cfg, fold_how))
         let _ = st.save_session_preserving_live(sid, s)
         st.push_event(os.clock, sid, "compacted", s.turns, "Checkpoint compacted ${compaction_method_label(call_cfg, fold_how)} (${post_p1_chars} -> ${after_c} chars, ${s.messages.len()} msgs)")
+      } else if !s.cancel_flag.get() {
+        // No summary now: go on with the whole history, and do not ask again
+        // this turn. If it no longer fits, the overflow path below shortens it.
+        fold_failed = true
       }
     }
 
@@ -1322,7 +1381,11 @@ fn run_hxo_turn_held(
             }
             if !reduced {
               let keep_n = if overflow_retries == 1 { 4 } else { 2 }
-              let (ov_ms, ov_how, ov_split) = compact_with_llm_checkpoint(os, rt, st, sid, cur_turn, s.cancel_flag, req_cfg, sys_prompt, send_tools, s.messages, keep_n)
+              let (ov_ms, ov_how, ov_split) = compact_with_llm_checkpoint(os, rt, st, sid, cur_turn, s.cancel_flag, req_cfg, sys_prompt, send_tools, s.messages, keep_n, true)
+              if s.cancel_flag.get() {
+                call_res2 = Err("canceled")
+                break
+              }
               if ov_how != "" {
                 s = keep_compacted(st, sid, s, ov_ms, ov_split, compaction_method_label(req_cfg, ov_how))
                 reduced = true
@@ -1599,15 +1662,17 @@ fn run_hxo_turn_held(
         let (chk_perm, _) = effective_tool_permission(cfg, c.name, chk_cls)
         let chk_in = ambient.jobj([
           ("session_id", ambient.jstr(sid)),
+          ("workspace", ambient.jstr(s.workspace)),
           ("mode", ambient.jstr(s.mode)),
           ("tool", ambient.jstr(c.name)),
           ("tool_class", ambient.jstr(chk_cls)),
           ("permission", ambient.jstr(chk_perm)),
           ("input", c.input),
+          ("real_paths", real_paths_json(os, s.workspace, c.name, c.input)),
           ("decision", ambient.jstr("allow")),
           ("reason", ambient.jstr("")),
         ])
-        let chk_out = rt.run_pipeline("before_tool", chk_in) ?? _ => chk_in
+        let chk_out = check_tool_call(rt, chk_in)
         if ambient.get_str(chk_out, "decision") != "allow" {
           all_allowed = false
           break
@@ -1727,10 +1792,11 @@ fn run_hxo_turn_held(
         ("tool_class", ambient.jstr(call_cls)),
         ("permission", ambient.jstr(call_perm)),
         ("input", c.input),
+        ("real_paths", real_paths_json(os, s.workspace, c.name, c.input)),
         ("decision", ambient.jstr("allow")),
         ("reason", ambient.jstr("")),
       ])
-      let bt_tool_out = rt.run_pipeline("before_tool", bt_tool_in) ?? _ => bt_tool_in
+      let bt_tool_out = check_tool_call(rt, bt_tool_in)
       let dec = ambient.get_str(bt_tool_out, "decision")
       let reason = ambient.get_str(bt_tool_out, "reason")
 
@@ -1744,7 +1810,7 @@ fn run_hxo_turn_held(
         permitted = false
         let pcls = ambient.get_str(bt_tool_out, "policy_class")
         // Only a config rule gets the rule note; a mode or a tool's level says why on its own.
-        let rule_note = if pcls == "ask_mode_agent" || pcls == "plan_mode" || pcls == "tool_permission" { "" } else { " A permission rule in your hxo config blocks this call; uses of ${c.name} the rule does not match still work." }
+        let rule_note = if pcls == "ask_mode_agent" || pcls == "plan_mode" || pcls == "tool_permission" || pcls == "check_failed" { "" } else { " A permission rule in your hxo config blocks this call; uses of ${c.name} the rule does not match still work." }
         out_txt = "Policy denied: ${reason}.${rule_note}"
         st.push_event(os.clock, sid, "policy_denied", s.turns, "${c.name}: ${reason}")
       } else if dec == "redirect" {
@@ -1757,6 +1823,7 @@ fn run_hxo_turn_held(
         } else {
           let apr = st.request_approval(sid, c.name, "${c.name} ${truncate_head_tail(c.input.encode(), 180)} (${reason})")
           st.push_event(os.clock, sid, "approval_required", s.turns, json.encode_str(apr))
+          st.push_parent_event(os.clock, "approval_required", json.encode_str(apr))
           if cfg.approval_mode == "pause" {
             permitted = false
             pending_apr = Some(apr)
@@ -1805,9 +1872,9 @@ fn run_hxo_turn_held(
       }
 
       if (rebased_ids.get(c.id) ?? false) && rel_base != noted_rebase {
-            out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root; this holds for the rest of this turn's calls]"
-            noted_rebase = rel_base
-          }
+        out_txt = "${out_txt}\n[relative paths resolved from ${rel_base}, the shell's directory, not the workspace root; this holds for the rest of this turn's calls]"
+        noted_rebase = rel_base
+      }
       out_txt = redact_secrets(out_txt, secret_vals)
       let (model_txt, file_chg) = split_file_changes(out_txt)
       out_txt = model_txt
@@ -1872,6 +1939,8 @@ fn run_hxo_turn_held(
     if run_err != "" || stopped_by == "canceled" || pending_apr.is_some() {
       break
     }
+    // Each step is saved, not only the turn's end: a crash loses one step.
+    let _ = persist_session_via_ambient(rt, os.fs, st, sid).ignore_err("persist step")
   }
 
   s.status = if stopped_by == "canceled" {

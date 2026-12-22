@@ -350,7 +350,8 @@ pub fn extract_modified_files_from_tool(tool_name: Str, args: json.Value) -> Lis
     return out
   }
   if tool_name == "ApplyPatch" {
-    let patch = ambient.get_str(args, "patch")
+    let patch0 = ambient.get_str(args, "input")
+    let patch = if patch0 != "" { patch0 } else { ambient.get_str(args, "patch") }
     var seen: Map[Str, Bool] = {}
     for ln in patch.replace("\r\n", "\n").split("\n") {
       var fp = ""
@@ -1924,7 +1925,7 @@ pub fn lsp_plugin(lb: LspBridge, default_workspace: Str = ".") -> ambient.Plugin
         if is_err || (tool != "Edit" && tool != "Write" && tool != "ApplyPatch") {
           return Ok(v)
         }
-        let args = v.get("args") ?? ambient.jobj([])
+        let args = v.get("input") ?? ambient.jobj([])
         let files = extract_modified_files_from_tool(tool, args)
         if files.is_empty() {
           return Ok(v)

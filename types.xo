@@ -1,4 +1,5 @@
 // Core configuration and types for hxo: an Ambient-native coding agent harness.
+use std/path
 use github.com/xo-lang/ambient
 use std/json
 
@@ -368,6 +369,44 @@ pub struct FileSnapshot {
   pub rel_path: Str
   pub existed: Bool
   pub content: Str
+  /// content is base64: the file was not valid UTF-8 (a binary file, Latin-1).
+  pub base64: Bool = false
+}
+
+/// Replaces a state file whole: a crash or a full disk leaves the old one,
+/// never a part. The text goes to a file beside it, is synced, and is renamed
+/// over it. private: readable by this user only from its first byte, which
+/// std's write_atomic cannot do for a new file. A symbolic link stays one: the
+/// file it names is replaced. (Links are followed by hand: under `xo test
+/// --real`, xo 0.65.2 runs path.eval_symlinks and write_atomic on the fake
+/// file system. See knowledgebase/gotchas/std-fs-helpers-in-real-tests.md.)
+pub fn write_state_file(fs: Fs, p: Str, text: Str, private: Bool = false) -> () ! Str uses fs {
+  var real = p
+  for _ in 0..40 {
+    match fs.read_link(real) ?? _ => None {
+      Some(t) => real = if path.is_abs(t) { t } else { path.join(path.dir(real), t) }
+      None => break
+    }
+  }
+  let mode = if private { 0o600 } else { fs.mode(real) ?? _ => 0o644 }
+  let tmp = fs.create_temp(path.dir(real), ".${path.base(real)}.") ?? e => return Err("${e}")
+  match fill_and_rename(fs, tmp, real, text, mode) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let _ = fs.remove(tmp).ignore_err("remove the unfinished copy")
+      Err("${e}")
+    }
+  }
+}
+
+fn fill_and_rename(fs: Fs, tmp: Str, real: Str, text: Str, mode: Int) -> () ! FsErr uses fs {
+  if !is_windows() { fs.set_mode(tmp, mode)? }
+  let f = fs.create(tmp)?
+  defer { let _ = f.close().ignore_err("close") }
+  f.write(text.bytes())?
+  f.sync()?
+  f.close()?
+  fs.rename(tmp, real)
 }
 
 /// A line shown on screen but not part of the conversation (a thinking
@@ -476,6 +515,35 @@ pub fn truncate_head_lines(s: Str, max_bytes: Int) -> Str {
   }
   if out.len() < ls.len() { out.push("... (+${ls.len() - out.len()} more lines)") }
   out.join("\n")
+}
+
+/// The first max_bytes bytes of s, or fewer so as not to end inside a
+/// character (a slice that does is a fault, which ends the process).
+pub fn clip_utf8(s: Str, max_bytes: Int) -> Str {
+  if s.len() <= max_bytes { return s }
+  if max_bytes <= 0 { return "" }
+  let bs = s.bytes()
+  var cut = max_bytes
+  while cut > 0 && (Int(bs[cut]) & 0xC0) == 0x80 { cut = cut - 1 }
+  s[0..cut]
+}
+
+/// s with A to Z in lower case and every other byte as it is, so an offset in
+/// the result is the same offset in s (to_lower can change the length).
+pub fn ascii_lower(s: Str) -> Str {
+  var out = StrBuilder.new()
+  let bs = s.bytes()
+  var from = 0
+  for i in 0..bs.len() {
+    let c = Int(bs[i])
+    if c >= 65 && c <= 90 {
+      if i > from { out.write(s[from..i]) }
+      out.write(s[i..i + 1].to_lower())
+      from = i + 1
+    }
+  }
+  if from < s.len() { out.write(s[from..s.len()]) }
+  out.freeze()
 }
 
 /// UTF-8 safe head+tail truncation (~40% head, ~60% tail).

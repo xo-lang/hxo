@@ -152,8 +152,8 @@ test "checkpoint_compact: native first, the summary prompt when that fails, snip
   // A provider without native compaction never gets a compaction request.
   let (_, how3, _) = checkpoint_compact(HxoConfig{api_format: "openai", model: "x"}, conv(), 0, "", fn(c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
     if c.compact_request { fault("compaction request to a provider without it") }
-    Err("offline")
-  })
+    Err("LLM HTTP 400: too long")
+  }, true)
   expect(how3) == "snippets"
   // Mid-turn with a tail to keep: the summary prompt path keeps it.
   let (out4, how4, _) = checkpoint_compact(HxoConfig{api_format: "openai", model: "x"}, conv(), 2, "", fn(_c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str uses sync {

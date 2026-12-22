@@ -45,6 +45,13 @@ function esc(s) {
     .replace(/"/g, '&quot;');
 }
 
+// A value as an argument in an inline handler: a JavaScript string literal,
+// escaped for the attribute. esc() alone is not enough there: the browser
+// decodes the attribute first, so a ' in a name would end the string.
+function jsArg(v) {
+  return esc(JSON.stringify(String(v == null ? '' : v)));
+}
+
 // Copies text. The Clipboard API exists only on secure pages (https or
 // localhost); a phone on the LAN opens plain http, so fall back to a hidden
 // field and the copy command. Resolves true when the text was copied.
@@ -80,37 +87,42 @@ function copyCode(btn) {
   });
 }
 
+// Inline Markdown as HTML. Every piece of finished HTML (code, a link, a file
+// reference) is set aside behind a marker (U+E000 number U+E001, characters
+// the text itself may not hold), so no later rule reads or rewrites markup:
+// a link's URL matched again would close its attribute and add new ones.
 function renderInline(txt) {
-  const codes = [];
-  let s = esc(txt).replace(/`([^`\n]+)`/g, (_, c) => {
-    const raw = c.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-    codes.push(state.fileLinks !== false && looksLikeFileRef(raw) ? fileLinkHtml(raw, c) : `<code>${c}</code>`);
-    return `@@CODE_${codes.length - 1}@@`;
+  const kept = [];
+  const keep = (html) => `\uE000${kept.push(html) - 1}\uE001`;
+  const marks = (t) => t
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+    .replace(/(^|[^*\w])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?=[^*\w]|$)/g, '$1<em>$2</em>');
+  let s = esc(String(txt || '').replace(/[\uE000\uE001]/g, '')).replace(/`([^`\n]+)`/g, (_, c) => {
+    const raw = c.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    return keep(state.fileLinks !== false && looksLikeFileRef(raw) ? fileLinkHtml(raw, c) : `<code>${c}</code>`);
   });
   // ![alt](src) and [text](url): images and local files open in the pane.
-  s = s.replace(/!?\[([^\]]*)\]\(([^\s)]+)\)/g, (m, label, url) => {
+  s = s.replace(/!?\[([^\]]*)\]\(([^\s)\uE000\uE001]+)\)/g, (m, label, url) => {
     const isImg = isImagePath(url);
-    const shown = label || url.split('/').pop();
+    const shown = marks(label || url.split('/').pop());
     if (/^https?:\/\//.test(url)) {
-      return isImg
+      return keep(isImg
         ? `<a href="${url}" class="img-link" data-imgurl="${url}">${shown}</a>`
-        : `<a href="${url}" target="_blank" rel="noopener noreferrer">${shown}</a>`;
+        : `<a href="${url}" target="_blank" rel="noopener noreferrer">${shown}</a>`);
     }
     const raw = url.replace(/&amp;/g, '&');
-    if (looksLikeFileRef(raw) || isImg) return fileLinkHtml(raw, shown);
+    if (looksLikeFileRef(raw) || isImg) return keep(fileLinkHtml(raw, shown));
     return m;
   });
   // A bare absolute path to an image (a screenshot a tool saved).
-  s = s.replace(/(^|[\s(])((?:~|\/)[\w./@+-]+\.(?:png|jpe?g|gif|webp))(?=[\s).,;:]|$)/gi, (m, pre, p) => `${pre}<span class="file-ref" data-fileref="${p}">${p}</span>`);
+  s = s.replace(/(^|[\s(])((?:~|\/)[\w./@+-]+\.(?:png|jpe?g|gif|webp))(?=[\s).,;:]|$)/gi, (m, pre, p) => pre + keep(`<span class="file-ref" data-fileref="${p}">${p}</span>`));
   // A bare http(s) link to an image.
-  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+\.(?:png|jpe?g|gif|webp|svg)(?:\?[^\s<)]*)?)/gi, (m, pre, url) => `${pre}<a href="${url}" class="img-link" data-imgurl="${url}">${url}</a>`);
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-  s = s.replace(
-    /(^|[^*\w])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?=[^*\w]|$)/g,
-    '$1<em>$2</em>'
-  );
-  return s.replace(/@@CODE_(\d+)@@/g, (_, i) => codes[Number(i)] || '');
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)\uE000\uE001]+\.(?:png|jpe?g|gif|webp|svg)(?:\?[^\s<)\uE000\uE001]*)?)/gi, (m, pre, url) => pre + keep(`<a href="${url}" class="img-link" data-imgurl="${url}">${url}</a>`));
+  s = marks(s);
+  // A label can hold a marker of its own; each one names an earlier piece.
+  const put = (t) => t.replace(/\uE000(\d+)\uE001/g, (_, i) => put(kept[Number(i)] || ''));
+  return put(s);
 }
 
 function renderBlocks(chunk) {
@@ -837,12 +849,9 @@ function populateNewSessionOptions(health, resetDrafts) {
     offlineMachinesSig.value = Array.isArray(health.offline_machines) ? health.offline_machines : [];
     if (health.computer_name) localMachineNameSig.value = health.computer_name;
     if (isHubSig.value) {
-      if (ms.length && !ms.some((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value)) {
-        setSelectedMachine(ms[0].id, false);
-      } else if (!ms.length) {
-        selectedMachineSig.value = '';
-      }
-      if (ms.length && (!modelsLoadedForMachine || modelsLoadedForMachine !== selectedMachineSig.value)) {
+      const next = pickMachine(selectedMachineSig.value, ms, offlineMachinesSig.value);
+      if (next !== selectedMachineSig.value) setSelectedMachine(next, false);
+      if (ms.some((m) => m.id === selectedMachineSig.value) && (!modelsLoadedForMachine || modelsLoadedForMachine !== selectedMachineSig.value)) {
         loadMachineModels(selectedMachineSig.value);
       }
     } else {
@@ -860,7 +869,7 @@ function populateNewSessionOptions(health, resetDrafts) {
     state.draftModel = state.serverModel || state.draftModel || '';
     state.draftEffort = state.serverEffort || 'high';
     state.draftMode = state.serverMode || 'edit';
-    state.draftWorkspace = state.serverWorkspace || '.';
+    state.draftWorkspace = defaultWorkspace(isHubSig.value, state.serverWorkspace);
     if (resetDrafts) {
       state.draftTouched = false;
       draftProjectSig.value = projectFilterSig.value;
@@ -947,7 +956,7 @@ async function loadTeamPanel() {
     sessions.map((s) => {
       const label = s.name ? `<strong>${esc(s.name)}</strong> <span style="color:var(--muted);font-size:11px;">${esc(s.id)}</span>` : `<span>${esc(s.id)}</span>`;
       const active = s.id === state.sid ? ' style="border-color:var(--accent);"' : '';
-      return `<div class="file-row"${active} onclick="selectSession('${esc(s.id)}', true)">` +
+      return `<div class="file-row"${active} onclick="selectSession(${jsArg(s.id)}, true)">` +
         `<div style="display:flex;justify-content:space-between;gap:6px;"><span>${label}</span>` +
         `<span style="color:var(--muted);font-size:11px;">${esc(s.status)} · ${esc(s.mode)}</span></div></div>`;
     }).join('') +
@@ -1088,23 +1097,23 @@ function renderOverview(panels) {
   const card = el('overview-card');
   if (!card) return;
   const items = (state.panels || []).map((p) =>
-    `<button class="ov-item" onclick="openPanel('${esc(p.id)}')"><span class="ov-ic">${panelIcon(p)}</span><span>${esc(p.title || p.id)}</span></button>`).join('');
+    `<button class="ov-item" onclick="openPanel(${jsArg(p.id)})"><span class="ov-ic">${panelIcon(p)}</span><span>${esc(p.title || p.id)}</span></button>`).join('');
   const sec = (label, what, list, row) => {
     if (!list.length) return '';
     const open = ovOpen(what);
     const all = ovAll[what];
     const shown = all ? list : list.slice(0, OV_ROWS);
     const more = list.length - shown.length;
-    return `<div class="ov-sep"></div><button class="ov-item ov-sec" onclick="ovToggle('${what}')" aria-expanded="${open}"><span>${label}</span><span class="ov-count">${list.length}</span><span class="ov-caret${open ? ' open' : ''}">${svg(14, '<path d="M6 8l4 4 4-4"/>')}</span></button>` +
-      (open ? shown.map(row).join('') + (more > 0 ? `<button class="ov-more" onclick="ovShowAll('${what}')">Show ${more} more ${label.toLowerCase()}</button>` : '') : '');
+    return `<div class="ov-sep"></div><button class="ov-item ov-sec" onclick="ovToggle(${jsArg(what)})" aria-expanded="${open}"><span>${label}</span><span class="ov-count">${list.length}</span><span class="ov-caret${open ? ' open' : ''}">${svg(14, '<path d="M6 8l4 4 4-4"/>')}</span></button>` +
+      (open ? shown.map(row).join('') + (more > 0 ? `<button class="ov-more" onclick="ovShowAll(${jsArg(what)})">Show ${more} more ${label.toLowerCase()}</button>` : '') : '');
   };
   card.innerHTML =
     `<div class="ov-head">Overview</div>` +
     (items || `<div class="ov-empty">No panels. Turn on Files or Team in Settings, Plugins.</div>`) +
     sec('Subagents', 'subagents', paneData.subagents, (a) =>
-      `<button class="ov-item ov-run" onclick="openSubagent('${esc(a.id)}')" data-tip="${esc(singleLine(a.task, 300))}"><span class="ov-ic ${runClass(a.status)}">${runIcon(a.status)}</span><span class="ov-label">${esc(a.title || 'Subagent')}${a.tool_calls ? `<span class="ov-dim"> (${a.tool_calls} tool calls)</span>` : ''}</span></button>`) +
+      `<button class="ov-item ov-run" onclick="openSubagent(${jsArg(a.id)})" data-tip="${esc(singleLine(a.task, 300))}"><span class="ov-ic ${runClass(a.status)}">${runIcon(a.status)}</span><span class="ov-label">${esc(a.title || 'Subagent')}${a.tool_calls ? `<span class="ov-dim"> (${a.tool_calls} tool calls)</span>` : ''}</span></button>`) +
     sec('Background Tasks', 'tasks', paneData.tasks, (k) =>
-      `<button class="ov-item ov-run" onclick="showTask('${esc(k.key || k.id)}')" data-tip="${esc(singleLine(k.command, 300))}"><span class="ov-ic ${runClass(k.status, k.exit_code)}">${runIcon(k.status, k.exit_code)}</span><span class="ov-label">${esc(taskTitle(k))}</span></button>`);
+      `<button class="ov-item ov-run" onclick="showTask(${jsArg(k.key || k.id)})" data-tip="${esc(singleLine(k.command, 300))}"><span class="ov-ic ${runClass(k.status, k.exit_code)}">${runIcon(k.status, k.exit_code)}</span><span class="ov-label">${esc(taskTitle(k))}</span></button>`);
   syncOverview();
 }
 
@@ -1280,9 +1289,9 @@ function renderTabs() {
   host.innerHTML =
     `<div class="ptabs">` +
     state.tabs.map((t) =>
-      `<div class="ptab${t.id === state.activeTab ? ' active' : ''}" onclick="selectTab('${t.id}')" data-tip="${esc(tabTip(t))}" data-tip-below="1">` +
+      `<div class="ptab${t.id === state.activeTab ? ' active' : ''}" onclick="selectTab(${jsArg(t.id)})" data-tip="${esc(tabTip(t))}" data-tip-below="1">` +
       `<span class="ptab-ic">${tabIcon(t)}</span><span class="ptab-name">${esc(tabLabel(t))}</span>` +
-      `<button class="ptab-x" onclick="closeTab('${t.id}', event)" aria-label="Close tab">${ICONS.close}</button></div>`).join('') +
+      `<button class="ptab-x" onclick="closeTab(${jsArg(t.id)}, event)" aria-label="Close tab">${ICONS.close}</button></div>`).join('') +
     `<button class="ptab-new" onclick="openNewTab()" data-tip="New Tab" data-tip-below="1" aria-label="New tab">${ICONS.plus}</button></div>`;
 }
 
@@ -1422,7 +1431,7 @@ function renderTaskList(t) {
   if (!list) return;
   list.innerHTML = paneData.tasks.length
     ? paneData.tasks.map((k) =>
-      `<div class="ft-row tk-row${(k.key || k.id) === t.tid ? ' current' : ''}" onclick="showTask('${esc(k.key || k.id)}')" data-tip="${esc(singleLine(k.command, 200))}">` +
+      `<div class="ft-row tk-row${(k.key || k.id) === t.tid ? ' current' : ''}" onclick="showTask(${jsArg(k.key || k.id)})" data-tip="${esc(singleLine(k.command, 200))}">` +
       `<span class="ft-ic tk-ic ${k.status === 'running' ? 'run' : (k.exit_code || k.status !== 'done') ? 'bad' : ''}">${taskIcon(k)}</span><span class="ft-name">${esc(taskTitle(k))}</span></div>`).join('')
     : `<div class="ft-row ft-muted">No background tasks in this session.</div>`;
 }
@@ -1655,7 +1664,7 @@ function ntRender(t) {
         (it.sub ? `<span class="nt-sub">${esc(it.sub)}</span>` : '') +
         (it.tail ? `<span class="nt-tail">${esc(it.tail)}</span>` : '') + `</div>`;
     }
-    if (g.more) html += `<button class="nt-more" onclick="ntExpand('${g.more}')">See all</button>`;
+    if (g.more) html += `<button class="nt-more" onclick="ntExpand(${jsArg(g.more)})">See all</button>`;
   }
   if (!t.flat.length) html = `<div class="nt-none">${(t.q || '').trim() ? (ntFiles.q === (t.q || '').trim().toLowerCase() ? 'Nothing found.' : 'Searching…') : ''}</div>`;
   box.innerHTML = html;
@@ -1786,11 +1795,11 @@ function treeRows(rel, depth, curPath) {
     const enc = encodeURIComponent(e.path);
     if (e.dir) {
       const open = files.open.has(e.path);
-      out += `<div class="ft-row${open ? ' open' : ''}" style="--d:${depth}" onclick="toggleDir('${enc}')">` +
+      out += `<div class="ft-row${open ? ' open' : ''}" style="--d:${depth}" onclick="toggleDir(${jsArg(enc)})">` +
         `<span class="ft-chev">${ICONS.chev}</span><span class="ft-ic">${ICONS.folder}</span><span class="ft-name">${esc(e.name)}</span></div>`;
       if (open) out += treeRows(e.path, depth + 1, curPath);
     } else {
-      out += `<div class="ft-row${e.path === curPath ? ' current' : ''}" style="--d:${depth}" onclick="openFileTab(decodeURIComponent('${enc}'))">` +
+      out += `<div class="ft-row${e.path === curPath ? ' current' : ''}" style="--d:${depth}" onclick="openFileTab(${jsArg(e.path)})">` +
         `<span class="ft-chev"></span><span class="ft-ic">${fileGlyph(e.name)}</span><span class="ft-name">${esc(e.name)}</span></div>`;
     }
   }
@@ -3355,6 +3364,22 @@ const activeMachineSig = signal(null);
 const selectedMachineSig = signal((() => { try { return localStorage.getItem('hxo_machine') || ''; } catch (_) { return ''; } })());
 let modelsLoadedForMachine = null;
 
+// The folder of a new session no one chose one for. A hub's own folder is not
+// on its computers: '.' sends none, and the computer uses its own.
+function defaultWorkspace(isHub, serverWorkspace) {
+  return isHub ? '.' : serverWorkspace || '.';
+}
+
+// The computer to use after a health answer. A chosen one that is offline stays
+// chosen (its requests fail and say so): moving on by itself would run the
+// next message on another computer. Only no choice, or a computer no longer
+// paired, takes the first one connected.
+function pickMachine(cur, online, offline) {
+  const known = online.concat(offline).find((m) => m.id === cur) || online.find((m) => m.name === cur);
+  if (cur && known) return known.id;
+  return online.length ? online[0].id : '';
+}
+
 function machineQuery(sep = '?') {
   return isHubSig.value && selectedMachineSig.value ? `${sep}machine=${encodeURIComponent(selectedMachineSig.value)}` : '';
 }
@@ -3705,8 +3730,9 @@ function MachineChip() {
   const isHub = isHubSig.value;
   const ms = machinesSig.value;
   if (!isHub && !ms.length) return null;
-  const cur = ms.find((m) => m.id === selectedMachineSig.value || m.name === selectedMachineSig.value) || ms[0] || null;
-  const label = cur ? (cur.name || cur.id) : 'No machine connected';
+  const off = offlineMachinesSig.value.find((m) => m.id === selectedMachineSig.value);
+  const cur = ms.find((m) => m.id === selectedMachineSig.value) || off || ms[0] || null;
+  const label = cur ? (cur.name || cur.id) + (cur === off ? ' (offline)' : '') : 'No machine connected';
   return html`<span class="model-picker proj-chip" ref=${ref}>
     <button class="composer-chip" onClick=${() => setOpen(!open)} title=${cur ? `Run session on ${label}` : 'No computer connected to this hub'}>
       <span class="opt-icon">${MACHINE_ICON}</span><span>${label}</span><span class="dd-chev">${CHEV_DOWN}</span>
@@ -4036,6 +4062,7 @@ async function ensureSession(pushUrl) {
     if (isHubSig.value) {
       if (!selectedMachineSig.value) {
         state.creatingSession = null;
+        uiAlert('No computer connected', 'Start hxo daemon --hub on a computer, then send again.');
         return null;
       }
       payload.machine = selectedMachineSig.value;
@@ -4051,10 +4078,19 @@ async function ensureSession(pushUrl) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    let r = await create();
-    if (await trustFolderAfter(r)) r = await create();
+    let r;
+    try {
+      r = await create();
+      if (await trustFolderAfter(r)) r = await create();
+    } catch (_) {
+      r = { ok: false, data: { error: 'The server did not answer.' } };
+    }
     state.creatingSession = null;
-    if (!r.ok) return null;
+    if (!r.ok) {
+      // An untrusted folder was asked about already.
+      if (!r.data.untrusted) uiAlert('Could not start the conversation', r.data.error || `The server answered ${r.status}.`);
+      return null;
+    }
     const sid = r.data.id;
     state.sessMeta = r.data;
     syncComposerOpts();
@@ -5318,7 +5354,14 @@ async function sendPrompt() {
     return;
   }
   const sid = await ensureSession(true);
-  if (!sid) return;
+  if (!sid) {
+    // Nothing was sent: what was typed goes back, before anything typed since.
+    ta.value = [txt, ta.value].filter(Boolean).join('\n');
+    autoGrow();
+    pendingImages = imgs.concat(pendingImages);
+    renderAttachBar();
+    return;
+  }
   try {
     sessionStorage.removeItem(draftKey('new'));
     sessionStorage.removeItem(draftKey(sid));
@@ -5491,7 +5534,7 @@ function settingsSeg(key, choices, value, disabled) {
   const labels = SETTING_CHOICE_LABELS[key] || {};
   const opts = choices.slice();
   if (value && !opts.includes(value)) opts.push(value);
-  const seg = uiSeg(opts.map((c) => ({ label: labels[c] || c, on: c === value, onclick: disabled ? '' : `setWebSetting('${esc(key)}','${esc(c)}')` })));
+  const seg = uiSeg(opts.map((c) => ({ label: labels[c] || c, on: c === value, onclick: disabled ? '' : `setWebSetting(${jsArg(key)},${jsArg(c)})` })));
   return disabled ? seg.replace('<div class="seg"', '<div class="seg seg-disabled" aria-disabled="true"').replace(/<button /g, '<button disabled ') : seg;
 }
 
@@ -5529,7 +5572,7 @@ function renderSettings() {
   const pages = SETTINGS_PAGES.filter((p) => !p.needsSession || state.sid);
   if (!pages.find((p) => p.id === settingsPage)) settingsPage = 'general';
   el('settings-nav').innerHTML = '<div class="settings-nav-label">Settings</div>' +
-    pages.map((p) => `<button class="${p.id === settingsPage ? 'on' : ''}" onclick="openSettings('${p.id}')">${esc(p.label)}</button>`).join('') +
+    pages.map((p) => `<button class="${p.id === settingsPage ? 'on' : ''}" onclick="openSettings(${jsArg(p.id)})">${esc(p.label)}</button>`).join('') +
     settingsNavFoot();
   const pg = pages.find((p) => p.id === settingsPage);
   let body = `<h2 class="set-h">${esc(pg.label)}</h2><p class="set-sub">${esc(pg.sub)}</p>`;
@@ -5605,7 +5648,7 @@ async function loadSettingsPlugins() {
   const on = rows.filter((r) => r.enabled).length;
   let html = settingsGroup(`Ambient plugins <span class="set-count">${on} of ${rows.length} on</span>`, rows.map((r) =>
     settingsRow(esc(r.name), '',
-      uiSeg([{ label: 'On', on: r.enabled, onclick: `togglePlugin('${esc(r.name)}',true)` }, { label: 'Off', on: !r.enabled, onclick: `togglePlugin('${esc(r.name)}',false)` }]))
+      uiSeg([{ label: 'On', on: r.enabled, onclick: `togglePlugin(${jsArg(r.name)},true)` }, { label: 'Off', on: !r.enabled, onclick: `togglePlugin(${jsArg(r.name)},false)` }]))
   ).join('') || settingsRow('No plugins', '', ''));
   html += `<details class="set-details"><summary>Runtime status (${mounted.length} mounted)</summary><div class="set-group">` +
     mounted.map((p) => settingsRow(`#${p.id} ${esc(p.name)}`, '', `<span class="set-muted">${esc(p.state)} · ${p.active_effects} fx</span>`)).join('') +
@@ -5633,7 +5676,7 @@ async function loadPasskeys() {
   const when = (ms) => ms ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'never';
   let rows = (d.passkeys || []).map((k) => settingsRow(esc(k.name),
     `Added ${esc(when(k.created_ms))} · last used ${esc(when(k.last_used_ms))}`,
-    `<button class="btn btn-sm btn-danger" onclick="deletePasskey('${esc(k.id)}','${esc(k.name)}')">Remove</button>`)).join('');
+    `<button class="btn btn-sm btn-danger" onclick="deletePasskey(${jsArg(k.id)},${jsArg(k.name)})">Remove</button>`)).join('');
   rows += usable
     ? settingsRow(`Sign in with ${esc(passkeyWord())}`, `Save a passkey on this device for ${esc(d.site)}. The sign-in page then offers it instead of the token.`,
       '<button class="btn btn-sm btn-accent" onclick="addPasskey()">Set up</button>')
@@ -5847,7 +5890,7 @@ async function loadDevices() {
   const list = r.data.devices || [];
   const rows = list.map((d) => settingsRow(esc(d.name),
     `Connected ${esc(when(d.created_ms))} · last seen ${esc(when(d.last_ms))}${d.version ? ` · ${esc(d.version)}` : ''}`,
-    `<span class="set-inline"><button class="btn btn-sm" onclick="renameDevice('${esc(d.id)}','${esc(d.name)}')">Rename</button><button class="btn btn-sm btn-danger" onclick="removeDevice('${esc(d.id)}','${esc(d.name)}')">Remove</button></span>`)).join('') ||
+    `<span class="set-inline"><button class="btn btn-sm" onclick="renameDevice(${jsArg(d.id)},${jsArg(d.name)})">Rename</button><button class="btn btn-sm btn-danger" onclick="removeDevice(${jsArg(d.id)},${jsArg(d.name)})">Remove</button></span>`)).join('') ||
     settingsRow('None yet', `On a computer, run <code>hxo daemon --hub ${esc(location.origin)}</code> and approve it here.`, '');
   host.innerHTML = settingsGroup('Connected computers', rows, 'Computers that publish their sessions to this server. They can do nothing else here.');
 }

@@ -307,8 +307,7 @@ pub fn load_push_subs(os: Os, dir: Str) -> List[PushSub] uses fs.read {
 fn save_push_subs(os: Os, dir: Str, subs: List[PushSub]) uses fs {
   let p = push_subs_path(dir)
   let _ = os.fs.create_dir_all(dir).ignore_err("mkdir hxo dir")
-  let _ = os.fs.write(p, json.encode_str(subs).bytes()).ignore_err("save push subscriptions")
-  let _ = os.fs.set_mode(p, 0o600).ignore_err("chmod push subscriptions")
+  let _ = write_state_file(os.fs, p, json.encode_str(subs), true).ignore_err("save push subscriptions")
 }
 
 /// Adds or replaces (same endpoint) a subscription.

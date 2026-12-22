@@ -343,26 +343,92 @@ fn primary_tool_arg(tool: Str, inp: json.Value) -> Str {
   inp.encode()
 }
 
-/// Match a declarative permission rule like `"Bash(xo test*)"`, `"Edit(hxo/*)"`,
-/// `"WebFetch(https://docs.*)"`, or bare tool name `"Write"` / `"*"`.
-pub fn matches_permission_rule(rule: Str, tool: Str, inp: json.Value) -> Bool {
-  let r = rule.trim()
-  if r == "" { return false }
-  if r == "*" { return true }
-  match r.find("(") {
-    Some(lp) => {
-      if !r.ends_with(")") || lp <= 0 {
-        return glob_match_rule(r, tool)
+/// The files a call writes or reads by name: every file of a patch, else its
+/// path argument.
+fn permission_paths(tool: Str, inp: json.Value) -> List[Str] {
+  if tool == "ApplyPatch" {
+    var out: List[Str] = []
+    for ln in ambient.get_str(inp, "input").replace("\r\n", "\n").split("\n") {
+      for mark in ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"] {
+        let t = ln.trim()
+        if t.starts_with(mark) { out.push(t[mark.len()..t.len()].trim()) }
       }
-      let r_tool = r[0..lp].trim()
-      let r_arg = r[lp + 1..r.len() - 1]
-      if !glob_match_rule(r_tool, tool) {
-        return false
-      }
-      glob_match_rule(r_arg, primary_tool_arg(tool, inp))
     }
-    None => glob_match_rule(r, tool)
+    return out
   }
+  let fp = ambient.get_str(inp, "file_path").trim()
+  if fp != "" { return [fp] }
+  let p = ambient.get_str(inp, "path").trim()
+  if p != "" { [p] } else { [] }
+}
+
+fn is_file_write_tool(t: Str) -> Bool { t == "Edit" || t == "Write" || t == "ApplyPatch" }
+
+/// A rule's tool and argument patterns: `Bash(xo test*)` is
+/// ("Bash", Some("xo test*")), `Write` is ("Write", None).
+fn permission_rule_parts(rule: Str) -> (Str, Str?) {
+  let r = rule.trim()
+  match r.find("(") {
+    Some(lp) => if r.ends_with(")") && lp > 0 { (r[0..lp].trim(), Some(r[lp + 1..r.len() - 1])) } else { (r, None) }
+    None => (r, None)
+  }
+}
+
+/// Whether a deny or ask rule like `"Bash(rm -rf*)"`, `"Edit(secret/*)"`,
+/// `"WebFetch(https://docs.*)"`, or a bare tool name `"Write"` / `"*"` names
+/// this call. Any command in a Bash line counts (shell_rules.xo); a path rule
+/// of one writing tool (Edit, Write, ApplyPatch) covers all three, whatever
+/// way the path is written, and the file real_paths says a link leads to. For allow rules see permission_allowed_by.
+pub fn matches_permission_rule(rule: Str, tool: Str, inp: json.Value, ws: Str = "", real_paths: List[Str] = []) -> Bool {
+  let (r_tool, arg) = permission_rule_parts(rule)
+  if r_tool == "" { return false }
+  let pat = arg ?? return glob_match_rule(r_tool, tool)
+  let same = glob_match_rule(r_tool, tool)
+  if !same && !(is_file_write_tool(r_tool) && is_file_write_tool(tool)) { return false }
+  if tool == "Bash" { return shell_rule_hits(pat, ambient.get_str(inp, "command")) }
+  if same && glob_match_rule(pat, primary_tool_arg(tool, inp)) { return true }
+  for p in permission_paths(tool, inp) + real_paths { if path_rule_matches(pat, ws, p, true) { return true } }
+  false
+}
+
+/// The `permissions.allow` rule that allows this call, or "". Stricter than
+/// matches_permission_rule: every command of a Bash line and every file of a
+/// patch must be allowed, by the name given and where links lead (real_paths).
+pub fn permission_allowed_by(rules: List[Str], tool: Str, inp: json.Value, ws: Str = "", real_paths: List[Str] = []) -> Str {
+  var pats: List[Str] = []
+  for r in rules {
+    let (r_tool, arg) = permission_rule_parts(r)
+    if r_tool == "" || !glob_match_rule(r_tool, tool) { continue }
+    match arg {
+      Some(a) => pats.push(a)
+      None => return r
+    }
+  }
+  if pats.is_empty() { return "" }
+  if tool == "Bash" {
+    let by = shell_allowed_by(pats, ambient.get_str(inp, "command"))
+    return if by == "" { "" } else { "Bash(${by})" }
+  }
+  let files = permission_paths(tool, inp)
+  if files.is_empty() {
+    for p in pats { if glob_match_rule(p, primary_tool_arg(tool, inp)) { return "${tool}(${p})" } }
+    return ""
+  }
+  var used = ""
+  for f in files + real_paths {
+    var by = ""
+    for p in pats { if by == "" && path_rule_matches(p, ws, f, false) { by = p } }
+    if by == "" { return "" }
+    used = by
+  }
+  "${tool}(${used})"
+}
+
+/// Whether m is a session mode: ask, edit or plan.
+pub fn is_session_mode(m: Str) -> Bool { m == "ask" || m == "edit" || m == "plan" }
+
+fn safe_mode(m: Str) -> Str {
+  if m == "" || is_session_mode(m) { m } else { "ask" }
 }
 
 fn is_mutating_tool_call(tool: Str, inp: json.Value) -> Bool {
@@ -509,7 +575,7 @@ fn collapse_slashes(s: Str) -> Str {
 /// 3. Any non-recursive `rm` targeting `/`, `/*`, or `~/*`.
 /// Returns an empty string when safe, or a human-readable denial reason when dangerous.
 pub fn dangerous_rm_reason(cmd: Str) -> Str {
-  for seg in split_shell_segments(cmd) {
+  for seg in all_shell_commands(cmd) {
     let raw_toks = split_shell_raw_words(seg)
     if raw_toks.is_empty() { continue }
     var ti = 0
@@ -517,7 +583,13 @@ pub fn dangerous_rm_reason(cmd: Str) -> Str {
     // and command wrappers (`sudo`, `command`, `env`, `nohup`, `nice`, `time`).
     while ti < raw_toks.len() {
       let w = unquote_shell_word(raw_toks[ti])
-      if w == "do" || w == "then" || w == "else" || w == "elif" || w == "!" || w == "command" || w == "nohup" || w == "nice" || w == "time" || w == "env" || is_env_assign_word(w) {
+      if w == "{" || w == "exec" || w == "do" || w == "then" || w == "else" || w == "elif" || w == "!" || w == "command" || w == "nohup" || w == "nice" || w == "time" || w == "env" || is_env_assign_word(w) {
+        ti = ti + 1
+        continue
+      }
+      if w == "timeout" {
+        ti = ti + 1
+        while ti < raw_toks.len() && unquote_shell_word(raw_toks[ti]).starts_with("-") { ti = ti + 1 }
         ti = ti + 1
         continue
       }
@@ -626,7 +698,9 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         }
         let sid = ambient.get_str(v, "session_id")
         let tool = ambient.get_str(v, "tool")
-        let mode = ambient.get_str(v, "mode")
+        // A mode this hxo does not know (a typo in a config) asks, as ask mode.
+        let mode = safe_mode(ambient.get_str(v, "mode"))
+        let ws = ambient.get_str(v, "workspace")
         let inp = v.get("input") ?? ambient.jobj([])
 
         // The call's class (read, write, destructive) and its permission level
@@ -677,8 +751,17 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         }
 
         // 1. Hard deny rules (declarative `permissions.deny`, `deny_tools`, built-in destructive `deny_bash`).
+        var real_paths: List[Str] = []
+        match v.get("real_paths") {
+          Some(json.Value.List(xs)) => {
+            for x in xs {
+              if let json.Value.Str(p) = x { real_paths.push(p) }
+            }
+          }
+          _ => {}
+        }
         for dr in deny_rules {
-          if matches_permission_rule(dr, tool, inp) {
+          if matches_permission_rule(dr, tool, inp, ws, real_paths) {
             return Ok(ambient.jobj([
               ("session_id", ambient.jstr(sid)),
               ("tool", ambient.jstr(tool)),
@@ -729,16 +812,15 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
         }
 
         // 2. Explicit declarative `permissions.allow` rules skip `ask` mode & `ask_rules`.
-        for ar in allow_rules {
-          if matches_permission_rule(ar, tool, inp) {
-            return Ok(ambient.jobj([
-              ("session_id", ambient.jstr(sid)),
-              ("tool", ambient.jstr(tool)),
-              ("input", inp),
-              ("decision", ambient.jstr("allow")),
-              ("reason", ambient.jstr("allowed by permission rule '${ar}'")),
-            ]))
-          }
+        let allowed_by = permission_allowed_by(allow_rules, tool, inp, ws, real_paths)
+        if allowed_by != "" {
+          return Ok(ambient.jobj([
+            ("session_id", ambient.jstr(sid)),
+            ("tool", ambient.jstr(tool)),
+            ("input", inp),
+            ("decision", ambient.jstr("allow")),
+            ("reason", ambient.jstr("allowed by permission rule '${allowed_by}'")),
+          ]))
         }
 
         // 3. Soft lint redirect for unbounded recursive grep/find in Bash.
@@ -769,7 +851,7 @@ pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpe
 
         // 4. Explicit `permissions.ask` rules & `ask_tools`.
         for akr in ask_rules {
-          if matches_permission_rule(akr, tool, inp) {
+          if matches_permission_rule(akr, tool, inp, ws, real_paths) {
             return Ok(ambient.jobj([
               ("session_id", ambient.jstr(sid)),
               ("tool", ambient.jstr(tool)),
@@ -913,12 +995,12 @@ pub fn loop_guard_plugin(max_dups: Int = 8) -> ambient.PluginSpec {
         var abort_flag = ambient.get_bool(v, "abort", false)
         var abort_reason = ambient.get_str(v, "abort_reason")
         if count >= limit {
-          let pv = if canon_args.len() > 400 { "${canon_args[0..400]}… (+${canon_args.len() - 400} more chars)" } else { canon_args }
+          let pv = if canon_args.len() > 400 { "${clip_utf8(canon_args, 400)}… (+${canon_args.len() - 400} more chars)" } else { canon_args }
           out = out + "\n\n[LOOP GUARD: Repeated ${tool} call (${count}x) with identical arguments (${pv}). Aborting loop.]"
           abort_flag = true
           abort_reason = "aborted after ${count} identical ${tool} calls"
         } else if count >= 5 {
-          let pv = if canon_args.len() > 400 { "${canon_args[0..400]}… (+${canon_args.len() - 400} more chars)" } else { canon_args }
+          let pv = if canon_args.len() > 400 { "${clip_utf8(canon_args, 400)}… (+${canon_args.len() - 400} more chars)" } else { canon_args }
           out = out + "\n\n[LOOP GUARD: Repeated ${tool} call (${count}x) with identical arguments (${pv}). Stop repeating this call — inspect the latest result and choose a different action, different arguments, or finish if you have enough evidence.]"
         } else if count == 3 {
           out = out + "\n\n[LOOP GUARD: You are repeating the exact same ${tool} call with identical arguments (3x). Analyze the previous result and try a different approach or different arguments.]"

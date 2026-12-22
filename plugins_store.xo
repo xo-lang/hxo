@@ -42,7 +42,7 @@ pub fn run_store_bridge(fs: Fs, state_dir: Str, sb: StoreBridge) uses (fs, sync)
         let dir = path.join(state_dir, "sessions")
         match fs.create_dir_all(dir) {
           Ok(_) => {
-            match fs.write(path.join(dir, "${sid}.json"), payload.bytes()) {
+            match write_state_file(fs, path.join(dir, "${sid}.json"), payload) {
               Ok(_) => rch.send(Ok(true))
               Err(e) => rch.send(Err("write session ${sid}: ${e}"))
             }

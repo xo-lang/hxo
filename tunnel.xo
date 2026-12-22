@@ -27,7 +27,12 @@ pub struct TunnelMsg {
 
 /// A connected CLI.
 pub struct Tunnel {
+  /// The computer's name for browsers (`?machine=`, `machine_id`): its device
+  /// id, the same after a hub restart, so a saved choice never names another
+  /// computer. The key for a connection without one (a terminal's).
   id: Str
+  /// This connection, in the paths its other end calls (`/tunnel/{key}/reply`).
+  key: Str
   name: Str
   /// Device id from `X-Hxo-Device` when this tunnel is a paired computer.
   device_id: Str = ""
@@ -165,23 +170,82 @@ pub fn (h: TunnelHub) rename_device(device_id: Str, new_name: Str) -> Int uses s
 }
 
 fn (h: TunnelHub) add(name: Str, device_id: Str = "") -> Tunnel uses sync {
-  let id = "t${h.seq.add(1)}"
-  let t = Tunnel{id: id, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([]), claimed: Mutex.new([])}
+  let key = "t${h.seq.add(1)}"
+  let t = Tunnel{id: if device_id != "" { device_id } else { key }, key: key, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([]), claimed: Mutex.new([])}
   h.tunnels.with(fn(var ts: List[Tunnel]) { ts.push(t) })
   t
 }
 
-fn (h: TunnelHub) remove(id: Str) uses sync {
+fn (h: TunnelHub) remove(key: Str) uses sync {
   h.tunnels.with(fn(var ts: List[Tunnel]) {
     var kept: List[Tunnel] = []
-    for t in ts { if t.id != id { kept.push(t) } }
+    for t in ts { if t.key != key { kept.push(t) } }
     ts = kept
   })
 }
 
-pub fn (h: TunnelHub) find(id: Str) -> Tunnel? uses sync {
-  for t in h.list() { if t.id == id { return Some(t) } }
+/// The connection with this key.
+pub fn (h: TunnelHub) find(key: Str) -> Tunnel? uses sync {
+  for t in h.list() { if t.key == key { return Some(t) } }
   None
+}
+
+/// The computer q names: its id (its newest connection), else its name when
+/// only one computer has it. With q empty, the only one connected, or with
+/// any the first: a request that changes something must say where.
+pub fn (h: TunnelHub) machine(q: Str, any: Bool = false) -> Tunnel? uses sync {
+  let ts = h.list()
+  if q == "" {
+    if ts.is_empty() { return None }
+    return if any || ts.all(fn(t: Tunnel) -> Bool { t.id == ts[0].id }) { Some(ts[ts.len() - 1]) } else { None }
+  }
+  var by_name: Tunnel? = None
+  var i = ts.len()
+  while i > 0 {
+    i = i - 1
+    if ts[i].id == q || ts[i].key == q && ts[i].device_id == "" { return Some(ts[i]) }
+  }
+  for t in ts {
+    if t.name != q { continue }
+    match by_name {
+      Some(o) => if o.id != t.id { return None }
+      None => {}
+    }
+    by_name = Some(t)
+  }
+  by_name
+}
+
+/// The connection req speaks for: the one its path names, and only for the
+/// computer that opened it. A computer's credential proves which
+/// computer calls (DEVICE_HEADER); without this check one could answer the
+/// requests meant for another.
+fn (h: TunnelHub) own(req: http.Request) -> Tunnel? uses sync {
+  let t = h.find(req.param("tid"))?
+  if t.device_id != (req.header(DEVICE_HEADER) ?? "") { return None }
+  Some(t)
+}
+
+/// What a browser gets of a computer's answer. The computer is not trusted
+/// with the hub's origin: only headers that describe the content pass, and
+/// the content may not run script or load anything when opened as a page.
+fn tunnel_response(status: Int, headers: Map[Str, Str], body: Bytes) -> http.Response {
+  var r = http.Response{status: if status >= 200 && status <= 599 { status } else { 502 }, headers: {}, body: body}
+  for (k, v) in tunnel_reply_headers(headers) { r = r.with_header(k, v) }
+  r
+}
+
+fn tunnel_reply_headers(headers: Map[Str, Str]) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  for k in ["Content-Type", "Content-Disposition", "Cache-Control", "ETag", "Last-Modified"] {
+    match header_get_ci(headers, k) {
+      Some(v) => if !v.contains("\r") && !v.contains("\n") { out.put(k, v) }
+      None => {}
+    }
+  }
+  out.put("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox")
+  out.put("X-Content-Type-Options", "nosniff")
+  out
 }
 
 /// The tunnel whose CLI owns session `sid`, asking the CLIs when none is known to.
@@ -221,40 +285,63 @@ pub fn (h: TunnelHub) claim_owned(t: Tunnel, sid: Str) uses sync {
 /// When `device_names` is provided (mapping `device_id` -> approved `Device.name`),
 /// it overrides the tunnel's cached name as the authoritative `remote_control` label.
 pub fn (h: TunnelHub) refresh_owned(device_names: Map[Str, Str] = {}) -> List[json.Value] uses (clock, sync) {
-  var all: List[json.Value] = []
+  // Every answer first, then who owns what: a session stays with the computer
+  // that has it while that one still lists it, so another cannot take its
+  // messages by listing the same id.
+  var got: List[(Tunnel, Str, List[(Str, json.Value)])] = []
+  var before: Map[Str, Str] = {}
+  for t in h.list() {
+    if !t.alive.get() { continue }
+    for id in t.owned.with(fn(xs: List[Str]) -> List[Str] { xs }) { if !before.contains(id) { before.put(id, t.key) } }
+  }
   for t in h.list() {
     if !t.alive.get() { continue }
     let dname = if t.device_id != "" { (device_names.get(t.device_id) ?? "").trim() } else { "" }
-    let eff_name = if dname != "" { dname } else { t.name }
     let resp = tunnel_call(h, t, "GET", "/sessions", "?live=1", {"Accept": "application/json"}, b"", 3s)
     if resp.status != 200 { continue }
     match json.parse_value(resp.body.to_str_lossy()) {
       Ok(json.Value.List(xs)) => {
-        var ids: List[Str] = []
+        var rows: List[(Str, json.Value)] = []
         for x in xs {
           let id = ambient.get_str(x, "id")
-          if id != "" {
-            ids.push(id)
-            all.push(json_obj_set(x, "remote_control", ambient.jstr(eff_name)))
-          }
+          if id != "" { rows.push((id, x)) }
         }
-        // Preserve recently-created blank sessions that GET /sessions?live=1 omits
-        // until their first turn lands; drop from `claimed` once listed.
-        let keep_claimed = t.claimed.with(fn(var cs: List[Str]) -> List[Str] {
-          var still_blank: List[Str] = []
-          for cid in cs {
-            if !ids.contains(cid) { still_blank.push(cid) }
-          }
-          cs = still_blank
-          still_blank
-        })
-        for cid in keep_claimed {
-          if !ids.contains(cid) { ids.push(cid) }
-        }
-        t.owned.with(fn(var o: List[Str]) { o = ids })
+        got.push((t, if dname != "" { dname } else { t.name }, rows))
       }
       _ => {}
     }
+  }
+  var owner: Map[Str, Str] = {}
+  for (t, _, rows) in got { for (id, _) in rows { if before.get(id) == Some(t.key) { owner.put(id, t.key) } } }
+  // A computer that did not answer keeps what it had.
+  for (id, key) in before { if !got.any(fn(g: (Tunnel, Str, List[(Str, json.Value)])) -> Bool { g.0.key == key }) { owner.put(id, key) } }
+  // So does one that just made a session, blank and so not listed yet.
+  for (t, _, _) in got { for id in t.claimed.with(fn(cs: List[Str]) -> List[Str] { cs }) { if !owner.contains(id) { owner.put(id, t.key) } } }
+  var all: List[json.Value] = []
+  for (t, eff_name, rows) in got {
+    var ids: List[Str] = []
+    var listed: List[Str] = []
+    for (id, x) in rows {
+      listed.push(id)
+      if !owner.contains(id) { owner.put(id, t.key) }
+      if owner.get(id) != Some(t.key) { continue }
+      ids.push(id)
+      all.push(json_obj_set(x, "remote_control", ambient.jstr(eff_name)))
+    }
+    // Preserve recently-created blank sessions that GET /sessions?live=1 omits
+    // until their first turn lands; drop from `claimed` once listed.
+    let keep_claimed = t.claimed.with(fn(var cs: List[Str]) -> List[Str] {
+      var still_blank: List[Str] = []
+      for cid in cs {
+        if !listed.contains(cid) { still_blank.push(cid) }
+      }
+      cs = still_blank
+      still_blank
+    })
+    for cid in keep_claimed {
+      if !ids.contains(cid) { ids.push(cid) }
+    }
+    t.owned.with(fn(var o: List[Str]) { o = ids })
   }
   all
 }
@@ -306,9 +393,7 @@ pub fn tunnel_call(h: TunnelHub, t: Tunnel, method: Str, p: Str, query: Str, hea
   defer { tunnel_close(t, rid) }
   match tunnel_next(t, ch, wait) {
     Some(m) => if m.kind == "full" {
-      var r = http.Response{status: m.status, headers: {}, body: m.body}
-      for (k, v) in m.headers { r = r.with_header(k, v) }
-      r
+      tunnel_response(m.status, m.headers, m.body)
     } else {
       // A stream where a whole answer was asked: read it to its end.
       var acc = b""
@@ -318,7 +403,7 @@ pub fn tunnel_call(h: TunnelHub, t: Tunnel, method: Str, p: Str, query: Str, hea
           None => break
         }
       }
-      http.Response{status: m.status, headers: m.headers, body: acc}
+      tunnel_response(m.status, m.headers, acc)
     }
     None => json_err(504, "the terminal that owns this session did not answer")
   }
@@ -349,14 +434,12 @@ pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Respon
   }
   if first.kind == "full" {
     tunnel_close(t, rid)
-    var r = http.Response{status: first.status, headers: {}, body: first.body}
-    for (k, v) in first.headers { r = r.with_header(k, v) }
-    return r
+    return tunnel_response(first.status, first.headers, first.body)
   }
   let head = first
-  http.stream(head.status, fn(w) -> () ! IoErr {
+  http.stream(if head.status >= 200 && head.status <= 599 { head.status } else { 502 }, fn(w) -> () ! IoErr {
     defer { tunnel_close(t, rid) }
-    for (k, v) in head.headers { w.set_header(k, v) }
+    for (k, v) in tunnel_reply_headers(head.headers) { w.set_header(k, v) }
     w.flush()?
     while t.alive.get() {
       select {
@@ -385,7 +468,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
   // A computer's session wants the person (push.xo): notify the browsers
   // subscribed here, and this server's own hub if it has one.
   r.handle("POST /tunnel/{tid}/notify", fn(req: http.Request) -> http.Response ! Str {
-    if h.find(req.param("tid")).is_none() { return Ok(json_err(410, "no such tunnel")) }
+    if h.own(req).is_none() { return Ok(json_err(410, "no such tunnel")) }
     let note = json.decode_str[PushNote](req.body.to_str_lossy()) ?? _ => return Ok(json_err(400, "not a note"))
     match push {
       Some(p) => p.notify(note)
@@ -415,7 +498,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
       defer {
         if who != "" { os.stdio.println("hub: computer disconnected: ${who}") }
         t.alive.set(false)
-        h.remove(t.id)
+        h.remove(t.key)
         // Requests still waiting get their end.
         for (_, ch) in t.pending.with(fn(m: Map[Str, Chan[TunnelMsg]]) -> Map[Str, Chan[TunnelMsg]] { m }) {
           let _ = ch.try_send(TunnelMsg{kind: "end"})
@@ -423,7 +506,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
       }
       w.set_header("Content-Type", "text/event-stream")
       w.set_header("Cache-Control", "no-cache")
-      w.write("data: ${h.hello_event(t.id)}\n\n".bytes())?
+      w.write("data: ${h.hello_event(t.key)}\n\n".bytes())?
       w.flush()?
       var idle = 0
       while true {
@@ -462,11 +545,11 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
 
   // A terminal that is closing says so: its connection ends now, not at the next ping.
   r.handle("POST /tunnel/{tid}/close", fn(req: http.Request) -> http.Response ! Str {
-    match h.find(req.param("tid")) {
+    match h.own(req) {
       Some(t) => {
         t.alive.set(false)
         t.outbox.close()
-        h.remove(t.id)
+        h.remove(t.key)
       }
       None => {}
     }
@@ -474,7 +557,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
   })
 
   r.handle("POST /tunnel/{tid}/reply/{rid}", fn(req: http.Request) -> http.Response ! Str {
-    let t = match h.find(req.param("tid")) {
+    let t = match h.own(req) {
       Some(x) => x
       None => return Ok(json_err(410, "no such tunnel"))
     }

@@ -435,7 +435,7 @@ pub fn save_harness_auth(fs: Fs, home_dir: Str, auth: HarnessAuth) -> Str ! Str 
   let fp = harness_auth_path(home_dir)
   if fp == "" { return Err("HOME is not set") }
   fs.create_dir_all(path.dir(fp)) ?? e => return Err("mkdir .hxo: ${e}")
-  fs.write(fp, json.encode_str(auth).bytes()) ?? e => return Err("write harness-auth.json: ${e}")
+  write_state_file(fs, fp, json.encode_str(auth), true) ?? e => return Err("write harness-auth.json: ${e}")
   Ok(fp)
 }
 

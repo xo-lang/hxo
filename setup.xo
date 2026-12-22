@@ -348,7 +348,10 @@ pub fn run_setup(os: Os, ui: SetupUi, all: Bool) -> Bool uses (clock, env, fs, n
     }
     if old_rc != "" {
       match global_config_path(env_home(os.env) ?? "") {
-        Ok(p) => { let _ = write_global_config_obj(os.fs, os.proc, p, json_obj_remove(read_or_empty_config_obj(os.fs, p), "remote_control")).ignore_err("drop remote_control") }
+        Ok(p) => match config_obj_to_save(os.fs, p) {
+          Ok(root) => { let _ = write_global_config_obj(os.fs, os.proc, p, json_obj_remove(root, "remote_control")).ignore_err("drop remote_control") }
+          Err(e) => os.stdio.eprintln("hxo: ${e}")
+        }
         Err(_) => {}
       }
     }

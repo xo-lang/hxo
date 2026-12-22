@@ -350,24 +350,27 @@ pub fn new_session_model(st: SessionStore, from: Str, provider: Str, model: Str,
   (provider, model, effort)
 }
 
-/// Find a connected tunnel by id or name; on a hub with empty query, pick the first live machine.
-fn resolve_machine_tunnel(tunnels: TunnelHub?, machine: Str, is_hub: Bool) -> Tunnel? uses sync {
-  let h = match tunnels {
-    Some(th) => th
-    None => return None
-  }
+/// Find a connected tunnel by id or name. A hub request that names none goes
+/// to the only computer connected; to the first of several only when it just
+/// reads (`any`).
+fn resolve_machine_tunnel(tunnels: TunnelHub?, machine: Str, is_hub: Bool, any: Bool = false) -> Tunnel? uses sync {
   let q = machine.trim()
-  let ts = h.list()
-  if q != "" {
-    for t in ts {
-      if t.id == q || t.device_id == q || t.name == q { return Some(t) }
-    }
-    return None
+  if q == "" && !is_hub { return None }
+  match tunnels {
+    Some(h) => h.machine(q, any)
+    None => None
   }
-  if is_hub && !ts.is_empty() {
-    return Some(ts[0])
+}
+
+/// A hub's answer when resolve_machine_tunnel finds none.
+fn no_machine_err(tunnels: TunnelHub?, machine: Str) -> http.Response uses sync {
+  let n = match tunnels {
+    Some(h) => h.list().len()
+    None => 0
   }
-  None
+  if n == 0 { return json_err(503, "No machine connected to this hub. Start 'hxo daemon' on a computer linked to this hub first.") }
+  if machine.trim() == "" { return json_err(409, "Several computers are connected: say which one (?machine=ID, see GET /health).") }
+  json_err(503, "That computer is not connected (or two have its name): ${machine.trim()}")
 }
 
 /// Forward a machine-scoped request on a hub (or when `want_machine` is set)
@@ -379,12 +382,13 @@ fn hub_forward_machine_req(
   req: http.Request,
 ) -> http.Response? uses (clock, sync) {
   if !is_hub && want_machine.trim() == "" { return None }
+  let t = match resolve_machine_tunnel(tunnels, want_machine, is_hub, req.method == "GET") {
+    Some(x) => x
+    None => return if is_hub { Some(no_machine_err(tunnels, want_machine)) } else { None }
+  }
   match tunnels {
-    Some(h) => match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
-      Some(t) => Some(tunnel_forward(h, t, req))
-      None => if is_hub { Some(json_err(503, "No machine connected to this hub. Connect a computer first.")) } else { None }
-    }
-    None => if is_hub { Some(json_err(503, "No machine connected to this hub.")) } else { None }
+    Some(h) => Some(tunnel_forward(h, t, req))
+    None => None
   }
 }
 
@@ -419,7 +423,7 @@ pub fn build_daemon_router(
   /// A hub (`hxo hub`): computers connect with their own credentials
   /// (device.xo: approval pages, signed requests). False for a daemon, which
   /// serves only this machine's own terminals and browsers.
-  is_hub: Bool = true,
+  is_hub: Bool = false,
   /// The daemon's MCP servers, offered to this machine's terminals
   /// (mcp_broker.xo); never on a hub.
   mcp_mgr: McpManager? = None,
@@ -516,9 +520,9 @@ pub fn build_daemon_router(
     if is_hub || want_machine != "" {
       match tunnels {
         Some(h) => {
-          match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
+          match resolve_machine_tunnel(tunnels, want_machine, is_hub, true) {
             Some(t) => {
-              let qs = if refresh { "refresh=1" } else { "" }
+              let qs = if refresh { "?refresh=1" } else { "" }
               return Ok(tunnel_call(h, t, "GET", "/models", qs, {}, b"", Duration.from_secs(30.0)))
             }
             None => {
@@ -1119,7 +1123,11 @@ pub fn build_daemon_router(
       Some(h) => {
         var mv: List[json.Value] = []
         for t in h.list() {
-          if t.device_id != "" { online_dev_ids.push(t.device_id) }
+          if t.device_id != "" {
+            // Connected twice for a moment (it dialed again): one computer.
+            if online_dev_ids.contains(t.device_id) { continue }
+            online_dev_ids.push(t.device_id)
+          }
           let dev_opt = find_dev(t.device_id)
           let dname = match dev_opt {
             Some(d) => d.name
@@ -1481,7 +1489,7 @@ pub fn build_daemon_router(
     if is_hub || want_machine != "" {
       match tunnels {
         Some(h) => {
-          match resolve_machine_tunnel(tunnels, want_machine, is_hub) {
+          match resolve_machine_tunnel(tunnels, want_machine, is_hub, true) {
             Some(t) => return Ok(tunnel_call(h, t, "GET", "/projects", "", {}, b"", Duration.from_secs(15.0)))
             None => {
               if is_hub {
@@ -2028,9 +2036,9 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_forward(h, t, req))
-          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+          None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
         }
-        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+        None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
       }
     }
     let tm = match term_mgr {
@@ -2113,9 +2121,9 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_call(h, t, "POST", "/terminals/${tid}/input", "", {"Content-Type": "application/json"}, req.body, 10s))
-          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+          None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
         }
-        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+        None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
       }
     }
     let tm = match term_mgr {
@@ -2142,9 +2150,9 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_call(h, t, "POST", "/terminals/${tid}/resize", "", {"Content-Type": "application/json"}, req.body, 10s))
-          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+          None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
         }
-        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+        None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
       }
     }
     let tm = match term_mgr {
@@ -2167,9 +2175,9 @@ pub fn build_daemon_router(
       match tunnels {
         Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
           Some(t) => return Ok(tunnel_call(h, t, "DELETE", "/terminals/${tid}", "", {"Accept": "application/json"}, b"", 10s))
-          None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+          None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
         }
-        None => if is_hub { return Ok(json_err(503, "Machine not connected")) }
+        None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
       }
     }
     let tm = match term_mgr {
@@ -2235,7 +2243,7 @@ pub fn build_daemon_router(
             }
             None => {
               if is_hub {
-                return Ok(json_err(503, "No machine connected to this hub. Start 'hxo daemon' on a computer linked to this hub first."))
+                return Ok(no_machine_err(tunnels, want_machine))
               }
             }
           }
@@ -2818,9 +2826,7 @@ pub fn write_daemon_info(fs: Fs, state_dir: Str, url: Str, active_sid: Str, work
   if pin != "" { fields.push(("pin", ambient.jstr(pin))) }
   if pid > 0 { fields.push(("pid", ambient.jint(pid))) }
   // Only this user may read it: it holds the server's access token.
-  let _ = fs.write(p, "".bytes()).ignore_err("create daemon.json")
-  let _ = fs.set_mode(p, 384).ignore_err("chmod daemon.json")
-  let _ = fs.write(p, "${ambient.jobj(fields).encode()}\n".bytes()).ignore_err("write daemon.json")
+  let _ = write_state_file(fs, p, "${ambient.jobj(fields).encode()}\n", true).ignore_err("write daemon.json")
 }
 
 /// Whether `<dir>/daemon.json` names process pid, or names none (no file,

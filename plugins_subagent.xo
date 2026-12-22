@@ -77,6 +77,52 @@ fn clone_clean_parent_history(msgs: List[ChatMsg]) -> List[ChatMsg] {
   out
 }
 
+/// The parent runtime's say over a subagent's tool calls: its deny, ask and
+/// allow rules, before_tool and after_tool hooks, file guard and extensions,
+/// as they are now (a changed config applies at once). The subagent's own
+/// policy runs first and what it denies stays denied (a researcher is
+/// read-only); an allow rule of the parent answers what it would ask.
+pub fn parent_guard_plugin(prt: ambient.Ambient) -> ambient.PluginSpec {
+  ambient.PluginSpec{
+    name: "parent_guard",
+    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      let _ = ctx.intercept("before_tool", 11, fn(v: json.Value) -> json.Value ! Str uses sync {
+        let own = ambient.get_str(v, "decision")
+        if own == "deny" { return Ok(v) }
+        let asked = json_obj_set(json_obj_set(v, "decision", ambient.jstr("allow")), "reason", ambient.jstr(""))
+        let res = check_tool_call(prt, asked)
+        // An allow that no rule gave leaves the subagent's own answer.
+        if ambient.get_str(res, "decision") == "allow" && ambient.get_str(res, "reason") == "" { return Ok(v) }
+        Ok(res)
+      })
+      let _ = ctx.intercept("after_tool", 11, fn(v: json.Value) -> json.Value ! Str uses sync {
+        prt.run_pipeline("after_tool", v)
+      })
+      Ok(())
+    },
+  }
+}
+
+/// A subagent's turn, canceled when its parent's turn is.
+fn run_child_turn(os: Os, parent_st: SessionStore, psid: Str, child_rt: ambient.Ambient, child_st: SessionStore, cid: Str, prompt: Str, cfg: HxoConfig) -> RunOutcome uses (clock, fs, net.dial, proc, sync, env) {
+  let stop = match parent_st.get_session(psid) {
+    Some(ps) => ps.cancel_flag
+    None => return run_hxo_turn(os, child_rt, child_st, cid, prompt, cfg)
+  }
+  let done = Atomic.new(false)
+  scope sc {
+    sc.spawn(fn() {
+      // Again each time: a turn clears its own flag when it starts.
+      while !done.get() {
+        if stop.get() { let _ = child_st.cancel_session(cid) }
+        os.clock.sleep(100ms)
+      }
+    })
+    defer { done.set(true) }
+    run_hxo_turn(os, child_rt, child_st, cid, prompt, cfg)
+  }
+}
+
 fn execute_subagent_fork(
   os: Os,
   parent_st: SessionStore,
@@ -86,7 +132,8 @@ fn execute_subagent_fork(
   ws: Str,
   args: json.Value,
   bus: AgentBus? = None,
-) -> Str uses (clock, fs, net.dial, proc, sync) {
+  parent_rt: ambient.Ambient? = None,
+) -> Str uses (clock, fs, net.dial, proc, sync, env) {
   let task = ambient.get_str(args, "task").trim()
   if task == "" {
     return "error: SubagentFork requires a non-empty 'task'"
@@ -120,12 +167,16 @@ fn execute_subagent_fork(
   let child_rt = ambient.new_ambient({"mode": child_mode})
   var child_st = new_session_store(subagent_record_dir(parent_st, psid))
   child_st.live_persist = true
+  if psid != "" && parent_st.get_session(psid).is_some() { child_st.parent = [ParentSession{st: parent_st, sid: psid}] }
   let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("fork readonly")
   // Keep full tool catalog mounted so the forked child can reuse the parent's cached tool prefix;
   // `policy_plugin` blocks mutations when child_mode == "plan"!
   let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("fork edit")
   let _ = child_rt.mount(policy_plugin()).ignore_err("fork policy")
-  let _ = child_rt.mount(loop_guard_plugin()).ignore_err("fork loop_guard")
+  match parent_rt {
+    Some(prt) => { let _ = child_rt.mount(parent_guard_plugin(prt)).ignore_err("fork parent_guard") }
+    None => { let _ = child_rt.mount(loop_guard_plugin()).ignore_err("fork loop_guard") }
+  }
   let _ = child_rt.mount(compactor_plugin()).ignore_err("fork compactor")
   let _ = child_rt.mount(auto_continue_plugin()).ignore_err("fork auto_continue")
   match bus {
@@ -170,7 +221,7 @@ fn execute_subagent_fork(
   } else {
     "[FORKED SUBAGENT (worker): You inherited the parent session's full history. Complete this focused subtask cleanly and report exact files changed and verification results.${wt_note}]\n\nTask:\n${task}"
   }
-  let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
+  let out = run_child_turn(os, parent_st, psid, child_rt, child_st, cs.id, prompt_body, child_cfg)
   child_rt.shutdown()
   subagent_record_done(os, parent_st, psid, rec0, out)
 
@@ -211,7 +262,8 @@ fn execute_subagent_once(
   ws: Str,
   args: json.Value,
   bus: AgentBus? = None,
-) -> Str uses (clock, fs, net.dial, proc, sync) {
+  parent_rt: ambient.Ambient? = None,
+) -> Str uses (clock, fs, net.dial, proc, sync, env) {
   let task = ambient.get_str(args, "task").trim()
   if task == "" {
     return "error: Agent requires a non-empty 'task'"
@@ -245,12 +297,16 @@ fn execute_subagent_once(
   let child_rt = ambient.new_ambient({"mode": child_mode})
   var child_st = new_session_store(subagent_record_dir(parent_st, psid))
   child_st.live_persist = true
+  if psid != "" && parent_st.get_session(psid).is_some() { child_st.parent = [ParentSession{st: parent_st, sid: psid}] }
   let _ = child_rt.mount(readonly_tools_plugin(os_bridge)).ignore_err("child readonly")
   if role == "worker" {
     let _ = child_rt.mount(edit_tools_plugin(os_bridge)).ignore_err("child edit")
   }
   let _ = child_rt.mount(policy_plugin()).ignore_err("child policy")
-  let _ = child_rt.mount(loop_guard_plugin()).ignore_err("child loop_guard")
+  match parent_rt {
+    Some(prt) => { let _ = child_rt.mount(parent_guard_plugin(prt)).ignore_err("child parent_guard") }
+    None => { let _ = child_rt.mount(loop_guard_plugin()).ignore_err("child loop_guard") }
+  }
   let _ = child_rt.mount(compactor_plugin()).ignore_err("child compactor")
   let _ = child_rt.mount(auto_continue_plugin()).ignore_err("child auto_continue")
   match bus {
@@ -278,7 +334,7 @@ fn execute_subagent_once(
   } else {
     "You are a focused worker subagent. Complete the task cleanly and report exact files changed and verification results.${wt_note}\n\nTask:\n${task}"
   }
-  let out = run_hxo_turn(os, child_rt, child_st, cs.id, prompt_body, child_cfg)
+  let out = run_child_turn(os, parent_st, psid, child_rt, child_st, cs.id, prompt_body, child_cfg)
   child_rt.shutdown()
   subagent_record_done(os, parent_st, psid, rec0, out)
 
@@ -320,19 +376,22 @@ pub fn run_subagent_bridge(
   base_cfg: HxoConfig,
   sb: SubagentBridge,
   bus: AgentBus? = None,
-) uses (clock, fs, net.dial, proc, sync) {
+  /// The runtime of the sessions that start subagents: its permission rules,
+  /// hooks and guards decide a subagent's calls too.
+  parent_rt: ambient.Ambient? = None,
+) uses (clock, fs, net.dial, proc, sync, env) {
   scope sub_sc {
     while true {
       match sb.ch.recv() {
         Some(SubagentOp.Run(parent_sid: psid, workspace: ws, args: args, reply: rch)) => {
           sub_sc.spawn(fn() {
-            let res = execute_subagent_once(os, parent_st, os_bridge, base_cfg, psid, ws, args, bus)
+            let res = execute_subagent_once(os, parent_st, os_bridge, base_cfg, psid, ws, args, bus, parent_rt)
             let _ = rch.send(res)
           })
         }
         Some(SubagentOp.Fork(parent_sid: psid, workspace: ws, args: args, reply: rch)) => {
           sub_sc.spawn(fn() {
-            let res = execute_subagent_fork(os, parent_st, os_bridge, base_cfg, psid, ws, args, bus)
+            let res = execute_subagent_fork(os, parent_st, os_bridge, base_cfg, psid, ws, args, bus, parent_rt)
             let _ = rch.send(res)
           })
         }

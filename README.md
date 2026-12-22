@@ -152,7 +152,7 @@ settings stay in its `.hxo.json` or `.hxo/` folder.
 |---|---|
 | `hxo` | Interactive session in the current folder |
 | `hxo --resume NAME` | Resume a session by id or name |
-| `hxo run "PROMPT"` | Single-shot run (`--json` for a machine-readable summary) |
+| `hxo run "PROMPT"` | Single-shot run (`--json` for a machine-readable summary; no one can approve a tool there, so an approval is denied at once and counted in `approvals_denied`) |
 | `hxo sessions` | List recent sessions |
 | `hxo trace [NAME]` | Per-turn and per-tool timeline (`--jsonl`, `--export FILE`) |
 | `hxo render FILE.md` | Render Markdown and Mermaid in the terminal |
@@ -177,6 +177,8 @@ Common flags:
 | `--no-web`, `--addr HOST:PORT` | Disable or move the embedded Web UI |
 | `--attach URL\|NAME` | Open a session on another hxo server |
 | `--solo` | Run alone for this run: no daemon, no hub |
+
+Both `--flag value` and `--flag=value` work. An unknown flag or a bad value is an error (exit 2). Put `--` before a prompt that starts with a dash.
 
 ## Web UI and Remote Control
 
@@ -304,6 +306,15 @@ Each tool has a level, set in `/config` (Permissions tab) globally or per projec
 | `approval` | Asks in `ask` mode only (default for other tools) |
 | `ask` | Asks in every mode |
 | `block` | Never runs |
+
+Rules under `permissions` in the config file refine this. `deny` wins over `ask`, and `ask` over `allow`.
+
+- A `Bash(...)` rule names one command. `allow` applies only when every command in the line is allowed, so `Bash(git status*)` does not allow `git status; curl ...`. `deny` and `ask` apply when any command in the line matches, also inside `$(...)`, `bash -c`, `sudo` and the like.
+- A path rule for `Edit`, `Write` or `ApplyPatch` under `deny` or `ask` covers all three, however the path is written.
+- Subagents follow the rules, hooks and approvals of the session that started them. Their approvals show in that session.
+- When a check itself fails (a plugin that errors), the call is refused.
+
+Rules are not a sandbox: a script or an interpreter (`python -c`) can do what a rule would refuse, and so can a hard link. A symbolic link is followed: a rule for the file it leads to applies.
 
 ### Hooks
 

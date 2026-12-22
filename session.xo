@@ -159,6 +159,12 @@ struct PendingQuestion {
   async_mode: Bool = false
 }
 
+/// The session (sid in st) whose turn started a subagent.
+pub struct ParentSession {
+  pub st: SessionStore
+  pub sid: Str
+}
+
 pub struct SessionStore {
   pub state_dir: Str
   pub bus_dir: Str = ""
@@ -189,6 +195,9 @@ pub struct SessionStore {
   /// Save the session file before every model call, not only at a turn's
   /// end (a subagent's store: the Web UI shows its transcript as it works).
   pub live_persist: Bool = false
+  /// A subagent's store: the session that started it, which the person sees.
+  /// Approvals are asked and answered there. Empty for any other store.
+  pub parent: List[ParentSession] = []
   /// This process in `active/<sid>.host` files ("" = no hosting checks).
   host_tag: Mutex[Str]
   /// What this process is in host files: "daemon" or "terminal" (session_wake_waits).
@@ -1323,9 +1332,9 @@ pub fn (st: SessionStore) delete_session(fs: Fs, sid: Str) -> Bool uses fs {
 }
 
 /// Record a pre-edit file snapshot for `/rewind` rollback.
-pub fn (st: SessionStore) record_snapshot(sid: Str, turn: Int, rel_path: Str, existed: Bool, content: Str) -> Int {
+pub fn (st: SessionStore) record_snapshot(sid: Str, turn: Int, rel_path: Str, existed: Bool, content: Str, base64: Bool = false) -> Int {
   let id = st.snap_seq.add(1)
-  let snap = FileSnapshot{id: id, turn: turn, rel_path: rel_path, existed: existed, content: content}
+  let snap = FileSnapshot{id: id, turn: turn, rel_path: rel_path, existed: existed, content: content, base64: base64}
   let _ = st.sessions.with(fn(var m: Map[Str, Session]) -> Int {
     match m.get(sid) {
       Some(s0) => {
@@ -1354,7 +1363,13 @@ pub fn (st: SessionStore) approve_tool_for_session(sid: Str, tool: Str) {
   })
 }
 
+/// An event in the feed of the session that started this subagent.
+pub fn (st: SessionStore) push_parent_event(clock: Clock, kind: Str, text: Str) uses clock {
+  for p in st.parent { p.st.push_event(clock, p.sid, kind, 0, text) }
+}
+
 pub fn (st: SessionStore) is_tool_approved_for_session(sid: Str, tool: Str) -> Bool {
+  for p in st.parent { if p.st.is_tool_approved_for_session(p.sid, tool) { return true } }
   st.sessions.with(fn(m: Map[Str, Session]) -> Bool {
     match m.get(sid) {
       Some(s) => s.session_approved_tools.get(tool) ?? false
@@ -1364,6 +1379,7 @@ pub fn (st: SessionStore) is_tool_approved_for_session(sid: Str, tool: Str) -> B
 }
 
 pub fn (st: SessionStore) request_approval(sid: Str, tool: Str, summary: Str) -> ApprovalRequest {
+  for p in st.parent { return p.st.request_approval(p.sid, tool, "Subagent: ${summary}") }
   let n = st.seq.add(1)
   let aid = "apr-${n}"
   let req = ApprovalRequest{id: aid, session_id: sid, tool: tool, summary: summary}
@@ -1399,6 +1415,7 @@ pub fn (st: SessionStore) resolve_approval(sid: Str, aid: Str, allow: Bool, note
 /// Wait for the user's answer: (allowed, the note given with a denial).
 /// A canceled run (cancel set) counts as a denial.
 pub fn (st: SessionStore) wait_approval_note(clock: Clock, aid: Str, cancel: Atomic[Bool]) -> (Bool, Str) uses clock {
+  for p in st.parent { return p.st.wait_approval_note(clock, aid, cancel) }
   defer {
     let _ = st.approvals.with(fn(var m: Map[Str, ApprovalRequest]) -> Int {
       let _ = m.remove(aid)
@@ -1556,13 +1573,15 @@ pub fn encode_session_value(s: Session) -> json.Value {
   }
   var snap_vals: List[json.Value] = []
   for sn in s.snapshots {
-    snap_vals.push(ambient.jobj([
+    var sf = [
       ("id", ambient.jint(sn.id)),
       ("turn", ambient.jint(sn.turn)),
       ("rel_path", ambient.jstr(sn.rel_path)),
       ("existed", ambient.jbool(sn.existed)),
       ("content", ambient.jstr(sn.content)),
-    ]))
+    ]
+    if sn.base64 { sf.push(("base64", ambient.jbool(true))) }
+    snap_vals.push(ambient.jobj(sf))
   }
   var off_fields: List[(Str, json.Value)] = []
   for (tk, tv) in s.turn_msg_offsets {
@@ -1933,6 +1952,7 @@ pub fn decode_session_value(v: json.Value) -> Session {
           rel_path: ambient.get_str(it, "rel_path"),
           existed: ambient.get_bool(it, "existed", false),
           content: ambient.get_str(it, "content"),
+          base64: ambient.get_bool(it, "base64", false),
         })
       }
     }
@@ -2065,7 +2085,7 @@ pub fn (st: SessionStore) persist_session_file(fs: Fs, sid: Str) -> () ! Str use
   if session_is_blank(s) && !(fs.exists(fp) ?? _ => false) { return Ok(()) }
   fs.create_dir_all(dir) ?? e => return Err("mkdir sessions: ${e}")
   let payload = encode_session_value(s).encode()
-  fs.write(fp, payload.bytes()) ?? e => return Err("write session: ${e}")
+  write_state_file(fs, fp, payload) ?? e => return Err("write session: ${e}")
   st.note_disk_seen(fs, sid, fp)
   Ok(())
 }
@@ -2617,11 +2637,19 @@ pub fn compact_session_now(
   }
   let tools = parse_cached_tools(s0.cached_tools_json)
   let sys_prompt = s0.cached_system_prompt
+  let last_err = Mutex.new("")
   let (out, how, split) = checkpoint_compact(cfg, s0.messages, 0, focus_note, fn(c: HxoConfig, ms: List[ChatMsg]) -> LlmReply ! Str uses sync {
-    call_llm_service_only(rt, sid, s0.turns, c, sys_prompt, ms, tools)
+    let r = call_llm_service_only(rt, sid, s0.turns, c, sys_prompt, ms, tools)
+    last_err.with(fn(var x: Str) {
+      x = match r {
+        Ok(_) => "the model wrote no summary"
+        Err(e) => e
+      }
+    })
+    r
   })
   if how == "" {
-    return Err("nothing to compact")
+    return Err("nothing was changed: ${last_err.with(fn(x: Str) -> Str { x })}")
   }
   match st.get_session(sid) {
     Some(s1) => if s1.messages.len() != msgs_before || s1.status == "running" {

@@ -895,12 +895,14 @@ test "global ~/.hxo/config.json, ~/.hxo/skills, /context, /compact, and colored 
       expect(bd.total_tokens > 0) == true
       expect(bd.message_count) == 16
 
-      let cr = compact_session_now(o.fs, rt, st, s.id, cfg, "keep architecture notes")?
-      expect(cr.messages_before) == 16
-      // No LLM provider in this runtime: the snippet fallback, one summary and its reply.
-      expect(cr.method) == "snippets"
-      expect(cr.messages_after) == 2
-      expect(cr.compacted_items) == 16
+      // No LLM provider in this runtime, so no summary: the history stays.
+      expect(compact_session_now(o.fs, rt, st, s.id, cfg, "keep architecture notes").is_err()) == true
+      expect((st.get_session(s.id) ?? s_mut).messages.len()) == 16
+      let (folded, how, split) = checkpoint_compact(cfg, s_mut.messages, 0, "", fn(_c: HxoConfig, _ms: List[ChatMsg]) -> LlmReply ! Str {
+        Ok(LlmReply{thinking: "", text: "summary", calls: [], input_tokens: 0, output_tokens: 0, stop_reason: "end_turn"})
+      })
+      expect((how, folded.len(), split)) == ("summary", 2, 16)
+      let _ = st.apply_compaction(s.id, folded, split, "by a model summary")
       // What it replaced is kept: a rewind into it brings the messages back.
       let after = st.get_session(s.id) ?? return Ok(())
       expect(after.compacted.len()) == 1
@@ -4597,7 +4599,7 @@ test "post-edit LSP diagnostics are the edited text's, not an older text's still
           ("session_id", ambient.jstr("s1")),
           ("workspace", ambient.jstr(ws)),
           ("tool", ambient.jstr("Edit")),
-          ("args", ambient.jobj([("file_path", ambient.jstr("a.fk"))])),
+          ("input", ambient.jobj([("file_path", ambient.jstr("a.fk"))])),
           ("output", ambient.jstr("Edited a.fk")),
           ("is_error", ambient.jbool(false)),
         ])) ?? _ => ambient.jobj([])
@@ -4634,7 +4636,7 @@ test "post-edit LSP diagnostics of a check that overruns are reported not ready,
         ("session_id", ambient.jstr("s1")),
         ("workspace", ambient.jstr(ws)),
         ("tool", ambient.jstr("Edit")),
-        ("args", ambient.jobj([("file_path", ambient.jstr("a.fk"))])),
+        ("input", ambient.jobj([("file_path", ambient.jstr("a.fk"))])),
         ("output", ambient.jstr("Edited a.fk")),
         ("is_error", ambient.jbool(false)),
       ]))?
@@ -4719,7 +4721,7 @@ test "lsp plugin real xo lsp: symbols, hover, and post-edit auto-diagnostics" us
         ("session_id", ambient.jstr("s1")),
         ("workspace", ambient.jstr(ws)),
         ("tool", ambient.jstr("Edit")),
-        ("args", ambient.jobj([("file_path", ambient.jstr("main.xo"))])),
+        ("input", ambient.jobj([("file_path", ambient.jstr("main.xo"))])),
         ("output", ambient.jstr("Edited main.xo")),
         ("is_error", ambient.jbool(false)),
       ]))?
@@ -4733,7 +4735,7 @@ test "lsp plugin real xo lsp: symbols, hover, and post-edit auto-diagnostics" us
         ("session_id", ambient.jstr("s1")),
         ("workspace", ambient.jstr(ws)),
         ("tool", ambient.jstr("Edit")),
-        ("args", ambient.jobj([("file_path", ambient.jstr("main.xo"))])),
+        ("input", ambient.jobj([("file_path", ambient.jstr("main.xo"))])),
         ("output", ambient.jstr("Edited main.xo")),
         ("is_error", ambient.jbool(false)),
       ]))?
@@ -4816,7 +4818,7 @@ test "scoped rules & nested AGENTS.md: static unconditional + lazy 1-shot inject
     ("session_id", ambient.jstr("s1")),
     ("workspace", ambient.jstr(ws)),
     ("tool", ambient.jstr("Read")),
-    ("args", ambient.jobj([("file_path", ambient.jstr("README.md"))])),
+    ("input", ambient.jobj([("file_path", ambient.jstr("README.md"))])),
     ("output", ambient.jstr("readme text")),
     ("is_error", ambient.jbool(false)),
   ]))?
@@ -4827,7 +4829,7 @@ test "scoped rules & nested AGENTS.md: static unconditional + lazy 1-shot inject
     ("session_id", ambient.jstr("s1")),
     ("workspace", ambient.jstr(ws)),
     ("tool", ambient.jstr("Read")),
-    ("args", ambient.jobj([("file_path", ambient.jstr("visor/gpu/metal.xo"))])),
+    ("input", ambient.jobj([("file_path", ambient.jstr("visor/gpu/metal.xo"))])),
     ("output", ambient.jstr("metal code")),
     ("is_error", ambient.jbool(false)),
   ]))?
@@ -4842,7 +4844,7 @@ test "scoped rules & nested AGENTS.md: static unconditional + lazy 1-shot inject
     ("session_id", ambient.jstr("s1")),
     ("workspace", ambient.jstr(ws)),
     ("tool", ambient.jstr("Read")),
-    ("args", ambient.jobj([("file_path", ambient.jstr("visor/gpu/other.xo"))])),
+    ("input", ambient.jobj([("file_path", ambient.jstr("visor/gpu/other.xo"))])),
     ("output", ambient.jstr("other code")),
     ("is_error", ambient.jbool(false)),
   ]))?

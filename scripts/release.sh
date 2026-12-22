@@ -7,7 +7,7 @@
 #   scripts/release.sh dev             publish HEAD as the `dev` prerelease (it replaces the last one)
 #   RELEASE_DRY_RUN=1 scripts/release.sh ...   build and sign into a folder, publish nothing
 #
-# HEAD must be clean and on origin/main. Needs gh (logged in), the xo
+# HEAD must be clean, on origin/main, and pass scripts/check.sh (run first). Needs gh (logged in), the xo
 # toolchain (XO_BIN or xo on PATH), and the release key (~/.hxo/release-key,
 # from hxo release keygen; its public half is in update.xo release_pubkeys).
 set -eu
@@ -46,6 +46,9 @@ case "$CHANNEL" in
     ;;
   *) usage ;;
 esac
+
+# Nothing is released that fails its checks and tests.
+XO_BIN="$XO_BIN" "$ROOT/scripts/check.sh" || { echo "error: scripts/check.sh failed; nothing was released" >&2; exit 1; }
 
 BUILD_ID="$(date -u +%Y%m%d%H%M%S)"
 XO_VER="$("$XO_BIN" version | head -1)"
