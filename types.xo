@@ -377,9 +377,8 @@ pub struct FileSnapshot {
 /// never a part. The text goes to a file beside it, is synced, and is renamed
 /// over it. private: readable by this user only from its first byte, which
 /// std's write_atomic cannot do for a new file. A symbolic link stays one: the
-/// file it names is replaced. (Links are followed by hand: under `xo test
-/// --real`, xo 0.65.2 runs path.eval_symlinks and write_atomic on the fake
-/// file system. See knowledgebase/gotchas/std-fs-helpers-in-real-tests.md.)
+/// file it names is replaced. (Links are followed by hand: path.eval_symlinks
+/// fails when the file does not exist yet.)
 pub fn write_state_file(fs: Fs, p: Str, text: Str, private: Bool = false) -> () ! Str uses fs {
   var real = p
   for _ in 0..40 {

@@ -288,6 +288,9 @@ pub fn (b: OsBridge) drift_git_head(workspace: Str) -> Str uses sync {
   rch.recv() ?? ""
 }
 
+/// abs_p with its links resolved when it, or its last folders, do not exist yet
+/// (path.eval_symlinks fails there): a new file under a link to outside the
+/// workspace must be seen as outside.
 fn resolve_symlinks_direct(fs: Fs, abs_p: Str) -> Str uses fs.read {
   if !abs_p.starts_with("/") {
     return path.clean(abs_p)

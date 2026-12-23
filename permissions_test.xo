@@ -114,7 +114,7 @@ test "a permission check that fails denies the call" uses sync {
 test "a mode hxo does not know asks before a change" uses sync {
   let rt = ambient.new_ambient({"mode": "edit"})
   defer { rt.shutdown() }
-  let _ = rt.mount(policy_plugin(ambient.jobj([]))) ?? e => fault("${e}")
+  let _ = rt.mount(policy_plugin()) ?? e => fault("${e}")
   let dec = fn(mode: Str) -> Str uses sync { ambient.get_str(check_tool_call(rt, tool_call("Bash", mode, bash_in("touch x"))), "decision") }
   expect(dec("edit")) == "allow"
   expect(dec("ask")) == "ask"
