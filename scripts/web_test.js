@@ -156,7 +156,27 @@ src.split('\n').forEach((ln, i) => {
   if (/on[a-z]+="[^"]*'\$\{/.test(ln) || /onclick: `[^`]*'\$\{/.test(ln)) check(`web/app.js:${i + 1} quotes a value in a handler`, ln.trim().slice(0, 120), '(use jsArg)');
 });
 
-unsentTests().then(() => {
+// The panels are those of the chosen computer, although the page first asks
+// before it knows that it is on a hub.
+async function panelTests() {
+  const asked = [];
+  const b = { state: { tabs: [] }, chosen: '', up: true, showPanels: () => {}, activeTab: () => null, machineQuery: () => b.chosen,
+    api: async (p) => { asked.push(p); return p.includes('=b') && b.up ? { ok: true, data: { panels: [{ id: 'work' }] } } : { ok: false, data: {} }; } };
+  vm.createContext(b);
+  vm.runInContext(['syncLivePanels', 'loadLivePanels'].map(fn).join('\n'), b);
+  await b.loadLivePanels();
+  b.chosen = '?machine=b';
+  b.up = false;
+  await b.syncLivePanels();
+  check('panels: none while the computer is away', JSON.stringify(b.state.livePanels), '[]');
+  b.up = true;
+  await b.syncLivePanels();
+  check('panels: of the chosen computer', JSON.stringify(b.state.livePanels), '[{"id":"work"}]');
+  await b.syncLivePanels();
+  check('panels: asked no more than needed', asked.join(' '), '/ui/panels /ui/panels?machine=b /ui/panels?machine=b');
+}
+
+unsentTests().then(panelTests).then(() => {
   if (failed) { console.error(`web_test: ${failed} failed`); process.exit(1); }
   console.log('ok: web_test');
 });

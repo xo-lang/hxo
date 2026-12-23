@@ -855,6 +855,7 @@ function populateNewSessionOptions(health, resetDrafts) {
     if (isHubSig.value) {
       const next = pickMachine(selectedMachineSig.value, ms, offlineMachinesSig.value);
       if (next !== selectedMachineSig.value) setSelectedMachine(next, false);
+      else syncLivePanels();
       if (ms.some((m) => m.id === selectedMachineSig.value) && (!modelsLoadedForMachine || modelsLoadedForMachine !== selectedMachineSig.value)) {
         loadMachineModels(selectedMachineSig.value);
       }
@@ -951,10 +952,17 @@ function showPanels() {
   renderOverview([...(state.pagePanels || []), ...(state.livePanels || [])]);
 }
 
+// After each look at the hub: the page may have asked before it knew which
+// computer is chosen, or that one may have been away.
+function syncLivePanels() {
+  if (state.panelsFrom !== machineQuery()) return loadLivePanels();
+}
+
 async function loadLivePanels() {
   const asked = machineQuery();
   const r = await api(`/ui/panels${asked}`);
   if (asked !== machineQuery()) return;
+  state.panelsFrom = r.ok ? asked : null;
   state.livePanels = (r.ok && Array.isArray(r.data.panels) && r.data.panels) || [];
   showPanels();
   // An open one belongs to the computer chosen before.
