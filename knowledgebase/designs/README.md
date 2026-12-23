@@ -17,4 +17,5 @@ deleted; it is marked Superseded and points at the new one.
 - [harness-plugin-seam.md](harness-plugin-seam.md): pluggable Ambient TurnDriver / Harness seam (`native`, `acp`, `claude`) with pure-Xo ACP JSON-RPC 2.0 and Claude Code NDJSON stdio plugins, unified approvals, `xo mcp` auto-mount, and persisted external session resume (Built).
 - [xollm-autoloader-plugin.md](xollm-autoloader-plugin.md): pure-Xo `xollm` auto-loader Ambient plugin for `/model` with portable binary discovery, `local_models` / `local_models_dir` registry, single-PID GPU-safe lifecycle (`~/.hxo/xollm.pid`), optional idle timeout, and external server preservation (Built).
 - [permission-rules.md](permission-rules.md): what `permissions` rules match (each command of a shell line, worked-out paths), and that they bind subagents (Built).
+- [live-panels.md](live-panels.md): a plugin's own screen in the Web UI, sent as plain data and also shown on a hub (Built).
 - [hub-computers.md](hub-computers.md): how a hub names its computers, what a computer may answer, and requests that name none (Built).

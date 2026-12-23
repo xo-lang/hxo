@@ -2,6 +2,7 @@
 // workspace file sidebar endpoints, CLI ANSI theme slot, and SSE/events API.
 use github.com/xo-lang/ambient
 use std/http
+use std/json
 use std/testing
 
 test "Web UI composes Hxo theme + file sidebar and hot-reverts when disabled via POST /profile" uses (clock, fs, sync) {
@@ -131,6 +132,43 @@ test "Web UI composes Hxo theme + file sidebar and hot-reverts when disabled via
     rt.shutdown()
     bridge.stop()
     let _ = o.fs.remove_all(ws).ignore_err("cleanup ui test ws")
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "a live panel asks its plugin, and on a hub the chosen computer's" uses (clock, fs, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let _ = rt.mount(ambient.PluginSpec{
+      name: "work",
+      apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        let _ = ctx.provide("ui:panel:work", ambient.jobj([("id", ambient.jstr("work")), ("title", ambient.jstr("Work")), ("kind", ambient.jstr("live"))]))
+        let _ = ctx.provide("ui:panel:old", ambient.jobj([("id", ambient.jstr("old")), ("kind", ambient.jstr("html"))]))
+        let _ = ctx.provide_fn("panel:work", fn(v: json.Value) -> json.Value ! Str {
+          if ambient.get_str(v, "view") == "bad" { Err("no page 'bad'") } else { Ok(ambient.jobj([("got", v)])) }
+        })
+        Ok(())
+      },
+    }) ?? e => fault(e)
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let st = new_session_store("")
+    let r = build_daemon_router(o, rt, st, HxoConfig{}, jobs)
+    let ask = fn(method: Str, p: Str, body: Str) -> (Int, Str) uses sync {
+      let a = r.call(http.new_request(method, "http://x${p}", {}, body.bytes()))
+      (a.status, a.body.to_str_lossy())
+    }
+    expect(ask("GET", "/ui/panels", "")) == (200, "{\"panels\":[{\"id\":\"work\",\"title\":\"Work\",\"kind\":\"live\"}]}")
+    expect(ask("GET", "/ui/panels/work?view=tasks/2", "")) == (200, "{\"got\":{\"view\":\"tasks/2\"}}")
+    expect(ask("POST", "/ui/panels/work", "{\"view\":\"a\",\"run\":[\"x\"]}")) == (200, "{\"got\":{\"view\":\"a\",\"run\":[\"x\"]}}")
+    expect(ask("GET", "/ui/panels/work?view=bad", "").0) == 502
+    // Only a panel's own service can be asked.
+    expect(ask("GET", "/ui/panels/none", "").0) == 502
+    expect(ask("POST", "/ui/panels/work", "no json").0) == 400
+    // A hub has no panels of its own.
+    let hub = build_daemon_router(o, rt, st, HxoConfig{}, jobs, None, None, None, None, None, None, "", None, false, Some(new_tunnel_hub()), None, None, None, true)
+    for p in ["/ui/panels", "/ui/panels/work"] { expect(hub.call(http.new_request("GET", "http://x${p}", {}, b"")).status) == 503 }
+    rt.shutdown()
     Ok(())
   }, os)
   expect(rc) == 0

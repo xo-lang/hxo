@@ -1075,6 +1075,34 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
 .pane-body { flex: 1; min-height: 0; overflow: auto; }
 .pane-body.pane-split { display: grid; grid-template-columns: minmax(0, 1fr) var(--tree-w, 270px); overflow: hidden; }
 .right-body { padding: 10px 12px; font-size: 12.5px; }
+/* Live panels: a plugin's screen. */
+.live { padding: 10px 12px 24px; font-size: 13px; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.live > .btn { align-self: flex-start; }
+.live-tabs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.live-tabs .icon-btn { margin-left: auto; }
+.live-tab { background: none; border: 0; border-radius: 8px; padding: 6px 9px; color: var(--muted); font: inherit; cursor: pointer; }
+.live-tab:hover { color: var(--text); }
+.live-tab.on { background: var(--surface-2); color: var(--text); }
+.live-count { margin-left: 5px; padding: 0 6px; border-radius: 9px; background: var(--attn-soft); color: var(--attn); font-size: 11.5px; }
+.live-head { margin: 10px 0 0; font-size: 12px; font-weight: 600; color: var(--muted); }
+.live-card { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); padding: 9px 11px; }
+.live-row { display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; }
+.live-title { font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.live-link { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.live-link:hover { color: var(--link); }
+.live-tag { flex: none; font-size: 11.5px; color: var(--muted); }
+.live-tag.good { color: var(--ok); }
+.live-tag.warn { color: var(--attn); }
+.live-tag.bad { color: var(--err); }
+.live-note { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+.live-text { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+.live-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.live-acts .btn { max-width: 100%; white-space: normal; text-align: left; }
+.live-form { margin-top: 9px; }
+.live-form > .ui-dialog-input, .live-form > .ui-select-host { margin-bottom: 9px; }
+.live-said { padding: 7px 10px; border-radius: 8px; background: var(--surface-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.live-said.bad { color: var(--err); }
+@media (pointer: coarse) { .live-acts .btn, .live-tab { min-height: 38px; } }
 
 .fv { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
 .fv-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 0 8px 0 14px; border-bottom: 1px solid var(--border); }

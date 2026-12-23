@@ -693,7 +693,9 @@ function applyTheme(m) {
   document.documentElement.setAttribute('data-palette', state.palette);
   document.body.setAttribute('data-palette', state.palette);
   setModeBadge((m && m.mode) || 'edit');
-  renderOverview((m && m.panels) || []);
+  state.pagePanels = ((m && m.panels) || []).filter((p) => p.kind !== 'live');
+  showPanels();
+  loadLivePanels();
   updateDocTitle();
 }
 
@@ -939,6 +941,156 @@ async function refreshHealth() {
 async function refreshManifest() {
   const r = await api('/ui/manifest');
   if (r.ok) applyTheme(r.data);
+}
+
+// ── Live panels: a plugin's screen, drawn from plain data ───────────────
+// (knowledgebase/designs/live-panels.md). Everything in it is text from a
+// plugin, on a hub from another computer: none of it is HTML.
+
+function showPanels() {
+  renderOverview([...(state.pagePanels || []), ...(state.livePanels || [])]);
+}
+
+async function loadLivePanels() {
+  const asked = machineQuery();
+  const r = await api(`/ui/panels${asked}`);
+  if (asked !== machineQuery()) return;
+  state.livePanels = (r.ok && Array.isArray(r.data.panels) && r.data.panels) || [];
+  showPanels();
+  // An open one belongs to the computer chosen before.
+  for (const t of state.tabs) if (t.kind === 'live' && t.from !== asked) { t.screen = null; t.form = null; t.view = ''; if (t === activeTab()) loadLive(t); }
+}
+
+// Fetches t's view; with `press`, a button's {run, values} goes along first.
+async function loadLive(t, press) {
+  const asked = machineQuery();
+  const view = t.view || '';
+  const n = t.asked = (t.asked || 0) + 1;
+  const path = `/ui/panels/${encodeURIComponent(t.pid)}`;
+  const r = await (press
+    ? api(path + asked, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view, ...press }) })
+    : api(`${path}?view=${encodeURIComponent(view)}${machineQuery('&')}`)).catch(() => ({ ok: false, data: { error: 'No answer: check the connection' } }));
+  // A later request, or another computer, took its place.
+  if (n !== t.asked || asked !== machineQuery()) return false;
+  t.from = asked;
+  t.busy = false;
+  t.said = r.ok ? String(r.data.said || '') : '';
+  t.error = r.ok ? String(r.data.error || '') : String((r.data && (r.data.error || r.data.raw)) || 'No answer');
+  if (r.ok) { t.screen = r.data; t.view = String(r.data.view || view); }
+  // A refused form stays, with what was typed.
+  if (press && !t.error) t.form = null;
+  if (activeTab() === t) drawLive(t);
+  return true;
+}
+
+function liveCards(t) { return (t.screen && Array.isArray(t.screen.cards) && t.screen.cards) || []; }
+
+function liveHtml(t) {
+  const s = t.screen || {};
+  const here = String(t.view || '');
+  const top = here.split('/')[0];
+  const tabs = (Array.isArray(s.tabs) ? s.tabs : []).map((x) =>
+    `<button class="live-tab${x.view === top ? ' on' : ''}" aria-pressed="${x.view === top}" onclick="liveOpen(${jsArg(String(x.view))})">${esc(x.title)}${Number(x.count) > 0 ? `<span class="live-count">${Number(x.count)}</span>` : ''}</button>`).join('');
+  const back = here.includes('/') ? `<button class="btn btn-sm" onclick="liveOpen(${jsArg(top)})">Back</button>` : '';
+  const note = t.error ? `<div class="live-said bad" role="alert">${esc(t.error)}</div>` : t.said ? `<div class="live-said" role="status">${esc(t.said)}</div>` : '';
+  const cards = liveCards(t).map((c, i) => {
+    if (c.kind === 'heading') return `<h3 class="live-head">${esc(c.title)}</h3>`;
+    const acts = Array.isArray(c.acts) ? c.acts : [];
+    const open = t.form && t.form.card === i ? acts[t.form.act] : null;
+    const tone = ['good', 'warn', 'bad'].includes(c.tone) ? ` ${c.tone}` : '';
+    const title = c.view ? `<button class="live-link" onclick="liveOpen(${jsArg(String(c.view))})">${esc(c.title)}</button>` : esc(c.title);
+    return `<div class="live-card"><div class="live-row"><span class="live-title">${title}</span>${c.tag ? `<span class="live-tag${tone}">${esc(c.tag)}</span>` : ''}</div>` +
+      (c.note ? `<div class="live-note">${esc(c.note)}</div>` : '') +
+      (c.text ? `<div class="live-text">${esc(c.text)}</div>` : '') +
+      (open ? liveFormHtml(t, open) : acts.length ? `<div class="live-acts">${acts.map((a, j) => `<button class="btn btn-sm${a.main ? ' btn-accent' : ''}" onclick="livePress(${i}, ${j})"${t.busy ? ' disabled' : ''}>${esc(a.label)}</button>`).join('')}</div>` : '') +
+      `</div>`;
+  }).join('');
+  return `<div class="live-tabs">${tabs}<button class="icon-btn" onclick="liveRefresh()" title="Refresh" aria-label="Refresh">${ICONS.refresh}</button></div>${back}${note}${cards || (t.error || t.screen ? '' : `<div class="fv-empty">${ICONS.run}</div>`)}`;
+}
+
+function liveFormHtml(t, act) {
+  const fields = (Array.isArray(act.fields) ? act.fields : []).map((f, k) => {
+    const v = t.form.values[f.name] || '';
+    const input = f.kind === 'text' ? `<textarea id="live-f${k}" class="ui-dialog-input" rows="3" oninput="liveType(${k}, this.value)">${esc(v)}</textarea>`
+      : f.kind === 'choice' || f.kind === 'agent' ? `<div id="live-f${k}" class="ui-select-host ui-select-sm"></div>`
+      : `<input id="live-f${k}" class="ui-dialog-input" value="${esc(v)}" autocomplete="off" oninput="liveType(${k}, this.value)"/>`;
+    return `<label class="ui-dialog-label" for="live-f${k}">${esc(f.label || f.name)}</label>${input}`;
+  }).join('');
+  return `<form class="live-form" onsubmit="event.preventDefault(); liveSend()">${fields}<div class="live-acts"><button type="submit" class="btn btn-sm btn-accent"${t.busy ? ' disabled' : ''}>${esc(act.label)}</button><button type="button" class="btn btn-sm" onclick="liveCancel()">Cancel</button></div></form>`;
+}
+
+function liveAct(t) {
+  const c = t && t.form ? liveCards(t)[t.form.card] : null;
+  return c ? c.acts[t.form.act] : null;
+}
+
+function drawLive(t) {
+  const host = el('live');
+  if (!host) return;
+  host.innerHTML = liveHtml(t);
+  const act = liveAct(t);
+  (act ? act.fields || [] : []).forEach((f, k) => {
+    if (f.kind !== 'choice' && f.kind !== 'agent') return;
+    const options = (f.options || []).map((o) => ({ value: String(o), label: String(o) }));
+    uiSelect(el(`live-f${k}`), { options, value: t.form.values[f.name] || '', label: f.label || f.name, placeholder: 'Choose', search: options.length > 8, onChange: (v) => liveType(k, v) });
+  });
+}
+
+function liveTab() { const t = activeTab(); return t && t.kind === 'live' ? t : null; }
+
+function liveOpen(view) {
+  const t = liveTab();
+  if (!t) return;
+  t.view = view;
+  t.form = null;
+  el('pane-body').scrollTop = 0;
+  loadLive(t);
+}
+
+function liveRefresh() { const t = liveTab(); if (t) loadLive(t); }
+
+function liveType(k, v) {
+  const t = liveTab();
+  const act = liveAct(t);
+  if (act) t.form.values[act.fields[k].name] = v;
+}
+
+function liveCancel() { const t = liveTab(); if (t) { t.form = null; t.error = ''; drawLive(t); } }
+
+// A button: its form if it has one, else what it does.
+function livePress(i, j) {
+  const t = liveTab();
+  const act = t && ((liveCards(t)[i] || {}).acts || [])[j];
+  if (!act || t.busy) return;
+  const values = {};
+  for (const f of act.fields || []) values[f.name] = String(f.value || '');
+  t.form = { card: i, act: j, values };
+  if (!(act.fields || []).length) { liveSend(); return; }
+  t.said = '';
+  t.error = '';
+  drawLive(t);
+  const first = el('live-f0');
+  if (first && first.focus) first.focus();
+}
+
+async function liveSend() {
+  const t = liveTab();
+  const act = liveAct(t);
+  if (!act || t.busy) return;
+  const { values } = t.form;
+  const hasFields = (act.fields || []).length > 0;
+  const empty = (act.fields || []).find((f) => !String(values[f.name] || '').trim());
+  if (empty) { t.error = `Fill in: ${empty.label || empty.name}`; drawLive(t); return; }
+  if (!hasFields) t.form = null;
+  t.busy = true;
+  if (act.confirm && !(await uiConfirm(act.label, act.confirm, { okLabel: act.label, danger: true }))) { t.busy = false; return; }
+  if (!(await loadLive(t, { run: act.run, values }))) t.busy = false;
+}
+
+// Keeps an open panel current, but not under someone's typing.
+function livePoll() {
+  const t = liveTab();
+  if (t && state.pane && !t.form && !t.busy && document.visibilityState === 'visible') loadLive(t);
 }
 
 async function loadTeamPanel() {
@@ -1361,6 +1513,13 @@ function renderTabBody(t, fresh) {
       `<button class="icon-btn" onclick="copyText(${esc(JSON.stringify(a.task || ''))}, this)" data-tip="Copy task" aria-label="Copy task">${ICONS.copy}</button></div>` +
       `<div id="sa-main" class="sa-main"><div class="fv-empty">${ICONS.run}</div></div></div>`;
     loadSubagentView(t);
+  } else if (t.kind === 'live') {
+    if (fresh || !el('live')) {
+      body.className = 'pane-body';
+      body.innerHTML = `<div id="live" class="live"></div>`;
+    }
+    drawLive(t);
+    if (fresh) loadLive(t);
   } else {
     body.className = 'pane-body';
     body.innerHTML = `<div id="right-body" class="right-body"></div>`;
@@ -1374,7 +1533,7 @@ function openPanel(id) {
   const p = (state.panels || []).find((x) => x.id === id);
   if (!p) return;
   if (p.kind === 'workspace_files') { openFilesTab(); return; }
-  const kind = p.kind === 'team_bus' ? 'team' : 'panel';
+  const kind = p.kind === 'team_bus' ? 'team' : p.kind === 'live' ? 'live' : 'panel';
   const have = state.tabs.find((t) => t.kind === kind && t.pid === p.id);
   if (have) { selectTab(have.id); return; }
   addTab({ kind, pid: p.id, title: p.title || p.id, html: p.html || '' });
@@ -1396,7 +1555,7 @@ function openNewTab(section) {
 function paneSessionChanged() {
   paneData.subagents = [];
   paneData.tasks = [];
-  state.tabs = state.tabs.filter((t) => t.kind === 'team' || t.kind === 'panel' || t.kind === 'new');
+  state.tabs = state.tabs.filter((t) => t.kind === 'team' || t.kind === 'panel' || t.kind === 'live' || t.kind === 'new');
   if (!state.tabs.some((t) => t.id === state.activeTab)) state.activeTab = state.tabs.length ? state.tabs[0].id : null;
   treeReset();
   if (state.pane) { if (state.tabs.length) renderPane(); else closePane(); }
@@ -3407,6 +3566,7 @@ function machineQuery(sep = '?') {
 function setSelectedMachine(id, reload = true) {
   selectedMachineSig.value = id || '';
   try { localStorage.setItem('hxo_machine', selectedMachineSig.value); } catch (_) {}
+  loadLivePanels();
   if (reload) {
     draftProjectSig.value = '';
     loadMachineModels(selectedMachineSig.value);
@@ -6313,6 +6473,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   setInterval(() => { if (document.visibilityState === 'visible') refreshHealth(); }, 30000);
   setInterval(() => { if (document.visibilityState === 'visible') loadSessions(); }, 30000);
   setInterval(() => { if (document.visibilityState === 'visible') loadTerminals(); }, 15000);
+  setInterval(livePoll, 20000);
 
   const urlSid = readSidFromUrl();
   if (urlSid) {

@@ -882,6 +882,39 @@ pub fn build_daemon_router(
     Ok(json_resp(200, compose_ui_manifest(rt, cfg).encode()))
   })
 
+  // Live panels (knowledgebase/designs/live-panels.md): on a hub, those of the
+  // chosen computer.
+  r.handle("GET /ui/panels", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
+    Ok(json_resp(200, live_panels(rt).encode()))
+  })
+
+  r.handle("GET /ui/panels/{id}", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
+    match live_panel(rt, req.param("id"), ambient.jobj([("view", ambient.jstr(req.query("view") ?? ""))])) {
+      Ok(v) => Ok(json_resp(200, v.encode()))
+      Err(e) => Ok(json_err(502, e))
+    }
+  })
+
+  r.handle("POST /ui/panels/{id}", fn(req: http.Request) -> http.Response ! Str {
+    match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
+      Some(resp) => return Ok(resp)
+      None => {}
+    }
+    let input = json.parse_value(req.body.to_str_lossy()) ?? _ => return Ok(json_err(400, "the body is not JSON"))
+    match live_panel(rt, req.param("id"), input) {
+      Ok(v) => Ok(json_resp(200, v.encode()))
+      Err(e) => Ok(json_err(502, e))
+    }
+  })
+
   r.handle("GET /workspace/files", fn(req: http.Request) -> http.Response ! Str {
     match hub_forward_machine_req(tunnels, is_hub, (req.query("machine") ?? "").trim(), req) {
       Some(resp) => return Ok(resp)

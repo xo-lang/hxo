@@ -13,7 +13,7 @@ function fn(name) {
 }
 const box = { state: { fileLinks: true }, fileGlyph: () => '', splitFileRef: (r) => ({ path: r }), looksLikeFileRef: (r) => /^[\w./-]+\.(md|xo|js)$/.test(r), isImagePath: (u) => /\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(u) };
 vm.createContext(box);
-vm.runInContext(['esc', 'jsArg', 'fileLinkHtml', 'renderInline', 'pickMachine', 'defaultWorkspace', 'labelMachines', 'sessionPlace', 'ensureSession', 'sendPrompt'].map(fn).join('\n'), box);
+vm.runInContext(['esc', 'jsArg', 'fileLinkHtml', 'renderInline', 'pickMachine', 'defaultWorkspace', 'labelMachines', 'sessionPlace', 'ensureSession', 'sendPrompt', 'liveCards', 'liveHtml', 'liveFormHtml'].map(fn).join('\n'), box);
 
 let failed = 0;
 function check(name, got, want) {
@@ -130,6 +130,25 @@ async function unsentTests() {
   check('unsent: offline', await unsent(() => ({ ok: false, status: 503, data: { error: 'mac is offline' } })), JSON.stringify(['hello\ntyped since', 1, ['mac is offline'], ['/sessions']]));
   check('unsent: no answer', await unsent(() => { throw new Error('network'); }), JSON.stringify(['hello\ntyped since', 1, ['The server did not answer.'], ['/sessions']]));
   check('unsent: no computer', await unsent(null, ''), JSON.stringify(['hello', 1, ['Start hxo daemon --hub on a computer, then send again.'], []]));
+}
+
+// A live panel's screen comes from a plugin, on a hub from another computer:
+// all of it is text.
+{
+  box.ICONS = { refresh: '', run: '' };
+  const evil = `"><img src=x onerror=alert(1)>')`;
+  const act = { label: evil, run: ['x'], fields: [{ name: evil, label: evil, value: evil }, { name: 'b', label: evil, kind: 'text' }, { name: 'c', label: evil, kind: 'choice', options: [evil] }] };
+  const card = { title: evil, text: evil, note: evil, tag: evil, tone: evil, view: evil, acts: [act, { label: 'Go', main: true }] };
+  const t = { view: `a/${evil}`, said: evil, error: '', screen: { tabs: [{ view: evil, title: evil, count: evil }], cards: [card, card, { kind: 'heading', title: evil }] }, form: { card: 0, act: 0, values: { [evil]: evil, b: evil } } };
+  const ok = new Set(['class', 'aria-pressed', 'aria-label', 'onclick', 'title', 'role', 'id', 'for', 'rows', 'oninput', 'value', 'autocomplete', 'onsubmit', 'type']);
+  for (const err of ['', evil]) {
+    t.error = err;
+    const html = box.liveHtml(t);
+    check('live panel: no tag from a plugin', String(/<img/i.test(html)), 'false');
+    check('live panel: no attribute from a plugin', attrs(html).filter((a) => !ok.has(a)).join(' '), '');
+  }
+  check('live panel: only the pressed card shows a form', String(box.liveHtml(t).split('<form').length - 1), '1');
+  check('live panel: nothing before the first screen', String(box.liveHtml({ view: '' }).includes('live-card')), 'false');
 }
 
 // No inline handler puts a value between its own quotes: that is jsArg's job.

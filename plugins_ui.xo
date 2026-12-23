@@ -181,6 +181,23 @@ pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: HxoConfig) -> json.Value us
   ])
 }
 
+/// The live panels (`ui:panel:*` with kind `live`) of this computer's plugins.
+pub fn live_panels(rt: ambient.Ambient) -> json.Value uses sync {
+  var out: List[json.Value] = []
+  for svc in rt.active_services().filter(fn(s) { s.starts_with("ui:panel:") }).sort() {
+    if let Some(p) = rt.get_service(svc) {
+      if ambient.get_str(p, "kind") == "live" { out.push(p) }
+    }
+  }
+  ambient.jobj([("panels", ambient.jlist(out))])
+}
+
+/// Asks the plugin of the live panel `id` for a screen: its service `panel:ID`.
+pub fn live_panel(rt: ambient.Ambient, id: Str, input: json.Value) -> json.Value ! Str uses sync {
+  if !rt.active_services().contains("panel:${id}") { return Err("no live panel '${id}' on this computer") }
+  rt.call_service("panel:${id}", input)
+}
+
 /// Render `web/index.html` using Xo's `std/template.parse_html` contextual
 /// autoescaping engine, injecting Ambient's live `ui:theme` and `ui:panel:*`.
 pub fn render_web_ui_html(rt: ambient.Ambient, cfg: HxoConfig, initial_sid: Str = "") -> Str uses sync {
