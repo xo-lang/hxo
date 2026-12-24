@@ -5,7 +5,8 @@ built: what is listed under Next.
 
 A page, `/desktop`, shows a computer's screen and controls it. noVNC draws it
 and speaks VNC's protocol (RFB) to the VNC server already on the computer
-(macOS: Screen Sharing). The daemon only passes the bytes.
+(macOS: Screen Sharing). The daemon passes the sign-in as it is, and then makes
+a smaller picture of the server's (see How much it sends).
 
 ## Parts
 
@@ -13,6 +14,7 @@ and speaks VNC's protocol (RFB) to the VNC server already on the computer
 | --- | --- |
 | Settings `allow_remote_desktop` (false), `desktop_vnc_port` (5900) | `types.xo`, `profile_loader.xo` |
 | `/desktop`, `/desktop/status`, `/desktop/ws`, and the bridge | `desktop.xo` |
+| The smaller picture | `desktop_shrink.xo` |
 | The page | `web/desktop.html`, `web/desktop.js` |
 | noVNC 1.7.0 | `web/novnc.js` |
 
@@ -77,26 +79,49 @@ What this does not stop:
 
 ## How much it sends
 
-Unpaced it was 8 MB/s, on a screen that showed itself. In `web/desktop.js`:
+macOS sends every pixel, several MB for a whole Retina screen, which took
+seconds over a home's upload. So the daemon speaks VNC's protocol with both
+sides (`desktop_shrink.xo`):
 
-- **Pace.** The next change is asked for only when the last one fits 2 MB/s
-  (at most a second later, so changes over 2 MB go above it). A server keeps
-  changes until asked, so this sends fewer pictures and loses nothing. A hidden
-  page asks for nothing.
-- **Fewer colors.** A button for 16 bits a pixel, kept in the browser. noVNC
-  reads only 32 and 8, so the page replaces its pixel format, its encodings and
-  its readers of zlib, raw and the pointer's image. These are noVNC's inner
-  parts (`_decoders`, `_handleCursor`, `_sendEncodings`, `_sock`): check them
-  when it is updated. The switch waits until the server owes no picture.
+- It asks the VNC server for raw pixels, which never leave the computer, halves
+  them (the mean of each four) when the screen is over 2560 pixels wide, and
+  sends JPEG tiles, made on several cores, as Tight rectangles, which noVNC
+  reads. Pointer positions are doubled on the way back.
+- The page starts it with a text message, `{"type":"picture","by":2,
+  "quality":70,"width":W,"height":H}`, before it first asks for a picture. Until
+  then the bytes pass unread. An older daemon ignores the message and the page
+  still works, with the VNC server's own pictures.
+- **Pace.** The daemon asks the server for the next picture without waiting for
+  the page, but keeps at most two on their way that the page has not drawn. That
+  fits any line's speed and does not wait out each round trip. A hidden page
+  answers for none, so nothing is sent.
+- **Full detail**, a button kept in the browser: every pixel, quality 90.
 
-Measured on that Mac, five seconds each and not the same five: 0.74 MB/s paced,
-0.30 with fewer colors. The whole screen again, as a switch sends it, is a few MB.
+Measured with a stand-in server that replays a real 7680x3240 screen, the page
+in headless Chromium:
+
+| | Same computer | 3.4 MB/s and 90 ms there and back |
+| --- | --- | --- |
+| First whole picture, page opening included | 0.8 s | 1.8 to 1.9 s |
+| A 2400x1800 window scrolling | 9 to 10 a second | 7 to 9 a second |
+| A 400x60 change (typing) | 17 to 27 a second | 12 to 15 a second |
+
+The whole picture is about 0.7 MB, the scrolling window 125 KB each. Full detail
+was 2.6 a second for the scrolling window, 540 KB each.
+
+This took the place of a 2 MB/s pace in the page and of "Fewer colors" (16 bits a
+pixel), which needed many of noVNC's inner parts.
+
+**The pointer.** noVNC hides the browser's pointer and shows the image the server
+sends. Against macOS none was seen, so when there is none, or an empty one, the
+page shows an arrow (`alwaysAPointer`, which replaces noVNC's `_refreshCursor`:
+check it when noVNC is updated).
 
 ## Next
 
 1. From a second device: clicks, typing and shortcuts on a real screen.
-2. If a hub still finds it heavy: the daemon reads the picture, halves it and
-   sends that. macOS will not.
+2. The new picture and the arrow against macOS itself, then its speed through a
+   hub. If it is still too slow: native capture with hardware H.264 (below).
 3. Touch, and a row for special keys. (macOS shows its own notice while someone
    controls the screen.)
 4. Adding a passkey when there is one already takes that one.
@@ -117,6 +142,7 @@ old, used, or for another computer. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen
 Sharing on the same Mac: sign-in, the picture, the pointer, modifier
-keys, and fewer colors (the same picture within 4 of 255 for 90% of samples).
+keys. The smaller picture: `desktop_test.xo` (the halving, and both sides of the
+protocol), and the stand-in server above.
 Through a real hub and daemon: headless Chromium with a virtual passkey, against
 the stand-in server.

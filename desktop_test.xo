@@ -236,3 +236,85 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
   }, os)
   expect(rc) == 0
 }
+
+test "desktop: a picture is halved to the mean of the pixels it covers, at odd edges too" {
+  // 4 by 2 pixels: reds 0, 10, 20, 30 above 40, 50, 60, 70.
+  var b = BytesBuilder.with_capacity(32)
+  for v in 0..8 { b.write_le(v * 10, 4) }
+  let src = b.freeze()
+  expect(halve(src, 0, 0, 4, 2, 0, 0, 2, 1) == b"\x19\x00\x00\xff\x2d\x00\x00\xff") == true
+  // The same rectangle one pixel in from the left and top: the page's pixels 0
+  // to 2 across and 0 to 1 down, each from what it has of them.
+  let odd = halve(src, 1, 1, 4, 2, 0, 0, 3, 2)
+  expect(odd.len()) == 24
+  expect(Int(odd[0])) == 0
+  expect(Int(odd[4])) == 15
+  expect(Int(odd[8])) == 30
+  expect(Int(odd[12])) == 40
+  expect(Int(odd[16])) == 55
+  expect(Int(odd[20])) == 70
+}
+
+test "desktop: the daemon asks the VNC server itself, halves its picture, and doubles the pointer" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let page_ln = o.net.listen("127.0.0.1:0")?
+    let stop = http.stopper()
+    var r = http.router()
+    r.handle("GET /ws", fn(req) {
+      Ok(websocket.upgrade(req, fn(conn) {
+        let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
+        serve_desktop_ws(o.clock, conn, vnc, fn() -> Bool uses sync { false })
+      }))
+    })
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(page_ln, r).with_stopper(stop).serve().ignore_err("stop") })
+      let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
+      conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+      let vnc = vnc_ln.accept()?
+      // Reads n of the bytes the VNC server is sent.
+      let sent = fn(n: Int) -> Bytes uses (net.dial, net.listen) {
+        var b = BytesBuilder.with_capacity(n)
+        while b.len() < n {
+          match vnc.read(n - b.len()) {
+            Ok(Some(x)) => b.write(x)
+            _ => fault("the VNC server's side ended")
+          }
+        }
+        b.freeze()
+      }
+      let page = fn(n: Int) -> Bytes uses net.dial {
+        var b = BytesBuilder.with_capacity(n)
+        while b.len() < n { b.write((conn.read() ?? e => fault("page: ${e}")).data) }
+        b.freeze()
+      }
+      // As it is until the page asks for a picture.
+      vnc.write(b"hello") ?? e => fault("${e}")
+      expect(page(5) == b"hello") == true
+
+      conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"picture\",\"by\":2,\"quality\":70,\"width\":5,\"height\":2}".bytes()}) ?? e => fault("${e}")
+      expect(sent(36) == picture_setup()) == true
+      expect(sent(10) == b"\x03\x00\x00\x00\x00\x00\x00\x05\x00\x02") == true
+
+      // One raw rectangle, 5 by 2: a new size of 3 by 1, then one JPEG.
+      vnc.write(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 5, 2, 0), "\u{40}".repeat(40).bytes()], b"")) ?? e => fault("${e}")
+      let head = page(4 + 12 + 12 + 3)
+      expect(head[0..4] == b"\x00\x00\xff\xff") == true
+      expect(head[4..16] == rect_head(0, 0, 3, 1, -223)) == true
+      expect(head[16..28] == rect_head(0, 0, 3, 1, 7)) == true
+      expect(Int(head[28])) == 0x90
+      // Asked for the next without waiting for the page.
+      expect(sent(10) == b"\x03\x01\x00\x00\x00\x00\x00\x05\x00\x02") == true
+
+      // A click at (2, 1) of the page's, then a key, whole.
+      conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x05\x01\x00\x02\x00\x01\x04\x01\x00\x00\x00\x00\x00\x61"}) ?? e => fault("${e}")
+      expect(sent(14) == b"\x05\x01\x00\x04\x00\x02\x04\x01\x00\x00\x00\x00\x00\x61") == true
+      conn.close().ignore_err("over")
+      vnc.close()
+      vnc_ln.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

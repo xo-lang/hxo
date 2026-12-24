@@ -13,10 +13,6 @@ use std/http
 use std/json
 use std/websocket
 
-/// The most of the VNC server's bytes in one message (a WebSocket's limit
-/// here is 1 MB).
-const DESKTOP_CHUNK: Int = 65536
-
 /// Always this computer: a browser cannot choose what is dialled.
 fn desktop_addr(port: Int) -> Str { "127.0.0.1:${port}" }
 
@@ -82,21 +78,35 @@ const NO_PASSKEY: Str = "A computer's screen opens through a hub only with a pas
 pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
   keep_ws_alive(clock, conn)
   let over: Chan[()] = Chan.new(2)
+  let picture = Mutex.new(Picture{})
   scope sc {
     sc.spawn(fn() {
+      var r = RfbReader{from: RfbFrom.Page(conn: conn, picture: picture, vnc: vnc)}
       while true {
-        let m = conn.read() ?? _ => break
-        if m.kind != websocket.Kind.Binary { continue }
-        if vnc.write(m.data).is_err() { break }
+        let b = r.more() ?? break
+        if !made_here(picture) {
+          if vnc.write(b).is_err() { break }
+          continue
+        }
+        r.buf = b
+        var on = true
+        while on && !r.buf.is_empty() { on = page_message(r, picture, vnc) }
+        if !on { break }
       }
       let _ = over.try_send(())
     })
     sc.spawn(fn() {
+      var r = RfbReader{from: RfbFrom.Server(vnc)}
       while true {
-        match vnc.read(DESKTOP_CHUNK) {
-          Ok(Some(b)) => if conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}).is_err() { break }
-          _ => break
+        let b = r.more() ?? break
+        if !made_here(picture) {
+          if !to_page(conn, b) { break }
+          continue
         }
+        r.buf = b
+        var on = true
+        while on && !r.buf.is_empty() { on = server_message(r, picture, conn, vnc) }
+        if !on { break }
       }
       let _ = over.try_send(())
     })

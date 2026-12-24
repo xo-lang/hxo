@@ -1,0 +1,347 @@
+// A smaller picture of this computer's screen (desktop.xo). A Retina screen is
+// 25 million pixels, several MB each time: too slow over a home's upload. So
+// after the sign-in the daemon speaks VNC's protocol with both sides: it takes
+// the picture raw from the VNC server on this computer (macOS sends no smaller
+// one), halves it, and gives the page JPEG, which noVNC reads as Tight's.
+//
+// The page starts it with a text message, {"type":"picture","by":2,"quality":70,
+// "width":W,"height":H}, before it first asks for a picture, so the bytes
+// before it (the sign-in) are passed on unread.
+use std/image
+use std/jpeg
+use std/json
+use std/websocket
+
+/// What the page asked for.
+struct PictureMsg {
+  kind as "type": Str = ""
+  by: Int = 1
+  quality: Int = 70
+  width: Int = 0
+  height: Int = 0
+} derive Json
+
+/// How the picture is sent now, and what is under way.
+struct Picture {
+  /// The server's screen, in its pixels.
+  width: Int = 0
+  height: Int = 0
+  /// 1 or 2: the server's pixels to each of the page's, across and down.
+  by: Int = 1
+  quality: Int = 70
+  /// The page must be told the size before the next picture.
+  resized: Bool = false
+  /// The server has been asked and has not answered.
+  asked: Bool = false
+  /// Pictures the page has not asked past yet.
+  ahead: Int = 0
+}
+
+/// How many pictures may be on their way to the page. More than one, so that a
+/// far hub's round trip is not waited out for each; few, so that they are new.
+const PICTURES_AHEAD: Int = 2
+
+/// The page's pixels in one JPEG, across and down.
+const TILE_W: Int = 512
+const TILE_H: Int = 128
+
+/// Whose bytes a reader reads.
+enum RfbFrom {
+  /// The page's; its text messages set the picture on the way.
+  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn)
+  Server(vnc: Conn)
+}
+
+/// What a side sent that is not read yet.
+struct RfbReader {
+  from: RfbFrom
+  buf: Bytes = b""
+}
+
+/// The next bytes, None when the side is gone.
+fn (r: RfbReader) more() -> Bytes? uses (net.dial, sync) {
+  match r.from {
+    RfbFrom.Page(conn, p, vnc) => {
+      while true {
+        let m = conn.read() ?? _ => return None
+        if m.kind == websocket.Kind.Binary { return Some(m.data) }
+        match picture_msg(m.data) {
+          Some(want) => set_picture(p, vnc, want)
+          None => {}
+        }
+      }
+      None
+    }
+    RfbFrom.Server(vnc) => match vnc.read(65536) {
+      Ok(b) => b
+      Err(_) => None
+    }
+  }
+}
+
+fn to_page(conn: websocket.WsConn, b: Bytes) -> Bool uses net.dial {
+  conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}).is_ok()
+}
+
+/// Whether the page has asked for pictures made here.
+fn made_here(p: Mutex[Picture]) -> Bool uses sync { p.with(fn(s: Picture) -> Bool { s.width > 0 }) }
+
+fn (var r: RfbReader) take(n: Int) -> Bytes? uses (net.dial, sync) {
+  if r.buf.len() < n {
+    var b = BytesBuilder.with_capacity(n)
+    b.write(r.buf)
+    while b.len() < n { b.write(r.more()?) }
+    r.buf = b.freeze()
+  }
+  let out = r.buf[0..n]
+  r.buf = r.buf[n..r.buf.len()]
+  Some(out)
+}
+
+fn be(b: Bytes, at: Int, n: Int) -> Int {
+  var v = 0
+  for i in at..at + n { v = (v << 8) | Int(b[i]) }
+  v
+}
+
+/// A rectangle's header: place, size and encoding.
+fn rect_head(x: Int, y: Int, w: Int, h: Int, encoding: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(12)
+  for v in [x, y, w, h] { b.write_be(v, 2) }
+  b.write_be(encoding & 0xffffffff, 4)
+  b.freeze()
+}
+
+/// FramebufferUpdateRequest.
+fn ask_for(incremental: Bool, w: Int, h: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(10)
+  b.write_be(3, 1)
+  b.write_be(if incremental { 1 } else { 0 }, 1)
+  for v in [0, 0, w, h] { b.write_be(v, 2) }
+  b.freeze()
+}
+
+/// 32 bits a pixel, red first; then raw pictures, a new size, the pointer's image.
+fn picture_setup() -> Bytes {
+  var b = BytesBuilder.with_capacity(36)
+  for v in [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0] { b.write_be(v, 1) }
+  b.write_be(2, 1)
+  b.write_be(0, 1)
+  b.write_be(3, 2)
+  for e in [0, -223, -239] { b.write_be(e & 0xffffffff, 4) }
+  b.freeze()
+}
+
+/// The page's pixels x0 to x1, y0 to y1 as RGBA, each the mean of the four it
+/// covers. `src` holds the server's rectangle at (sx, sy), sw across; at an odd
+/// edge only the pixels in it count.
+pub fn halve(src: Bytes, sx: Int, sy: Int, sw: Int, sh: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Bytes {
+  var out = BytesBuilder.with_capacity((x1 - x0) * (y1 - y0) * 4)
+  for y in y0..y1 {
+    let top = if 2 * y < sy { sy } else { 2 * y }
+    let low = if 2 * y + 1 >= sy + sh { sy + sh - 1 } else { 2 * y + 1 }
+    let ta = (top - sy) * sw * 4
+    let la = (low - sy) * sw * 4
+    for x in x0..x1 {
+      let left = (if 2 * x < sx { sx } else { 2 * x }) - sx
+      let right = (if 2 * x + 1 >= sx + sw { sx + sw - 1 } else { 2 * x + 1 }) - sx
+      let (a, b, c, d) = (ta + left * 4, ta + right * 4, la + left * 4, la + right * 4)
+      let red = (Int(src[a]) + Int(src[b]) + Int(src[c]) + Int(src[d]) + 2) >> 2
+      let green = (Int(src[a + 1]) + Int(src[b + 1]) + Int(src[c + 1]) + Int(src[d + 1]) + 2) >> 2
+      let blue = (Int(src[a + 2]) + Int(src[b + 2]) + Int(src[c + 2]) + Int(src[d + 2]) + 2) >> 2
+      out.write_le(red | (green << 8) | (blue << 16) | 0xff000000, 4)
+    }
+  }
+  out.freeze()
+}
+
+/// One JPEG as a Tight rectangle.
+fn jpeg_rect(img: image.Image, x: Int, y: Int, quality: Int) -> Bytes {
+  let data = jpeg.encode(img, quality) ?? e => fault("a tile's JPEG: ${e.display()}")
+  let n = data.len()
+  var b = BytesBuilder.with_capacity(n + 16)
+  b.write(rect_head(x, y, img.width, img.height, 7))
+  b.write_be(0x90, 1)
+  // Its length, 7 bits at a time, low ones first.
+  if n < 128 {
+    b.write_be(n, 1)
+  } else if n < 16384 {
+    b.write_be((n & 127) | 128, 1)
+    b.write_be(n >> 7, 1)
+  } else {
+    b.write_be((n & 127) | 128, 1)
+    b.write_be(((n >> 7) & 127) | 128, 1)
+    b.write_be(n >> 14, 1)
+  }
+  b.write(data)
+  b.freeze()
+}
+
+/// The part of the screen in `src` (the server's pixels, at sx, sy) as tiles.
+fn tiles(src: Bytes, sx: Int, sy: Int, sw: Int, sh: Int, by: Int, quality: Int) -> List[Bytes] uses sync {
+  let (y0, y1) = (sy / by, (sy + sh + by - 1) / by)
+  let (x0, x1) = (sx / by, (sx + sw + by - 1) / by)
+  let n = (x1 - x0 + TILE_W - 1) / TILE_W
+  let done: Mutex[Map[Int, Bytes]] = Mutex.new({})
+  scope sc {
+    for i in 0..n {
+      sc.spawn(fn() {
+        let a = x0 + i * TILE_W
+        let b = if a + TILE_W < x1 { a + TILE_W } else { x1 }
+        let img = if by == 2 {
+          image.Image{width: b - a, height: y1 - y0, model: image.Model.RGBA, pix: halve(src, sx, sy, sw, sh, a, y0, b, y1)}
+        } else {
+          image.Image{width: b - a, height: y1 - y0, model: image.Model.RGBA, stride: sw * 4, pix: src[(a - sx) * 4..((sh - 1) * sw + b - sx) * 4]}
+        }
+        let r = jpeg_rect(img, a, y0, quality)
+        done.with(fn(var m: Map[Int, Bytes]) { m.put(i, r) })
+      })
+    }
+  }
+  let m = done.with(fn(m: Map[Int, Bytes]) -> Map[Int, Bytes] { m })
+  var out: List[Bytes] = []
+  for i in 0..n { out.push(m.get(i) ?? b"") }
+  out
+}
+
+/// The pointer's image for the page: every second pixel when halved.
+fn cursor_rect(hx: Int, hy: Int, w: Int, h: Int, data: Bytes, by: Int) -> Bytes {
+  if by == 1 || w < 2 || h < 2 { return Bytes.join([rect_head(hx, hy, w, h, -239), data], b"") }
+  let (ow, oh) = (w / 2, h / 2)
+  let line = (w + 7) / 8
+  let mask = w * h * 4
+  var b = BytesBuilder.with_capacity(12 + ow * oh * 5)
+  b.write(rect_head(hx / 2, hy / 2, ow, oh, -239))
+  for y in 0..oh { for x in 0..ow { b.write(data[(2 * y * w + 2 * x) * 4..(2 * y * w + 2 * x) * 4 + 4]) } }
+  for y in 0..oh {
+    var bits = 0
+    for x in 0..((ow + 7) / 8) * 8 {
+      let on = x < ow && (Int(data[mask + 2 * y * line + (2 * x) / 8]) >> (7 - (2 * x) % 8)) & 1 == 1
+      bits = (bits << 1) | (if on { 1 } else { 0 })
+      if x % 8 == 7 { b.write_be(bits, 1); bits = 0 }
+    }
+  }
+  b.freeze()
+}
+
+/// Asks the server for the next picture when none is asked for and the page
+/// keeps up. `vnc` is written under the lock, so messages stay whole.
+fn ask_next(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
+  p.with(fn(var s: Picture) uses net.dial {
+    if s.asked || s.ahead >= PICTURES_AHEAD { return }
+    s.asked = true
+    vnc.write(ask_for(true, s.width, s.height)).ignore_err("the read finds it")
+  })
+}
+
+/// The page's side changed what it wants: a whole new picture.
+fn set_picture(p: Mutex[Picture], vnc: Conn, m: PictureMsg) uses (net.dial, sync) {
+  p.with(fn(var s: Picture) uses net.dial {
+    let first = s.width == 0
+    if first { s.width = m.width; s.height = m.height }
+    s.by = if m.by == 2 { 2 } else { 1 }
+    s.quality = if m.quality < 10 { 10 } else if m.quality > 95 { 95 } else { m.quality }
+    s.resized = true
+    s.asked = true
+    s.ahead = 0
+    if first { vnc.write(picture_setup()).ignore_err("the read finds it") }
+    vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
+  })
+}
+
+/// The picture message in a page's text, if it is one.
+fn picture_msg(data: Bytes) -> PictureMsg? {
+  match json.decode[PictureMsg](data) {
+    Ok(m) => if m.kind == "picture" && m.width > 0 && m.height > 0 && m.width < 65536 && m.height < 65536 { Some(m) } else { None }
+    Err(_) => None
+  }
+}
+
+/// One message of the page's, for the server; false when it is over.
+fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (net.dial, sync) {
+  let head = r.take(1) ?? return false
+  let kind = Int(head[0])
+  let size = if kind == 0 { 19 } else if kind == 2 { 3 } else if kind == 3 { 9 } else if kind == 4 { 7 } else if kind == 5 { 5 } else if kind == 6 { 7 } else if kind == 255 { 11 } else { return false }
+  let rest = r.take(size) ?? return false
+  if kind == 0 { return true }
+  // The formats are ours to choose.
+  if kind == 2 { return r.take(be(rest, 1, 2) * 4).is_some() }
+  if kind == 3 {
+    // A whole picture was asked for where the size was set; the rest says
+    // that one more has been drawn.
+    if rest[0] != 0 {
+      p.with(fn(var s: Picture) { if s.ahead > 0 { s.ahead = s.ahead - 1 } })
+      ask_next(p, vnc)
+    }
+    return true
+  }
+  var out = BytesBuilder.with_capacity(size + 1)
+  out.write(head)
+  if kind == 5 {
+    let by = p.with(fn(s: Picture) -> Int { s.by })
+    out.write(rest[0..1])
+    out.write_be(be(rest, 1, 2) * by, 2)
+    out.write_be(be(rest, 3, 2) * by, 2)
+  } else {
+    out.write(rest)
+  }
+  if kind == 6 {
+    let n = be(rest, 3, 4)
+    out.write(r.take(if n >= 1 << 31 { (1 << 32) - n } else { n }) ?? return false)
+  }
+  p.with(fn(_s: Picture) -> Bool uses net.dial { vnc.write(out.freeze()).is_ok() })
+}
+
+/// One message of the server's, for the page; false when it is over.
+fn server_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, sync) {
+  let head = r.take(1) ?? return false
+  let kind = Int(head[0])
+  if kind == 2 { return to_page(conn, head) }
+  if kind == 3 {
+    let h = r.take(7) ?? return false
+    let text = r.take(be(h, 3, 4)) ?? return false
+    return to_page(conn, Bytes.join([head, h, text], b""))
+  }
+  if kind != 0 { return false }
+  let counted = r.take(3) ?? return false
+  let count = be(counted, 1, 2)
+  // Read once: a picture is all of one kind.
+  let (by, quality, resized, w0, h0) = p.with(fn(var s: Picture) -> (Int, Int, Bool, Int, Int) {
+    let was = s.resized
+    s.resized = false
+    s.asked = false
+    s.ahead = s.ahead + 1
+    (s.by, s.quality, was, s.width, s.height)
+  })
+  // As many rectangles as it takes: a last one ends it.
+  if !to_page(conn, b"\x00\x00\xff\xff") { return false }
+  if resized && !to_page(conn, rect_head(0, 0, (w0 + by - 1) / by, (h0 + by - 1) / by, -223)) { return false }
+  for _ in 0..count {
+    let rh = r.take(12) ?? return false
+    let (x, y, w, h) = (be(rh, 0, 2), be(rh, 2, 2), be(rh, 4, 2), be(rh, 6, 2))
+    let raw_enc = be(rh, 8, 4)
+    let enc = if raw_enc >= 1 << 31 { raw_enc - (1 << 32) } else { raw_enc }
+    if enc == -223 {
+      p.with(fn(var s: Picture) { s.width = w; s.height = h })
+      if !to_page(conn, rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
+    } else if enc == -239 {
+      let data = r.take(w * h * 4 + (w + 7) / 8 * h) ?? return false
+      if !to_page(conn, cursor_rect(x, y, w, h, data, by)) { return false }
+    } else if enc == 0 {
+      // A band at a time, cut where the page's rows begin.
+      var at = y
+      while at < y + h && w > 0 {
+        let next = (at / by + TILE_H) * by
+        let end = if next < y + h { next } else { y + h }
+        let src = r.take(w * (end - at) * 4) ?? return false
+        for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } }
+        at = end
+      }
+    } else {
+      return false
+    }
+  }
+  if !to_page(conn, rect_head(0, 0, 0, 0, -224)) { return false }
+  ask_next(p, vnc)
+  true
+}
