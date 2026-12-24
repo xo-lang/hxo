@@ -10,6 +10,11 @@
 # HEAD must be clean, on origin/main, and pass scripts/check.sh (run first). Needs gh (logged in), the xo
 # toolchain (XO_BIN or xo on PATH), and the release key (~/.hxo/release-key,
 # from hxo release keygen; its public half is in update.xo release_pubkeys).
+#
+# With a Windows machine to test on, make ~/.hxo/release-windows-test an
+# executable that runs `$2` (scripts/term_host_windows_test.sh) on `$1` (the
+# built hxo.exe) there and exits with its status: nothing is published unless
+# that is 0. HXO_WINDOWS_TEST names another one; HXO_WINDOWS_TEST=off skips it.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -69,6 +74,21 @@ for P in $PLATFORMS; do
   SPECS="$SPECS $OS-$ARCH=$OUT/$NAME"
   [ "$OS" = "$HOST_OS" ] && [ "$ARCH" = "$HOST_ARCH" ] && HOST_BIN="$OUT/$NAME"
 done
+# The Windows build on Windows, where there is a machine for it.
+WIN_TEST="${HXO_WINDOWS_TEST:-$HOME/.hxo/release-windows-test}"
+if [ "$WIN_TEST" = "off" ]; then
+  echo "note: HXO_WINDOWS_TEST=off: the Windows build was not tested on Windows" >&2
+elif [ ! -f "$OUT/hxo-windows-amd64.exe" ]; then
+  echo "note: no windows/amd64 build in this release to test" >&2
+elif [ -x "$WIN_TEST" ]; then
+  echo "Testing hxo-windows-amd64.exe on Windows..."
+  "$WIN_TEST" "$OUT/hxo-windows-amd64.exe" "$ROOT/scripts/term_host_windows_test.sh" || { echo "error: the Windows test failed; nothing was released (HXO_WINDOWS_TEST=off skips it)" >&2; exit 1; }
+elif [ -n "${HXO_WINDOWS_TEST:-}" ]; then
+  echo "error: HXO_WINDOWS_TEST=$WIN_TEST is not an executable" >&2
+  exit 1
+else
+  echo "note: no $WIN_TEST: the Windows build was not tested on Windows" >&2
+fi
 [ -n "$HOST_BIN" ] || { echo "error: no build for this machine ($HOST_OS/$HOST_ARCH) to sign with" >&2; exit 1; }
 
 # The installer rides along with each release (curl .../latest/download/install.sh | bash).
