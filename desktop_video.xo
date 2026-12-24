@@ -1,0 +1,174 @@
+// This Mac's screen as video, for the remote desktop (desktop.xo): a helper of
+// its own (helpers/screen, scripts/build_screen.sh) captures and encodes it as
+// H.264, and the page gets each frame as one VNC rectangle, which noVNC decodes.
+// The VNC server still has the sign-in, the pointer and the keys. Without the
+// helper, its permission or a page that can decode, the pictures of
+// desktop_shrink.xo stay.
+use std/websocket
+
+/// The helper on this computer.
+pub struct ScreenHelper {
+  proc: Proc
+  path: Str
+}
+
+/// The helper, when it is installed. HXO_SCREEN_HELPER names another (tests).
+pub fn find_screen_helper(os: Os) -> ScreenHelper? uses (env, fs) {
+  let named = os.env.get("HXO_SCREEN_HELPER") ?? ""
+  let path = if named != "" { named } else { "${env_home(os.env) ?? ""}/Applications/Hxo Screen.app/Contents/MacOS/hxo-screen" }
+  if os.fs.exists(path) ?? _ => false { Some(ScreenHelper{proc: os.proc, path: path}) } else { None }
+}
+
+/// The start of what the VNC server and the page sent each other: the sign-in.
+pub struct SignIn {
+  server: Bytes = b""
+  page: Bytes = b""
+}
+
+/// More than any sign-in read here.
+const SIGN_IN_MAX: Int = 4096
+
+fn kept(have: Bytes, more: Bytes) -> Bytes {
+  if have.len() >= SIGN_IN_MAX { have } else { Bytes.join([have, more], b"") }
+}
+
+/// Whether the VNC server let the page in. The video does not come from that
+/// server, so its word is read here, from the start of the connection: version
+/// 3.8 on both sides, then one of the ways to sign in whose length is known,
+/// none (1), VNC's password (2) or Apple's name and password (30), then the
+/// result, four zeros.
+pub fn signed_in(s: SignIn) -> Bool {
+  let (v, p) = (s.server, s.page)
+  if p.len() < 13 || v.len() < 14 || p[0..12] != b"RFB 003.008\n" || v[0..8] != b"RFB 003." { return false }
+  let minor = Int.parse(v[8..11].to_str_lossy()) ?? 0
+  let n = Int(v[12])
+  var at = 13 + n
+  if minor < 8 || n == 0 || v.len() < at { return false }
+  var offered = false
+  for i in 13..at { if v[i] == p[12] { offered = true } }
+  if !offered { return false }
+  match Int(p[12]) {
+    1 => {}
+    2 => { at = at + 16 }
+    30 => {
+      if v.len() < at + 4 { return false }
+      at = at + 4 + 2 * be(v, at + 2, 2)
+    }
+    _ => return false
+  }
+  v.len() >= at + 4 && be(v, at, 4) == 0
+}
+
+/// A video the page asked for: the picture's turn it belongs to, the page's
+/// size and the server's.
+struct VideoWant {
+  turn: Int
+  width: Int
+  height: Int
+  screen_width: Int
+  screen_height: Int
+}
+
+/// What H.264 on a Mac's hardware takes.
+const VIDEO_W: Int = 4096
+const VIDEO_H: Int = 2304
+
+/// The most of a rectangle in one WebSocket message (its limit here is 1 MB).
+const VIDEO_CHUNK: Int = 524288
+
+/// Plays each video the page asks for, until `wants` is closed.
+pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) uses (net.dial, proc, sync) {
+  while true {
+    let want = wants.recv() ?? break
+    // Only the one asked for last.
+    if !want.h264 || wants.len() > 0 || !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) { continue }
+    // The encoder takes even sizes only.
+    let v = p.with(fn(s: Picture) -> VideoWant {
+      VideoWant{turn: s.turn, width: s.width / s.by / 2 * 2, height: s.height / s.by / 2 * 2, screen_width: s.width, screen_height: s.height}
+    })
+    if v.width <= VIDEO_W && v.height <= VIDEO_H { play(h, v, p, page, conn, vnc) }
+  }
+}
+
+/// Shows the video until the helper ends or the page wants something else;
+/// then the VNC server's pictures again, if the page still wants this one.
+fn play(h: ScreenHelper, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) uses (net.dial, proc, sync) {
+  let args = [want.width, want.height, want.screen_width, want.screen_height].map(fn(n: Int) -> Str { "${n}" })
+  let child = h.proc.cmd(h.path, args).stderr_file("/dev/null", true).spawn() ?? _ => return
+  let ours = p.with(fn(var s: Picture) -> Bool {
+    if s.turn == want.turn { s.video = Some(child) }
+    s.turn == want.turn
+  })
+  if ours { video_frames(child, want, p, page, conn, vnc) }
+  child.kill()
+  let _ = child.wait().ignore_err("it was killed")
+  p.with(fn(var s: Picture) uses net.dial {
+    if s.turn != want.turn { return }
+    s.video = None
+    whole_again(s, vnc)
+  })
+}
+
+/// Back to the VNC server's pictures, from a whole one.
+fn whole_again(var s: Picture, vnc: Conn) uses net.dial {
+  s.playing = false
+  s.asked = true
+  s.ahead = 0
+  vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
+}
+
+fn video_frames(child: Child, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) uses (net.dial, proc, sync) {
+  var buf = b""
+  while true {
+    // A frame: its length, whether it is a key frame, the frame.
+    while buf.len() < 5 || buf.len() < 5 + be(buf, 0, 4) {
+      let need = if buf.len() < 5 { 5 } else { 5 + be(buf, 0, 4) }
+      var b = BytesBuilder.with_capacity(need)
+      b.write(buf)
+      while b.len() < need {
+        match child.read(VIDEO_CHUNK) {
+          Ok(Some(x)) => b.write(x)
+          _ => return
+        }
+      }
+      buf = b.freeze()
+    }
+    let n = be(buf, 0, 4)
+    if n == 0 {
+      // The Mac is locked, and macOS gives no frames then: the VNC server does.
+      buf = buf[5..buf.len()]
+      p.with(fn(var s: Picture) uses net.dial {
+        if s.turn == want.turn { whole_again(s, vnc) }
+      })
+      continue
+    }
+    let (on, resized, w, h) = p.with(fn(var s: Picture) -> (Bool, Bool, Int, Int) {
+      if s.turn != want.turn { return (false, false, 0, 0) }
+      let was = s.resized
+      s.resized = false
+      s.playing = true
+      (true, was, (s.width + s.by - 1) / s.by, (s.height + s.by - 1) / s.by)
+    })
+    if !on { return }
+    var out = BytesBuilder.with_capacity(n + 48)
+    out.write_be(if resized { 2 } else { 1 }, 4)
+    if resized { out.write(rect_head(0, 0, w, h, -223)) }
+    out.write(rect_head(0, 0, want.width, want.height, 50))
+    out.write_be(n, 4)
+    // A key frame starts a new decoder.
+    out.write_be(if buf[4] == 1 { 2 } else { 0 }, 4)
+    out.write(buf[5..5 + n])
+    buf = buf[5 + n..buf.len()]
+    let data = out.freeze()
+    page.send(())
+    var at = 0
+    var sent = true
+    while sent && at < data.len() {
+      let end = if at + VIDEO_CHUNK < data.len() { at + VIDEO_CHUNK } else { data.len() }
+      sent = to_page(conn, data[at..end])
+      at = end
+    }
+    let _ = page.recv()
+    if !sent { return }
+  }
+}

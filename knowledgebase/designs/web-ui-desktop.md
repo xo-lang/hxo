@@ -15,6 +15,7 @@ a smaller picture of the server's (see How much it sends).
 | Settings `allow_remote_desktop` (false), `desktop_vnc_port` (5900) | `types.xo`, `profile_loader.xo` |
 | `/desktop`, `/desktop/status`, `/desktop/ws`, and the bridge | `desktop.xo` |
 | The smaller picture | `desktop_shrink.xo` |
+| Video on a Mac | `desktop_video.xo`, `helpers/screen/`, `scripts/build_screen.sh` |
 | The page | `web/desktop.html`, `web/desktop.js` |
 | noVNC 1.7.0 | `web/novnc.js` |
 
@@ -112,7 +113,49 @@ was 2.6 a second for the scrolling window, 540 KB each.
 This took the place of a 2 MB/s pace in the page and of "Fewer colors" (16 bits a
 pixel), which needed many of noVNC's inner parts.
 
-**The pointer.** noVNC hides the browser's pointer and shows the image the server
+## Video on a Mac
+
+JPEG from the VNC server's raw pixels came to about 10 pictures a second for a
+scrolling window even with no network between. So a helper, `Hxo Screen.app`,
+captures the screen (ScreenCaptureKit), encodes it as H.264 on the video hardware
+and writes the frames to the daemon, which sends each as one VNC rectangle
+(encoding 50). noVNC decodes that by itself, with the browser's WebCodecs, so it
+is one connection, through a hub as well. The VNC server keeps the sign-in, the
+pointer and the keys.
+
+- **When.** The page says `"h264":true` in its picture message when its browser
+  decodes it (WebCodecs needs https or localhost). The daemon looks for the helper
+  in `~/Applications` (`HXO_SCREEN_HELPER` names another). JPEG comes first and
+  stays until the first frame, comes back when the helper ends for any reason, and
+  is what Full detail uses.
+- **Only after a sign-in.** The video does not come from the VNC server, so the
+  daemon reads from the connection's start that the server accepted the sign-in
+  (`signed_in`); a way to sign in that it cannot measure gets no video. It cannot
+  read who signed in: on a Mac with several users, one with another account's
+  password sees the screen of the user hxo runs as.
+- **Which screen.** Only when the Mac has one screen, of the VNC server's size.
+- **Pace.** The page's request for the next picture says that one was drawn; the
+  daemon passes it on ("a"). The helper keeps 3 to 12 frames on their way, by the
+  line's delay, and skips what changed in between before encoding. When frames
+  take 120 ms longer than the quickest, it lowers the bit rate (12 Mbit/s, at
+  least 2) and raises it again later. After the last change it sends the same
+  picture up to 8 times, sharper each time.
+- **Locked.** macOS gives no frames of a locked Mac, nor of a sleeping screen. The
+  helper says so with an empty frame and the VNC server's pictures, which do show
+  the lock screen, take over until it is unlocked. It wakes a sleeping screen when
+  it starts and keeps it awake.
+- **Its own program, signed.** macOS ties Screen Recording to a signature, and
+  hxo's changes with each update. It starts itself again as its own "responsible"
+  process (`responsibility_spawnattrs_setdisclaim`, a private call), or macOS
+  would look at the daemon's permission.
+
+Capture and encoding alone, measured on that Mac at 3840x1620 with a load of 30:
+55 frames a second, 13 to 15 ms each (22 for the slowest 5%), 1 MB/s at 8 Mbit/s
+and 1.7 at 20 for a scrolling 1600x900 point window. HEVC was no smaller.
+
+## The pointer
+
+noVNC hides the browser's pointer and shows the image the server
 sends. Against macOS none was seen, so when there is none, or an empty one, the
 page shows an arrow (`alwaysAPointer`, which replaces noVNC's `_refreshCursor`:
 check it when noVNC is updated).
@@ -120,18 +163,20 @@ check it when noVNC is updated).
 ## Next
 
 1. From a second device: clicks, typing and shortcuts on a real screen.
-2. The new picture and the arrow against macOS itself, then its speed through a
-   hub. If it is still too slow: native capture with hardware H.264 (below).
-3. Touch, and a row for special keys. (macOS shows its own notice while someone
+2. The video's speed and delay in a browser with a GPU, then through a hub, and
+   how sharp scrolling text is at 8, 12 and 20 Mbit/s.
+3. Installing the helper with hxo (now by hand, `scripts/build_screen.sh`), and a
+   word on the page when macOS has not allowed Screen Recording.
+4. If a hub's detour is what is left: WebRTC, straight to the computer.
+5. Touch, and a row for special keys. (macOS shows its own notice while someone
    controls the screen.)
-4. Adding a passkey when there is one already takes that one.
+6. Adding a passkey when there is one already takes that one.
 
 ## Turned down for now
 
-- **Capturing and typing natively** (ScreenCaptureKit, DXGI, PipeWire; H.264 to
-  WebCodecs): much smoother, but separate code for each system, and macOS ties
-  its permissions to a signature the builds do not have.
-- **WebRTC**: only worth it with native capture, if a hub's detour is too slow.
+- **Typing natively**, and capturing on Windows and Linux (DXGI, PipeWire):
+  separate code for each system.
+- **WebRTC**: only worth it if a hub's detour is too slow.
 
 ## Tests
 
@@ -142,7 +187,8 @@ old, used, or for another computer. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen
 Sharing on the same Mac: sign-in, the picture, the pointer, modifier
-keys. The smaller picture: `desktop_test.xo` (the halving, and both sides of the
-protocol), and the stand-in server above.
+keys. The smaller picture: `desktop_test.xo` (the halving, both sides of the
+protocol, which sign-ins count, and video from a stand-in helper with its pause
+and end), and the stand-in server above.
 Through a real hub and daemon: headless Chromium with a virtual passkey, against
 the stand-in server.

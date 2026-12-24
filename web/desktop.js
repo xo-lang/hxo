@@ -11,14 +11,37 @@ let refusal = '';
 // daemon ignores the message and passes the VNC server's own pictures on.
 const DETAIL = 'hxo-desktop-full-detail';
 const BIG = 2560;
-const picture = { sock: null, width: 0, height: 0, full: false };
+const picture = { sock: null, width: 0, height: 0, full: false, h264: false };
 try { picture.full = localStorage.getItem(DETAIL) === '1'; } catch { /* no storage */ }
 
 function sendPicture() {
-  const { sock, width, height, full } = picture;
+  const { sock, width, height, full, h264 } = picture;
   if (!sock || sock.readyState !== 'open') return;
   const by = !full && width > BIG ? 2 : 1;
-  sock._websocket.send(JSON.stringify({ type: 'picture', by, quality: full ? 90 : 70, width, height }));
+  sock._websocket.send(JSON.stringify({ type: 'picture', by, quality: full ? 90 : 70, width, height, h264: h264 && !full }));
+}
+
+// With h264 the daemon sends video where it can (desktop_video.xo). noVNC asks
+// for it (encoding 50) when the browser decodes its test picture. That one is
+// 32x34, too small for a Mac's hardware, so Chrome there fails it: the browser's
+// word on a real size counts too, but for Firefox, which can be wrong. Should
+// decoding fail later on, JPEG again.
+let decodes = false;
+if ('VideoDecoder' in window && !/Firefox/.test(navigator.userAgent)) {
+  VideoDecoder.isConfigSupported({ codec: 'avc1.640034', codedWidth: 3840, codedHeight: 2160, optimizeForLatency: true })
+    .then((r) => { decodes = r.supported; }, () => {});
+}
+const askEncodings = RFB.messages.clientEncodings;
+RFB.messages.clientEncodings = (sock, encodings) => {
+  picture.h264 = decodes || encodings.includes(50);
+  askEncodings(sock, encodings);
+};
+for (const kind of ['error', 'unhandledrejection']) {
+  addEventListener(kind, (ev) => {
+    if (!picture.h264 || !/decode|Video frame|Pending frame/.test(String((ev.reason || ev.error || ev).message))) return;
+    picture.h264 = false;
+    sendPicture();
+  });
 }
 
 // Each time noVNC asks for more, a picture has been drawn; the daemon keeps two

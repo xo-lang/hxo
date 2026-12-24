@@ -19,6 +19,8 @@ struct PictureMsg {
   quality: Int = 70
   width: Int = 0
   height: Int = 0
+  /// The page can show H.264 (desktop_video.xo).
+  h264: Bool = false
 } derive Json
 
 /// How the picture is sent now, and what is under way.
@@ -35,6 +37,12 @@ struct Picture {
   asked: Bool = false
   /// Pictures the page has not asked past yet.
   ahead: Int = 0
+  /// Counts what the page asked for: a video of an earlier turn is over.
+  turn: Int = 0
+  /// The helper that makes the video, and whether its frames have begun: then
+  /// the server is asked for none.
+  video: Child? = None
+  playing: Bool = false
 }
 
 /// How many pictures may be on their way to the page. More than one, so that a
@@ -48,7 +56,7 @@ const TILE_H: Int = 128
 /// Whose bytes a reader reads.
 enum RfbFrom {
   /// The page's; its text messages set the picture on the way.
-  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn)
+  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg])
   Server(vnc: Conn)
 }
 
@@ -61,12 +69,15 @@ struct RfbReader {
 /// The next bytes, None when the side is gone.
 fn (r: RfbReader) more() -> Bytes? uses (net.dial, sync) {
   match r.from {
-    RfbFrom.Page(conn, p, vnc) => {
+    RfbFrom.Page(conn, p, vnc, wants) => {
       while true {
         let m = conn.read() ?? _ => return None
         if m.kind == websocket.Kind.Binary { return Some(m.data) }
         match picture_msg(m.data) {
-          Some(want) => set_picture(p, vnc, want)
+          Some(want) => {
+            set_picture(p, vnc, want)
+            let _ = wants.try_send(want)
+          }
           None => {}
         }
       }
@@ -228,7 +239,7 @@ fn cursor_rect(hx: Int, hy: Int, w: Int, h: Int, data: Bytes, by: Int) -> Bytes 
 /// keeps up. `vnc` is written under the lock, so messages stay whole.
 fn ask_next(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
   p.with(fn(var s: Picture) uses net.dial {
-    if s.asked || s.ahead >= PICTURES_AHEAD { return }
+    if s.asked || s.playing || s.ahead >= PICTURES_AHEAD { return }
     s.asked = true
     vnc.write(ask_for(true, s.width, s.height)).ignore_err("the read finds it")
   })
@@ -244,6 +255,13 @@ fn set_picture(p: Mutex[Picture], vnc: Conn, m: PictureMsg) uses (net.dial, sync
     s.resized = true
     s.asked = true
     s.ahead = 0
+    s.turn = s.turn + 1
+    s.playing = false
+    match s.video {
+      Some(c) => c.kill()
+      None => {}
+    }
+    s.video = None
     if first { vnc.write(picture_setup()).ignore_err("the read finds it") }
     vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
   })
@@ -258,7 +276,7 @@ fn picture_msg(data: Bytes) -> PictureMsg? {
 }
 
 /// One message of the page's, for the server; false when it is over.
-fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (net.dial, sync) {
+fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (net.dial, proc, sync) {
   let head = r.take(1) ?? return false
   let kind = Int(head[0])
   let size = if kind == 0 { 19 } else if kind == 2 { 3 } else if kind == 3 { 9 } else if kind == 4 { 7 } else if kind == 5 { 5 } else if kind == 6 { 7 } else if kind == 255 { 11 } else { return false }
@@ -270,7 +288,13 @@ fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (ne
     // A whole picture was asked for where the size was set; the rest says
     // that one more has been drawn.
     if rest[0] != 0 {
-      p.with(fn(var s: Picture) { if s.ahead > 0 { s.ahead = s.ahead - 1 } })
+      p.with(fn(var s: Picture) uses proc {
+        if s.ahead > 0 { s.ahead = s.ahead - 1 }
+        match s.video {
+          Some(c) => { let _ = c.write(b"a").ignore_err("its reader finds it") }
+          None => {}
+        }
+      })
       ask_next(p, vnc)
     }
     return true
@@ -293,7 +317,14 @@ fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (ne
 }
 
 /// One message of the server's, for the page; false when it is over.
-fn server_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, sync) {
+fn server_message(var r: RfbReader, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, sync) {
+  page.send(())
+  let on = pass_message(r, p, conn, vnc)
+  let _ = page.recv()
+  on
+}
+
+fn pass_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, sync) {
   let head = r.take(1) ?? return false
   let kind = Int(head[0])
   if kind == 2 { return to_page(conn, head) }

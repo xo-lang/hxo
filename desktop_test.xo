@@ -264,7 +264,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, conn, vnc, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, conn, vnc, None, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -311,6 +311,110 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
       expect(sent(14) == b"\x05\x01\x00\x04\x00\x02\x04\x01\x00\x00\x00\x00\x00\x61") == true
       conn.close().ignore_err("over")
       vnc.close()
+      vnc_ln.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "desktop: only a sign-in the VNC server accepted counts" {
+  let v = "RFB 003.889\n".bytes()
+  let p = "RFB 003.008\n".bytes()
+  let join = fn(l: List[Bytes]) -> Bytes { Bytes.join(l, b"") }
+  let apple = join([v, b"\x02\x1e\x21", b"\x00\x02\x00\x03", "primepubl".bytes()[0..6]])
+  expect(signed_in(SignIn{server: join([v, b"\x01\x01", b"\x00\x00\x00\x00"]), page: join([p, b"\x01"])})) == true
+  expect(signed_in(SignIn{server: join([apple, b"\x00\x00\x00\x00"]), page: join([p, b"\x1e"])})) == true
+  // Refused, not answered yet, and a way whose length is not known here.
+  expect(signed_in(SignIn{server: join([apple, b"\x00\x00\x00\x01"]), page: join([p, b"\x1e"])})) == false
+  expect(signed_in(SignIn{server: apple, page: join([p, b"\x1e"])})) == false
+  expect(signed_in(SignIn{server: join([apple, b"\x00\x00\x00\x00"]), page: join([p, b"\x21"])})) == false
+  // A way the server did not offer, another version, nothing.
+  expect(signed_in(SignIn{server: join([apple, b"\x00\x00\x00\x00"]), page: join([p, b"\x01"])})) == false
+  expect(signed_in(SignIn{server: join([v, b"\x01\x01", b"\x00\x00\x00\x00"]), page: join(["RFB 003.003\n".bytes(), b"\x01"])})) == false
+  expect(signed_in(SignIn{})) == false
+}
+
+test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_desktop_video_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop video test") }
+    // A stand-in helper: a frame, and once that is drawn a pause; then a frame,
+    // and once that is drawn it ends.
+    let path = "${tmp}/helper"
+    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
+    o.proc.cmd("chmod", ["+x", path]).output()?
+    let helper = Some(ScreenHelper{proc: o.proc, path: path})
+
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let page_ln = o.net.listen("127.0.0.1:0")?
+    let stop = http.stopper()
+    var r = http.router()
+    r.handle("GET /ws", fn(req) {
+      Ok(websocket.upgrade(req, fn(conn) {
+        let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
+        serve_desktop_ws(o.clock, conn, vnc, helper, fn() -> Bool uses sync { false })
+      }))
+    })
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(page_ln, r).with_stopper(stop).serve().ignore_err("stop") })
+      for accepted in [false, true] {
+        let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
+        conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+        let vnc = vnc_ln.accept()?
+        let sent = fn(n: Int) -> Bytes uses (net.dial, net.listen) {
+          var b = BytesBuilder.with_capacity(n)
+          while b.len() < n {
+            match vnc.read(n - b.len()) {
+              Ok(Some(x)) => b.write(x)
+              _ => fault("the VNC server's side ended")
+            }
+          }
+          b.freeze()
+        }
+        let page = fn(n: Int) -> Bytes uses net.dial {
+          var b = BytesBuilder.with_capacity(n)
+          while b.len() < n { b.write((conn.read() ?? e => fault("page: ${e}")).data) }
+          b.freeze()
+        }
+        let tell = fn(b: Bytes) uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}) ?? e => fault("${e}") }
+        let serve = fn(b: Bytes) uses net.listen { vnc.write(b) ?? e => fault("${e}") }
+        let whole = b"\x03\x00\x00\x00\x00\x00\x00\x08\x00\x04"
+        let drawn = b"\x03\x01\x00\x00\x00\x00\x00\x04\x00\x02"
+
+        serve("RFB 003.889\n\x01\x01".bytes())
+        let _ = page(14)
+        tell("RFB 003.008\n\x01".bytes())
+        let _ = sent(13)
+        let result = if accepted { b"\x00\x00\x00\x00" } else { b"\x00\x00\x00\x01" }
+        serve(result)
+        let _ = page(4)
+        conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"picture\",\"by\":2,\"width\":8,\"height\":4,\"h264\":true}".bytes()}) ?? e => fault("${e}")
+        let _ = sent(36)
+        expect(sent(10) == whole) == true
+        if !accepted {
+          o.clock.sleep(300ms)
+          expect(o.fs.exists("${tmp}/started")?) == false
+          conn.close().ignore_err("over")
+          vnc.close()
+          continue
+        }
+        // The first frame, with the page's new size before it.
+        expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 4, 2, -223), rect_head(0, 0, 4, 2, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
+        expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\n"
+        // Drawn; it pauses, and the server is asked for a whole picture.
+        tell(drawn)
+        expect(sent(10) == whole) == true
+        tell(drawn)
+        expect(page(4 + 12 + 8 + 2) == Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 4, 2, 50), b"\x00\x00\x00\x02\x00\x00\x00\x00", "de".bytes()], b"")) == true
+        // Drawn; it ends: the server again.
+        tell(drawn)
+        expect(sent(10) == whole) == true
+        conn.close().ignore_err("over")
+        vnc.close()
+      }
       vnc_ln.close()
       stop.stop()
     }

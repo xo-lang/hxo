@@ -15,3 +15,4 @@ cause, the fix, and `Observed: YYYY-MM-DD` (it happened) or `Anticipated`
 - [str-slice-inside-a-character.md](str-slice-inside-a-character.md): `s[0..n]` inside a character faults and ends the process; cut with `clip_utf8`.
 - [std-fs-helpers-in-real-tests.md](std-fs-helpers-in-real-tests.md): before xo 0.65.3, `write_atomic` and `path.eval_symlinks` fail under `xo test --real`; run the tests with 0.65.3 or newer.
 - [terminal-emulated-phone-draws-too-big.md](terminal-emulated-phone-draws-too-big.md): Chromium's emulated 3x screen makes the terminal's text huge or blank; a true scale factor or WebKit shows what a phone does.
+- [web-desktop-video-check-fails-on-a-mac.md](web-desktop-video-check-fails-on-a-mac.md): noVNC's 32x34 H.264 test picture is too small for a Mac's decoder, so Chrome silently got JPEG; the page now asks about a real size itself.
