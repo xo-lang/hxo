@@ -55,6 +55,14 @@ pub struct TermMeta {
   pub created_ms: Int = 0
 } derive Json
 
+/// Where a terminal's shell runs.
+enum TermIo {
+  /// In this process: it ends with it.
+  Here(p: pty.Pty, child: Child)
+  /// In the terminal host (terminal_host.xo): it outlives this process.
+  Host(link: HostLink)
+}
+
 pub struct TermSession {
   pub id: Str
   pub shell: Str
@@ -64,8 +72,7 @@ pub struct TermSession {
   pub alive: Atomic[Bool]
   pub exit_code: Atomic[Int]
   pub created_ms: Int
-  pub p: pty.Pty
-  pub child: Child
+  io: TermIo
   ring: Mutex[TermRing]
   /// One channel per viewer, holding at most one wake-up: the ring is the
   /// record of the output, this only says that there is more of it.
@@ -80,16 +87,19 @@ pub struct TerminalManager {
   pub default_cwd: Str
   pub machine_name: Str
   pub audit_log: Str
+  /// The folder of the terminal host's files; "" runs the shells in this process.
+  pub host_dir: Str = ""
 }
 
-pub fn new_terminal_manager(default_cwd: Str, machine_name: Str = "", audit_log: Str = "") -> TerminalManager {
+pub fn new_terminal_manager(default_cwd: Str, machine_name: Str = "", audit_log: Str = "", host_dir: Str = "") -> TerminalManager {
   TerminalManager{
     terms: Mutex.new({}),
     seq: Atomic.new(0),
-    spawn_ch: Chan.new(32),
+    spawn_ch: Chan.new(1024),
     default_cwd: default_cwd,
     machine_name: machine_name,
     audit_log: audit_log,
+    host_dir: host_dir,
   }
 }
 
@@ -153,11 +163,16 @@ pub fn (ts: TermSession) meta(machine_name: Str = "", machine_id: Str = "") -> T
   }
 }
 
-/// Records output and wakes the viewers.
-fn (ts: TermSession) record(data: Bytes) uses sync {
+/// Records output, as frame `at` (0: the next one), and wakes the viewers.
+fn (ts: TermSession) record(data: Bytes, at: Int = 0) uses sync {
   if data.is_empty() { return }
   ts.ring.with(fn(var r: TermRing) {
-    r.seq += 1
+    // Frames skipped (the host had let go of them): what is kept has no holes.
+    if at != 0 && at != r.seq + 1 {
+      r.frames = deque.new()
+      r.bytes = 0
+    }
+    r.seq = if at != 0 { at } else { r.seq + 1 }
     r.frames.push_back(TermFrame{seq: r.seq, data: data})
     r.bytes += data.len()
     while (r.bytes > TERM_RING_MAX || r.frames.len() > TERM_RING_FRAMES) && r.frames.len() > 1 {
@@ -218,9 +233,9 @@ pub fn (ts: TermSession) unwatch(id: Int) uses sync {
   ts.viewers.with(fn(var m: Map[Int, Chan[()]]) { let _ = m.remove(id) })
 }
 
-fn drain_pty_session(os: Os, ts: TermSession, audit_log: Str) uses (clock, fs, proc, sync) {
+fn drain_pty_session(os: Os, ts: TermSession, p: pty.Pty, child: Child, audit_log: Str) uses (clock, fs, proc, sync) {
   while true {
-    match ts.p.read(8192) {
+    match p.read(8192) {
       Ok(Some(chunk)) => {
         if !chunk.is_empty() {
           ts.record(chunk)
@@ -230,29 +245,34 @@ fn drain_pty_session(os: Os, ts: TermSession, audit_log: Str) uses (clock, fs, p
       Err(_) => break
     }
   }
-  let code = ts.child.wait() ?? _ => 0
+  let code = child.wait() ?? _ => 0
   ts.exit_code.set(code)
   ts.alive.set(false)
   ts.wake()
-  ts.p.close()
+  p.close()
   append_term_audit(os.fs, os.clock, audit_log, "exited id=${ts.id} shell=${ts.shell} code=${code}")
 }
 
 /// Structured-concurrency background loop that owns every spawned PTY reader
 /// goroutine. Call inside the daemon's `scope sc`.
-pub fn run_terminal_manager(os: Os, mgr: TerminalManager, alive: Atomic[Bool]) uses (clock, fs, proc, sync) {
+pub fn run_terminal_manager(os: Os, mgr: TerminalManager, alive: Atomic[Bool]) uses (clock, fs, net.dial, proc, sync) {
   scope sc {
     while alive.get() {
       select {
         ts_opt = mgr.spawn_ch.recv() => match ts_opt {
           Some(ts) => {
-            sc.spawn(fn() { drain_pty_session(os, ts, mgr.audit_log) })
+            match ts.io {
+              TermIo.Here(p, child) => { sc.spawn(fn() { drain_pty_session(os, ts, p, child, mgr.audit_log) }) }
+              TermIo.Host(link) => { sc.spawn(fn() { follow_hosted(os, ts, link) }) }
+            }
           }
           None => break
         }
         after 100ms => {}
       }
     }
+    // The host keeps its terminals for the next daemon.
+    mgr.let_go()
     mgr.close_all(os)
   }
 }
@@ -265,10 +285,16 @@ pub fn (mgr: TerminalManager) spawn(
   cwd_in: Str = "",
   shell_override: Str = "",
   args_override: List[Str] = [],
-) -> TermMeta ! Str uses (clock, env, fs, proc, sync) {
+) -> TermMeta ! Str uses (clock, env, fs, net.dial, proc, sync) {
   let cols = if cols_in >= 10 && cols_in <= 500 { cols_in } else { 80 }
   let rows = if rows_in >= 4 && rows_in <= 200 { rows_in } else { 24 }
   let eff_cwd = if cwd_in.trim() != "" { cwd_in.trim() } else { mgr.default_cwd }
+  if mgr.host_dir != "" && shell_override == "" {
+    match mgr.spawn_hosted(os, cols, rows, eff_cwd) {
+      Ok(m) => return Ok(m)
+      Err(e) => append_term_audit(os.fs, os.clock, mgr.audit_log, "no terminal host (${e}): the shell runs in the daemon and ends with it")
+    }
+  }
   let (sh_prog, sh_args) = if shell_override.trim() != "" {
     (shell_override.trim(), args_override)
   } else {
@@ -291,8 +317,7 @@ pub fn (mgr: TerminalManager) spawn(
     alive: Atomic.new(true),
     exit_code: Atomic.new(0),
     created_ms: now,
-    p: p,
-    child: ch,
+    io: TermIo.Here(p: p, child: ch),
     ring: Mutex.new(TermRing{}),
     viewers: Mutex.new({}),
     viewer_seq: Atomic.new(0),
@@ -335,26 +360,32 @@ pub fn (mgr: TerminalManager) get(id: Str) -> TermSession? uses sync {
   mgr.terms.with(fn(m: Map[Str, TermSession]) -> TermSession? { m.get(id) })
 }
 
-pub fn (mgr: TerminalManager) write_input(id: Str, data: Bytes) -> () ! Str uses (proc, sync) {
+pub fn (mgr: TerminalManager) write_input(id: Str, data: Bytes) -> () ! Str uses (net.dial, proc, sync) {
   let ts = mgr.get(id) ?? return Err("terminal not found: ${id}")
   if !ts.alive.get() { return Err("terminal already exited: ${id}") }
-  ts.p.write(data) ?? e => return Err("pty write: ${e}")
+  match ts.io {
+    TermIo.Here(p, _) => p.write(data) ?? e => return Err("pty write: ${e}")
+    TermIo.Host(link) => link.send(websocket.Message{kind: websocket.Kind.Binary, data: data})?
+  }
   Ok(())
 }
 
-pub fn (mgr: TerminalManager) resize(id: Str, cols_in: Int, rows_in: Int) -> () ! Str uses (proc, sync) {
+pub fn (mgr: TerminalManager) resize(id: Str, cols_in: Int, rows_in: Int) -> () ! Str uses (net.dial, proc, sync) {
   let ts = mgr.get(id) ?? return Err("terminal not found: ${id}")
   let cols = if cols_in >= 10 && cols_in <= 500 { cols_in } else { 80 }
   let rows = if rows_in >= 4 && rows_in <= 200 { rows_in } else { 24 }
   ts.cols.set(cols)
   ts.rows.set(rows)
   if ts.alive.get() {
-    ts.p.set_size(pty.Size{rows: rows, cols: cols}) ?? e => return Err("pty resize: ${e}")
+    match ts.io {
+      TermIo.Here(p, _) => p.set_size(pty.Size{rows: rows, cols: cols}) ?? e => return Err("pty resize: ${e}")
+      TermIo.Host(link) => link.send(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"resize\",\"cols\":${cols},\"rows\":${rows}}".bytes()})?
+    }
   }
   Ok(())
 }
 
-pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, proc, sync) {
+pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, net.dial, proc, sync) {
   let ts_opt = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> TermSession? {
     let found = m.get(id)
     if found.is_some() { let _ = m.remove(id) }
@@ -362,10 +393,16 @@ pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, pr
   })
   match ts_opt {
     Some(ts) => {
-      if ts.alive.get() {
-        ts.child.kill()
+      match ts.io {
+        TermIo.Here(p, child) => {
+          if ts.alive.get() { child.kill() }
+          p.close()
+        }
+        TermIo.Host(link) => {
+          link.done.set(true)
+          link.close_terminal(os, id)
+        }
       }
-      ts.p.close()
       ts.alive.set(false)
       ts.wake()
       append_term_audit(os.fs, os.clock, mgr.audit_log, "closed id=${id} shell=${ts.shell}")
@@ -375,7 +412,18 @@ pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, pr
   }
 }
 
-pub fn (mgr: TerminalManager) close_all(os: Os) uses (clock, fs, proc, sync) {
+/// How many running shells end when this process does.
+pub fn (mgr: TerminalManager) ends_with_us() -> Int uses sync {
+  mgr.terms.with(fn(m: Map[Str, TermSession]) -> Int {
+    var n = 0
+    for (_, ts) in m {
+      if let TermIo.Here(_, _) = ts.io { if ts.alive.get() { n += 1 } }
+    }
+    n
+  })
+}
+
+pub fn (mgr: TerminalManager) close_all(os: Os) uses (clock, fs, net.dial, proc, sync) {
   let ids = mgr.terms.with(fn(m: Map[Str, TermSession]) -> List[Str] {
     var ks: List[Str] = []
     for (k, _) in m { ks.push(k) }
@@ -423,7 +471,9 @@ fn term_ws_frame(o: TermOutput) -> Bytes {
 /// `created`: when the viewer's terminal was opened (0: any). Ids start again
 /// with the daemon, so an id alone may name another terminal. `seq`: the last
 /// frame the viewer has drawn. `stop`: true when the server is stopping.
-pub fn serve_terminal_ws(clock: Clock, mgr: TerminalManager, conn: websocket.WsConn, id: Str, created: Int, seq: Int, stop: fn() -> Bool uses sync) uses (clock, net.dial, proc, sync) {
+/// `max` as in output_after: 1 sends every frame by itself (the daemon keeps
+/// the host's numbers).
+pub fn serve_terminal_ws(clock: Clock, mgr: TerminalManager, conn: websocket.WsConn, id: Str, created: Int, seq: Int, stop: fn() -> Bool uses sync, max: Int = TERM_SEND_MAX) uses (clock, net.dial, proc, sync) {
   let found = match mgr.get(id) {
     Some(x) => if created == 0 || created == x.created_ms { Some(x) } else { None }
     None => None
@@ -465,7 +515,7 @@ pub fn serve_terminal_ws(clock: Clock, mgr: TerminalManager, conn: websocket.WsC
       }
       // Read before the output: a terminal that ends after this is seen on the next turn.
       let alive = ts.alive.get()
-      let out = ts.output_after(at)
+      let out = ts.output_after(at, max)
       if out.gap {
         if conn.write_text("{\"type\":\"gap\"}").is_err() { break }
       }

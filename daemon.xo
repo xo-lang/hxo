@@ -1230,7 +1230,11 @@ pub fn build_daemon_router(
       ("active_tools", ambient.jint(tools.len())),
       ("plugins", ambient.jint(rt.status().len())),
       ("build", ambient.jstr(hxo_build_id())),
-      ("busy", ambient.jint(running_session_count(st))),
+      // What a restart would end: turns, and shells no terminal host keeps.
+      ("busy", ambient.jint(running_session_count(st) + match term_mgr {
+        Some(tm) => tm.ends_with_us()
+        None => 0
+      })),
       ("sessions", ambient.jint(active_sess_n)),
       ("relay", owners.stats_json()),
       ("is_hub", ambient.jbool(is_hub)),

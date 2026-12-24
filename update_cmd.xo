@@ -213,13 +213,21 @@ pub fn relaunch_daemon(os: Os) -> Bool uses (env, fs, proc) {
 /// its computers they may update (hubs update first). A computer publishing
 /// to a hub in auto mode (`hub_rel`, from its tunnel) installs no build newer
 /// than the hub's and checks as soon as the hub says go; one with no such hub
-/// updates by itself. Either restarts once no turn has run for 15 s.
-pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], restart: fn() -> () uses sync, thub: TunnelHub? = None, hub_rel: Mutex[HubRelease]? = None) uses (clock, env, fs, net.dial, proc, stdio, sync) {
+/// updates by itself. Either restarts once no turn has run for 15 s, nor a
+/// shell that a restart would end (terminal_host.xo keeps the others).
+pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], restart: fn() -> () uses sync, thub: TunnelHub? = None, hub_rel: Mutex[HubRelease]? = None, term_mgr: TerminalManager? = None) uses (clock, env, fs, net.dial, proc, stdio, sync) {
   // This process just started, so any restart asked for has happened.
   var s0 = load_update_state(os)
   if s0.restart_when_idle {
     s0.restart_when_idle = false
     save_update_state(os, s0)
+  }
+  // Shells no terminal host keeps would end with a restart: it waits for them.
+  let shells = fn() -> Int uses sync {
+    match term_mgr {
+      Some(m) => m.ends_with_us()
+      None => 0
+    }
   }
   let own = own_build_id()
   let (mode0, ch0) = update_settings(os)
@@ -245,7 +253,7 @@ pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], res
     os.clock.sleep(1s)
     if !alive.get() { return }
     tick = tick + 1
-    idle_secs = if running_session_count(st) == 0 { idle_secs + 1 } else { 0 }
+    idle_secs = if running_session_count(st) == 0 && shells() == 0 { idle_secs + 1 } else { 0 }
     // Settled on this build: computers may follow.
     if !said_go && idle_secs >= UPDATE_IDLE_SECS {
       said_go = true

@@ -4829,6 +4829,8 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
   }
   if stop_user_daemon(os, bus, url, force) {
     os.stdio.println(if launchd_installed(os) && !is_windows() { "hxo daemon: stopped; the login agent starts it again (hxo daemon uninstall to stop it for good)" } else { "hxo daemon: stopped" })
+    let kept = hosted_running(os, bus)
+    if kept > 0 { os.stdio.println("  ${kept} terminal(s) opened in the Web UI keep running, and the next daemon shows them again") }
     0
   } else {
     os.stdio.eprintln("hxo daemon: did not stop (an older build has no /shutdown: pkill -f \"hxo daemon\")")
@@ -5000,7 +5002,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       }
     }
     let local_cname = if cfg.computer_name.trim() != "" { cfg.computer_name.trim() } else { computer_name(os) }
-    let term_mgr = new_terminal_manager(cfg.workspace, local_cname, path.join(hxo_dir, "daemon.log"))
+    let term_mgr = new_terminal_manager(cfg.workspace, local_cname, path.join(hxo_dir, "daemon.log"), if is_hub || !term_host_wanted(os) { "" } else { canonicalize_path(os.fs, hxo_dir) })
     let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub, if is_hub { None } else { Some(daemon_mcp) }, mcp_cat_file, if is_hub { None } else { Some(mcp_link) }, if is_hub { None } else { Some(term_mgr) })
     // The usual port when it is free; else any, on this machine (a port
     // asked for with --addr must be the one).
@@ -5030,6 +5032,11 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     if use_tls { os.stdio.println("TLS: ${dtls.label}${if dtls.pin != "" { ", pin sha256 ${dtls.pin}" } else { "" }}") }
     for ln_out in daemon_access_lines(base_url, "${scheme}://<this host>:${host_port(ln.addr())}", token, dtls.pin, public, os.stdio.stdout_is_tty()) {
       os.stdio.println(ln_out)
+    }
+    // The terminals of the daemon before this one, before anyone can ask for them.
+    if !is_hub {
+      let kept = term_mgr.resume_hosted(os)
+      if kept > 0 { os.stdio.println("Terminals: ${kept} kept from before the restart") }
     }
     scope wsc {
       if !is_hub {
@@ -5093,7 +5100,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
       // it waits for its hub (hubs update first).
       // A restart ends the open streams too (server_alive), so the process
       // exits at once rather than refusing connections until they time out.
-      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { waker_alive.set(false); stopper.stop() }, if is_hub { Some(thub) } else { None }, Some(hub_rel)) })
+      wsc.spawn(fn() { run_daemon_update_loop(os, st, waker_alive, fn() uses sync { waker_alive.set(false); stopper.stop() }, if is_hub { Some(thub) } else { None }, Some(hub_rel), Some(term_mgr)) })
       // So does SIGTERM (launchd, Fly.io) or Ctrl-C: serve() then waits for the
       // open streams, a computer's tunnel among them, which end on waker_alive.
       wsc.spawn(fn() {
@@ -5888,6 +5895,8 @@ fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, ran
     cmd_daemon(os, rest)
   } else if sub == "hub" {
     cmd_daemon(os, rest, true)
+  } else if sub == "term-host" {
+    cmd_term_host(os, rest)
   } else if sub == "remote" {
     cmd_remote(os, path.join(env_home(os.env) ?? ".", ".hxo"), rest)
   } else if sub == "update" {

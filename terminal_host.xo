@@ -1,0 +1,351 @@
+// The terminal host (`hxo term-host`): a small process that owns the shells of
+// the Web UI's terminals, so they outlive the daemon's restarts and updates.
+//
+// The daemon starts it when a terminal is first opened and follows each of its
+// terminals over a WebSocket (serve_terminal_ws, one frame a message), keeping
+// a copy of the output under the same frame numbers: a browser that comes back
+// after a restart goes on from the last frame it drew. The host ends by itself
+// once no shell runs and nobody has asked it anything for a minute.
+//
+// An old host serves newer daemons until its last shell ends, so what is
+// between them only ever gains optional parts; one that has to change takes a
+// new TERM_HOST_PROTO. Design: knowledgebase/designs/web-ui-terminal.md.
+use std/http
+use std/json
+use std/path
+use std/task
+use std/websocket
+use github.com/xo-lang/ambient
+
+pub const TERM_HOST_PROTO: Int = 1
+/// How long a host with no running shell waits for a daemon.
+/// (HXO_TERM_HOST_IDLE_MS changes it, for the tests).
+const TERM_HOST_IDLE_MS: Int = 60000
+
+/// Where a running host listens and what it asks for (`term-host.json`,
+/// readable only by the user).
+pub struct TermHostInfo {
+  pub url: Str = ""
+  pub token: Str = ""
+  pub pid: Int = 0
+  pub proto: Int = 0
+} derive Json
+
+struct TermHostList {
+  terminals: List[TermMeta] = []
+} derive Json
+
+/// The daemon's end of one of the host's terminals.
+pub struct HostLink {
+  host: TermHostInfo
+  /// The connection its output comes over and its input goes; None while it is down.
+  conn: Mutex[websocket.WsConn?]
+  /// Closed, or let go of: not to be connected again.
+  pub done: Atomic[Bool]
+}
+
+/// Whether the daemon's terminals run in a host: not on Windows, where it has
+/// not been tried (`HXO_TERM_HOST=on` tries it, `off` turns it off anywhere).
+pub fn term_host_wanted(os: Os) -> Bool uses env {
+  let v = (os.env.get("HXO_TERM_HOST") ?? "").trim()
+  if v == "on" { true } else if v == "off" { false } else { !is_windows() }
+}
+
+fn term_host_file(dir: Str) -> Str { path.join(dir, "term-host.json") }
+
+fn term_host_request(os: Os, h: TermHostInfo, method: Str, p: Str, body: Str = "") -> http.Response ! Str uses net.dial {
+  let c = http.client(os.net, 5s)
+  c.send(http.new_request(method, "${h.url}${p}", {"Authorization": "Bearer ${h.token}", "Content-Type": "application/json"}, body.bytes())) ?? e => return Err("${e}")
+}
+
+/// The running host that `dir` names, if it answers.
+pub fn find_term_host(os: Os, dir: Str) -> TermHostInfo? uses (fs.read, net.dial) {
+  let raw = os.fs.read_text(term_host_file(dir)) ?? _ => return None
+  let h = json.decode_str[TermHostInfo](raw) ?? _ => return None
+  if h.proto != TERM_HOST_PROTO || h.url == "" { return None }
+  let r = term_host_request(os, h, "GET", "/health") ?? _ => return None
+  if r.status == 200 { Some(h) } else { None }
+}
+
+/// Starts a host apart from this process and what supervises it.
+fn start_term_host(os: Os, dir: Str) -> TermHostInfo ! Str uses (clock, env, fs, net.dial, proc) {
+  let exe = own_executable(os)
+  if exe == "" { return Err("cannot find this hxo's binary") }
+  let args = ["term-host", dir]
+  let log = path.join(dir, "daemon.log")
+  if is_windows() {
+    if !windows_start_detached(os, exe, args, dir, log) { return Err("it did not start") }
+  } else {
+    // systemd ends everything in the daemon's unit with it: a scope of its own.
+    let scoped = target.os == TargetOs.Linux && (os.env.get("INVOCATION_ID") ?? "") != ""
+    let run = if scoped { "nohup systemd-run --user --scope --quiet --collect \"$@\"" } else { "nohup \"$@\"" }
+    let script = "l=\"$0\"; (${run} </dev/null >>\"$l\" 2>&1 &) >/dev/null 2>&1"
+    os.proc.cmd("sh", ["-c", script, log, exe] + args).dir(dir).new_group().output() ?? e => return Err("${e}")
+  }
+  var waited = 0
+  while waited < 15000 {
+    match find_term_host(os, dir) {
+      Some(h) => return Ok(h)
+      None => {}
+    }
+    os.clock.sleep(50ms)
+    waited += 50
+  }
+  Err("it did not answer")
+}
+
+fn ws_seq(data: Bytes) -> Int {
+  var n = 0
+  for i in 0..8 { n = (n << 8) | Int(data[i]) }
+  n
+}
+
+/// Sends the shell input, or a new size.
+pub fn (l: HostLink) send(m: websocket.Message) -> () ! Str uses (net.dial, sync) {
+  let c = l.conn.with(fn(c: websocket.WsConn?) -> websocket.WsConn? { c }) ?? return Err("the terminal is reconnecting")
+  c.write(m) ?? e => return Err("${e}")
+  Ok(())
+}
+
+pub fn (l: HostLink) close_terminal(os: Os, id: Str) uses net.dial {
+  let _ = term_host_request(os, l.host, "DELETE", "/terminals/${id}").ignore_err("the host is gone, and the shell with it")
+}
+
+/// Connects to the host's terminal from the last frame kept here.
+fn (l: HostLink) connect(os: Os, ts: TermSession) -> websocket.WsConn ! Str uses (clock, net.dial, sync) {
+  let u = "ws://${l.host.url["http://".len()..l.host.url.len()]}/terminals/${ts.id}/ws?created=${ts.created_ms}&seq=${ts.output_after(0, 0).seq}"
+  let conn = websocket.dial(os.net, u, {"Authorization": "Bearer ${l.host.token}"}) ?? e => return Err("${e}")
+  conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
+  conn.on_ping(fn(d: Bytes) uses (clock, net.dial) {
+    conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
+    conn.pong(d).ignore_err("the read finds it")
+  })
+  l.conn.with(fn(var c: websocket.WsConn?) { c = Some(conn) })
+  Ok(conn)
+}
+
+/// Takes in what the host sends until the connection ends, or, with
+/// `replay`, until the output so far is in. False once the terminal ended.
+fn take_hosted(ts: TermSession, conn: websocket.WsConn, replay: Bool) -> Bool uses (net.dial, sync) {
+  while true {
+    let m = conn.read() ?? _ => return true
+    if m.kind == websocket.Kind.Binary {
+      if m.data.len() > 8 { ts.record(m.data[8..m.data.len()], ws_seq(m.data)) }
+      continue
+    }
+    let v = json.parse_value(m.data.to_str_lossy()) ?? _ => continue
+    let kind = ambient.get_str(v, "type")
+    if kind == "live" && replay { return true }
+    if kind == "exit" || kind == "gone" {
+      ts.exit_code.set(ambient.get_int(v, "code", 0))
+      ts.alive.set(false)
+      ts.wake()
+      return false
+    }
+  }
+  true
+}
+
+/// Keeps this process's copy of a hosted terminal until it ends or is let go of.
+pub fn follow_hosted(os: Os, ts: TermSession, l: HostLink) uses (clock, net.dial, sync) {
+  var fails = 0
+  while !l.done.get() && ts.alive.get() {
+    let conn = match l.conn.with(fn(c: websocket.WsConn?) -> websocket.WsConn? { c }) {
+      Some(c) => c
+      None => match l.connect(os, ts) {
+        Ok(c) => c
+        Err(_) => {
+          fails += 1
+          // The host ended, and every shell with it.
+          if fails >= 20 {
+            ts.exit_code.set(-1)
+            ts.alive.set(false)
+            ts.wake()
+            return
+          }
+          os.clock.sleep(250ms)
+          continue
+        }
+      }
+    }
+    fails = 0
+    // let_go may have come before this connection was kept.
+    if l.done.get() { conn.close(1001, "").ignore_err("closed already"); return }
+    let _ = take_hosted(ts, conn, false)
+    l.conn.with(fn(var c: websocket.WsConn?) { c = None })
+    conn.close(1000, "").ignore_err("closed already")
+  }
+}
+
+/// Lets go of the host's terminals, which go on running.
+pub fn (mgr: TerminalManager) let_go() uses (net.dial, sync) {
+  let hosted = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> List[(Str, HostLink)] {
+    var xs: List[(Str, HostLink)] = []
+    for (id, ts) in m {
+      if let TermIo.Host(l) = ts.io { xs.push((id, l)) }
+    }
+    for (id, _) in xs { let _ = m.remove(id) }
+    xs
+  })
+  for (_, l) in hosted {
+    l.done.set(true)
+    match l.conn.with(fn(c: websocket.WsConn?) -> websocket.WsConn? { c }) {
+      Some(c) => c.close(1001, "the daemon is stopping").ignore_err("closed already")
+      None => {}
+    }
+  }
+}
+
+/// Takes on a terminal of the host, with the output it has so far.
+fn (mgr: TerminalManager) adopt(os: Os, h: TermHostInfo, m: TermMeta) -> TermMeta ! Str uses (clock, net.dial, sync) {
+  let link = HostLink{host: h, conn: Mutex.new(None), done: Atomic.new(false)}
+  let ts = TermSession{
+    id: m.id,
+    shell: m.shell,
+    cwd: m.cwd,
+    cols: Atomic.new(m.cols),
+    rows: Atomic.new(m.rows),
+    alive: Atomic.new(true),
+    exit_code: Atomic.new(0),
+    created_ms: m.created_ms,
+    io: TermIo.Host(link),
+    ring: Mutex.new(TermRing{}),
+    viewers: Mutex.new({}),
+    viewer_seq: Atomic.new(0),
+  }
+  // Before it is listed: a browser that resumes finds its place at once.
+  let conn = link.connect(os, ts)?
+  let _ = take_hosted(ts, conn, true)
+  // Ids given here from now on follow the host's.
+  let n = Int.parse(m.id.trim_prefix("term-")) ?? 0
+  if mgr.seq.get() < n { mgr.seq.set(n) }
+  mgr.terms.with(fn(var t: Map[Str, TermSession]) { t.put(m.id, ts) })
+  let _ = mgr.spawn_ch.try_send(ts)
+  Ok(ts.meta(mgr.machine_name, ""))
+}
+
+fn (mgr: TerminalManager) spawn_hosted(os: Os, cols: Int, rows: Int, cwd: Str) -> TermMeta ! Str uses (clock, env, fs, net.dial, proc, sync) {
+  let h = match find_term_host(os, mgr.host_dir) {
+    Some(x) => x
+    None => start_term_host(os, mgr.host_dir)?
+  }
+  let body = ambient.jobj([("cols", ambient.jint(cols)), ("rows", ambient.jint(rows)), ("cwd", ambient.jstr(cwd)), ("after", ambient.jint(mgr.seq.get()))]).encode()
+  let r = term_host_request(os, h, "POST", "/terminals", body)?
+  if r.status != 201 { return Err("the host answered ${r.status}") }
+  let m = json.decode_str[TermMeta](r.body.to_str_lossy()) ?? e => return Err("${e}")
+  mgr.adopt(os, h, m)
+}
+
+/// Takes on the terminals an earlier daemon left with the host. Call before
+/// serving, so nobody is told they are gone.
+pub fn (mgr: TerminalManager) resume_hosted(os: Os) -> Int uses (clock, fs, net.dial, sync) {
+  if mgr.host_dir == "" { return 0 }
+  let h = find_term_host(os, mgr.host_dir) ?? return 0
+  let r = term_host_request(os, h, "GET", "/terminals") ?? _ => return 0
+  let l = json.decode_str[TermHostList](r.body.to_str_lossy()) ?? _ => return 0
+  var n = 0
+  for m in l.terminals {
+    match mgr.adopt(os, h, m) {
+      Ok(_) => { n += 1 }
+      Err(e) => append_term_audit(os.fs, os.clock, mgr.audit_log, "could not take on ${m.id} from the terminal host: ${e}")
+    }
+  }
+  n
+}
+
+/// The shells running in the host of `dir`.
+pub fn hosted_running(os: Os, dir: Str) -> Int uses (fs.read, net.dial) {
+  let h = find_term_host(os, dir) ?? return 0
+  let r = term_host_request(os, h, "GET", "/terminals") ?? _ => return 0
+  let l = json.decode_str[TermHostList](r.body.to_str_lossy()) ?? _ => return 0
+  l.terminals.filter(fn(m: TermMeta) -> Bool { m.alive }).len()
+}
+
+/// Ends the host of `dir` and every shell in it.
+pub fn stop_term_host(os: Os, dir: Str) uses (fs.read, net.dial) {
+  match find_term_host(os, dir) {
+    Some(h) => { let _ = term_host_request(os, h, "POST", "/stop").ignore_err("it ended") }
+    None => {}
+  }
+}
+
+/// `hxo term-host DIR`: started by the daemon, not by people.
+pub fn cmd_term_host(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  if args.len() != 1 || !path.is_abs(args[0]) && !is_windows() {
+    os.stdio.eprintln("hxo term-host: the daemon starts this by itself (it keeps the Web UI's terminals running while the daemon restarts)")
+    return 2
+  }
+  let dir = args[0]
+  // One host per folder; the OS drops the lock with the process.
+  let lock = match os.fs.try_lock(path.join(dir, "term-host.lock")) {
+    Ok(Some(l)) => l
+    Ok(None) => return 0
+    Err(e) => { os.stdio.eprintln("hxo term-host: ${e}"); return 1 }
+  }
+  defer { lock.unlock() }
+  let ln = os.net.listen("127.0.0.1:0") ?? e => { os.stdio.eprintln("hxo term-host: ${e}"); return 1 }
+  let token = new_server_token(os)
+  let mgr = new_terminal_manager(dir, "", path.join(dir, "daemon.log"))
+  let idle_ms = Int.parse(os.env.get("HXO_TERM_HOST_IDLE_MS") ?? "") ?? TERM_HOST_IDLE_MS
+  let alive = Atomic.new(true)
+  let asked = Atomic.new(os.clock.now().unix_millis())
+  let stopper = http.stopper()
+  let end = fn() uses sync {
+    alive.set(false)
+    stopper.stop()
+  }
+  var r = http.router()
+  r.wrap(fn(req: http.Request, next: http.Next) -> http.Response {
+    if !same_token(req.header("Authorization") ?? "", "Bearer ${token}") { return json_err(401, "wrong token") }
+    asked.set(os.clock.now().unix_millis())
+    next(req)
+  })
+  r.handle("GET /health", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(json_resp(200, "{\"proto\":${TERM_HOST_PROTO}}"))
+  })
+  r.handle("GET /terminals", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(json_resp(200, json.encode_str(TermHostList{terminals: mgr.list()})))
+  })
+  r.handle("POST /terminals", fn(req: http.Request) -> http.Response ! Str {
+    let v = json.parse_value(req.body.to_str_lossy()) ?? e => return Ok(json_err(400, "invalid JSON: ${e}"))
+    // Ids the daemon still shows from a host before this one are not given again.
+    let after = ambient.get_int(v, "after", 0)
+    if mgr.seq.get() < after { mgr.seq.set(after) }
+    match mgr.spawn(os, ambient.get_int(v, "cols", 80), ambient.get_int(v, "rows", 24), ambient.get_str(v, "cwd")) {
+      Ok(m) => Ok(json_resp(201, json.encode_str(m)))
+      Err(e) => Ok(json_err(500, e))
+    }
+  })
+  r.handle("DELETE /terminals/{id}", fn(req: http.Request) -> http.Response ! Str {
+    Ok(json_resp(if mgr.close(os, req.param("id")) { 200 } else { 404 }, "{}"))
+  })
+  r.handle("GET /terminals/{id}/ws", fn(req: http.Request) -> http.Response ! Str {
+    let id = req.param("id")
+    let (created, seq) = term_ws_query(fn(k: Str) -> Str? { req.query(k) })
+    Ok(websocket.upgrade(req, fn(conn) { serve_terminal_ws(os.clock, mgr, conn, id, created, seq, fn() -> Bool uses sync { !alive.get() }, 1) }))
+  })
+  r.handle("POST /stop", fn(_req: http.Request) -> http.Response ! Str {
+    end()
+    Ok(json_resp(200, "{}"))
+  })
+  let info = TermHostInfo{url: "http://${ln.addr()}", token: token, pid: os.proc.pid(), proto: TERM_HOST_PROTO}
+  write_state_file(os.fs, term_host_file(dir), json.encode_str(info), true) ?? e => { os.stdio.eprintln("hxo term-host: ${e}"); return 1 }
+  defer { let _ = os.fs.remove(term_host_file(dir)).ignore_err("gone already") }
+  scope sc {
+    sc.spawn(fn() { run_terminal_manager(os, mgr, alive) })
+    sc.spawn(fn() {
+      let stop = task.stopping()
+      while alive.get() {
+        select {
+          _ = stop.recv() => end()
+          after 1s => {}
+        }
+        if mgr.ends_with_us() > 0 { asked.set(os.clock.now().unix_millis()) }
+        if os.clock.now().unix_millis() - asked.get() >= idle_ms { end() }
+      }
+    })
+    let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("term-host stop")
+    alive.set(false)
+  }
+  0
+}

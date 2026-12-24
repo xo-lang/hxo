@@ -552,6 +552,8 @@ pub fn cmd_daemon_uninstall(os: Os) -> Int uses (clock, env, fs, net.dial, proc,
       None => {}
     }
   }
+  // Nothing would show its terminals again.
+  stop_term_host(os, path.join(env_home(os.env) ?? "", ".hxo"))
   os.fs.remove(plist) ?? e => { os.stdio.eprintln("hxo daemon uninstall: remove ${plist}: ${e}"); return 1 }
   os.stdio.println("Uninstalled: the daemon no longer starts at login, and it was stopped. A terminal starts one again when it needs it.")
   0
