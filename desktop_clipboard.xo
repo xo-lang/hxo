@@ -1,0 +1,127 @@
+// One clipboard for the page and this computer (desktop.xo), as text. VNC's own
+// message holds Latin-1 only, so a process of the video's helper
+// (helpers/screen, "clipboard") sets and watches this Mac's, and the text goes
+// in WebSocket text messages beside VNC's binary ones:
+//
+//   the page   {"type":"clipboard","on":true}   from now on, or no more
+//              {"type":"paste","text":"..."}    put this there
+//   the daemon {"type":"clipboard","ready":true}
+//              {"type":"clipboard","text":"..."}  someone copied this; "" for
+//                                                 what is not sent
+use std/json
+use std/websocket
+
+struct ClipboardMsg {
+  kind as "type": Str = ""
+  on: Bool = false
+  text: Str = ""
+} derive Json
+
+struct ClipboardNews {
+  kind as "type": Str = "clipboard"
+  ready: Bool = false
+  text: Str = ""
+} derive Json
+
+/// The most text either way, in bytes; the helper takes no more.
+const CLIPBOARD_MAX: Int = 200000
+
+/// The helper's process while the clipboard is shared.
+struct Clipboard {
+  child: Mutex[Child?]
+  /// On or off, as the page asks.
+  asks: Chan[Bool]
+  /// What the page sent is in the clipboard.
+  done: Chan[()]
+}
+
+fn new_clipboard() -> Clipboard uses sync { Clipboard{child: Mutex.new(None), asks: Chan.new(8), done: Chan.new(1)} }
+
+fn clipboard_msg(data: Bytes) -> ClipboardMsg? {
+  match json.decode[ClipboardMsg](data) {
+    Ok(m) => if m.kind == "clipboard" || m.kind == "paste" { Some(m) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Acts on a message of the page's. A paste is waited for, so that a key after
+/// it finds the text.
+fn (c: Clipboard) take(m: ClipboardMsg) uses (proc, sync, clock) {
+  if m.kind == "clipboard" {
+    let _ = c.asks.try_send(m.on)
+    return
+  }
+  let text = m.text.bytes()
+  if text.is_empty() || text.len() > CLIPBOARD_MAX { return }
+  let _ = c.done.try_recv()
+  var b = BytesBuilder.with_capacity(text.len() + 4)
+  b.write_be(text.len(), 4)
+  b.write(text)
+  let sent = c.child.with(fn(h: Child?) -> Bool uses proc {
+    match h {
+      Some(p) => p.write(b.freeze()).is_ok()
+      None => false
+    }
+  })
+  if !sent { return }
+  select {
+    _ = c.done.recv() => {}
+    after 1s => {}
+  }
+}
+
+/// Shares it while the page wants to, after a sign-in only, until `asks` is closed.
+pub fn share_clipboard(h: ScreenHelper, c: Clipboard, sign_in: Mutex[SignIn], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+  scope sc {
+    while true {
+      let ask = c.asks.recv()
+      c.child.with(fn(var held: Child?) uses proc {
+        match held {
+          Some(p) => p.kill()
+          None => {}
+        }
+        held = None
+      })
+      if !(ask ?? break) || !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) { continue }
+      let child = h.proc.cmd(h.path, ["clipboard"]).stderr_file("/dev/null", true).spawn() ?? _ => continue
+      c.child.with(fn(var held: Child?) { held = Some(child) })
+      sc.spawn(fn() {
+        clipboard_news(child, c.done, page, conn)
+        child.kill()
+        let _ = child.wait().ignore_err("it was killed")
+      })
+    }
+  }
+}
+
+/// Passes on what the helper says until it ends.
+fn clipboard_news(child: Child, done: Chan[()], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+  var buf = b""
+  while true {
+    while buf.len() < 4 { buf = Bytes.join([buf, child_more(child) ?? return], b"") }
+    let n = be(buf, 0, 4)
+    buf = buf[4..buf.len()]
+    if n == 0xffffffff {
+      let _ = done.try_send(())
+      continue
+    }
+    var news = ClipboardNews{ready: n == 0xfffffffe}
+    if !news.ready {
+      if n > CLIPBOARD_MAX { return }
+      while buf.len() < n { buf = Bytes.join([buf, child_more(child) ?? return], b"") }
+      news.text = buf[0..n].to_str_lossy()
+      buf = buf[n..buf.len()]
+    }
+    page.send(())
+    let sent = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(news)}).is_ok()
+    let _ = page.recv()
+    if !sent { return }
+  }
+}
+
+fn child_more(child: Child) -> Bytes? uses proc {
+  match child.read(65536) {
+    Ok(b) => b
+    Err(_) => None
+  }
+}

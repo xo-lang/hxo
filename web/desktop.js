@@ -22,11 +22,10 @@ function sendPicture() {
   sock._websocket.send(JSON.stringify({ type: 'picture', by, quality: full ? 90 : 70, width, height, h264: h264 && !full, fit_width, fit_height, full }));
 }
 
-// The browser's own pixels there are for the picture: a video has no more. None
-// where the picture is not fitted to the window.
+// The browser's own pixels there are for the picture: a video has no more.
 function fitNow() {
   const box = $('screen').getBoundingClientRect();
-  if ($('scale').getAttribute('aria-pressed') !== 'true' || box.width < 1 || box.height < 1) return [0, 0];
+  if (box.width < 1 || box.height < 1) return [0, 0];
   return [box.width, box.height].map((n) => Math.round(n * devicePixelRatio));
 }
 
@@ -116,14 +115,88 @@ function alwaysAPointer(r) {
   };
 }
 
-function say(text) { $('status').textContent = text; }
+// The controls: a panel over the picture, moved by its top and collapsed to a
+// button. x and y are its place in the room the window leaves it, 0 to 1, so
+// that it stays in its corner when either changes size.
+const PANEL = 'hxo-desktop-panel';
+const EDGE = 12;
+const panel = { x: 1, y: 1, small: false };
+try {
+  const p = JSON.parse(localStorage.getItem(PANEL) || '{}');
+  for (const k of ['x', 'y']) if (p[k] >= 0 && p[k] <= 1) panel[k] = p[k];
+  panel.small = p.small === true;
+} catch { /* no storage */ }
+const keepPanel = () => { try { localStorage.setItem(PANEL, JSON.stringify(panel)); } catch { /* no storage */ } };
+const room = () => [innerWidth - $('panel').offsetWidth - 2 * EDGE, innerHeight - $('panel').offsetHeight - 2 * EDGE].map((n) => Math.max(1, n));
+
+function place() {
+  const [w, h] = room();
+  $('panel').style.transform = `translate(${Math.round(EDGE + panel.x * w)}px, ${Math.round(EDGE + panel.y * h)}px)`;
+}
+function fold(small) {
+  $('panel').classList.toggle('small', small);
+  $('fold').setAttribute('aria-expanded', String(!small));
+  $('fold').title = small ? 'Controls' : 'Collapse';
+  place();
+}
+new ResizeObserver(place).observe($('panel'));
+addEventListener('resize', place);
+
+let drag = null;
+$('grip').addEventListener('pointerdown', (ev) => {
+  if (ev.button) return;
+  const small = $('panel').classList.contains('small');
+  if (!small && ev.target.closest('button')) return;
+  const box = $('panel').getBoundingClientRect();
+  drag = { id: ev.pointerId, dx: ev.clientX - box.left, dy: ev.clientY - box.top, x: ev.clientX, y: ev.clientY, moved: false };
+  $('grip').setPointerCapture(ev.pointerId);
+});
+$('grip').addEventListener('pointermove', (ev) => {
+  if (!drag || ev.pointerId !== drag.id) return;
+  if (!drag.moved && Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) < 4) return;
+  drag.moved = true;
+  $('panel').classList.add('moving');
+  const [w, h] = room();
+  panel.x = Math.min(1, Math.max(0, (ev.clientX - drag.dx - EDGE) / w));
+  panel.y = Math.min(1, Math.max(0, (ev.clientY - drag.dy - EDGE) / h));
+  place();
+});
+const dropped = (ev) => {
+  if (!drag || ev.pointerId !== drag.id) return;
+  const { moved } = drag;
+  drag = null;
+  $('panel').classList.remove('moving');
+  if (moved) keepPanel();
+  // Held by the grip, the button gets no click of its own.
+  else if (ev.type === 'pointerup' && $('panel').classList.contains('small')) refold();
+};
+$('grip').addEventListener('pointerup', dropped);
+$('grip').addEventListener('pointercancel', dropped);
+function refold() {
+  panel.small = !$('panel').classList.contains('small');
+  fold(panel.small);
+  keepPanel();
+  if (rfb && !$('screen').hidden) rfb.focus();
+}
+$('fold').addEventListener('click', (ev) => {
+  // From the keys, or the open panel's: a tap on the collapsed one is above.
+  if (ev.detail === 0 || !$('panel').classList.contains('small')) refold();
+});
+
+function say(text, on = false) {
+  $('status').textContent = text;
+  $('dot').toggleAttribute('data-on', on);
+  // What the person must see or answer is not left behind a button.
+  fold(on && panel.small);
+}
+const isOn = (id) => $(id).getAttribute('aria-checked') === 'true';
 
 function show(connected) {
-  for (const id of ['view', 'scale', 'display', 'detail', 'paste', 'end']) $(id).hidden = !connected;
+  for (const id of ['display', 'clip', 'detail', 'view', 'end']) $(id).hidden = !connected;
   $('again').hidden = connected;
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
-  $('display').setAttribute('aria-pressed', 'false');
+  $('display').setAttribute('aria-checked', 'false');
 }
 
 function askSignIn(types) {
@@ -207,28 +280,29 @@ function openScreen(ticket) {
   say('Connecting...');
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws${where}${ticket ? `&ticket=${ticket}` : ''}`);
   held = [];
+  shareOver(ws);
   const mine = new RFB($('screen'), ws);
   alwaysAPointer(mine);
   rfb = mine;
-  mine.scaleViewport = $('scale').getAttribute('aria-pressed') === 'true';
-  mine.clipViewport = !mine.scaleViewport;
-  mine.dragViewport = false;
-  mine.viewOnly = $('view').getAttribute('aria-pressed') === 'true';
+  mine.scaleViewport = true;
+  mine.viewOnly = isOn('view');
   mine.addEventListener('credentialsrequired', (ev) => askSignIn(ev.detail.types));
   mine.addEventListener('securityfailure', (ev) => { refusal = ev.detail.reason || 'Sign in failed.'; });
   mine.addEventListener('desktopname', (ev) => { document.title = `${ev.detail.name} - Hxo`; });
-  mine.addEventListener('clipboard', (ev) => { navigator.clipboard?.writeText(ev.detail.text).catch(() => {}); });
+  mine.addEventListener('clipboard', (ev) => { if (isOn('clip') && !clip.ready) copiedThere(ev.detail.text); });
   mine.addEventListener('connect', () => {
     $('signin').hidden = true;
     $('screen').hidden = false;
-    say('Connected');
+    say('Connected', true);
     show(true);
+    askClipboard();
     mine._refreshCursor();
     mine.focus();
   });
   mine.addEventListener('disconnect', (ev) => {
     if (rfb !== mine) return;
     rfb = null;
+    clip.ready = false;
     $('signin').hidden = true;
     $('pass').value = '';
     show(false);
@@ -246,36 +320,139 @@ $('signin').addEventListener('submit', (ev) => {
   $('pass').value = '';
 });
 
+// One clipboard, as text (desktop_clipboard.xo): copied there, it is put in this
+// browser's; pasted there with this computer's keys, this browser's goes first.
+// Where the helper is missing, VNC's own message, which holds Latin-1 only.
+const SHARE = 'hxo-desktop-clipboard';
+const LONGEST = 200000;
+const clip = {
+  sock: null,
+  ready: false,
+  /// The last text known to be in this browser's clipboard, and one copied there
+  /// that the browser has not taken yet.
+  here: null,
+  waiting: null,
+  /// Something was copied there since, and this window has had the focus.
+  newer: false,
+};
+try { $('clip').setAttribute('aria-checked', String(localStorage.getItem(SHARE) !== '0')); } catch { /* no storage */ }
+
+function shareOver(ws) {
+  Object.assign(clip, { sock: ws, ready: false, waiting: null, newer: false });
+  // Before noVNC, which reads all as VNC's bytes.
+  ws.addEventListener('message', (ev) => {
+    if (typeof ev.data !== 'string') return;
+    ev.stopImmediatePropagation();
+    let m = {};
+    try { m = JSON.parse(ev.data); } catch { /* not ours */ }
+    if (m.type !== 'clipboard') return;
+    if (m.ready) clip.ready = true;
+    else if (isOn('clip')) copiedThere(m.text || '');
+  });
+}
+
+function askClipboard() {
+  if (!isOn('clip')) clip.ready = false;
+  if (clip.sock?.readyState === 1) clip.sock.send(JSON.stringify({ type: 'clipboard', on: isOn('clip') }));
+}
+
+function copiedThere(text) {
+  clip.newer = true;
+  clip.waiting = text || null;
+  takeWaiting();
+}
+
+// Some browsers let a page write only just after a key or a click: tried again then.
+function takeWaiting() {
+  const text = clip.waiting;
+  if (text === null) return;
+  navigator.clipboard?.writeText(text).then(() => {
+    clip.here = text;
+    if (clip.waiting === text) clip.waiting = null;
+  }, () => {});
+}
+
+function warn(text) {
+  say(text, true);
+  fold(false);
+  setTimeout(() => { if (rfb && $('status').textContent === text) say('Connected', true); }, 5000);
+}
+
+function putThere(text) {
+  // An older one must not replace what was copied there since.
+  if (!text || text === clip.here || clip.newer) return;
+  if (new TextEncoder().encode(text).length > LONGEST) { warn('That text is too long to paste there.'); return; }
+  clip.here = text;
+  if (clip.ready) clip.sock.send(JSON.stringify({ type: 'paste', text }));
+  else rfb.clipboardPasteFrom(text);
+}
+
+// The browser hands its clipboard to a paste without asking anyone, so the key
+// is left to it and sent on once the text is.
+const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+let pasting = null;
+function pasteNow(text) {
+  if (!pasting) return;
+  clearTimeout(pasting.timer);
+  const { key } = pasting;
+  pasting = null;
+  if (!rfb) return;
+  putThere(text);
+  rfb.sendKey(key, 'KeyV');
+}
+addEventListener('keydown', (ev) => {
+  takeWaiting();
+  if (!rfb || rfb.viewOnly || !isOn('clip') || !$('screen').contains(ev.target)) return;
+  if (ev.code !== 'KeyV' || ev.altKey || !(mac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey)) return;
+  ev.stopImmediatePropagation();
+  pasteNow('');
+  pasting = { key: ev.shiftKey ? 0x56 : 0x76, timer: setTimeout(() => pasteNow(''), 200) };
+}, true);
+addEventListener('paste', (ev) => {
+  if (!pasting) return;
+  ev.preventDefault();
+  pasteNow(ev.clipboardData?.getData('text/plain') || '');
+}, true);
+addEventListener('pointerdown', takeWaiting, true);
+addEventListener('blur', () => { clip.newer = false; });
+
+// For a paste from a menu there: this browser's text ahead of it, where the
+// person has allowed the page to read it.
+async function readHere() {
+  if (!rfb || rfb.viewOnly || !isOn('clip')) return;
+  try { putThere(await navigator.clipboard.readText()); } catch { /* not allowed */ }
+}
+addEventListener('focus', async () => {
+  try {
+    if ((await navigator.permissions.query({ name: 'clipboard-read' })).state === 'granted') readHere();
+  } catch { /* a browser without that permission */ }
+});
+
 function toggle(id, apply) {
   $(id).addEventListener('click', () => {
-    const on = $(id).getAttribute('aria-pressed') !== 'true';
-    $(id).setAttribute('aria-pressed', String(on));
+    const on = !isOn(id);
+    $(id).setAttribute('aria-checked', String(on));
     if (rfb) { apply(on); rfb.focus(); }
   });
 }
 toggle('view', (on) => { rfb.viewOnly = on; });
-toggle('scale', (on) => { rfb.scaleViewport = on; rfb.clipViewport = !on; rfb.dragViewport = false; fitAgain(); });
 // The other computer's display itself, for this window's shape. It goes back when
 // this is switched off or the connection ends.
 toggle('display', (on) => {
   const box = $('screen').getBoundingClientRect();
   picture.sock?._websocket.send(JSON.stringify({ type: 'display', on, width: Math.round(box.width), height: Math.round(box.height) }));
 });
+toggle('clip', (on) => {
+  try { localStorage.setItem(SHARE, on ? '1' : '0'); } catch { /* no storage */ }
+  askClipboard();
+  if (on) readHere();
+});
 toggle('detail', (on) => {
   picture.full = on;
   try { localStorage.setItem(DETAIL, on ? '1' : '0'); } catch { /* no storage */ }
   sendPicture();
 });
-$('detail').setAttribute('aria-pressed', String(picture.full));
-$('paste').addEventListener('click', async () => {
-  try {
-    rfb?.clipboardPasteFrom(await navigator.clipboard.readText());
-    say('Clipboard sent: paste it there.');
-  } catch {
-    say('The browser did not give its clipboard.');
-  }
-  rfb?.focus();
-});
+$('detail').setAttribute('aria-checked', String(picture.full));
 $('end').addEventListener('click', () => rfb?.disconnect());
 $('again').addEventListener('click', connect);
 connect();

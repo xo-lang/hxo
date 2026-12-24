@@ -3,6 +3,7 @@
 use github.com/xo-lang/ambient
 use std/crypto
 use std/http
+use std/json
 use std/testing
 use std/websocket
 
@@ -354,6 +355,76 @@ test "desktop: a video has the window's size, and the pointer lands where it is 
   expect(s.on_server(3023, 1273)) == (7678, 3238)
   expect(s.on_server(65535, 65535)) == (7679, 3239)
   expect(Picture{width: 7680, height: 3240, by: 2}.on_server(100, 50)) == (200, 100)
+}
+
+test "desktop: one clipboard, only after a sign-in, and a paste is there before the next key" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_desktop_clip_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop clipboard test") }
+    // A stand-in helper: it has begun, someone copied "hé" and then a picture;
+    // it takes 4 + 7 bytes, a while to put them there, and says so.
+    let path = "${tmp}/helper"
+    o.fs.write(path, "#!/bin/sh\n[ \"$1\" = clipboard ] || exit 1\necho x >> ${tmp}/started\nprintf '\\377\\377\\377\\376\\000\\000\\000\\003h\\303\\251\\000\\000\\000\\000'\nhead -c 11 > ${tmp}/part\nsleep 0.3\nmv ${tmp}/part ${tmp}/pasted\nprintf '\\377\\377\\377\\377'\ncat >/dev/null\n".bytes())?
+    o.proc.cmd("chmod", ["+x", path]).output()?
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let page_ln = o.net.listen("127.0.0.1:0")?
+    let stop = http.stopper()
+    var r = http.router()
+    r.handle("GET /ws", fn(req) {
+      Ok(websocket.upgrade(req, fn(conn) {
+        let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
+        serve_desktop_ws(o.clock, conn, vnc, Some(ScreenHelper{proc: o.proc, path: path}), fn() -> Bool uses sync { false })
+      }))
+    })
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(page_ln, r).with_stopper(stop).serve().ignore_err("stop") })
+      for accepted in [false, true] {
+        let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
+        conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+        let vnc = vnc_ln.accept()?
+        let sent = fn(n: Int) -> Bytes uses (net.dial, net.listen) {
+          var b = BytesBuilder.with_capacity(n)
+          while b.len() < n {
+            match vnc.read(n - b.len()) {
+              Ok(Some(x)) => b.write(x)
+              _ => fault("the VNC server's side ended")
+            }
+          }
+          b.freeze()
+        }
+        let tell = fn(kind: websocket.Kind, b: Bytes) uses net.dial { conn.write(websocket.Message{kind: kind, data: b}) ?? e => fault("${e}") }
+        let heard = fn() -> Bytes uses net.dial { (conn.read() ?? e => fault("page: ${e}")).data }
+        vnc.write("RFB 003.889\n\x01\x01".bytes()) ?? e => fault("${e}")
+        let _ = heard()
+        tell(websocket.Kind.Binary, "RFB 003.008\n\x01".bytes())
+        let _ = sent(13)
+        vnc.write(if accepted { b"\x00\x00\x00\x00" } else { b"\x00\x00\x00\x01" }) ?? e => fault("${e}")
+        let _ = heard()
+        tell(websocket.Kind.Text, "{\"type\":\"clipboard\",\"on\":true}".bytes())
+        if accepted {
+          for want in [ClipboardNews{ready: true}, ClipboardNews{text: "hé"}, ClipboardNews{}] {
+            let got = json.decode[ClipboardNews](heard()) ?? e => fault("${e}")
+            expect(got.kind) == "clipboard"
+            expect(got.ready) == want.ready
+            expect(got.text) == want.text
+          }
+        }
+        // The key comes to the server once the text is there.
+        tell(websocket.Kind.Text, "{\"type\":\"paste\",\"text\":\"añb→\"}".bytes())
+        tell(websocket.Kind.Binary, b"\x04\x01\x00\x00\x00\x00\x00\x76")
+        expect(sent(8) == b"\x04\x01\x00\x00\x00\x00\x00\x76") == true
+        expect(o.fs.exists("${tmp}/started")?) == accepted
+        if accepted { expect(o.fs.read("${tmp}/pasted")?.len()) == 11 }
+        conn.close().ignore_err("over")
+        vnc.close()
+      }
+      vnc_ln.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
 }
 
 test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {

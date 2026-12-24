@@ -159,8 +159,12 @@ pointer and the keys.
   daemon passes it on ("a"). The helper keeps 3 to 12 frames on their way, by the
   line's delay, and skips what changed in between before encoding. When frames
   take 120 ms longer than the quickest, it lowers the bit rate (12 Mbit/s, at
-  least 2) and raises it again later. After the last change it sends the same
-  picture up to 8 times, sharper each time.
+  least 2) and raises it again later.
+- **Sharp at rest.** After the last change it sends the same picture again every
+  25 ms, with more bit rate while the line keeps up, for 1.5 s and until five
+  frames in a row are small (4 s at most). A big change begins at a lower quality
+  (`MinAllowedFrameQP` 34 for half a second). Why:
+  [the gotcha](../gotchas/web-desktop-video-stays-grainy.md).
 - **Locked.** macOS gives no frames of a locked Mac, nor of a sleeping screen. The
   helper says so with an empty frame and the VNC server's pictures, which do show
   the lock screen, take over until it is unlocked. It wakes a sleeping screen when
@@ -173,6 +177,33 @@ pointer and the keys.
 Capture and encoding alone, measured on that Mac at 3840x1620 with a load of 30:
 55 frames a second, 13 to 15 ms each (22 for the slowest 5%), 1 MB/s at 8 Mbit/s
 and 1.7 at 20 for a scrolling 1600x900 point window. HEVC was no smaller.
+
+## The clipboard
+
+One clipboard, as text up to 200 KB, on by default (`desktop_clipboard.xo`, the
+helper's `clipboard` mode). VNC's own message holds Latin-1 only, so the text goes
+in WebSocket text messages beside the binary ones. A paste is waited for before
+the next key is passed on, so Cmd+V there finds it.
+
+- **To the computer:** the page leaves Cmd+V (Ctrl+V outside macOS) to the
+  browser, whose paste event brings the text without a permission, then sends the
+  key. With the browser's permission to read, it also sends the text when the
+  window gets the focus, for a paste from a menu there.
+- **From it:** the helper looks at the pasteboard's count every 80 ms and reads
+  once it has rested: programs clear, write and mark it in steps. What password
+  managers mark as concealed is not sent, only that something was copied, so that
+  an older text here does not replace it. A browser that refuses the write gets
+  it again at the next key or click.
+- Only after a sign-in, and nothing to the computer with View only. Without the
+  helper: VNC's message.
+
+## The controls
+
+A panel over the picture, at the bottom right until it is dragged elsewhere,
+which collapses to a round button; the browser keeps both. Its place is a share
+of the free room, so it stays in its corner when the window or the panel changes
+size. It opens by itself when there is something to answer. The picture always
+fits the window.
 
 ## The pointer
 

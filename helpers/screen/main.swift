@@ -16,6 +16,13 @@
 // until its input ends. macOS puts the old mode back when this program is gone,
 // however it ended (`forAppOnly`).
 //
+//   hxo-screen clipboard
+//
+// This Mac's clipboard, as text: 4 bytes of length (big endian) and UTF-8, on
+// stdin what to put there, on stdout what someone copied here. Lengths with a
+// meaning of their own: 0xffffffff, what came in is there now; 0xfffffffe, it
+// has begun; 0, something that is not sent was copied (a picture, a password).
+//
 // It is a program of its own because macOS ties the Screen Recording permission
 // to a signature, and hxo's changes with each update.
 import AppKit
@@ -67,6 +74,72 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
   exit(0)
 }
 
+/// The most text either way: the page's messages have a limit.
+let clipboardMost = 200_000
+
+func shareClipboard() -> Never {
+  // HXO_CLIPBOARD: another than the Mac's own (tests).
+  let board = getenv("HXO_CLIPBOARD").map { NSPasteboard(name: .init(String(cString: $0))) } ?? .general
+  let q = DispatchQueue(label: "clipboard")
+  // Marks of password managers: nspasteboard.org.
+  let secret = Set(["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"].map { NSPasteboard.PasteboardType($0) })
+  func say(_ n: UInt32, _ d: Data = Data()) {
+    var out = withUnsafeBytes(of: n.bigEndian) { Data($0) }
+    out.append(d)
+    writeAll(out)
+  }
+  // A program clears it, writes the text and then its marks, one after the
+  // other: read only once it has rested, and a while later if there is no text.
+  var seen = board.changeCount, told = board.changeCount, rests = 0
+  func look() {
+    if board.changeCount != seen {
+      seen = board.changeCount
+      rests = 0
+    } else if seen != told {
+      rests += 1
+      let open = secret.isDisjoint(with: board.types ?? [])
+      let d = open ? (board.string(forType: .string) ?? "").data(using: .utf8)! : Data()
+      if rests >= 2, !open || !d.isEmpty || rests >= 5 {
+        told = seen
+        say(d.count <= clipboardMost ? UInt32(d.count) : 0, d.count <= clipboardMost ? d : Data())
+      }
+    }
+    q.asyncAfter(deadline: .now() + 0.08) { look() }
+  }
+  q.async { say(0xffff_fffe); look() }
+  Thread {
+    func take(_ n: Int) -> [UInt8] {
+      var b = [UInt8](repeating: 0, count: n), at = 0
+      while at < n {
+        let r = b.withUnsafeMutableBytes { read(0, $0.baseAddress! + at, n - at) }
+        if r <= 0 { exit(0) }
+        at += r
+      }
+      return b
+    }
+    while true {
+      let n = take(4).reduce(0) { $0 << 8 | Int($1) }
+      guard n <= clipboardMost else { stop(2, "too much text") }
+      let text = String(decoding: take(n), as: UTF8.self)
+      q.sync {
+        board.clearContents()
+        board.setString(text, forType: .string)
+        seen = board.changeCount
+        told = seen
+        say(0xffff_ffff)
+      }
+    }
+  }.start()
+  RunLoop.main.run()
+  exit(0)
+}
+
+if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "clipboard" {
+  signal(SIGPIPE, SIG_IGN)
+  answerForItself()
+  shareClipboard()
+}
+
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {
   guard let w = Double(CommandLine.arguments[2]), let h = Double(CommandLine.arguments[3]), w >= 1, h >= 1 else { stop(2, "wants display WIDTH HEIGHT") }
   holdDisplay(w, h)
@@ -100,6 +173,10 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   // The line: the quickest answer lately, and what the frames may weigh.
   var quickest = 1.0, quickestAt = 0.0
   var bits = startBits, changedAt = 0.0
+  // At rest: since when, how many small frames in a row, and whether the encoder
+  // has the budget for it. In motion: since when, and whether its quality is held.
+  var restedAt = 0.0, small = 0, sharpening = false
+  var movedAt = 0.0, held = false
 
   /// How many frames may be on their way: enough to fill the line, few enough
   /// to stay new.
@@ -145,8 +222,22 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
       let raw = a[.status] as? Int, raw == SCFrameStatus.complete.rawValue, let px = CMSampleBufferGetImageBuffer(b) else { return }
     latest = px
     fresh = true
+    let now = seconds()
+    if repeats > 0 || movedAt == 0 { movedAt = now }
     repeats = 0
+    small = 0
+    restedAt = now
+    let parts = (a[.dirtyRects] as? [NSDictionary] ?? []).compactMap { CGRect(dictionaryRepresentation: $0) }
+    hold(now - movedAt < 0.5 && (held || parts.reduce(0) { $0 + $1.width * $1.height } > Double(width * height) / 5))
     next()
+  }
+
+  /// Once a picture is sharp, the encoder makes the next change as good, and its
+  /// first frame can be over 1 MB. So a big change begins at a lower quality.
+  func hold(_ on: Bool) {
+    if on == held { return }
+    held = on
+    VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MinAllowedFrameQP, value: (on ? 34 : 1) as CFTypeRef)
   }
 
   /// Whether the Mac is locked now, or its screen asleep: looked at twice a second.
@@ -175,8 +266,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     // Frames that queue up on the way are too heavy for the line.
     if took > quickest + 0.12, now - changedAt > 0.3 {
       weigh(max(2_000_000, bits * 3 / 4), now)
-    } else if took < quickest + 0.04, bits < startBits, now - changedAt > 0.5 {
-      weigh(min(startBits, bits * 21 / 20 + 1), now)
+    } else if took < quickest + 0.04, bits < startBits, now - changedAt > 0.2 {
+      weigh(min(startBits, bits * 5 / 4), now)
     }
     next()
   }
@@ -184,6 +275,13 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   func weigh(_ n: Int, _ now: Double) {
     bits = n
     changedAt = now
+    budget()
+  }
+
+  /// More of it for a picture at rest, where nothing newer waits behind it, as
+  /// far as the line has kept up.
+  func budget() {
+    let n = !sharpening ? bits : bits == startBits ? bits * 5 / 2 : bits * 6 / 5
     VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: n as CFTypeRef)
   }
 
@@ -196,6 +294,12 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let mine = turn, key = first
     first = false
     waiting.append(seconds())
+    let still = repeats > 0
+    if still { hold(false) }
+    if (still && small < 2) != sharpening {
+      sharpening.toggle()
+      budget()
+    }
     var t = CMClockGetTime(CMClockGetHostTimeClock())
     if t <= lastTime { t = CMTimeAdd(lastTime, CMTime(value: 1, timescale: 1_000_000)) }
     lastTime = t
@@ -206,12 +310,16 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         self.q.async { if !self.waiting.isEmpty { self.waiting.removeLast() } }
         return
       }
+      self.q.async { if still, mine == self.turn { self.small = frame.1.count < 12_000 ? self.small + 1 : 0 } }
       self.out.async { put(frame) }
     }
     if rc != 0 { stop(6, "the encoder failed (\(rc))") }
-    // After the last change, the same picture some more: each time sharper.
-    q.asyncAfter(deadline: .now() + 0.04) {
-      guard mine == self.turn, !self.fresh, self.repeats < 8 else { return }
+    // After the last change, the same picture some more: each time sharper. Right
+    // after a big one the frames can be small as the budget is spent, so for a
+    // while that is no sign of a picture that has no more to gain.
+    q.asyncAfter(deadline: .now() + 0.025) {
+      let rested = seconds() - self.restedAt
+      guard mine == self.turn, !self.fresh, rested < 4, rested < 1.5 || self.small < 5 else { return }
       self.repeats += 1
       self.fresh = true
       self.next()
@@ -256,6 +364,10 @@ func put(_ frame: (Bool, Data)) {
   let n = UInt32(frame.1.count)
   var d = Data([UInt8(n >> 24), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255), frame.0 ? 1 : 0])
   d.append(frame.1)
+  writeAll(d)
+}
+
+func writeAll(_ d: Data) {
   d.withUnsafeBytes { p in
     var at = 0
     while at < p.count {
