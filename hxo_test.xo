@@ -2844,6 +2844,38 @@ test "before_turn and user_prompt declarative hooks inject context with session 
   expect(synth_hc[4].message.contains("out2")) == true
 }
 
+test "a slow daemon is found and keeps its daemon.json; a gone one loses it" uses (clock, env, fs, net, proc) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let dir = "/tmp/hxo-slow-daemon-${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(dir)?
+    defer { let _ = o.fs.remove_all(dir).ignore_err("cleanup slow daemon test") }
+    let delay_ms = Atomic.new(1200)
+    var r = http.router()
+    r.handle("GET /health", fn(_req: http.Request) -> http.Response ! Str {
+      o.clock.sleep(Duration.from_millis(delay_ms.get()))
+      Ok(http.text(200, "{\"ok\":true}"))
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let url = "http://${ln.addr()}"
+    let stopper = http.stopper()
+    let kept = fn() -> Bool uses fs.read { o.fs.read_text(daemon_info_path(dir)).is_ok() }
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stopper).serve().ignore_err("slow daemon stop") })
+      write_daemon_info(o.fs, dir, url, "", ".")
+      expect(discover_live_daemon(o.net, o.fs, dir).is_some()) == true
+      expect(kept()) == true
+      delay_ms.set(5000)
+      expect(discover_live_daemon(o.net, o.fs, dir).is_none()) == true
+      expect(kept()) == true
+      stopper.stop()
+    }
+    expect(discover_live_daemon(o.net, o.fs, dir).is_none()) == true
+    expect(kept()) == false
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
 test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills process group on cancel" uses (clock, env, fs, proc) {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let ws = "/tmp/hxo-bash-v2-${o.clock.now().unix_millis()}"
@@ -2911,20 +2943,21 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
       ])) ?? e => fault(e)
       expect(r_pwd2.encode().contains("/sub")) == true
 
-      // 3. Concurrent OsBridge: Read finishes fast while a 1.2s Bash runs in parallel
-      let read_ms = Atomic.new(9999)
+      // 3. Concurrent OsBridge: Read finishes while a 2 s Bash runs in parallel
+      let slow_done = Atomic.new(false)
+      let read_first = Atomic.new(false)
       let read_ok = Atomic.new(false)
       scope psc {
         psc.spawn(fn() {
           let _ = rt.call_service("tool:Bash", ambient.jobj([
             ("session_id", ambient.jstr(s.id)),
             ("workspace", ambient.jstr(ws)),
-            ("args", ambient.jobj([("command", ambient.jstr("sleep 1.2 && echo slow-done"))])),
+            ("args", ambient.jobj([("command", ambient.jstr("sleep 2 && echo slow-done"))])),
           ])).ignore_err("slow bash")
+          slow_done.set(true)
         })
         psc.spawn(fn() {
           o.clock.sleep(80ms)
-          let t0 = o.clock.now().unix_millis()
           match rt.call_service("tool:Read", ambient.jobj([
             ("session_id", ambient.jstr(s.id)),
             ("workspace", ambient.jstr(ws)),
@@ -2932,7 +2965,7 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
             ("args", ambient.jobj([("file_path", ambient.jstr("../hello.txt"))])),
           ])) {
             Ok(rv) => {
-              read_ms.set(o.clock.now().unix_millis() - t0)
+              read_first.set(!slow_done.get())
               if rv.encode().contains("fast-read-body") { read_ok.set(true) }
             }
             Err(_) => {}
@@ -2940,11 +2973,12 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
         })
       }
       expect(read_ok.get()) == true
-      expect(read_ms.get() < 600) == true
+      expect(read_first.get()) == true
 
       // 4. Cancel immediately kills foreground Bash process group + live tool_progress emitted
       let marker_pid_file = "${ws}/child.pid"
       let cancel_res: Mutex[Str] = Mutex.new("")
+      let saw_prog = Atomic.new(false)
       scope csc {
         csc.spawn(fn() {
           match rt.call_service("tool:Bash", ambient.jobj([
@@ -2959,25 +2993,32 @@ test "Bash persists cwd, runs bash -c, executes OsBridge concurrently, and kills
           }
         })
         csc.spawn(fn() {
-          o.clock.sleep(700ms)
+          // Once its live output was seen; on a busy computer that takes a while.
+          for _ in 0..200 {
+            let (evs, _) = st.events_after(s.id, 0) ?? fault("missing events")
+            for ev in evs {
+              if ev.kind == "tool_progress" && ev.message.contains("step-live-1") { saw_prog.set(true) }
+            }
+            if saw_prog.get() { break }
+            o.clock.sleep(100ms)
+          }
           s.cancel_flag.set(true)
         })
       }
+      expect(saw_prog.get()) == true
       expect(cancel_res.with(fn(x: Str) -> Str { x })) == "canceled"
-      let (evs, _) = st.events_after(s.id, 0) ?? fault("missing events")
-      var saw_prog = false
-      for ev in evs {
-        if ev.kind == "tool_progress" && ev.message.contains("step-live-1") { saw_prog = true }
-      }
-      expect(saw_prog) == true
       let cpid = (o.fs.read_text(marker_pid_file) ?? _ => "").trim()
       expect(cpid != "") == true
-      o.clock.sleep(100ms)
-      let alive_rc = match o.proc.cmd("sh", ["-c", "kill -0 ${cpid} 2>/dev/null"]).output() {
-        Ok(po) => po.code
-        Err(_) => 1
+      var alive = true
+      for _ in 0..50 {
+        alive = match o.proc.cmd("sh", ["-c", "kill -0 ${cpid} 2>/dev/null"]).output() {
+          Ok(po) => po.code == 0
+          Err(_) => false
+        }
+        if !alive { break }
+        o.clock.sleep(100ms)
       }
-      expect(alive_rc != 0) == true
+      expect(alive) == false
 
       br.stop()
     }

@@ -4750,7 +4750,7 @@ pub fn stop_user_daemon(os: Os, bus_dir: Str, url: Str, force: Bool) -> Bool use
   }
   var waited = 0
   while waited < 10000 {
-    if probe_daemon_health(os.net, url).is_none() {
+    if probe_daemon_health(os.net, url).is_none() && !something_listens(os.net, url) {
       let _ = discover_live_daemon(os.net, os.fs, bus_dir)
       return true
     }

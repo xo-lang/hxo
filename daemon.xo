@@ -2967,29 +2967,63 @@ pub fn remove_daemon_info_if_owner(fs: Fs, state_dir: Str, my_url: Str, my_pid: 
 
 /// Probe `GET <base_url>/health` with a fast timeout; returns parsed health JSON if reachable.
 pub fn probe_daemon_health(net: Net, base_url: Str) -> json.Value? uses net.dial {
+  match probe_daemon(net, base_url, 500) {
+    DaemonProbe.Live(v) => Some(v)
+    DaemonProbe.Other => None
+    DaemonProbe.Silent => None
+  }
+}
+
+/// What a server's /health said.
+enum DaemonProbe {
+  Live(health: json.Value)
+  /// An answer, but not a healthy hxo's.
+  Other
+  /// No answer: nothing is there, or it is slow.
+  Silent
+}
+
+/// GET /health, with `local_ms` for a server on this machine.
+fn probe_daemon(net: Net, base_url: Str, local_ms: Int) -> DaemonProbe uses net.dial {
   var u = base_url.trim()
   while u.ends_with("/") { u = u[0..u.len() - 1] }
-  if u == "" { return None }
+  if u == "" { return DaemonProbe.Other }
   // A server on another machine gets time for the network and a TLS handshake.
-  let c = hxo_client(net, Duration.from_millis(if is_remote_url(u) { 8000 } else { 500 }), u)
+  let c = hxo_client(net, Duration.from_millis(if is_remote_url(u) { 8000 } else { local_ms }), u)
   let req = authed_request(http.new_request("GET", "${u}/health", {"Accept": "application/json"}, b""))
   match c.send(req) {
     Ok(resp) => {
       if resp.status == 200 {
         match json.parse_value(resp.body.to_str_lossy()) {
-          Ok(v) => if ambient.get_bool(v, "ok", false) { Some(v) } else { None }
-          Err(_) => None
+          Ok(v) => if ambient.get_bool(v, "ok", false) { DaemonProbe.Live(v) } else { DaemonProbe.Other }
+          Err(_) => DaemonProbe.Other
         }
       } else {
-        None
+        DaemonProbe.Other
       }
     }
-    Err(_) => None
+    Err(_) => DaemonProbe.Silent
+  }
+}
+
+/// Whether anything listens at `url`. The system accepts the connection, so
+/// this tells a daemon too busy to answer from one that is gone.
+pub fn something_listens(net: Net, url: Str) -> Bool uses net.dial {
+  let u = plain_url(url)
+  let rest = match u.find("://") {
+    Some(i) => u[i + 3..u.len()]
+    None => u
+  }
+  let addr = rest.split("/")[0].split("?")[0]
+  match net.dial_timeout(addr, 1s) {
+    Ok(c) => { let _ = c.close(); true }
+    Err(_) => false
   }
 }
 
 /// Discover a live `hxo` server (`hxo daemon` or another `hxo` CLI hosting embedded web)
-/// for this workspace via `<state_dir>/daemon.json`. Cleans up stale files automatically.
+/// for this workspace via `<state_dir>/daemon.json`. Removes the file when its server is
+/// gone; one that is only slow gets 3 s more, and keeps its file whatever it does.
 pub fn discover_live_daemon(net: Net, fs: Fs, state_dir: Str) -> (Str, json.Value)? uses (fs, net.dial) {
   let p = daemon_info_path(state_dir)
   if p == "" { return None }
@@ -3005,9 +3039,14 @@ pub fn discover_live_daemon(net: Net, fs: Fs, state_dir: Str) -> (Str, json.Valu
   if url0 == "" { return None }
   // The URL carries the server's token (auth.xo), so every request through it is let in.
   let url = url_with_access(url0, ambient.get_str(v, "token").trim(), ambient.get_str(v, "pin").trim())
-  match probe_daemon_health(net, url) {
-    Some(hv) => Some((url, hv))
-    None => {
+  var probe = probe_daemon(net, url, 500)
+  if probe is DaemonProbe.Silent && something_listens(net, url) {
+    probe = probe_daemon(net, url, 3000)
+    if probe is DaemonProbe.Silent { return None }
+  }
+  match probe {
+    DaemonProbe.Live(hv) => Some((url, hv))
+    DaemonProbe.Other | DaemonProbe.Silent => {
       let _ = fs.remove(p).ignore_err("cleanup stale daemon.json")
       None
     }
