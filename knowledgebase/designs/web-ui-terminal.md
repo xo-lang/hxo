@@ -1,6 +1,6 @@
 # The Web UI's terminal
 
-Status: Built 2026-12-23. Not turned on: the terminal host on Windows.
+Status: Built 2026-12-23; the terminal host on Windows 2026-12-24.
 
 A terminal in the Web UI is a shell on a computer, opened under Machines.
 xterm.js draws it, over a WebSocket, straight or through a hub, and its shell
@@ -73,13 +73,13 @@ Linux under systemd in a scope of its own.
 - **Its end.** By itself after a minute with no running shell and no request;
   `hxo daemon uninstall` ends it and its shells. `hxo daemon stop` does not,
   and says how many go on.
-- **No host** (it did not start, Windows, `HXO_TERM_HOST=off`): the shell runs
+- **No host** (it did not start, `HXO_TERM_HOST=off`): the shell runs
   in the daemon and ends with it. `ends_with_us` counts those, and an update's
   restart waits for them as it does for a turn; `/health` counts them as busy.
 
-Windows is off because nobody has tried it: ConPTY in a detached process, and
-an update that has to move a binary the host is running from.
-`HXO_TERM_HOST=on` tries it.
+On Windows a running binary can be renamed but not deleted or replaced, which an
+update has to do, so the host runs from a copy of its own (`term_host_exe`). It
+has its own log too: cmd.exe does not share the one it appends to.
 
 ## Touch
 
@@ -90,7 +90,8 @@ opens a link or brings the keyboard. A program that has the mouse or the
 alternate screen gets a drag as a wheel and a tap as a click.
 
 Typing goes to a text box of the page's own (`typeFrom`), which always holds a
-space so Backspace is heard; xterm's is disabled, or it would take the focus. A
+space so Backspace is heard; xterm's is disabled, or it would take the focus. The
+key bar's Ctrl is held for the next key, however that key arrives (`type`). A
 page hidden for 10 s opens a new connection when it is back (`renew`): a phone
 drops sockets without a word.
 

@@ -7026,6 +7026,7 @@ async function openXterm(t) {
     post: (what, body) => (what === 'input' ? postTermInput(t, body) : postTermSize(t, body.cols, body.rows)),
     copy: copyTextWithFallback,
     input: touch ? el('term-input') : null,
+    onCtrl: (on) => { const k = el('tk-ctrl'); if (k) k.setAttribute('aria-pressed', String(on)); },
     onSize: (cols, rows) => { termLastSize = { cols, rows }; },
     onState: (s) => state(s, s === 'running' ? 'alive' : 'waiting'),
     onExit: (code) => { state(`exited (${code})`, 'exited'); loadTerminals(); },
@@ -7044,6 +7045,7 @@ function bindTermBar(bar, view) {
       setTimeout(() => { copyKey.textContent = 'Copy'; }, 1200);
     },
     'tk-paste': () => view.paste(),
+    'tk-ctrl': () => { view.ctrl(); if (document.activeElement !== el('term-input')) view.focus(); },
     'tk-kbd': () => {
       const input = el('term-input');
       if (document.activeElement === input) input.blur(); else view.focus();
@@ -7094,8 +7096,10 @@ function openTerminalView(t) {
       `<button type="button" class="term-key" id="tk-paste" title="Paste from clipboard">Paste</button>` +
       `<span class="term-bar-sep"></span>` +
       `<button type="button" class="term-key" data-key="Ctrl+C" title="Send Ctrl+C">Ctrl+C</button>` +
+      `<button type="button" class="term-key" id="tk-ctrl" aria-pressed="false" title="Hold Ctrl for the next key">Ctrl</button>` +
       `<button type="button" class="term-key" data-key="Escape" title="Send Escape">Esc</button>` +
       `<button type="button" class="term-key" data-key="Tab" title="Send Tab">Tab</button>` +
+      `<button type="button" class="term-key" data-key="Shift+Tab" title="Send Shift+Tab" aria-label="Shift+Tab">⇧Tab</button>` +
       `<span class="term-bar-sep"></span>` +
       `<button type="button" class="term-key" data-key="ArrowUp" aria-label="Up arrow">↑</button>` +
       `<button type="button" class="term-key" data-key="ArrowDown" aria-label="Down arrow">↓</button>` +

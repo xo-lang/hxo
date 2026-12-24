@@ -1,7 +1,7 @@
 # The terminal host process
 
-Last verified: 2026-12-23 (terminal_host.xo, scripts/term_host_test.js, a
-launchd job on macOS)
+Last verified: 2026-12-24 (terminal_host.xo, scripts/term_host_test.js, a
+launchd job on macOS, a systemd user service on Debian 13, Windows 11 amd64)
 
 `hxo term-host ~/.hxo` runs beside the daemon while a terminal opened in the
 Web UI has a running shell. Why: [web-ui-terminal.md](../designs/web-ui-terminal.md).
@@ -9,8 +9,8 @@ Web UI has a running shell. Why: [web-ui-terminal.md](../designs/web-ui-terminal
 | | |
 | --- | --- |
 | Started by | the daemon, with the first terminal; never by hand |
-| Runs on | macOS and Linux (`HXO_TERM_HOST=on` on Windows, not tried; `off` anywhere) |
-| Files | `~/.hxo/term-host.json` (address, token, pid; mode 600), `~/.hxo/term-host.lock`; it logs to `~/.hxo/daemon.log` |
+| Runs on | macOS, Linux and Windows; `HXO_TERM_HOST=off` turns it off |
+| Files | `~/.hxo/term-host.json` (address, token, pid; mode 600), `~/.hxo/term-host.lock`; it logs to `~/.hxo/daemon.log`. Windows: the log is `~/.hxo/term-host.log`, and it runs from a copy of the binary, `~/.hxo/term-host/hxo-HASH.exe` (old copies go when the next host starts) |
 | Listens | a loopback port, for whoever has the token |
 | Ends | a minute after its last shell; with `hxo daemon uninstall`; on SIGTERM, with its shells |
 | After an update | keeps the old build until its last shell ends |
