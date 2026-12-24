@@ -10,6 +10,7 @@
 // An old host serves newer daemons until its last shell ends, so what is
 // between them only ever gains optional parts; one that has to change takes a
 // new TERM_HOST_PROTO. Design: knowledgebase/designs/web-ui-terminal.md.
+use std/crypto
 use std/http
 use std/json
 use std/path
@@ -44,11 +45,10 @@ pub struct HostLink {
   pub done: Atomic[Bool]
 }
 
-/// Whether the daemon's terminals run in a host: not on Windows, where it has
-/// not been tried (`HXO_TERM_HOST=on` tries it, `off` turns it off anywhere).
+/// Whether the daemon's terminals run in a host (`HXO_TERM_HOST=off`: they
+/// run in the daemon, and end with it).
 pub fn term_host_wanted(os: Os) -> Bool uses env {
-  let v = (os.env.get("HXO_TERM_HOST") ?? "").trim()
-  if v == "on" { true } else if v == "off" { false } else { !is_windows() }
+  (os.env.get("HXO_TERM_HOST") ?? "").trim() != "off"
 }
 
 fn term_host_file(dir: Str) -> Str { path.join(dir, "term-host.json") }
@@ -67,6 +67,27 @@ pub fn find_term_host(os: Os, dir: Str) -> TermHostInfo? uses (fs.read, net.dial
   if r.status == 200 { Some(h) } else { None }
 }
 
+/// The binary a host runs from. Windows neither replaces nor deletes one that
+/// is running, and an update has to: there the host gets a copy.
+fn term_host_exe(os: Os, dir: Str, exe: Str) -> Str ! Str uses fs {
+  if !is_windows() { return Ok(exe) }
+  let d = path.join(dir, "term-host")
+  os.fs.create_dir_all(d) ?? e => return Err("${e}")
+  let bin = os.fs.read(exe) ?? e => return Err("${e}")
+  let own = "hxo-${crypto.sha256(bin).to_hex()[0..16]}.exe"
+  for f in os.fs.read_dir(d) ?? _ => [] {
+    if f.name != own { let _ = os.fs.remove(path.join(d, f.name)).ignore_err("a host still runs from it") }
+  }
+  let copy = path.join(d, own)
+  if !(os.fs.exists(copy) ?? _ => false) {
+    // Whole or not at all: a half-written one would be kept by its name.
+    let tmp = "${copy}.new"
+    os.fs.write(tmp, bin) ?? e => return Err("${e}")
+    os.fs.rename(tmp, copy) ?? e => return Err("${e}")
+  }
+  Ok(copy)
+}
+
 /// Starts a host apart from this process and what supervises it.
 fn start_term_host(os: Os, dir: Str) -> TermHostInfo ! Str uses (clock, env, fs, net.dial, proc) {
   let exe = own_executable(os)
@@ -74,12 +95,13 @@ fn start_term_host(os: Os, dir: Str) -> TermHostInfo ! Str uses (clock, env, fs,
   let args = ["term-host", dir]
   let log = path.join(dir, "daemon.log")
   if is_windows() {
-    if !windows_start_detached(os, exe, args, dir, log) { return Err("it did not start") }
+    // A log of its own: cmd.exe does not share the one it appends to.
+    if !windows_start_detached(os, term_host_exe(os, dir, exe)?, args, dir, path.join(dir, "term-host.log")) { return Err("it did not start") }
   } else {
     // systemd ends everything in the daemon's unit with it: a scope of its own.
     let scoped = target.os == TargetOs.Linux && (os.env.get("INVOCATION_ID") ?? "") != ""
-    let run = if scoped { "nohup systemd-run --user --scope --quiet --collect \"$@\"" } else { "nohup \"$@\"" }
-    let script = "l=\"$0\"; (${run} </dev/null >>\"$l\" 2>&1 &) >/dev/null 2>&1"
+    let scope_it = if scoped { "s='systemd-run --user --scope --quiet --collect'; $s true && set -- $s \"$@\"; " } else { "" }
+    let script = "l=\"$0\"; (${scope_it}nohup \"$@\" </dev/null >>\"$l\" 2>&1 &) >/dev/null 2>&1"
     os.proc.cmd("sh", ["-c", script, log, exe] + args).dir(dir).new_group().output() ?? e => return Err("${e}")
   }
   var waited = 0

@@ -1483,6 +1483,7 @@ html.kb-open .term-bar { padding-bottom: 6px; }
   -webkit-user-select: none;
 }
 .term-key:hover { background: #30363d; }
+.term-key[aria-pressed="true"] { border-color: var(--accent); background: #1f3a5f; }
 .term-key:active { background: #3b434d; }
 
 .main.is-machine #chat,

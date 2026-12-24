@@ -63,6 +63,11 @@ check('a list keeps its lines', T.cleanCopy('- one\n- two'), '- one\n- two');
 check('a prompt marker goes', T.cleanCopy('$ make test'), 'make test');
 
 // ---- touch ----
+check('Ctrl held for r', T.withCtrl('r'), '\x12');
+check('Ctrl held for the first letter only', T.withCtrl('Rx'), '\x12x');
+check('Ctrl+Space', T.withCtrl(' '), '\0');
+check('Ctrl with an arrow', T.withCtrl('\x1bOD'), '\x1b[1;5D');
+check('Ctrl with a key that has none', T.withCtrl('5'), '5');
 check('the link under a finger', T.linkAt('see https://a.io/x(1). ok', 10), 'https://a.io/x(1)');
 check('a bracket around a link is not in it', T.linkAt('(https://a.io/x), ok', 5), 'https://a.io/x');
 check('beside a link', T.linkAt('see https://a.io ok', 1), null);

@@ -452,6 +452,15 @@ function keyEventSequence(e, appCursor) {
   }
 }
 
+// `text` typed with Ctrl held for its first character.
+function withCtrl(text) {
+  if (!text) return text;
+  const arrow = /^\x1b[[O]([A-D])$/.exec(text);
+  if (arrow) return `${ESC}[1;5${arrow[1]}`;
+  const first = text[0] === ' ' ? '\0' : keyEventSequence({ key: text[0], ctrlKey: true }, false);
+  return (first === null ? text[0] : first) + text.slice(1);
+}
+
 // What a key means to the page rather than to the program: Cmd on a Mac,
 // Ctrl+Shift elsewhere (where Ctrl alone is the program's).
 function commandFor(e, mac = isMac) {
@@ -1019,7 +1028,8 @@ function visibleText(term) {
 // Typing on a phone: a text box of the page's own, since xterm's loses what
 // input methods and autocorrection do. It always holds one space, so that
 // Backspace has something to delete and is heard.
-function typeFrom(input, { listen, send, paste, key }) {
+// `now()`: true when a character is wanted at once, not when a word is done.
+function typeFrom(input, { listen, send, paste, key, now }) {
   const HELD = ' ';
   const reset = () => {
     input.value = HELD;
@@ -1043,7 +1053,7 @@ function typeFrom(input, { listen, send, paste, key }) {
     reset();
   });
   listen(input, 'input', () => {
-    if (composing) return;
+    if (composing && !now()) return;
     if (input.value === '') { send('\x7f'); reset(); } else typed();
   });
   listen(input, 'paste', (e) => {
@@ -1096,8 +1106,9 @@ function make(tag, cls, text) {
 //   copy(text): puts text on the clipboard
 //   onState(text), onExit(code), onGone(), onSize(cols, rows)
 //   input: on a touch screen, the text box the keyboard types in
+//   onCtrl(on): whether the key bar's Ctrl waits for the next key
 // Returns { focus(), wake(), dispose(), term, and for the key bar:
-// key(name), paste(), copyText() }.
+// key(name), ctrl(), paste(), copyText() }.
 function open(host, opts) {
   const pane = make('div', 'xt-pane');
   const surface = make('div', 'xt-surface');
@@ -1395,10 +1406,18 @@ function open(host, opts) {
   });
 
   let touch = null;
+  // The key bar's Ctrl: held for the next key, then let go.
+  let ctrlHeld = false;
+  const type = (bytes) => {
+    conn.send(encoder.encode(ctrlHeld ? withCtrl(bytes) : bytes));
+    holdCtrl(false);
+  };
+  const holdCtrl = (on) => { if (on !== ctrlHeld) { ctrlHeld = on; opts.onCtrl(on); } };
   if (opts.input) {
     focusTouch = typeFrom(opts.input, {
       listen,
-      send: (text) => conn.send(encoder.encode(text)),
+      send: type,
+      now: () => ctrlHeld,
       paste: (text) => term.paste(text),
       // A keyboard connected to a tablet.
       key: (e) => {
@@ -1408,7 +1427,7 @@ function open(host, opts) {
         const bytes = keyEventSequence(e, term.modes.applicationCursorKeysMode);
         if (bytes === null) return false;
         e.preventDefault();
-        conn.send(encoder.encode(bytes));
+        type(bytes);
         return true;
       },
     });
@@ -1422,8 +1441,10 @@ function open(host, opts) {
     key: (name) => {
       const e = { key: name, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };
       if (name === 'Ctrl+C') Object.assign(e, { key: 'c', ctrlKey: true });
-      conn.send(encoder.encode(keyEventSequence(e, term.modes.applicationCursorKeysMode)));
+      if (name === 'Shift+Tab') Object.assign(e, { key: 'Tab', shiftKey: true });
+      type(keyEventSequence(e, term.modes.applicationCursorKeysMode));
     },
+    ctrl: () => holdCtrl(!ctrlHeld),
     paste,
     copyText: () => { const text = touch ? touch.copyAll() : term.getSelection(); if (touch) touch.clear(); return text; },
     wake: () => conn.wake(),
@@ -1444,6 +1465,6 @@ function open(host, opts) {
   };
 }
 
-return { open, Connection, RepaintGuard, cleanCopy, linkAt, wordAt, keyEventSequence, commandFor, isTerminalStatusResponse };
+return { open, Connection, RepaintGuard, cleanCopy, withCtrl, linkAt, wordAt, keyEventSequence, commandFor, isTerminalStatusResponse };
 })();
 if (typeof module !== 'undefined') module.exports = HxoTerm;
