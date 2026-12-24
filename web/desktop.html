@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Desktop - Hxo</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: #111114; color: #F5F5F7; font: 14px system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #2a2a30; }
+  #status { flex: 1; min-width: 140px; }
+  button, input { font: inherit; color: inherit; background: #1d1d22; border: 1px solid #3a3a42; border-radius: 6px; padding: 6px 10px; }
+  button { cursor: pointer; }
+  button[aria-pressed="true"], button.main { background: #00D2FF; border-color: #00D2FF; color: #04141A; }
+  [hidden] { display: none !important; }
+  #screen { flex: 1; min-height: 0; overflow: hidden; }
+  form { display: flex; flex-direction: column; gap: 10px; width: min(320px, 90vw); margin: 12vh auto 0; }
+  form input { width: 100%; font-size: 16px; }
+  label { display: flex; flex-direction: column; gap: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <span id="status" role="status">Connecting...</span>
+  <button id="view" type="button" aria-pressed="false" hidden>View only</button>
+  <button id="scale" type="button" aria-pressed="true" hidden>Fit</button>
+  <button id="paste" type="button" hidden>Send clipboard</button>
+  <button id="end" type="button" hidden>Disconnect</button>
+  <button id="again" type="button" class="main" hidden>Connect</button>
+</header>
+<form id="signin" hidden>
+  <div id="why">Sign in to this computer's screen sharing.</div>
+  <label id="user-row">User name <input id="user" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+  <label id="pass-row">Password <input id="pass" type="password" autocomplete="current-password"></label>
+  <button class="main">Sign in</button>
+</form>
+<div id="screen"></div>
+<script type="module" src="/assets/desktop.js"></script>
+</body>
+</html>

@@ -19,6 +19,10 @@ pub const WEB_VENDOR_JS: Str = embed("web/vendor.js")
 pub const WEB_XTERM_JS: Str = embed("web/xterm.js")
 pub const WEB_XTERM_CSS: Str = embed("web/xterm.css")
 pub const WEB_TERM_JS: Str = embed("web/term.js")
+/// The remote desktop's page (desktop.xo): noVNC and the code around it.
+pub const WEB_DESKTOP_HTML: Str = embed("web/desktop.html")
+pub const WEB_DESKTOP_JS: Str = embed("web/desktop.js")
+pub const WEB_NOVNC_JS: Str = embed("web/novnc.js")
 const DEFAULT_THEME_CSS: Str = embed("web/theme_default.css")
 const HXO_THEME_CSS: Str = embed("web/theme_hxo.css")
 /// The terminal's accent: Hxo cyan #00D2FF as a truecolor escape.

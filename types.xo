@@ -51,6 +51,12 @@ pub struct HxoConfig {
   pub archive_closes_terminals: Bool = true
   /// When true, allow interactive remote terminals to this computer from the Web UI/hub.
   pub allow_remote_terminal: Bool = true
+  /// When true, the Web UI's /desktop page may show and control this
+  /// computer's screen through its VNC server (desktop.xo). Set on the
+  /// computer itself, never from the Web UI.
+  pub allow_remote_desktop: Bool = false
+  /// The loopback port of that VNC server.
+  pub desktop_vnc_port: Int = 5900
   /// The Web UI's palette: "dark", "light", or "" for the theme's own.
   pub web_palette: Str = ""
   /// MCP servers of a connected terminal: "daemon" (the default since
@@ -212,6 +218,8 @@ pub fn (c: HxoConfig) clone_config() -> HxoConfig {
     file_links: c.file_links,
     archive_closes_terminals: c.archive_closes_terminals,
     allow_remote_terminal: c.allow_remote_terminal,
+    allow_remote_desktop: c.allow_remote_desktop,
+    desktop_vnc_port: c.desktop_vnc_port,
     web_palette: c.web_palette,
     mcp_servers: c.mcp_servers,
     mcp_update: c.mcp_update,

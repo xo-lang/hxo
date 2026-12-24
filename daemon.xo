@@ -877,7 +877,7 @@ pub fn build_daemon_router(
     Ok(http.text(200, WEB_APP_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", asset_cache(_req)))
   })
 
-  for (p, body, ct) in [("xterm.js", WEB_XTERM_JS, "application/javascript"), ("xterm.css", WEB_XTERM_CSS, "text/css"), ("term.js", WEB_TERM_JS, "application/javascript")] {
+  for (p, body, ct) in [("xterm.js", WEB_XTERM_JS, "application/javascript"), ("xterm.css", WEB_XTERM_CSS, "text/css"), ("term.js", WEB_TERM_JS, "application/javascript"), ("desktop.js", WEB_DESKTOP_JS, "application/javascript"), ("novnc.js", WEB_NOVNC_JS, "application/javascript")] {
     r.handle("GET /assets/${p}", fn(req: http.Request) -> http.Response ! Str {
       Ok(http.text(200, body).with_header("Content-Type", "${ct}; charset=utf-8").with_header("Cache-Control", asset_cache(req)))
     })
@@ -2253,6 +2253,23 @@ pub fn build_daemon_router(
       return Ok(json_err(404, "terminal not found: ${tid}"))
     }
     Ok(json_resp(200, ambient.jobj([("closed", ambient.jbool(true)), ("id", ambient.jstr(tid))]).encode()))
+  })
+
+  // ---- This computer's screen (`desktop.xo`) ----
+  mount_desktop_routes(os, r, is_hub, fn() -> HxoConfig {
+    match cfg_box {
+      Some(cb) => read_cfg_box(cb)
+      None => cfg
+    }
+  }, fn() -> Bool uses sync {
+    let dead = match server_alive {
+      Some(al) => !al.get()
+      None => false
+    }
+    dead || match stopper {
+      Some(sp) => sp.stopped()
+      None => false
+    }
   })
 
   r.handle("GET /sessions", fn(req: http.Request) -> http.Response ! Str {

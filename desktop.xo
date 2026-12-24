@@ -1,0 +1,95 @@
+// This computer's screen in the Web UI, shown and controlled: the page
+// (web/desktop.html, noVNC) speaks VNC's protocol (RFB) over a WebSocket, and
+// the daemon passes the bytes to the VNC server on this computer (macOS:
+// Screen Sharing). The VNC server asks for its own password.
+// knowledgebase/designs/web-ui-desktop.md.
+use std/http
+use std/websocket
+
+/// The most of the VNC server's bytes in one message (a WebSocket's limit
+/// here is 1 MB).
+const DESKTOP_CHUNK: Int = 65536
+
+/// Always this computer: a browser cannot choose what is dialled.
+fn desktop_addr(port: Int) -> Str { "127.0.0.1:${port}" }
+
+/// Joins a viewer's WebSocket and the VNC server's connection until either
+/// ends or `stop` says so.
+pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+  keep_ws_alive(clock, conn)
+  let over: Chan[()] = Chan.new(2)
+  scope sc {
+    sc.spawn(fn() {
+      while true {
+        let m = conn.read() ?? _ => break
+        if m.kind != websocket.Kind.Binary { continue }
+        if vnc.write(m.data).is_err() { break }
+      }
+      let _ = over.try_send(())
+    })
+    sc.spawn(fn() {
+      while true {
+        match vnc.read(DESKTOP_CHUNK) {
+          Ok(Some(b)) => if conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}).is_err() { break }
+          _ => break
+        }
+      }
+      let _ = over.try_send(())
+    })
+    var last_ping = clock.now()
+    while !stop() {
+      select {
+        _ = over.recv() => break
+        after 1s => {}
+      }
+      if clock.now() - last_ping >= TERM_PING {
+        last_ping = clock.now()
+        if conn.ping().is_err() { break }
+      }
+    }
+    // Ends both readers.
+    conn.close(1000, "").ignore_err("closed already")
+    vnc.close()
+  }
+}
+
+/// `GET /desktop` (the page), `/desktop/status` and `/desktop/ws`. Only for
+/// this server's own computer: a hub does not carry them yet.
+/// `cur`: the settings now; turning the desktop off ends open connections.
+pub fn mount_desktop_routes(os: Os, var r: http.Router, is_hub: Bool, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+  /// Why it cannot be served, "" when it can.
+  let refused = fn(req: http.Request) -> (Int, Str) uses sync {
+    if is_hub || (req.query("machine") ?? "").trim() != "" { return (501, "A hub does not carry the remote desktop yet: open it on the computer's own daemon.") }
+    if !cur().allow_remote_desktop { return (403, "Remote desktop is off on this computer. Set \"allow_remote_desktop\": true in its ~/.hxo/config.json and restart the daemon.") }
+    (0, "")
+  }
+
+  r.handle("GET /desktop", fn(_req: http.Request) -> http.Response ! Str {
+    Ok(http.text(200, WEB_DESKTOP_HTML).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-cache"))
+  })
+
+  // Why the WebSocket would be refused: a browser does not tell its page.
+  r.handle("GET /desktop/status", fn(req: http.Request) -> http.Response ! Str {
+    let (code, why) = refused(req)
+    if code != 0 { return Ok(json_err(code, why)) }
+    let port = cur().desktop_vnc_port
+    match os.net.dial_timeout(desktop_addr(port), 3s) {
+      Ok(c) => {
+        c.close()
+        Ok(json_resp(200, "{\"ok\":true}"))
+      }
+      Err(_) => Ok(json_err(503, "No VNC server answers on port ${port} of this computer. On a Mac, turn on Screen Sharing in System Settings, General, Sharing."))
+    }
+  })
+
+  r.handle("GET /desktop/ws", fn(req: http.Request) -> http.Response ! Str {
+    if !websocket.is_upgrade(req) { return Ok(json_err(426, "a WebSocket is needed here")) }
+    if !ws_same_origin(req) { return Ok(json_err(403, "hxo: cross-site request refused")) }
+    let (code, why) = refused(req)
+    if code != 0 { return Ok(json_err(code, why)) }
+    let vnc = os.net.dial_timeout(desktop_addr(cur().desktop_vnc_port), 3s) ?? _ => return Ok(json_err(503, "No VNC server answers on this computer."))
+    Ok(websocket.upgrade(req, fn(conn) {
+      serve_desktop_ws(os.clock, conn, vnc, fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
+    }))
+  })
+}

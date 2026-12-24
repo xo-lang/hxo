@@ -1,0 +1,110 @@
+// desktop.xo: the settings, and the bytes between a browser and a VNC server
+// (a stand-in one).
+use github.com/xo-lang/ambient
+use std/http
+use std/testing
+use std/websocket
+
+test "desktop: off by default, set in the config file, not from the Web UI" {
+  expect(HxoConfig{}.allow_remote_desktop) == false
+  expect(HxoConfig{}.desktop_vnc_port) == 5900
+  expect(find_config_setting("allow_remote_desktop").is_none()) == true
+  let doc = parse_hxo_profile("cfg", "{\"allow_remote_desktop\":true,\"desktop_vnc_port\":5901}") ?? e => fault(e)
+  var cfg = HxoConfig{}
+  var mode = "edit"
+  var mcps: List[McpSpec] = []
+  var sp: List[ambient.StdioPluginConfig] = []
+  apply_profile_doc_defaults(doc, cfg, mode, mcps, sp)
+  expect(cfg.allow_remote_desktop) == true
+  expect(cfg.desktop_vnc_port) == 5901
+  let bad = parse_hxo_profile("cfg", "{\"desktop_vnc_port\":70000}") ?? e => fault(e)
+  expect(bad.has_desktop_vnc_port) == false
+}
+
+test "desktop: bytes both ways, refusals, and turning it off ends it" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_desktop_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop test") }
+
+    // Greets as a VNC server does, sends 200 KB, then echoes.
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let port = Int.parse(vnc_ln.addr().split(":").last() ?? "") ?? 0
+    let big = "x".repeat(200000).bytes()
+
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let cfg = HxoConfig{workspace: tmp, state_dir: tmp, desktop_vnc_port: port}
+    let bx = Mutex.new(cfg)
+    let alive = Atomic.new(true)
+    let r = build_daemon_router(o, rt, new_session_store("${tmp}/d", tmp), cfg, jobs, None, Some(bx), None, Some(alive), None, None, "tok", None, false, Some(new_tunnel_hub()))
+    let rh = build_daemon_router(o, rt, new_session_store("${tmp}/h", tmp), cfg, jobs, None, Some(bx), None, Some(alive), None, None, "tok", None, false, Some(new_tunnel_hub()), None, None, None, true)
+    let ln = o.net.listen("127.0.0.1:0")?
+    let lnh = o.net.listen("127.0.0.1:0")?
+    let url = url_with_token("http://${ln.addr()}", "tok")
+    let urlh = url_with_token("http://${lnh.addr()}", "tok")
+    let stop = http.stopper()
+
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln, r).with_stopper(stop).serve().ignore_err("stop") })
+      sc.spawn(fn() { let _ = http.server(lnh, rh).with_stopper(stop).serve().ignore_err("stop") })
+      sc.spawn(fn() {
+        while true {
+          let c = vnc_ln.accept() ?? _ => break
+          sc.spawn(fn() {
+            c.write("RFB 003.889\n".bytes()).ignore_err("gone")
+            c.write(big).ignore_err("gone")
+            while true {
+              match c.read(4096) {
+                Ok(Some(b)) => if c.write(b).is_err() { break }
+                _ => break
+              }
+            }
+            c.close()
+          })
+        }
+      })
+
+      // Off: refused, and the page is told why.
+      let (s0, _) = daemon_http_json(o.net, "GET", "${url}/desktop/status", "") ?? e => fault(e)
+      expect(s0) == 403
+      expect(term_ws_dial(o, url, "/desktop/ws").is_err()) == true
+
+      write_cfg_box(bx, HxoConfig{workspace: tmp, state_dir: tmp, desktop_vnc_port: port, allow_remote_desktop: true})
+      let (s1, _) = daemon_http_json(o.net, "GET", "${url}/desktop/status", "") ?? e => fault(e)
+      expect(s1) == 200
+      // Not another site's page, not without the token, not on a hub.
+      expect(term_ws_dial(o, url, "/desktop/ws", {"Origin": "https://evil.example"}).is_err()) == true
+      expect(websocket.dial(o.net, "ws://${ln.addr()}/desktop/ws").is_err()) == true
+      let (s2, _) = daemon_http_json(o.net, "GET", "${urlh}/desktop/status", "") ?? e => fault(e)
+      expect(s2) == 501
+      expect(term_ws_dial(o, urlh, "/desktop/ws").is_err()) == true
+
+      let conn = term_ws_dial(o, url, "/desktop/ws") ?? e => fault("dial: ${e}")
+      conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+      conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x00\xffping"}) ?? e => fault("${e}")
+      let want = 12 + big.len() + 6
+      var got = BytesBuilder.with_capacity(want)
+      var n = 0
+      while n < want {
+        let m = conn.read() ?? e => fault("read after ${n}: ${e}")
+        got.write(m.data)
+        n = n + m.data.len()
+      }
+      let all = got.freeze()
+      expect(all.len()) == want
+      expect(all[0..12] == "RFB 003.889\n".bytes()) == true
+      expect(all[want - 6..want] == b"\x00\xffping") == true
+
+      // Turned off while someone looks: over within a couple of seconds.
+      write_cfg_box(bx, cfg)
+      expect(conn.read().is_err()) == true
+
+      alive.set(false)
+      vnc_ln.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
