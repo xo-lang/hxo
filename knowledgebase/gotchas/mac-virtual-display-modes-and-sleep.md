@@ -18,10 +18,12 @@ virtual display whose process ends then stays in the list until the screen wakes
 and a new one cannot be set up. Fix: wake the screen first and keep it awake
 (`keepAwake`), then wait until only one display is listed.
 
-**The lock screen takes no password.** After the display became a virtual one on a
-locked Mac, the lock screen got one key of a password typed through macOS's own
-screen sharing, and all of them once the display was back. Cause not found. Fix:
-no change while the Mac is locked (`isLocked`).
+**The lock screen and typing.** With the display changed on a locked Mac, typing
+through macOS's own screen sharing did not work and worked once it was changed back.
+Part or all of that was the page's missing focus
+([the design](../designs/web-ui-desktop.md), The pointer), as it was the same later with
+the display unchanged. Whether the change alone does harm is open; there is none while
+the Mac is locked (`isLocked`).
 
 **The picture stands still, with windows where they were before.** With the
 mirroring and the sharp mode as two changes, the size in pixels is the same after

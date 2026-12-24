@@ -107,16 +107,48 @@ const ARROW = (() => {
   return new Uint8Array(g.getImageData(0, 0, 14, 21).data);
 })();
 
+// Its image has the size it has there, in points: zoomed as the picture is.
 function alwaysAPointer(r) {
-  const refresh = r._refreshCursor;
   r._refreshCursor = function () {
-    const { rgbaPixels } = this._cursorImage;
-    for (let i = 3; i < rgbaPixels.length; i += 4) {
-      if (rgbaPixels[i]) { refresh.call(this); return; }
+    let { rgbaPixels: px, hotx, hoty, w, h } = this._cursorImage;
+    let seen = false;
+    for (let i = 3; i < px.length && !seen; i += 4) seen = px[i] > 0;
+    if (!seen) [px, hotx, hoty, w, h] = [ARROW, 1, 1, 14, 21];
+    const by = isOn('display') ? zoom / 100 : 1;
+    if (by !== 1) {
+      const [from, to] = [0, 1].map(() => document.createElement('canvas'));
+      [from.width, from.height] = [w, h];
+      from.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px), w, h), 0, 0);
+      [w, h, hotx, hoty] = [w, h, hotx, hoty].map((n) => Math.round(n * by));
+      [to.width, to.height] = [w, h];
+      const g = to.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(from, 0, 0, w, h);
+      px = new Uint8Array(g.getImageData(0, 0, w, h).data);
     }
-    this._cursor.change(ARROW, 1, 1, 14, 21);
+    this._cursor.change(px, hotx, hoty, w, h);
   };
 }
+
+// The keys go to the picture while nothing else here takes them. The browser, or
+// something in it, can take the focus off it, as after a sign-in: the mouse goes
+// on working then and the keys went nowhere.
+function elsewhere() {
+  if (!rfb || $('screen').hidden) return false;
+  const a = document.activeElement;
+  return !$('screen').contains(a) && !($('panel').contains(a) && a.matches(':focus-visible'));
+}
+addEventListener('keydown', (ev) => {
+  if (!ev.isTrusted || !elsewhere()) return;
+  rfb.focus();
+  ev.stopImmediatePropagation();
+  if (!document.activeElement.dispatchEvent(new KeyboardEvent('keydown', ev))) ev.preventDefault();
+}, true);
+// The browser's own window has them: only a click gives them back.
+const hint = (on) => { $('hint').hidden = !on; };
+$('screen').addEventListener('pointermove', () => hint(!!rfb && !rfb.viewOnly && !document.hasFocus()));
+$('screen').addEventListener('pointerleave', () => hint(false));
+addEventListener('focus', () => { hint(false); if (elsewhere()) rfb.focus(); });
 
 // The controls: a panel over the picture, moved by its top and collapsed to a
 // button. x and y are its place in the room the window leaves it, 0 to 1, so
@@ -471,6 +503,7 @@ function fitDisplay() {
   picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width, height }));
 }
 function showZoom() {
+  rfb?._refreshCursor();
   $('zoom').hidden = $('display').hidden || !isOn('display');
   $('percent').textContent = `${zoom}%`;
   $('smaller').disabled = zoom === ZOOMS[0];

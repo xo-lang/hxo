@@ -46,6 +46,7 @@
   [hidden] { display: none !important; }
   #screen { flex: 1; min-height: 0; overflow: hidden; }
   #busy { position: fixed; z-index: 9; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 11px; padding: 12px 18px 12px 15px; border: 1px solid #34343B; border-radius: 12px; background: rgba(23, 23, 27, .94); box-shadow: 0 10px 32px rgba(0, 0, 0, .45); font-weight: 500; pointer-events: none; }
+  #hint { position: fixed; z-index: 9; left: 50%; top: 14px; transform: translateX(-50%); padding: 8px 14px; border: 1px solid #34343B; border-radius: 10px; background: rgba(23, 23, 27, .94); font-size: 13px; pointer-events: none; }
   #busy::before { content: ""; width: 16px; height: 16px; border: 2px solid #3A3A42; border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
   @keyframes turn { to { transform: rotate(1turn); } }
   #screen canvas { transition: opacity .15s; }
@@ -67,6 +68,7 @@
   <button class="main">Sign in</button>
 </form>
 <div id="screen"></div>
+<div id="hint" role="status" hidden>Click the picture to type there</div>
 <div id="busy" role="status" hidden>Changing the resolution...</div>
 <section id="panel" aria-label="Remote desktop">
   <div id="grip">

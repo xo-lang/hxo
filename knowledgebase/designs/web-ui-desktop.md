@@ -227,7 +227,14 @@ fits the window.
 noVNC hides the browser's pointer and shows the image the server
 sends. Against macOS none was seen, so when there is none, or an empty one, the
 page shows an arrow (`alwaysAPointer`, which replaces noVNC's `_refreshCursor`:
-check it when noVNC is updated).
+check it when noVNC is updated). macOS sends the image in points (28x40 for the
+arrow, `CGSGetGlobalCursorData`) also when the display has two pixels to one, so the
+daemon leaves it as it is, and the page draws it as large as the zoom makes the rest.
+
+The keys go to the picture whenever nothing else on the page takes them (`elsewhere`).
+The mouse works without the focus and the keys do not, so after a sign-in nobody could
+type until a click on a switch gave the focus back. When the browser's window has no
+focus, the page says to click.
 
 ## Next
 

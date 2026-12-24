@@ -259,29 +259,6 @@ fn tiles(src: Bytes, sx: Int, sy: Int, sw: Int, sh: Int, by: Int, quality: Int) 
   out
 }
 
-/// The pointer's image for the page: every second pixel when halved.
-fn cursor_rect(hx: Int, hy: Int, w: Int, h: Int, data: Bytes, by: Int) -> Bytes {
-  if by == 1 || w < 2 || h < 2 { return Bytes.join([rect_head(hx, hy, w, h, -239), data], b"") }
-  let (ow, oh) = (w / 2, h / 2)
-  let line = (w + 7) / 8
-  let mask = w * h * 4
-  var b = BytesBuilder.with_capacity(12 + ow * oh * 5)
-  b.write(rect_head(hx / 2, hy / 2, ow, oh, -239))
-  for y in 0..oh { for x in 0..ow { b.write(data[(2 * y * w + 2 * x) * 4..(2 * y * w + 2 * x) * 4 + 4]) } }
-  for y in 0..oh {
-    var bits = 0
-    for x in 0..((ow + 7) / 8) * 8 {
-      let on = x < ow && (Int(data[mask + 2 * y * line + (2 * x) / 8]) >> (7 - (2 * x) % 8)) & 1 == 1
-      bits = (bits << 1) | (if on { 1 } else { 0 })
-      if x % 8 == 7 {
-        b.write_be(bits, 1)
-        bits = 0
-      }
-    }
-  }
-  b.freeze()
-}
-
 /// Asks the server for the next picture when none is asked for and the page
 /// keeps up. `vnc` is written under the lock, so messages stay whole.
 fn ask_next(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
@@ -455,7 +432,8 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
       if !video && !to_page(conn, rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
     } else if enc == -239 {
       let data = r.take(w * h * 4 + (w + 7) / 8 * h) ?? return false
-      if !to_page(conn, cursor_rect(x, y, w, h, data, by)) { return false }
+      // As it is: macOS sends it in points, however many pixels those have.
+      if !to_page(conn, rect_head(x, y, w, h, -239)) || !to_page(conn, data) { return false }
     } else if enc == 0 {
       // A band at a time, cut where the page's rows begin.
       var at = y
