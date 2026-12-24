@@ -149,15 +149,12 @@ pointer and the keys.
   makes a virtual display of just that size, with two pixels to a point, which the
   real one mirrors, so nothing is scaled and no bars are left. The daemon holds
   one process for the connection (`hold_display`), after a sign-in only, and tells
-  it other sizes on its stdin. The helper says "locked", "changing" and "fit W H" on
+  it other sizes on its stdin. The helper says "changing" and "fit W H" on
   its stdout; at the last the video starts again (`new_size`), as macOS's VNC server
   tells a new size only 1.5 s after the last change. The page gets
-  `{"type":"display","state":"waiting|changing|shown|failed"}` and shows that the
+  `{"type":"display","state":"changing|shown|failed"}` and shows that the
   resolution is changing until a picture of the new size is there.
   macOS puts the old state back when that process is gone, killed or not.
-  - **Not while the Mac is locked**: after a change there its lock screen took no
-    password. The helper waits for the unlocking, and when the Mac is locked later it
-    starts itself again, which gives the display back.
   - A video whose display changed under it gets no more frames, also when the pixels
     are as many: the helper ends with 4 and the daemon starts it again.
   - `CGVirtualDisplay` is in no public header (`helpers/screen/display.h`; linked
@@ -219,17 +216,20 @@ the next key is passed on, so Cmd+V there finds it.
 A panel over the picture, at the bottom right until it is dragged elsewhere,
 which collapses to a round button; the browser keeps both. Its place is a share
 of the free room, so it stays in its corner when the window or the panel changes
-size. It opens by itself when there is something to answer. The picture always
+size. It collapses when the picture comes, and opens by itself when there is something to answer. The picture always
 fits the window.
 
 ## The pointer
 
-noVNC hides the browser's pointer and shows the image the server
-sends. Against macOS none was seen, so when there is none, or an empty one, the
-page shows an arrow (`alwaysAPointer`, which replaces noVNC's `_refreshCursor`:
-check it when noVNC is updated). macOS sends the image in points (28x40 for the
-arrow, `CGSGetGlobalCursorData`) also when the display has two pixels to one, so the
-daemon leaves it as it is, and the page draws it as large as the zoom makes the rest.
+The browser's own, by name (`desktop_pointer.xo`): the helper's `pointer` mode looks 60
+times a second at the pointer the Mac's programs set (`NSCursor.currentSystem`) and
+tells each change, as a CSS name when its image is one of the usual ones (text, hand,
+resizing), else as an image, which is zoomed as the rest is. macOS's VNC server sends
+the shape only with a picture, and is asked for none while a video plays, so without
+the helper the shape stays the same. Then the page shows what the server sent, or an
+arrow when that is none or empty (`alwaysAPointer`, which replaces noVNC's
+`_refreshCursor`: check it when noVNC is updated). macOS sends it in points (28x40 for
+the arrow, `CGSGetGlobalCursorData`) also when the display has two pixels to one.
 
 The keys go to the picture whenever nothing else on the page takes them (`elsewhere`).
 The mouse works without the focus and the keys do not, so after a sign-in nobody could

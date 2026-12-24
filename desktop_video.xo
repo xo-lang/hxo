@@ -116,8 +116,7 @@ pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], 
   }
 }
 
-/// What the page is told of the display: "waiting" (until the computer is
-/// unlocked), "changing", "shown" (a picture of the new size is there), "failed".
+/// What the page is told of the display: "changing", "shown" (a picture of the new size is there), "failed".
 struct DisplayNews {
   kind as "type": Str = "display"
   state: Str = ""
@@ -210,12 +209,10 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
 /// One line of the display helper's. The VNC server takes 1.5 s to tell a new
 /// size (`new_size`), so the video does not wait for it.
 fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
-  if line == "locked" || line == "changing" {
-    if line == "changing" {
-      let now = p.with(fn(s: Picture) -> (Int, Int) { (s.width, s.height) })
-      own.with(fn(var o: (Int, Int)?) { if o.is_none() { o = Some(now) } })
-    }
-    return tell_display(page, conn, if line == "locked" { "waiting" } else { line })
+  if line == "changing" {
+    let now = p.with(fn(s: Picture) -> (Int, Int) { (s.width, s.height) })
+    own.with(fn(var o: (Int, Int)?) { if o.is_none() { o = Some(now) } })
+    return tell_display(page, conn, line)
   }
   let n = line.split(" ")
   if n.len() != 3 || n[0] != "fit" { return }

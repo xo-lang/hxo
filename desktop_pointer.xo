@@ -1,0 +1,57 @@
+// The pointer of this computer's programs for the page (desktop.xo). The VNC
+// server sends it only with a picture, and is asked for none while a video plays.
+// So a process of the video's helper (helpers/screen, "pointer") tells each
+// change, and the page shows the browser's own pointer of that name:
+//
+//   {"type":"pointer","css":"text"}
+//   {"type":"pointer","image":"<PNG, base64>","width":W,"height":H,"x":X,"y":Y}
+use std/json
+use std/websocket
+
+struct PointerNews {
+  kind as "type": Str = "pointer"
+  css: Str = ""
+  image: Str = ""
+  width: Int = 0
+  height: Int = 0
+  x: Int = 0
+  y: Int = 0
+} derive Json
+
+/// One line of the helper's.
+fn pointer_news(line: Str) -> PointerNews? {
+  let n = line.split(" ")
+  if n.len() == 2 && n[0] == "css" { return Some(PointerNews{css: n[1]}) }
+  if n.len() != 6 || n[0] != "image" { return None }
+  let at = fn(i: Int) -> Int { Int.parse(n[i]) ?? 0 }
+  Some(PointerNews{image: n[5], width: at(1), height: at(2), x: at(3), y: at(4)})
+}
+
+/// Tells the page of it from the sign-in on, until `over` is closed.
+pub fn share_pointer(h: ScreenHelper, over: Chan[()], clock: Clock, sign_in: Mutex[SignIn], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync, clock) {
+  while !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) {
+    select {
+      _ = over.recv() => return
+      after 200ms => {}
+    }
+  }
+  let child = h.proc.cmd(h.path, ["pointer"]).stderr_file("/dev/null", true).spawn() ?? _ => return
+  scope sc {
+    sc.spawn(fn() {
+      while true {
+        let line = match child.read_line() {
+          Ok(Some(l)) => l
+          _ => return
+        }
+        let news = pointer_news(line) ?? continue
+        page.send(())
+        let sent = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(news)}).is_ok()
+        let _ = page.recv()
+        if !sent { return }
+      }
+    })
+    let _ = over.recv()
+    child.kill()
+    let _ = child.wait().ignore_err("it was killed")
+  }
+}

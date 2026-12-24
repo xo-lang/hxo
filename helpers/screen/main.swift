@@ -16,10 +16,8 @@
 // input ends; a line "WIDTH HEIGHT" there is another size. It makes a virtual
 // display of that shape, which the real one mirrors, or, where macOS has none,
 // picks the real one's best mode. macOS puts the old state back when this
-// program is gone, however it ended. While the Mac is locked the display is as
-// it was: its lock screen takes no password after a change. It says what it does
-// on stdout, a line each: "locked" (it waits), "changing", and "fit W H", the
-// display's pixels now.
+// program is gone, however it ended. It says what it does on stdout, a line
+// each: "changing", and "fit W H", the display's pixels now.
 //
 //   hxo-screen clipboard
 //
@@ -27,6 +25,12 @@
 // stdin what to put there, on stdout what someone copied here. Lengths with a
 // meaning of their own: 0xffffffff, what came in is there now; 0xfffffffe, it
 // has begun; 0, something that is not sent was copied (a picture, a password).
+//
+//   hxo-screen pointer
+//
+// The pointer as programs here set it, a line each time it changes until its input
+// ends: "css NAME" where browsers have the same one, or "image WIDTH HEIGHT X Y
+// PNG", its size and hot spot in points and the picture (two pixels each) as base64.
 //
 // It is a program of its own because macOS ties the Screen Recording permission
 // to a signature, and hxo's changes with each update.
@@ -187,10 +191,6 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
   // On a sleeping screen macOS changes nothing, and a virtual display that is gone
   // stays in the list until it wakes.
   keepAwake()
-  if isLocked() {
-    say("locked")
-    while isLocked() { RunLoop.main.run(until: Date() + 0.2) }
-  }
   say("changing")
   for _ in 0..<60 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 || online().count != 1 { RunLoop.main.run(until: Date() + 0.05) }
   let ids = online()
@@ -201,26 +201,139 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
     display.fit(size.0, size.1)
     guard let now = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { stop(6, "no mode") }
     say("fit \(now.pixelWidth) \(now.pixelHeight)")
-    while !other {
-      RunLoop.main.run(until: Date() + 0.1)
-      if isLocked() { again(size.0, size.1) }
-    }
+    while !other { RunLoop.main.run(until: Date() + 0.1) }
     say("changing")
   }
-}
-
-/// This program from its start, in place: macOS puts the display back as when it
-/// ends, and it waits until the Mac is unlocked.
-func again(_ w: Double, _ h: Double) -> Never {
-  var args = [CommandLine.arguments[0], "display", "\(Int(w))", "\(Int(h))"].map { strdup($0) }
-  args.append(nil)
-  execv(Bundle.main.executablePath ?? CommandLine.arguments[0], args)
-  stop(6, "it did not start again")
 }
 
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {
   guard let w = Double(CommandLine.arguments[2]), let h = Double(CommandLine.arguments[3]), w >= 1, h >= 1 else { stop(2, "wants display WIDTH HEIGHT") }
   holdDisplay(w, h)
+}
+
+/// The most text either way: the page's messages have a limit.
+let clipboardMost = 200_000
+
+func shareClipboard() -> Never {
+  // HXO_CLIPBOARD: another than the Mac's own (tests).
+  let board = getenv("HXO_CLIPBOARD").map { NSPasteboard(name: .init(String(cString: $0))) } ?? .general
+  let q = DispatchQueue(label: "clipboard")
+  // Marks of password managers: nspasteboard.org.
+  let secret = Set(["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"].map { NSPasteboard.PasteboardType($0) })
+  func say(_ n: UInt32, _ d: Data = Data()) {
+    var out = withUnsafeBytes(of: n.bigEndian) { Data($0) }
+    out.append(d)
+    writeAll(out)
+  }
+  // A program clears it, writes the text and then its marks, one after the
+  // other: read only once it has rested, and a while later if there is no text.
+  var seen = board.changeCount, told = board.changeCount, rests = 0
+  func look() {
+    if board.changeCount != seen {
+      seen = board.changeCount
+      rests = 0
+    } else if seen != told {
+      rests += 1
+      let open = secret.isDisjoint(with: board.types ?? [])
+      let d = open ? (board.string(forType: .string) ?? "").data(using: .utf8)! : Data()
+      if rests >= 2, !open || !d.isEmpty || rests >= 5 {
+        told = seen
+        say(d.count <= clipboardMost ? UInt32(d.count) : 0, d.count <= clipboardMost ? d : Data())
+      }
+    }
+    q.asyncAfter(deadline: .now() + 0.08) { look() }
+  }
+  q.async { say(0xffff_fffe); look() }
+  Thread {
+    func take(_ n: Int) -> [UInt8] {
+      var b = [UInt8](repeating: 0, count: n), at = 0
+      while at < n {
+        let r = b.withUnsafeMutableBytes { read(0, $0.baseAddress! + at, n - at) }
+        if r <= 0 { exit(0) }
+        at += r
+      }
+      return b
+    }
+    while true {
+      let n = take(4).reduce(0) { $0 << 8 | Int($1) }
+      guard n <= clipboardMost else { stop(2, "too much text") }
+      let text = String(decoding: take(n), as: UTF8.self)
+      q.sync {
+        board.clearContents()
+        board.setString(text, forType: .string)
+        seen = board.changeCount
+        told = seen
+        say(0xffff_ffff)
+      }
+    }
+  }.start()
+  RunLoop.main.run()
+  exit(0)
+}
+
+if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "clipboard" {
+  signal(SIGPIPE, SIG_IGN)
+  answerForItself()
+  shareClipboard()
+}
+
+/// The pointers a browser has as well, by its names for them. The arrow and the
+/// text one are empty until there is an NSApplication.
+func pointers() -> [(String, NSCursor)] { [
+  ("default", .arrow), ("text", .iBeam), ("vertical-text", .iBeamCursorForVerticalLayout), ("pointer", .pointingHand), ("ew-resize", .resizeLeftRight), ("ns-resize", .resizeUpDown),
+  ("grab", .openHand), ("grabbing", .closedHand), ("crosshair", .crosshair), ("not-allowed", .operationNotAllowed), ("copy", .dragCopy), ("alias", .dragLink), ("context-menu", .contextualMenu),
+] }
+
+/// Its image, with so many pixels to a point.
+func drawn(_ c: NSCursor, _ by: Int) -> NSBitmapImageRep? {
+  let (w, h) = (Int(c.image.size.width), Int(c.image.size.height))
+  guard w > 0, h > 0, w <= 256, h <= 256, let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w * by, pixelsHigh: h * by, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: w * by * 4, bitsPerPixel: 32) else { return nil }
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: r)
+  let all = NSRect(x: 0, y: 0, width: w * by, height: h * by)
+  all.fill(using: .clear)
+  c.image.draw(in: all)
+  NSGraphicsContext.restoreGraphicsState()
+  return r
+}
+
+func sharePointer() -> Never {
+  _ = NSApplication.shared
+  NSApp.setActivationPolicy(.prohibited)
+  let bits = { (c: NSCursor) -> Data in
+    guard let r = drawn(c, 1) else { return Data() }
+    // The bytes are the image's, which must be there until they are copied.
+    return withExtendedLifetime(r) { r.bitmapData.map { Data(bytes: $0, count: r.bytesPerRow * r.pixelsHigh) } ?? Data() }
+  }
+  // The nearest two of them differ by 12 on average.
+  let same = { (a: Data, b: Data) -> Bool in
+    a.count == b.count && zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) } < 2 * a.count
+  }
+  let known = pointers().map { ($0.0, $0.1.hotSpot, bits($0.1)) }
+  var last = Data()
+  Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in
+    guard let c = NSCursor.currentSystem else { return }
+    let now = bits(c)
+    if now.isEmpty || now == last { return }
+    last = now
+    if let k = known.first(where: { $0.1 == c.hotSpot && same($0.2, now) }) {
+      writeAll("css \(k.0)\n".data(using: .utf8)!)
+    } else if let png = drawn(c, 2)?.representation(using: .png, properties: [:]) {
+      writeAll("image \(Int(c.image.size.width)) \(Int(c.image.size.height)) \(Int(c.hotSpot.x)) \(Int(c.hotSpot.y)) \(png.base64EncodedString())\n".data(using: .utf8)!)
+    }
+  }
+  Thread {
+    var b = [UInt8](repeating: 0, count: 16)
+    while read(0, &b, b.count) > 0 {}
+    exit(0)
+  }.start()
+  RunLoop.main.run()
+  exit(0)
+}
+
+if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "pointer" {
+  signal(SIGPIPE, SIG_IGN)
+  sharePointer()
 }
 
 let numbers = CommandLine.arguments.dropFirst().compactMap { Int($0) }

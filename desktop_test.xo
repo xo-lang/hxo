@@ -437,9 +437,9 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop video test") }
     // A stand-in helper: a frame, and once that is drawn a pause; then a frame,
     // and once that is drawn it ends. Once, when the screens change, at its start.
-    // For the display: locked at first, then it has another size.
+    // The display has another size at once.
     let path = "${tmp}/helper"
-    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; printf 'locked\\nchanging\\nfit 16 6\\n'; exec tee ${tmp}/sizes; fi\nif [ -e ${tmp}/moved ]; then rm ${tmp}/moved; exit 4; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
+    o.fs.write(path, "#!/bin/sh\nif [ \"$1\" = pointer ]; then printf 'css text\\nimage 28 40 5 5 QUJD\\n'; exec cat; fi\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; printf 'changing\\nfit 16 6\\n'; exec tee ${tmp}/sizes; fi\nif [ -e ${tmp}/moved ]; then rm ${tmp}/moved; exit 4; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
     let helper = Some(ScreenHelper{proc: o.proc, path: path})
 
@@ -470,11 +470,12 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
           b.freeze()
         }
         let news: Mutex[List[Str]] = Mutex.new([])
+        let shapes: Mutex[List[Str]] = Mutex.new([])
         let page = fn(n: Int) -> Bytes uses net.dial, sync {
           var b = BytesBuilder.with_capacity(n)
           while b.len() < n {
             let m = conn.read() ?? e => fault("page: ${e}")
-            if m.kind == websocket.Kind.Binary { b.write(m.data) } else { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
+            if m.kind == websocket.Kind.Binary { b.write(m.data) } else if m.data.to_str_lossy().contains("\"pointer\"") { shapes.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) } else { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
           }
           b.freeze()
         }
@@ -483,7 +484,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
           let end = "{\"type\":\"display\",\"state\":\"${last}\"}"
           while news.with(fn(l: List[Str]) -> Bool { l.is_empty() || l[l.len() - 1] != end }) {
             let m = conn.read() ?? e => fault("page: ${e}")
-            if m.kind != websocket.Kind.Binary { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
+            if m.data.to_str_lossy().contains("\"pointer\"") { shapes.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) } else if m.kind != websocket.Kind.Binary { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
           }
           news.with(fn(var l: List[Str]) -> Str {
             let all = l.map(fn(x: Str) -> Str { x.replace("{\"type\":\"display\",\"state\":\"", "").replace("\"}", "") }).join(" ")
@@ -542,12 +543,22 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         // A video of the new size, before the server tells it, and again as the
         // screens changed under the first.
         expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
-        expect(told("shown")) == "waiting changing shown"
+        expect(told("shown")) == "changing shown"
         expect(holds()) == true
         expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n16 6 16 6\n"
         // The server tells it: the page has it from the video.
         serve(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 16, 6, -223)], b""))
         expect(page(4 + 12) == Bytes.join([b"\x00\x00\xff\xff", rect_head(0, 0, 0, 0, -224)], b"")) == true
+        // The pointer of the programs there, which begins a moment after the sign-in.
+        while shapes.with(fn(l: List[Str]) -> Int { l.len() }) < 2 {
+          let m = conn.read() ?? e => fault("page: ${e}")
+          expect(m.kind == websocket.Kind.Text) == true
+          shapes.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) })
+        }
+        let seen = shapes.with(fn(l: List[Str]) -> List[Str] { l })
+        expect(seen.len()) == 2
+        expect(seen[0].contains("\"css\":\"text\"")) == true
+        expect(seen[1].contains("\"image\":\"QUJD\",\"width\":28,\"height\":40,\"x\":5,\"y\":5")) == true
         // Another size goes to the same process.
         text("{\"type\":\"display\",\"on\":true,\"width\":1728,\"height\":1117}")
         for _ in 0..100 {
@@ -563,7 +574,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
         expect(until(true)) == true
         // It has that size already.
-        expect(told("shown")) == "waiting changing shown"
+        expect(told("shown")) == "changing shown"
         conn.close().ignore_err("over")
         vnc.close()
         expect(until(false)) == true

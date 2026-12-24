@@ -84,6 +84,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
   let wants: Chan[PictureMsg] = Chan.new(8)
   let displays: Chan[DisplayMsg] = Chan.new(8)
   let clipboard = new_clipboard()
+  let pointer_over: Chan[()] = Chan.new(1)
   // Full while a message to the page is being written: two tasks write them.
   let page: Chan[()] = Chan.new(1)
   scope sc {
@@ -91,6 +92,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
       Some(h) => {
         sc.spawn(fn() { videos(h, wants, sign_in, picture, page, conn, vnc) })
         sc.spawn(fn() { hold_display(h, displays, sign_in, picture, wants, page, conn) })
+        sc.spawn(fn() { share_pointer(h, pointer_over, clock, sign_in, page, conn) })
         sc.spawn(fn() { share_clipboard(h, clipboard, sign_in, page, conn) })
       }
       None => {}
@@ -148,6 +150,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
     })
     wants.close()
     displays.close()
+    pointer_over.close()
     clipboard.asks.close()
     conn.close(1000, "").ignore_err("closed already")
     vnc.close()

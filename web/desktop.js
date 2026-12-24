@@ -108,8 +108,39 @@ const ARROW = (() => {
 })();
 
 // Its image has the size it has there, in points: zoomed as the picture is.
+// The helper's word goes first (desktop_pointer.xo): the browser's own pointer of
+// that name, or the image, sharp.
+let told = null;
+async function pointerNews(m) {
+  told = m;
+  if (m.image) {
+    const im = new Image();
+    im.src = `data:image/png;base64,${m.image}`;
+    try { await im.decode(); } catch { return; }
+    if (told !== m) return;
+    m.picture = im;
+  }
+  rfb?._refreshCursor();
+}
+function toldPointer() {
+  if (told.css) return told.css;
+  const by = isOn('display') ? zoom / 100 : 1;
+  const c = document.createElement('canvas');
+  const [w, h, x, y] = [told.width, told.height, told.x, told.y].map((n) => Math.round(n * by));
+  [c.width, c.height] = [2 * w, 2 * h];
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(told.picture, 0, 0, 2 * w, 2 * h);
+  return `image-set(url(${c.toDataURL()}) 2x) ${x} ${y}, default`;
+}
 function alwaysAPointer(r) {
+  told = null;
   r._refreshCursor = function () {
+    if (told?.css || told?.picture) {
+      this._cursor.clear();
+      this._canvas.style.cursor = toldPointer();
+      return;
+    }
     let { rgbaPixels: px, hotx, hoty, w, h } = this._cursorImage;
     let seen = false;
     for (let i = 3; i < px.length && !seen; i += 4) seen = px[i] > 0;
@@ -329,6 +360,9 @@ function openScreen(ticket) {
   mine.addEventListener('connect', () => {
     $('signin').hidden = true;
     $('screen').hidden = false;
+    // Out of the picture's way.
+    panel.small = true;
+    keepPanel();
     say('Connected', true);
     show(true);
     askClipboard();
@@ -382,6 +416,7 @@ function shareOver(ws) {
     let m = {};
     try { m = JSON.parse(ev.data); } catch { /* not ours */ }
     if (m.type === 'display') fitNews(m.state);
+    if (m.type === 'pointer') pointerNews(m);
     if (m.type !== 'clipboard') return;
     if (m.ready) clip.ready = true;
     else if (isOn('clip')) copiedThere(m.text || '');
@@ -483,8 +518,7 @@ try { if (ZOOMS.includes(Number(localStorage.getItem(ZOOM)))) zoom = Number(loca
 const FIT = 'hxo-desktop-fit';
 try { $('display').setAttribute('aria-checked', String(localStorage.getItem(FIT) !== '0')); } catch { /* no storage */ }
 
-// What the daemon says of it (desktop_video.xo): macOS takes a second or two,
-// and a locked computer keeps its own resolution, so that it can be unlocked.
+// What the daemon says of it (desktop_video.xo): macOS takes a second or two.
 let changing = 0;
 function fitNews(state) {
   clearTimeout(changing);
@@ -492,7 +526,7 @@ function fitNews(state) {
   $('busy').hidden = !busy;
   $('screen').classList.toggle('changing', busy);
   if (busy) changing = setTimeout(() => fitNews(''), 12000);
-  $('fit-note').textContent = state === 'waiting' ? 'Starts once you unlock that computer.' : state === 'failed' ? 'That computer did not change its display.' : '';
+  $('fit-note').textContent = state === 'failed' ? 'That computer did not change its display.' : '';
   $('fit-note').hidden = !$('fit-note').textContent;
   if (state === 'failed') { $('display').setAttribute('aria-checked', 'false'); showZoom(); }
 }
