@@ -44,24 +44,40 @@ daemon they are as safe as that connection: use https or an SSH tunnel.
   ffe9), and Apple's server holds Command for it (also for Alt_R and Super).
   Option is Meta. Read from the system's modifier flags while each was held.
 - **Retina:** the server sends every pixel: 7680x3240 for a 3840x1620 point
-  screen. Positions map right: where the pointer went, it was within 0.001 of
-  the screen's size.
-- **Not explained:** in 3 of 5 moves the pointer was not where it was sent, but
-  near the test's own window. The Mac was looking at itself, and another hand
-  or device on the mouse is not ruled out. To be repeated from a second device.
-- **It is heavy:** 26 MB in the first 3 seconds, then 8 MB/s, on that screen.
-  A screen that shows itself changes all the time, so this is a high figure,
-  but a hub would have to carry it.
+  screen. Eight pointer moves out of eight landed where they were sent. (An
+  earlier run missed some: the mouse was being moved by something else.)
+- **Sizes** of the same 3840x1620 pixels, a quarter of that screen: raw
+  37.4 MB, ZRLE 1.24, zlib 1.56, zlib at 16 bits a pixel 0.68.
+- **What makes macOS hang up:** 8 bits a pixel, and UltraVNC's SetScale (message
+  8, half size). So it does not send a smaller picture this way.
+
+## How much it sends
+
+Unpaced it was 8 MB/s, on a screen that showed itself. In `web/desktop.js`:
+
+- **Pace.** The next change is asked for only when the last one fits 2 MB/s
+  (at most a second later, so changes over 2 MB go above it). A server keeps
+  changes until asked, so this sends fewer pictures and loses nothing. A hidden
+  page asks for nothing.
+- **Fewer colors.** A button for 16 bits a pixel, kept in the browser. noVNC
+  reads only 32 and 8, so the page replaces its pixel format, its encodings and
+  its readers of zlib, raw and the pointer's image. These are noVNC's inner
+  parts (`_decoders`, `_handleCursor`, `_sendEncodings`, `_sock`): check them
+  when it is updated. The switch waits until the server owes no picture.
+
+Measured on that Mac, five seconds each and not the same five: 0.74 MB/s paced,
+0.30 with fewer colors. The whole screen again, as a switch sends it, is a few MB.
 
 ## Next
 
-1. From a second device: the pointer, clicks and typing, and the bytes a second
-   of a screen that does not show itself.
+1. From a second device: clicks, typing and shortcuts on a real screen.
 2. Through a hub: a second kind of stream beside `term_ws` (`tunnel.xo`), which
    a computer announces with `desktop_ws=1`. The hub could then read the
    screen and the keys, so it wants a fresh passkey check for each connection.
-3. A notice on the computer while someone looks, an entry under Machines,
-   touch, and a row for special keys.
+3. If a hub still finds it heavy: the daemon reads the picture, halves it and
+   sends that. macOS will not.
+4. An entry under Machines, touch, and a row for special keys. (macOS shows its own
+   notice while someone controls the screen.)
 
 ## Turned down for now
 
@@ -76,4 +92,5 @@ daemon they are as safe as that connection: use https or an SSH tunnel.
 the refusals (off, foreign origin, no token, a hub), and turning it off. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen
-Sharing on the same Mac: sign-in, the picture, the pointer and modifier keys.
+Sharing on the same Mac: sign-in, the picture, the pointer, modifier
+keys, and fewer colors (the same picture within 4 of 255 for 90% of samples).
