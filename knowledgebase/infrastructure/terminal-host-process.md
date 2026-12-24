@@ -17,3 +17,16 @@ Web UI has a running shell. Why: [web-ui-terminal.md](../designs/web-ui-terminal
 
 It is meant to be there after `hxo daemon stop`. To end it and its shells:
 `kill` the pid in `term-host.json`.
+
+## Its tests
+
+| Test | Runs |
+| --- | --- |
+| `scripts/term_host_test.js` | macOS and Linux; part of `scripts/check.sh` |
+| `scripts/term_host_systemd_test.sh hxo-linux` | by hand, with Docker: the daemon as a systemd user service in a container |
+| `scripts/term_host_windows_test.sh hxo.exe` | by hand, in Git Bash on Windows |
+
+The last two are not in `check.sh`: they need Docker or a Windows machine. Run
+them after a change to how the host or the daemon starts. `UPDATE=1` has the
+Windows one update from the published release with a terminal open (its header
+says how to build the older binary that takes).
