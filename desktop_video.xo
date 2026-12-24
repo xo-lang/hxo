@@ -73,6 +73,27 @@ struct VideoWant {
 const VIDEO_W: Int = 4096
 const VIDEO_H: Int = 2304
 
+/// A smaller one than this is not made, however small the window: it can grow.
+const VIDEO_LEAST: Int = 640
+
+/// The video's size: the screen's by `by`, or as much of that as the browser's
+/// pixels show (`fit`), in the screen's shape. Each pixel more costs the encoder
+/// time and shows nothing. Even, as the encoder takes no others.
+fn video_size(w: Int, h: Int, by: Int, fit_w: Int, fit_h: Int) -> (Int, Int) {
+  // Halved only where the encoder needs it, when the window says what is seen.
+  let part = if fit_w > 0 && fit_h > 0 && w <= VIDEO_W && h <= VIDEO_H { 1 } else { by }
+  let (fw, fh) = (w / part, h / part)
+  var width = fw
+  if fit_w > 0 && fit_h > 0 {
+    if fit_w < width { width = fit_w }
+    if fit_h * w / h < width { width = fit_h * w / h }
+    if width < VIDEO_LEAST { width = VIDEO_LEAST }
+  }
+  // Nearly all of it: then all, which needs no scaling.
+  if width * 100 >= fw * 97 { return (fw / 2 * 2, fh / 2 * 2) }
+  (width / 2 * 2, width * h / w / 2 * 2)
+}
+
 /// The most of a rectangle in one WebSocket message (its limit here is 1 MB).
 const VIDEO_CHUNK: Int = 524288
 
@@ -82,11 +103,35 @@ pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], 
     let want = wants.recv() ?? break
     // Only the one asked for last.
     if !want.h264 || wants.len() > 0 || !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) { continue }
-    // The encoder takes even sizes only.
     let v = p.with(fn(s: Picture) -> VideoWant {
-      VideoWant{turn: s.turn, width: s.width / s.by / 2 * 2, height: s.height / s.by / 2 * 2, screen_width: s.width, screen_height: s.height}
+      let (w, h) = video_size(s.width, s.height, s.by, want.fit_width, want.fit_height)
+      VideoWant{turn: s.turn, width: w, height: h, screen_width: s.width, screen_height: s.height}
     })
     if v.width <= VIDEO_W && v.height <= VIDEO_H { play(h, v, p, page, conn, vnc) }
+  }
+}
+
+/// Holds this computer's display in the mode the page asked for, until it asks
+/// for the old one or `displays` is closed. The helper going is what puts the
+/// old one back; the server tells the new size itself (`new_size`).
+pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[SignIn]) uses (proc, sync) {
+  var held: Child? = None
+  while true {
+    let m = displays.recv()
+    match held {
+      Some(c) => {
+        c.kill()
+        let _ = c.wait().ignore_err("it was killed")
+      }
+      None => {}
+    }
+    held = None
+    let want = m ?? return
+    if !want.on || !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) { continue }
+    held = match h.proc.cmd(h.path, ["display", "${want.width}", "${want.height}"]).stderr_file("/dev/null", true).spawn() {
+      Ok(c) => Some(c)
+      Err(_) => None
+    }
   }
 }
 
@@ -142,17 +187,23 @@ fn video_frames(child: Child, want: VideoWant, p: Mutex[Picture], page: Chan[()]
       })
       continue
     }
-    let (on, resized, w, h) = p.with(fn(var s: Picture) -> (Bool, Bool, Int, Int) {
-      if s.turn != want.turn { return (false, false, 0, 0) }
-      let was = s.resized
+    page.send(())
+    let (on, resized) = p.with(fn(var s: Picture) -> (Bool, Bool) {
+      if s.turn != want.turn { return (false, false) }
+      let was = s.resized || s.video_width != want.width || s.video_height != want.height
       s.resized = false
       s.playing = true
-      (true, was, (s.width + s.by - 1) / s.by, (s.height + s.by - 1) / s.by)
+      s.video_width = want.width
+      s.video_height = want.height
+      (true, was)
     })
-    if !on { return }
+    if !on {
+      let _ = page.recv()
+      return
+    }
     var out = BytesBuilder.with_capacity(n + 48)
     out.write_be(if resized { 2 } else { 1 }, 4)
-    if resized { out.write(rect_head(0, 0, w, h, -223)) }
+    if resized { out.write(rect_head(0, 0, want.width, want.height, -223)) }
     out.write(rect_head(0, 0, want.width, want.height, 50))
     out.write_be(n, 4)
     // A key frame starts a new decoder.
@@ -160,7 +211,6 @@ fn video_frames(child: Child, want: VideoWant, p: Mutex[Picture], page: Chan[()]
     out.write(buf[5..5 + n])
     buf = buf[5 + n..buf.len()]
     let data = out.freeze()
-    page.send(())
     var at = 0
     var sent = true
     while sent && at < data.len() {

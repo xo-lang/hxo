@@ -21,7 +21,25 @@ struct PictureMsg {
   height: Int = 0
   /// The page can show H.264 (desktop_video.xo).
   h264: Bool = false
+  /// The browser's own pixels there are for the picture: a video has no more
+  /// than these. 0: as many as `by` leaves.
+  fit_width: Int = 0
+  fit_height: Int = 0
+  /// Full detail: never halved.
+  full: Bool = false
 } derive Json
+
+/// {"type":"display","on":true,"width":W,"height":H}: this computer's display in
+/// a mode that suits a window of that size (in points), or as it was.
+struct DisplayMsg {
+  kind as "type": Str = ""
+  on: Bool = false
+  width: Int = 0
+  height: Int = 0
+} derive Json
+
+/// A wider screen than this is halved.
+const BIG_SCREEN: Int = 2560
 
 /// How the picture is sent now, and what is under way.
 struct Picture {
@@ -33,16 +51,31 @@ struct Picture {
   quality: Int = 70
   /// The page must be told the size before the next picture.
   resized: Bool = false
+  /// The video's size while the page has that one, and not the server's by `by`.
+  video_width: Int = 0
+  video_height: Int = 0
   /// The server has been asked and has not answered.
   asked: Bool = false
   /// Pictures the page has not asked past yet.
   ahead: Int = 0
+  /// What the page asked for last.
+  last: PictureMsg? = None
   /// Counts what the page asked for: a video of an earlier turn is over.
   turn: Int = 0
   /// The helper that makes the video, and whether its frames have begun: then
   /// the server is asked for none.
   video: Child? = None
   playing: Bool = false
+}
+
+/// Where on the server's screen the page's pixel is: its middle, in a video.
+fn (s: Picture) on_server(x: Int, y: Int) -> (Int, Int) {
+  if s.video_width == 0 || s.video_height == 0 { return (x * s.by, y * s.by) }
+  let at = fn(v: Int, page: Int, server: Int) -> Int {
+    let n = (2 * v + 1) * server / (2 * page)
+    if n < server { n } else { server - 1 }
+  }
+  (at(x, s.video_width, s.width), at(y, s.video_height, s.height))
 }
 
 /// How many pictures may be on their way to the page. More than one, so that a
@@ -56,7 +89,7 @@ const TILE_H: Int = 128
 /// Whose bytes a reader reads.
 enum RfbFrom {
   /// The page's; its text messages set the picture on the way.
-  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg])
+  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg])
   Server(vnc: Conn)
 }
 
@@ -69,7 +102,7 @@ struct RfbReader {
 /// The next bytes, None when the side is gone.
 fn (r: RfbReader) more() -> Bytes? uses (net.dial, sync) {
   match r.from {
-    RfbFrom.Page(conn, p, vnc, wants) => {
+    RfbFrom.Page(conn, p, vnc, wants, displays) => {
       while true {
         let m = conn.read() ?? _ => return None
         if m.kind == websocket.Kind.Binary { return Some(m.data) }
@@ -78,7 +111,10 @@ fn (r: RfbReader) more() -> Bytes? uses (net.dial, sync) {
             set_picture(p, vnc, want)
             let _ = wants.try_send(want)
           }
-          None => {}
+          None => match display_msg(m.data) {
+            Some(d) => { let _ = displays.try_send(d) }
+            None => {}
+          }
         }
       }
       None
@@ -252,6 +288,7 @@ fn set_picture(p: Mutex[Picture], vnc: Conn, m: PictureMsg) uses (net.dial, sync
     if first { s.width = m.width; s.height = m.height }
     s.by = if m.by == 2 { 2 } else { 1 }
     s.quality = if m.quality < 10 { 10 } else if m.quality > 95 { 95 } else { m.quality }
+    s.last = Some(m)
     s.resized = true
     s.asked = true
     s.ahead = 0
@@ -272,6 +309,38 @@ fn picture_msg(data: Bytes) -> PictureMsg? {
   match json.decode[PictureMsg](data) {
     Ok(m) => if m.kind == "picture" && m.width > 0 && m.height > 0 && m.width < 65536 && m.height < 65536 { Some(m) } else { None }
     Err(_) => None
+  }
+}
+
+fn display_msg(data: Bytes) -> DisplayMsg? {
+  match json.decode[DisplayMsg](data) {
+    Ok(m) => if m.kind == "display" && (!m.on || (m.width > 0 && m.height > 0 && m.width < 65536 && m.height < 65536)) { Some(m) } else { None }
+    Err(_) => None
+  }
+}
+
+/// The server's screen has another size: a video of the old one is over, and
+/// what the page asked for last is asked again.
+fn new_size(p: Mutex[Picture], wants: Chan[PictureMsg], w: Int, h: Int) uses (proc, sync) {
+  let again = p.with(fn(var s: Picture) -> PictureMsg? uses proc {
+    if s.width == w && s.height == h { return None }
+    s.width = w
+    s.height = h
+    s.video_width = 0
+    s.turn = s.turn + 1
+    s.playing = false
+    match s.video {
+      Some(c) => c.kill()
+      None => {}
+    }
+    s.video = None
+    let last = s.last?
+    s.by = if last.full || w <= BIG_SCREEN { 1 } else { 2 }
+    Some(last)
+  })
+  match again {
+    Some(m) => { let _ = wants.try_send(m) }
+    None => {}
   }
 }
 
@@ -302,10 +371,10 @@ fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (ne
   var out = BytesBuilder.with_capacity(size + 1)
   out.write(head)
   if kind == 5 {
-    let by = p.with(fn(s: Picture) -> Int { s.by })
+    let (x, y) = p.with(fn(s: Picture) -> (Int, Int) { s.on_server(be(rest, 1, 2), be(rest, 3, 2)) })
     out.write(rest[0..1])
-    out.write_be(be(rest, 1, 2) * by, 2)
-    out.write_be(be(rest, 3, 2) * by, 2)
+    out.write_be(x, 2)
+    out.write_be(y, 2)
   } else {
     out.write(rest)
   }
@@ -317,14 +386,14 @@ fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (ne
 }
 
 /// One message of the server's, for the page; false when it is over.
-fn server_message(var r: RfbReader, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, sync) {
+fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
   page.send(())
-  let on = pass_message(r, p, conn, vnc)
+  let on = pass_message(r, p, wants, conn, vnc)
   let _ = page.recv()
   on
 }
 
-fn pass_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, sync) {
+fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
   let head = r.take(1) ?? return false
   let kind = Int(head[0])
   if kind == 2 { return to_page(conn, head) }
@@ -337,13 +406,18 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc
   let counted = r.take(3) ?? return false
   let count = be(counted, 1, 2)
   // Read once: a picture is all of one kind.
-  let (by, quality, resized, w0, h0) = p.with(fn(var s: Picture) -> (Int, Int, Bool, Int, Int) {
-    let was = s.resized
-    s.resized = false
+  // One asked for before a video began: only its pointer still counts.
+  let (by0, quality, resized, w0, h0, late) = p.with(fn(var s: Picture) -> (Int, Int, Bool, Int, Int, Bool) {
+    let was = !s.playing && (s.resized || s.video_width > 0)
+    if !s.playing {
+      s.resized = false
+      s.video_width = 0
+    }
     s.asked = false
     s.ahead = s.ahead + 1
-    (s.by, s.quality, was, s.width, s.height)
+    (s.by, s.quality, was, s.width, s.height, s.playing)
   })
+  var by = by0
   // As many rectangles as it takes: a last one ends it.
   if !to_page(conn, b"\x00\x00\xff\xff") { return false }
   if resized && !to_page(conn, rect_head(0, 0, (w0 + by - 1) / by, (h0 + by - 1) / by, -223)) { return false }
@@ -353,7 +427,8 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc
     let raw_enc = be(rh, 8, 4)
     let enc = if raw_enc >= 1 << 31 { raw_enc - (1 << 32) } else { raw_enc }
     if enc == -223 {
-      p.with(fn(var s: Picture) { s.width = w; s.height = h })
+      new_size(p, wants, w, h)
+      by = p.with(fn(s: Picture) -> Int { s.by })
       if !to_page(conn, rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
     } else if enc == -239 {
       let data = r.take(w * h * 4 + (w + 7) / 8 * h) ?? return false
@@ -365,7 +440,7 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], conn: websocket.WsConn, vnc
         let next = (at / by + TILE_H) * by
         let end = if next < y + h { next } else { y + h }
         let src = r.take(w * (end - at) * 4) ?? return false
-        for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } }
+        if !late { for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } } }
         at = end
       }
     } else {

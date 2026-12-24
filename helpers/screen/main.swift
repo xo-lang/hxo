@@ -10,6 +10,12 @@
 // the only one and have SCREEN_WIDTH by SCREEN_HEIGHT pixels, so that it is the
 // one the VNC server shows.
 //
+//   hxo-screen display WIDTH HEIGHT
+//
+// Gives the only screen the sharp mode that suits a window of that size best,
+// until its input ends. macOS puts the old mode back when this program is gone,
+// however it ended (`forAppOnly`).
+//
 // It is a program of its own because macOS ties the Screen Recording permission
 // to a signature, and hxo's changes with each update.
 import AppKit
@@ -37,6 +43,33 @@ func answerForItself() {
   _ = unsafeBitCast(f, to: Disclaim.self)(&attr, 1)
   var pid: pid_t = 0
   _ = posix_spawn(&pid, Bundle.main.executablePath ?? CommandLine.arguments[0], nil, &attr, CommandLine.unsafeArgv, environ)
+}
+
+/// How badly a mode suits the window: another shape leaves bars, and text should
+/// be about three quarters of its size there.
+func misfit(_ m: CGDisplayMode, _ w: Double, _ h: Double) -> Double {
+  let shape = abs(log(Double(m.width) / Double(m.height) / (w / h)))
+  let text = min(w / Double(m.width), h / Double(m.height))
+  return shape + abs(log(text / 0.75)) / 4
+}
+
+func holdDisplay(_ w: Double, _ h: Double) -> Never {
+  var ids = [CGDirectDisplayID](repeating: 0, count: 8), n: UInt32 = 0
+  CGGetOnlineDisplayList(8, &ids, &n)
+  guard n == 1 else { stop(5, "\(n) screens") }
+  let all = CGDisplayCopyAllDisplayModes(ids[0], [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? []
+  let sharp = all.filter { $0.isUsableForDesktopGUI() && $0.pixelWidth == 2 * $0.width }
+  guard let best = sharp.min(by: { (misfit($0, w, h), -$0.refreshRate) < (misfit($1, w, h), -$1.refreshRate) }) else { stop(5, "no sharp modes") }
+  var c: CGDisplayConfigRef?
+  guard CGBeginDisplayConfiguration(&c) == .success, CGConfigureDisplayWithDisplayMode(c, ids[0], best, nil) == .success, CGCompleteDisplayConfiguration(c, .forAppOnly) == .success else { stop(6, "macOS kept the mode") }
+  var b = [UInt8](repeating: 0, count: 16)
+  while read(0, &b, b.count) > 0 {}
+  exit(0)
+}
+
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {
+  guard let w = Double(CommandLine.arguments[2]), let h = Double(CommandLine.arguments[3]), w >= 1, h >= 1 else { stop(2, "wants display WIDTH HEIGHT") }
+  holdDisplay(w, h)
 }
 
 let numbers = CommandLine.arguments.dropFirst().compactMap { Int($0) }

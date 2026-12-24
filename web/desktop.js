@@ -18,8 +18,31 @@ function sendPicture() {
   const { sock, width, height, full, h264 } = picture;
   if (!sock || sock.readyState !== 'open') return;
   const by = !full && width > BIG ? 2 : 1;
-  sock._websocket.send(JSON.stringify({ type: 'picture', by, quality: full ? 90 : 70, width, height, h264: h264 && !full }));
+  const [fit_width, fit_height] = picture.fit = fitNow();
+  sock._websocket.send(JSON.stringify({ type: 'picture', by, quality: full ? 90 : 70, width, height, h264: h264 && !full, fit_width, fit_height, full }));
 }
+
+// The browser's own pixels there are for the picture: a video has no more. None
+// where the picture is not fitted to the window.
+function fitNow() {
+  const box = $('screen').getBoundingClientRect();
+  if ($('scale').getAttribute('aria-pressed') !== 'true' || box.width < 1 || box.height < 1) return [0, 0];
+  return [box.width, box.height].map((n) => Math.round(n * devicePixelRatio));
+}
+
+// The window has another size, once it has rested: a video of that size.
+let resting = 0;
+function fitAgain() {
+  clearTimeout(resting);
+  resting = setTimeout(() => {
+    if (!rfb || !picture.h264 || picture.full || $('screen').hidden) return;
+    const now = fitNow();
+    const was = picture.fit || [0, 0];
+    if (now.some((n, i) => Math.abs(n - was[i]) > was[i] * 0.03)) sendPicture();
+  }, 400);
+}
+new ResizeObserver(fitAgain).observe($('screen'));
+addEventListener('resize', fitAgain);
 
 // With h264 the daemon sends video where it can (desktop_video.xo). noVNC asks
 // for it (encoding 50) when the browser decodes its test picture. That one is
@@ -96,8 +119,11 @@ function alwaysAPointer(r) {
 function say(text) { $('status').textContent = text; }
 
 function show(connected) {
-  for (const id of ['view', 'scale', 'detail', 'paste', 'end']) $(id).hidden = !connected;
+  for (const id of ['view', 'scale', 'display', 'detail', 'paste', 'end']) $(id).hidden = !connected;
   $('again').hidden = connected;
+  // Only the helper that makes video can change the display.
+  if (!picture.h264) $('display').hidden = true;
+  $('display').setAttribute('aria-pressed', 'false');
 }
 
 function askSignIn(types) {
@@ -228,7 +254,13 @@ function toggle(id, apply) {
   });
 }
 toggle('view', (on) => { rfb.viewOnly = on; });
-toggle('scale', (on) => { rfb.scaleViewport = on; rfb.clipViewport = !on; rfb.dragViewport = false; });
+toggle('scale', (on) => { rfb.scaleViewport = on; rfb.clipViewport = !on; rfb.dragViewport = false; fitAgain(); });
+// The other computer's display itself, for this window's shape. It goes back when
+// this is switched off or the connection ends.
+toggle('display', (on) => {
+  const box = $('screen').getBoundingClientRect();
+  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on, width: Math.round(box.width), height: Math.round(box.height) }));
+});
 toggle('detail', (on) => {
   picture.full = on;
   try { localStorage.setItem(DETAIL, on ? '1' : '0'); } catch { /* no storage */ }

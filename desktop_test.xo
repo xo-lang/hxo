@@ -336,6 +336,26 @@ test "desktop: only a sign-in the VNC server accepted counts" {
   expect(signed_in(SignIn{})) == false
 }
 
+test "desktop: a video has the window's size, and the pointer lands where it is shown" {
+  // No window size: the screen's by two. A bigger window: no more than that.
+  expect(video_size(7680, 3240, 2, 0, 0)) == (3840, 1620)
+  expect(video_size(7680, 3240, 2, 5000, 5000)) == (3840, 1620)
+  expect(video_size(7680, 3240, 2, 3780, 3000)) == (3840, 1620)
+  // As wide as the window, or as high.
+  expect(video_size(7680, 3240, 2, 3024, 1800)) == (3024, 1274)
+  expect(video_size(7680, 3240, 2, 3024, 810)) == (1920, 810)
+  expect(video_size(1920, 1080, 1, 10, 10)) == (640, 360)
+  expect(video_size(1001, 701, 1, 0, 0)) == (1000, 700)
+  // One the encoder takes whole is not halved first.
+  expect(video_size(4096, 2160, 2, 3024, 1600)) == (3024, 1594)
+  let s = Picture{width: 7680, height: 3240, by: 2, video_width: 3024, video_height: 1274}
+  expect(s.on_server(0, 0)) == (1, 1)
+  expect(s.on_server(1512, 637)) == (3841, 1621)
+  expect(s.on_server(3023, 1273)) == (7678, 3238)
+  expect(s.on_server(65535, 65535)) == (7679, 3239)
+  expect(Picture{width: 7680, height: 3240, by: 2}.on_server(100, 50)) == (200, 100)
+}
+
 test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_video_test_${o.clock.now().unix_millis()}"
@@ -344,7 +364,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     // A stand-in helper: a frame, and once that is drawn a pause; then a frame,
     // and once that is drawn it ends.
     let path = "${tmp}/helper"
-    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
+    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; exec cat >/dev/null; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
     let helper = Some(ScreenHelper{proc: o.proc, path: path})
 
@@ -412,8 +432,35 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         // Drawn; it ends: the server again.
         tell(drawn)
         expect(sent(10) == whole) == true
+        // The display for a window, which a process holds.
+        let text = fn(t: Str) uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Text, data: t.bytes()}) ?? e => fault("${e}") }
+        let holds = fn() -> Bool uses (fs, proc) {
+          let pid = (o.fs.read_text("${tmp}/holds") ?? _ => "").trim()
+          pid != "" && (o.proc.cmd("kill", ["-0", pid]).output() ?? e => fault("${e}")).code == 0
+        }
+        let until = fn(want: Bool) -> Bool uses (clock, fs, proc) {
+          for _ in 0..100 {
+            if holds() == want { return true }
+            o.clock.sleep(50ms)
+          }
+          false
+        }
+        text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
+        expect(until(true)) == true
+        expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n"
+        // The server tells the new size: the page gets it, and a video of it.
+        serve(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 16, 6, -223)], b""))
+        expect(page(4 + 12 + 12 + 12) == Bytes.join([b"\x00\x00\xff\xff", rect_head(0, 0, 4, 2, -223), rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 0, 0, -224)], b"")) == true
+        expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
+        expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n"
+        // As it was; and again, until the connection ends.
+        text("{\"type\":\"display\",\"on\":false}")
+        expect(until(false)) == true
+        text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
+        expect(until(true)) == true
         conn.close().ignore_err("over")
         vnc.close()
+        expect(until(false)) == true
       }
       vnc_ln.close()
       stop.stop()
