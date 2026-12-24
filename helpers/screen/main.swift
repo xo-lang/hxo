@@ -12,9 +12,11 @@
 //
 //   hxo-screen display WIDTH HEIGHT
 //
-// Gives the only screen the sharp mode that suits a window of that size best,
-// until its input ends. macOS puts the old mode back when this program is gone,
-// however it ended (`forAppOnly`).
+// Fits this Mac's only screen to a window of that size (in points) until its
+// input ends; a line "WIDTH HEIGHT" there is another size. It makes a virtual
+// display of that shape, which the real one mirrors, or, where macOS has none,
+// picks the real one's best mode. macOS puts the old state back when this
+// program is gone, however it ended.
 //
 //   hxo-screen clipboard
 //
@@ -60,84 +62,92 @@ func misfit(_ m: CGDisplayMode, _ w: Double, _ h: Double) -> Double {
   return shape + abs(log(text / 0.75)) / 4
 }
 
-func holdDisplay(_ w: Double, _ h: Double) -> Never {
-  var ids = [CGDirectDisplayID](repeating: 0, count: 8), n: UInt32 = 0
-  CGGetOnlineDisplayList(8, &ids, &n)
-  guard n == 1 else { stop(5, "\(n) screens") }
-  let all = CGDisplayCopyAllDisplayModes(ids[0], [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? []
-  let sharp = all.filter { $0.isUsableForDesktopGUI() && $0.pixelWidth == 2 * $0.width }
-  guard let best = sharp.min(by: { (misfit($0, w, h), -$0.refreshRate) < (misfit($1, w, h), -$1.refreshRate) }) else { stop(5, "no sharp modes") }
-  var c: CGDisplayConfigRef?
-  guard CGBeginDisplayConfiguration(&c) == .success, CGConfigureDisplayWithDisplayMode(c, ids[0], best, nil) == .success, CGCompleteDisplayConfiguration(c, .forAppOnly) == .success else { stop(6, "macOS kept the mode") }
-  var b = [UInt8](repeating: 0, count: 16)
-  while read(0, &b, b.count) > 0 {}
-  exit(0)
+/// The display for a window of that size, in points, while this runs.
+final class Display {
+  let real: CGDirectDisplayID
+  var made: CGVirtualDisplay?
+
+  init(_ real: CGDirectDisplayID) { self.real = real }
+
+  /// The window's own shape and size, or as many times that as gives a usable
+  /// desktop; no more than an encoder's half of 7680x4320.
+  static func points(_ w: Double, _ h: Double) -> (Int, Int) {
+    let up = max(1, 1024 / w, 600 / h), down = min(1, 3840 / (w * up), 2160 / (h * up))
+    return (Int((w * up * down).rounded()), Int((h * up * down).rounded()))
+  }
+
+  func fit(_ w: Double, _ h: Double) {
+    if !virtual(w, h) { mode(w, h) }
+  }
+
+  /// A display that is not there, of exactly that shape, which the real one
+  /// mirrors. False when macOS does not do it.
+  func virtual(_ w: Double, _ h: Double) -> Bool {
+    guard ["", "Mode", "Settings", "Descriptor"].allSatisfy({ NSClassFromString("CGVirtualDisplay" + $0) != nil }), getenv("HXO_NO_VIRTUAL") == nil else { return false }
+    let (x, y) = Display.points(w, h)
+    let first = made == nil
+    if first {
+      let d = CGVirtualDisplayDescriptor()
+      d.queue = .main
+      d.name = "Hxo"
+      d.maxPixelsWide = 7680
+      d.maxPixelsHigh = 4320
+      d.sizeInMillimeters = CGSize(width: 600, height: 340)
+      (d.vendorID, d.productID, d.serialNum) = (0x4878, 1, 1)
+      made = CGVirtualDisplay(descriptor: d)
+    }
+    let s = CGVirtualDisplaySettings()
+    s.hiDPI = 1
+    s.modes = [CGVirtualDisplayMode(width: UInt32(x), height: UInt32(y), refreshRate: 60)!]
+    guard let v = made, v.apply(s) else { made = nil; return false }
+    if !first {
+      // The real one is left in a small mode otherwise.
+      _ = configure { CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID) }
+      return true
+    }
+    for _ in 0..<60 where !online().contains(v.displayID) { RunLoop.main.run(until: Date() + 0.05) }
+    let ok = online().contains(v.displayID) && configure { CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID) }
+    if !ok { made = nil }
+    return ok
+  }
+
+  /// The real one's own sharp mode that suits best.
+  func mode(_ w: Double, _ h: Double) {
+    let all = CGDisplayCopyAllDisplayModes(real, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? []
+    let sharp = all.filter { $0.isUsableForDesktopGUI() && $0.pixelWidth == 2 * $0.width }
+    guard let best = sharp.min(by: { (misfit($0, w, h), -$0.refreshRate) < (misfit($1, w, h), -$1.refreshRate) }) else { stop(5, "no sharp modes") }
+    let now = CGDisplayCopyDisplayMode(real)
+    if now?.width == best.width, now?.height == best.height, now?.pixelWidth == best.pixelWidth { return }
+    if !configure({ CGConfigureDisplayWithDisplayMode($0, real, best, nil) }) { stop(6, "macOS kept the mode") }
+  }
+
+  func configure(_ f: (CGDisplayConfigRef?) -> CGError) -> Bool {
+    var c: CGDisplayConfigRef?
+    return CGBeginDisplayConfiguration(&c) == .success && f(c) == .success && CGCompleteDisplayConfiguration(c, .forAppOnly) == .success
+  }
 }
 
-/// The most text either way: the page's messages have a limit.
-let clipboardMost = 200_000
+func online() -> [CGDirectDisplayID] {
+  var ids = [CGDirectDisplayID](repeating: 0, count: 8), n: UInt32 = 0
+  CGGetOnlineDisplayList(8, &ids, &n)
+  return Array(ids.prefix(Int(n)))
+}
 
-func shareClipboard() -> Never {
-  // HXO_CLIPBOARD: another than the Mac's own (tests).
-  let board = getenv("HXO_CLIPBOARD").map { NSPasteboard(name: .init(String(cString: $0))) } ?? .general
-  let q = DispatchQueue(label: "clipboard")
-  // Marks of password managers: nspasteboard.org.
-  let secret = Set(["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"].map { NSPasteboard.PasteboardType($0) })
-  func say(_ n: UInt32, _ d: Data = Data()) {
-    var out = withUnsafeBytes(of: n.bigEndian) { Data($0) }
-    out.append(d)
-    writeAll(out)
-  }
-  // A program clears it, writes the text and then its marks, one after the
-  // other: read only once it has rested, and a while later if there is no text.
-  var seen = board.changeCount, told = board.changeCount, rests = 0
-  func look() {
-    if board.changeCount != seen {
-      seen = board.changeCount
-      rests = 0
-    } else if seen != told {
-      rests += 1
-      let open = secret.isDisjoint(with: board.types ?? [])
-      let d = open ? (board.string(forType: .string) ?? "").data(using: .utf8)! : Data()
-      if rests >= 2, !open || !d.isEmpty || rests >= 5 {
-        told = seen
-        say(d.count <= clipboardMost ? UInt32(d.count) : 0, d.count <= clipboardMost ? d : Data())
-      }
-    }
-    q.asyncAfter(deadline: .now() + 0.08) { look() }
-  }
-  q.async { say(0xffff_fffe); look() }
+func holdDisplay(_ w: Double, _ h: Double) -> Never {
+  let ids = online()
+  guard ids.count == 1 else { stop(5, "\(ids.count) screens") }
+  let display = Display(ids[0])
+  display.fit(w, h)
+  // Another size, "WIDTH HEIGHT", a line each.
   Thread {
-    func take(_ n: Int) -> [UInt8] {
-      var b = [UInt8](repeating: 0, count: n), at = 0
-      while at < n {
-        let r = b.withUnsafeMutableBytes { read(0, $0.baseAddress! + at, n - at) }
-        if r <= 0 { exit(0) }
-        at += r
-      }
-      return b
+    while let line = readLine() {
+      let n = line.split(separator: " ").compactMap { Double($0) }
+      if n.count == 2, n[0] >= 1, n[1] >= 1 { DispatchQueue.main.async { display.fit(n[0], n[1]) } }
     }
-    while true {
-      let n = take(4).reduce(0) { $0 << 8 | Int($1) }
-      guard n <= clipboardMost else { stop(2, "too much text") }
-      let text = String(decoding: take(n), as: UTF8.self)
-      q.sync {
-        board.clearContents()
-        board.setString(text, forType: .string)
-        seen = board.changeCount
-        told = seen
-        say(0xffff_ffff)
-      }
-    }
+    exit(0)
   }.start()
   RunLoop.main.run()
   exit(0)
-}
-
-if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "clipboard" {
-  signal(SIGPIPE, SIG_IGN)
-  answerForItself()
-  shareClipboard()
 }
 
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {

@@ -435,7 +435,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     // A stand-in helper: a frame, and once that is drawn a pause; then a frame,
     // and once that is drawn it ends.
     let path = "${tmp}/helper"
-    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; exec cat >/dev/null; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
+    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; exec cat > ${tmp}/sizes; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
     let helper = Some(ScreenHelper{proc: o.proc, path: path})
 
@@ -524,6 +524,14 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         expect(page(4 + 12 + 12 + 12) == Bytes.join([b"\x00\x00\xff\xff", rect_head(0, 0, 4, 2, -223), rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 0, 0, -224)], b"")) == true
         expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
         expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n"
+        // Another size goes to the same process.
+        text("{\"type\":\"display\",\"on\":true,\"width\":1728,\"height\":1117}")
+        for _ in 0..100 {
+          if (o.fs.read_text("${tmp}/sizes") ?? _ => "") != "" { break }
+          o.clock.sleep(20ms)
+        }
+        expect(o.fs.read_text("${tmp}/sizes")?) == "1728 1117\n"
+        expect(holds()) == true
         // As it was; and again, until the connection ends.
         text("{\"type\":\"display\",\"on\":false}")
         expect(until(false)) == true

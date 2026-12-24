@@ -111,14 +111,21 @@ pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], 
   }
 }
 
-/// Holds this computer's display in the mode the page asked for, until it asks
-/// for the old one or `displays` is closed. The helper going is what puts the
-/// old one back; the server tells the new size itself (`new_size`).
+/// Holds this computer's display in the shape the page asked for, until it asks
+/// for the old one or `displays` is closed. Another size goes to the same helper:
+/// it going is what puts the old one back. The server tells the new size itself
+/// (`new_size`).
 pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[SignIn]) uses (proc, sync) {
   var held: Child? = None
   while true {
     let m = displays.recv()
+    let on = m.map(fn(d: DisplayMsg) -> Bool { d.on }) ?? false
     match held {
+      Some(c) if on => {
+        let d = m ?? return
+        if c.write("${d.width} ${d.height}\n".bytes()).is_ok() { continue }
+        let _ = c.wait().ignore_err("it has ended")
+      }
       Some(c) => {
         c.kill()
         let _ = c.wait().ignore_err("it was killed")

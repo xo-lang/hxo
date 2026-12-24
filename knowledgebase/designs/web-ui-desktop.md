@@ -143,18 +143,24 @@ pointer and the keys.
   and 4 to 5 while the encoder was slower for a reason not found. On a screen
   change to the browser's canvas, three runs each: 56 to 76 ms at 3840, 46 to 59
   at 3024.
-- **Fit display** (a button, off at each connection). A 21:9 screen leaves bars
-  and small text in a laptop's window, so the page may ask for another mode of the
-  display itself (`{"type":"display","on":true,"width":W,"height":H}`, in points).
-  `hxo-screen display W H` picks the sharp mode whose shape and text size suit
-  best and holds it: macOS puts the old one back when that process is gone,
-  killed or not (`CGConfigureOption.forAppOnly`). The daemon holds one for the
-  connection (`hold_display`), after a sign-in only. The VNC server tells the new
-  size and the video starts again at it (`new_size`), as it does when someone
-  changes the mode at the computer. Only with one screen; two viewers who both
-  ask are not handled. By hand on 2026-12-24, 3840x1620 to 2048x1080 points and
-  back: 1.2 to 1.8 s for the display, 0.5 to 0.7 more for the video, no window
-  moved. That was with a stand-in VNC server; macOS's own is not tried yet.
+- **Fit display** (a switch, off at each connection). The computer's own display in
+  the window's shape: `{"type":"display","on":true,"width":W,"height":H}`, in
+  points, again whenever the window has another size. `hxo-screen display W H`
+  makes a virtual display of just that size, with two pixels to a point, which the
+  real one mirrors, so nothing is scaled and no bars are left. The daemon holds
+  one process for the connection (`hold_display`), after a sign-in only, and tells
+  it other sizes on its stdin. The VNC server tells the new size and the video
+  starts again at it (`new_size`), as it does when someone changes the mode there.
+  macOS puts the old state back when that process is gone, killed or not.
+  - `CGVirtualDisplay` is in no public header (`helpers/screen/display.h`; linked
+    weakly). Without it the helper picks the real display's best sharp mode, which
+    can leave bars: a 21:9 one had none in 16:10 above 960x600.
+  - After another size the mirroring is set again, or the real display stays in an
+    800x600 mode.
+  - By hand on 2026-12-24: 1.6 to 2.3 s to switch, 0.5 to 1.1 more for the video,
+    no window moved afterwards (three did with the fallback). macOS's own VNC
+    server gave the virtual display's size. Only with one screen; two viewers who
+    both ask are not handled.
 - **Pace.** The page's request for the next picture says that one was drawn; the
   daemon passes it on ("a"). The helper keeps 3 to 12 frames on their way, by the
   line's delay, and skips what changed in between before encoding. When frames

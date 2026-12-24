@@ -37,7 +37,10 @@ function fitAgain() {
     if (!rfb || !picture.h264 || picture.full || $('screen').hidden) return;
     const now = fitNow();
     const was = picture.fit || [0, 0];
-    if (now.some((n, i) => Math.abs(n - was[i]) > was[i] * 0.03)) sendPicture();
+    const other = (d) => now.some((n, i) => Math.abs(n - was[i]) > d(was[i]));
+    if (isOn('display')) {
+      if (other(() => 1)) { sendPicture(); fitDisplay(); }
+    } else if (other((n) => n * 0.03)) sendPicture();
   }, 400);
 }
 new ResizeObserver(fitAgain).observe($('screen'));
@@ -436,12 +439,13 @@ function toggle(id, apply) {
   });
 }
 toggle('view', (on) => { rfb.viewOnly = on; });
-// The other computer's display itself, for this window's shape. It goes back when
-// this is switched off or the connection ends.
-toggle('display', (on) => {
+// The other computer's display itself, in this window's shape, also when that
+// changes. It goes back when this is switched off or the connection ends.
+function fitDisplay() {
   const box = $('screen').getBoundingClientRect();
-  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on, width: Math.round(box.width), height: Math.round(box.height) }));
-});
+  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width: Math.round(box.width), height: Math.round(box.height) }));
+}
+toggle('display', fitDisplay);
 toggle('clip', (on) => {
   try { localStorage.setItem(SHARE, on ? '1' : '0'); } catch { /* no storage */ }
   askClipboard();

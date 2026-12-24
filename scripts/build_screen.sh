@@ -18,7 +18,7 @@ for kind in "Developer ID Application" "Apple Development"; do
   [ -n "$ID" ] || ID="$(security find-identity -v -p codesigning | awk -v k="$kind" 'index($0, k) { print $2; exit }')"
 done
 mkdir -p "$APP/Contents/MacOS"
-swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/hxo-screen" "$ROOT/helpers/screen/main.swift"
+swiftc -O -swift-version 5 -import-objc-header "$ROOT/helpers/screen/display.h" -o "$APP/Contents/MacOS/hxo-screen" "$ROOT/helpers/screen/main.swift"
 cp "$ROOT/helpers/screen/Info.plist" "$APP/Contents/Info.plist"
 codesign -f -s "${ID:--}" --options runtime --timestamp=none "$APP"
 echo "Built: $APP"
