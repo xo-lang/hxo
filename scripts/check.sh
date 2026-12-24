@@ -12,7 +12,7 @@ fi
 
 cd "$ROOT"
 XO_WARNINGS=all "$XO_BIN" check ./...
-if command -v node >/dev/null 2>&1; then node scripts/web_test.js; else echo "note: no node on PATH, scripts/web_test.js did not run" >&2; fi
+if command -v node >/dev/null 2>&1; then node scripts/web_test.js; node scripts/term_test.js; else echo "note: no node on PATH, scripts/web_test.js and term_test.js did not run" >&2; fi
 "$XO_BIN" test --real ./...
 mkdir -p "$ROOT/bin"
 "$XO_BIN" build -o "$ROOT/bin/hxo" .

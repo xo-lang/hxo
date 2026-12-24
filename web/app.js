@@ -7130,7 +7130,7 @@ async function openNewTerminal(m) {
   const r = await api(`/terminals${qs}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cols: 100, rows: 30 }),
+    body: JSON.stringify(termLastSize || { cols: 100, rows: 30 }),
   });
   if (!r.ok || !r.data || !r.data.id) {
     uiAlert('Could not open terminal', (r.data && r.data.error) || 'Remote terminal request failed.');
@@ -7165,6 +7165,7 @@ async function closeTerminal(t, ev) {
 }
 
 function hideTerminalView(restoreChat = false) {
+  closeXterm();
   if (termES) { termES.close(); termES = null; }
   if (termRO) { termRO.disconnect(); termRO = null; }
   if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
@@ -7188,12 +7189,37 @@ function b64ToBytes(b64) {
   return out;
 }
 
+// Input by POST (phones, and computers without the WebSocket): one request at
+// a time for each terminal, with what was typed meanwhile in the next, so keys
+// arrive in the order they were pressed.
+const termPosts = new Map();
+async function postTermInput(t, bytes) {
+  const key = `${t.machine_id || ''}:${t.id}:${t.created_ms || 0}`;
+  const waiting = termPosts.get(key);
+  if (waiting) { waiting.push(bytes); return; }
+  const queue = [bytes];
+  termPosts.set(key, queue);
+  while (queue.length) {
+    let bin = '';
+    for (const b of queue.splice(0)) for (let i = 0; i < b.length; i += 8192) bin += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+    await api(`/terminals/${encodeURIComponent(t.id)}/input${termQueryFor(t)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ b64: btoa(bin) }),
+    });
+  }
+  termPosts.delete(key);
+}
+
 function sendTermInput(t, str) {
-  if (!str) return;
-  api(`/terminals/${encodeURIComponent(t.id)}/input${termQueryFor(t)}`, {
+  if (str) postTermInput(t, new TextEncoder().encode(str));
+}
+
+function postTermSize(t, cols, rows) {
+  return api(`/terminals/${encodeURIComponent(t.id)}/resize${termQueryFor(t)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data: str }),
+    body: JSON.stringify({ cols, rows }),
   });
 }
 
@@ -7260,6 +7286,74 @@ async function copyTextWithFallback(txt) {
   }
 }
 
+// Desktop browsers draw terminals with xterm.js (web/term.js). Touch screens
+// keep MiniTerm, whose text the phone can select. For trying the other one:
+// localStorage hxo-term = 'xterm' or 'mini'.
+let termAssetsFailed = false;
+function useXterm() {
+  let want = '';
+  try { want = localStorage.getItem('hxo-term') || ''; } catch (_) {}
+  if (termAssetsFailed || want === 'mini') return false;
+  return want === 'xterm' || !matchMedia('(pointer: coarse)').matches;
+}
+
+let termAssets = null;
+function loadTermAssets() {
+  if (termAssets) return termAssets;
+  const { css, xterm, term } = el('term-view').dataset;
+  const add = (tag, props) => new Promise((ok, fail) => {
+    const n = Object.assign(document.createElement(tag), props, { onload: ok, onerror: () => fail(new Error(`could not load ${props.src || props.href}`)) });
+    document.head.appendChild(n);
+  });
+  termAssets = Promise.all([
+    add('link', { rel: 'stylesheet', href: css }),
+    add('script', { src: xterm }).then(() => add('script', { src: term })),
+  ]);
+  return termAssets;
+}
+
+let xtermView = null; // the open terminal (HxoTerm.open), or null
+let termLastSize = null; // the size a new terminal starts at
+
+function closeXterm() {
+  if (xtermView) xtermView.dispose();
+  xtermView = null;
+}
+
+async function openXterm(t) {
+  const shown = activeTermSig.value;
+  const host = el('term-body');
+  host.className = 'term-body xt-host';
+  host.innerHTML = '';
+  el('term-bar').remove();
+  el('term-input').remove();
+  try {
+    await loadTermAssets();
+  } catch (_) {
+    // A page older than the server asks for files it no longer has.
+    termAssetsFailed = true;
+    if (activeTermSig.value === shown) openTerminalView(t);
+    return;
+  }
+  if (activeTermSig.value !== shown) return; // another view was opened meanwhile
+  const base = `/terminals/${encodeURIComponent(t.id)}`;
+  const q = (seqName, seq) => `?created=${t.created_ms || 0}&${seqName}=${seq}${t.machine_id ? `&machine=${encodeURIComponent(t.machine_id)}` : ''}`;
+  const state = (text, cls) => {
+    const pill = el('term-status-pill');
+    if (pill) { pill.className = `term-status ${cls}`; pill.textContent = text; }
+  };
+  xtermView = HxoTerm.open(host, {
+    wsUrl: (seq) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${base}/ws${q('seq', seq)}`,
+    streamUrl: (seq) => `${base}/stream${q('after', seq)}`,
+    post: (what, body) => (what === 'input' ? postTermInput(t, body) : postTermSize(t, body.cols, body.rows)),
+    copy: copyTextWithFallback,
+    onSize: (cols, rows) => { termLastSize = { cols, rows }; },
+    onState: (s) => state(s, s === 'running' ? 'alive' : 'waiting'),
+    onExit: (code) => { state(`exited (${code})`, 'exited'); loadTerminals(); },
+    onGone: () => { state('closed', 'exited'); loadTerminals(); },
+  });
+}
+
 function openTerminalView(t) {
   hideMachineView();
   closeNarrowOverlays();
@@ -7267,6 +7361,7 @@ function openTerminalView(t) {
   if (termRO) { termRO.disconnect(); termRO = null; }
   if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
   if (termCleanupSel) { termCleanupSel(); termCleanupSel = null; }
+  closeXterm();
   activeTermSig.value = { ...t };
   const mp = el('main-pane');
   if (mp) { mp.classList.remove('is-new-chat'); mp.classList.add('is-terminal'); }
@@ -7306,6 +7401,8 @@ function openTerminalView(t) {
 
   el('term-back-btn').onclick = () => hideTerminalView(true);
   el('term-close-btn').onclick = () => closeTerminal(t);
+
+  if (useXterm()) { openXterm(t); return; }
 
   const inputEl = el('term-input');
   const body = el('term-body');
@@ -7537,11 +7634,7 @@ function openTerminalView(t) {
       scheduleRender();
       clearTimeout(termResizeTimer);
       termResizeTimer = setTimeout(() => {
-        api(`/terminals/${encodeURIComponent(t.id)}/resize${termQueryFor(t)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cols, rows }),
-        });
+        postTermSize(t, cols, rows);
       }, 120);
     }
   };

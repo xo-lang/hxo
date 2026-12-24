@@ -16,6 +16,7 @@ use std/base64
 use std/http
 use std/json
 use std/url
+use std/websocket
 
 /// One piece of an answer coming back through a tunnel.
 pub struct TunnelMsg {
@@ -46,6 +47,19 @@ pub struct Tunnel {
   /// until Turn 1 completes, so GET /sessions?live=1 omits them; kept in `owned`
   /// across `refresh_owned` until they show up or the tunnel closes).
   claimed: Mutex[List[Str]]
+  /// It opens a WebSocket for a terminal when asked (a "term_ws" event).
+  term_ws: Bool = false
+}
+
+/// A browser's terminal waiting for the WebSocket its computer opens, then
+/// carried over it. Its id is random and used once.
+struct TermRelay {
+  /// The tunnel (its key) the computer must be calling on.
+  key: Str
+  arrived: Chan[websocket.WsConn]
+  /// Set when the browser's side runs; closed when it is over.
+  running: Atomic[Bool]
+  done: Chan[()]
 }
 
 pub struct TunnelHub {
@@ -67,10 +81,12 @@ pub struct TunnelHub {
   /// Hub user profile (`{"first_name":...,"time_zone":...}`), synced to
   /// connected computers on connect and on update.
   user_profile: Mutex[Str]
+  /// Terminals waiting for their computer's WebSocket, by relay id.
+  relays: Mutex[Map[Str, TermRelay]]
 }
 
 pub fn new_tunnel_hub() -> TunnelHub {
-  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false), mcp_catalog: Mutex.new(""), user_profile: Mutex.new("")}
+  TunnelHub{tunnels: Mutex.new([]), seq: Atomic.new(0), last_refresh: Atomic.new(0), misses: Mutex.new({}), upd_mode: Mutex.new(""), upd_go: Atomic.new(false), mcp_catalog: Mutex.new(""), user_profile: Mutex.new(""), relays: Mutex.new({})}
 }
 
 /// The hub's update state, sent to each computer as it connects.
@@ -169,9 +185,9 @@ pub fn (h: TunnelHub) rename_device(device_id: Str, new_name: Str) -> Int uses s
   })
 }
 
-fn (h: TunnelHub) add(name: Str, device_id: Str = "") -> Tunnel uses sync {
+fn (h: TunnelHub) add(name: Str, device_id: Str = "", term_ws: Bool = false) -> Tunnel uses sync {
   let key = "t${h.seq.add(1)}"
-  let t = Tunnel{id: if device_id != "" { device_id } else { key }, key: key, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([]), claimed: Mutex.new([])}
+  let t = Tunnel{id: if device_id != "" { device_id } else { key }, key: key, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([]), claimed: Mutex.new([]), term_ws: term_ws}
   h.tunnels.with(fn(var ts: List[Tunnel]) { ts.push(t) })
   t
 }
@@ -461,6 +477,111 @@ pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Respon
   })
 }
 
+/// A browser's WebSocket for terminal `tid` of the computer behind `t`. The
+/// computer is asked, over its tunnel, to open a WebSocket to this hub for it,
+/// so it still takes no connection; the two are then joined. The browser is
+/// answered once the computer's is here, so a refusal means "use the event
+/// stream" (a computer too old for this, or one that cannot open it).
+pub fn relay_terminal(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, tid: Str, stopping: fn() -> Bool uses sync) -> http.Response uses (clock, net.dial, rand, sync) {
+  if !websocket.is_upgrade(req) { return json_err(426, "a WebSocket is needed here") }
+  if !ws_same_origin(req) { return json_err(403, "hxo: cross-site request refused") }
+  if !t.term_ws { return json_err(501, "That computer's hxo does not serve terminals over a WebSocket.") }
+  let rid = os.rand.bytes(16).to_hex()
+  let relay = TermRelay{key: t.key, arrived: Chan.new(1), running: Atomic.new(false), done: Chan.new(1)}
+  h.relays.with(fn(var m: Map[Str, TermRelay]) { m.put(rid, relay) })
+  let (created, seq) = term_ws_query(fn(k: Str) -> Str? { req.query(k) })
+  let ev = ambient.jobj([("t", ambient.jstr("term_ws")), ("rid", ambient.jstr(rid)), ("term", ambient.jstr(tid)), ("created", ambient.jint(created)), ("seq", ambient.jint(seq))]).encode()
+  var computer: websocket.WsConn? = None
+  if t.outbox.try_send(ev) {
+    var waited = 0
+    while waited < 10 && t.alive.get() && computer.is_none() {
+      select {
+        c = relay.arrived.recv() => { computer = c }
+        after 1s => { waited = waited + 1 }
+      }
+    }
+  }
+  let far = match computer {
+    Some(c) => c
+    None => {
+      h.relays.with(fn(var m: Map[Str, TermRelay]) { let _ = m.remove(rid) })
+      relay.done.close()
+      return json_err(504, "that computer did not open the terminal")
+    }
+  }
+  let resp = websocket.upgrade(req, fn(near) {
+    relay.running.set(true)
+    defer { relay.done.close() }
+    join_ws(os.clock, near, far, fn() -> Bool uses sync { stopping() || !t.alive.get() })
+  })
+  if resp.status >= 400 { relay.done.close() }
+  resp
+}
+
+/// Whether a WebSocket request comes from this server's own pages (or from no
+/// page). The access check asks this of requests that change something; a
+/// WebSocket starts as a GET.
+pub fn ws_same_origin(req: http.Request) -> Bool {
+  let o = (req.header("Origin") ?? "").trim()
+  if o == "" { return true }
+  let https = req.tls() || (req.header("X-Forwarded-Proto") ?? "").trim().to_lower() == "https"
+  normalize_origin_host(o, https) == normalize_origin_host(request_host(req), https)
+}
+
+/// Passes messages between two WebSockets until either ends, then ends the other.
+fn join_ws(clock: Clock, a: websocket.WsConn, b: websocket.WsConn, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+  keep_ws_alive(clock, a)
+  keep_ws_alive(clock, b)
+  let over: Chan[()] = Chan.new(2)
+  let pass = fn(from: websocket.WsConn, to: websocket.WsConn) uses (net.dial, sync) {
+    while true {
+      match from.read() {
+        Ok(m) => if to.write(m).is_err() { break }
+        Err(websocket.WsErr.Closed(code, reason)) => {
+          to.close(if code == 1005 { 1000 } else { code }, reason).ignore_err("closed already")
+          break
+        }
+        Err(_) => break
+      }
+    }
+    let _ = over.try_send(())
+  }
+  scope sc {
+    sc.spawn(fn() { pass(a, b) })
+    sc.spawn(fn() { pass(b, a) })
+    var last_ping = clock.now()
+    while !stop() {
+      select {
+        _ = over.recv() => break
+        after 1s => {}
+      }
+      if clock.now() - last_ping >= TERM_PING {
+        last_ping = clock.now()
+        if a.ping().is_err() || b.ping().is_err() { break }
+      }
+    }
+    a.close(1001, "").ignore_err("closed already")
+    b.close(1001, "").ignore_err("closed already")
+  }
+}
+
+/// The computer's side: opens a WebSocket to the hub for one terminal and
+/// serves it there.
+fn tunnel_terminal(os: Os, hub: Str, tid: Str, mgr: TerminalManager, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool]) uses (clock, net.dial, proc, rand, sync) {
+  let u = "${hub}/tunnel/${tid}/terminal/${ambient.get_str(v, "rid")}"
+  let req = hub_request(os, http.new_request("GET", u, {}, b""))
+  let plain = plain_url(u)
+  let ws_url = if plain.starts_with("https://") { "wss://" + plain["https://".len()..plain.len()] } else { "ws://" + plain["http://".len()..plain.len()] }
+  let conn = websocket.dial(os.net, ws_url, req.headers) ?? _ => return
+  // The hub pings; one that went silent is given up on.
+  conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
+  conn.on_ping(fn(d: Bytes) uses (clock, net.dial) {
+    conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
+    conn.pong(d).ignore_err("the read finds it")
+  })
+  serve_terminal_ws(os.clock, mgr, conn, ambient.get_str(v, "term"), ambient.get_int(v, "created", 0), ambient.get_int(v, "seq", 0), fn() -> Bool uses sync { !alive.get() || !live.get() })
+}
+
 /// The hub's routes: `GET /tunnel/connect` (a CLI dials in) and `POST /tunnel/{tid}/reply/{rid}`.
 /// `devices`: a connection opened with a computer's credential ends as soon
 /// as that computer is removed (device.xo).
@@ -493,7 +614,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
       None => ""
     }
     if who != "" { os.stdio.println("hub: computer connected: ${who}") }
-    let t = h.add(eff_name, computer)
+    let t = h.add(eff_name, computer, req.query("term_ws") == Some("1"))
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
         if who != "" { os.stdio.println("hub: computer disconnected: ${who}") }
@@ -556,6 +677,40 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
     Ok(json_resp(200, "{\"ok\":true}"))
   })
 
+  // The WebSocket a computer opens for a terminal it was asked for
+  // (relay_terminal). The browser's side carries it; this only holds it open.
+  r.handle("GET /tunnel/{tid}/terminal/{rid}", fn(req: http.Request) -> http.Response ! Str {
+    let t = match h.own(req) {
+      Some(x) => x
+      None => return Ok(json_err(410, "no such tunnel"))
+    }
+    if !websocket.is_upgrade(req) { return Ok(json_err(426, "a WebSocket is needed here")) }
+    let rid = req.param("rid")
+    let taken = h.relays.with(fn(var m: Map[Str, TermRelay]) -> TermRelay? {
+      let x = m.get(rid)?
+      if x.key != t.key { return None }
+      m.remove(rid)
+      Some(x)
+    })
+    let relay = match taken {
+      Some(x) => x
+      None => return Ok(json_err(410, "no such request (the browser went away)"))
+    }
+    Ok(websocket.upgrade(req, fn(conn) {
+      if !relay.arrived.try_send(conn) { return }
+      var waited = 0
+      while t.alive.get() {
+        select {
+          _ = relay.done.recv() => break
+          after 1s => {}
+        }
+        // The browser left before its side began.
+        waited = waited + 1
+        if waited > 15 && !relay.running.get() { break }
+      }
+    }))
+  })
+
   r.handle("POST /tunnel/{tid}/reply/{rid}", fn(req: http.Request) -> http.Response ! Str {
     let t = match h.own(req) {
       Some(x) => x
@@ -597,12 +752,12 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
 /// `hub_of()` before each attempt, so a restarted hub is found) and answers
 /// what comes down it from its own server at `local_url`. Returns when
 /// `alive` goes false. `connected` holds the hub's URL while connected.
-pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync), local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], kick: Atomic[Bool]? = None, hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None, term_mgr: TerminalManager? = None) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var backoff = 1000
   while alive.get() {
     let hub = hub_of()
     if hub != "" {
-      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel, push, mcp_catalog, user_profile_ch)
+      let ok = tunnel_session(os, hub, local_url, name, alive, connected, hub_rel, push, mcp_catalog, user_profile_ch, term_mgr)
       connected.with(fn(var s: (Str, Str)) { s = ("", "") })
       if ok { backoff = 1000 }
     }
@@ -624,13 +779,16 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
 }
 
 /// One connection to the hub, until it drops; true when it was made.
-fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None) -> Bool uses (clock, net.dial, rand, sync) {
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None, term_mgr: TerminalManager? = None) -> Bool uses (clock, net.dial, proc, rand, sync) {
   let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
   // One client for every reply of this connection: its pool keeps the TLS
   // connections to the hub open between replies (a new one per reply costs
   // a TCP and a TLS handshake: about two round trips over the internet).
   let reply_c = hxo_client(os.net, 30s, hub)
-  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}&version=${url_escape_q(hxo_version())}", {"Accept": "text/event-stream"}, b""))
+  // A pinned certificate cannot be checked on a WebSocket (websocket.dial has
+  // no such option), so such a hub gets terminals over the event stream.
+  let terms = if url_pin(hub) == "" { term_mgr } else { None }
+  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}&version=${url_escape_q(hxo_version())}${if terms.is_some() { "&term_ws=1" } else { "" }}", {"Accept": "text/event-stream"}, b""))
   var stream = c.open(req) ?? _ => return false
   var tid = ""
   // Notes go up this connection while it lasts (push.xo).
@@ -684,6 +842,12 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                   note_mcp_catalog(mcp_catalog, v.get("catalog"))
                 } else if kind == "user_profile" {
                   note_user_profile(user_profile_ch, v.get("profile"))
+                } else if kind == "term_ws" && tid != "" {
+                  let my_tid = tid
+                  match terms {
+                    Some(mgr) => { sc.spawn(fn() { tunnel_terminal(os, hub, my_tid, mgr, v, alive, live) }) }
+                    None => {}
+                  }
                 } else if kind == "req" && tid != "" {
                   let my_tid = tid
                   sc.spawn(fn() { tunnel_answer(os, reply_c, hub, my_tid, local_url, v, alive) })

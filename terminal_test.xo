@@ -4,6 +4,7 @@ use std/base64
 use std/http
 use std/json
 use std/testing
+use std/websocket
 
 test "terminal: allow_remote_terminal config default, /config & Web UI exposure, CLI flags, and profile parse" {
   expect(HxoConfig{}.allow_remote_terminal) == true
@@ -54,17 +55,10 @@ test "terminal: PTY spawn, input echo -> scrollback & live output, resize, close
       var saw_echo = false
       var waited = 0
       while waited < 3000 {
-        match mgr.poll_output(meta.id, 0, true) {
-          Some((sb_b64, _, _, _, _)) => {
-            if sb_b64 != "" {
-              let raw = (base64.decode(sb_b64) ?? _ => b"").to_str_lossy()
-              if raw.contains("HXO_PTY_OK_12345") {
-                saw_echo = true
-                break
-              }
-            }
-          }
-          None => break
+        let ts = mgr.get(meta.id) ?? fault("missing terminal")
+        if ts.output_after(0, 0).data.to_str_lossy().contains("HXO_PTY_OK_12345") {
+          saw_echo = true
+          break
         }
         o.clock.sleep(50ms)
         waited = waited + 50
@@ -138,7 +132,7 @@ test "terminal: end-to-end hub-tunneled POST /terminals, GET /terminals/{id}/str
       sc.spawn(fn() { let _ = http.server(ln_h, rh).with_stopper(stop_h).serve().ignore_err("hub stop") })
 
       scope tc {
-        tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_d, "dev-box", d_alive, connected) })
+        tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_d, "dev-box", d_alive, connected, term_mgr: Some(mgr)) })
         var waited = 0
         while tunnel_hub_url(connected) == "" && waited < 5000 {
           o.clock.sleep(50ms)
@@ -200,9 +194,67 @@ test "terminal: end-to-end hub-tunneled POST /terminals, GET /terminals/{id}/str
         expect(saw_echo) == true
         s.close()
 
-        // 4. Close terminal through the hub.
+        // 3b. The same terminal over a WebSocket, straight and through the hub:
+        // replay, ordered input, resume without repeats, and refusals.
+        let created = ambient.get_int(pv, "created_ms", 0)
+        for (base, q) in [(url_d, ""), (url_h, "&machine=${mid}")] {
+          let mark = if q == "" { "DIRECT" } else { "HUBBED" }
+          let conn = term_ws_dial(o, base, "/terminals/${tid}/ws?created=${created}&seq=0${q}") ?? e => fault("dial ${mark}: ${e}")
+          let (seen, _, _) = term_ws_until(o, conn, "HXO_TUNNEL_TERM_99887")
+          expect(seen.contains("HXO_TUNNEL_TERM_99887")) == true
+          conn.write_text("{\"type\":\"resize\",\"cols\":133,\"rows\":41}") ?? e => fault("${e}")
+          // One message per key, as a person types: they must arrive in order.
+          for r in "echo ${mark}_\$((41+1))_\$(stty size | tr ' ' x)\n".runes() { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: "${r}".bytes()}) ?? e => fault("${e}") }
+          let (after, seq, _) = term_ws_until(o, conn, "${mark}_42_41x133")
+          expect(after.contains("${mark}_42_41x133")) == true
+          conn.close().ignore_err("done")
+
+          // From the last frame drawn, only what came after it.
+          let again = term_ws_dial(o, base, "/terminals/${tid}/ws?created=${created}&seq=${seq}${q}") ?? e => fault("dial again: ${e}")
+          again.write(websocket.Message{kind: websocket.Kind.Binary, data: "echo AGAIN_\$((1+1))\n".bytes()}) ?? e => fault("${e}")
+          let (more, _, gap) = term_ws_until(o, again, "AGAIN_2")
+          expect(more.contains("AGAIN_2")) == true
+          expect(more.contains("${mark}_42_41x133")) == false
+          expect(gap) == false
+          again.close().ignore_err("done")
+
+          // Another terminal that had this id is not this one.
+          let old = term_ws_dial(o, base, "/terminals/${tid}/ws?created=1&seq=5${q}") ?? e => fault("dial old: ${e}")
+          let (_, _, _) = term_ws_until(o, old, "never")
+          match old.read() {
+            Err(_) => {}
+            Ok(_) => fault("an unknown terminal's connection stayed open")
+          }
+
+          // A page of another site cannot open one.
+          match term_ws_dial(o, base, "/terminals/${tid}/ws?created=${created}${q}", {"Origin": "https://evil.example"}) {
+            Err(websocket.WsErr.Handshake(st, _)) => expect(st) == 403
+            Err(e) => fault("${e}")
+            Ok(_) => fault("a cross-site WebSocket was accepted")
+          }
+        }
+        // Viewers that left are not kept.
+        var kept = 0
+        while (mgr.get(tid) ?? fault("missing terminal")).viewers.with(fn(m: Map[Int, Chan[()]]) -> Int { m.len() }) > 1 && kept < 40 {
+          o.clock.sleep(100ms)
+          kept = kept + 1
+        }
+        expect(kept < 40) == true
+        expect(hub.relays.with(fn(m: Map[Str, TermRelay]) -> Int { m.len() })) == 0
+
+        // 4. Close terminal through the hub: a viewer is told.
+        let last = term_ws_dial(o, url_h, "/terminals/${tid}/ws?created=${created}&machine=${mid}") ?? e => fault("dial last: ${e}")
+        let _ = term_ws_until(o, last, "AGAIN_2")
         let (dc, _) = daemon_http_json(o.net, "DELETE", "${url_h}/terminals/${tid}?machine=${mid}") ?? e => fault(e)
         expect(dc) == 200
+        var told = false
+        while !told {
+          match last.read() {
+            Ok(m) => { told = m.data.to_str_lossy().contains("\"exit\"") }
+            Err(_) => break
+          }
+        }
+        expect(told) == true
 
         d_alive.set(false)
         tunnel_goodbye(o, connected)
@@ -214,6 +266,74 @@ test "terminal: end-to-end hub-tunneled POST /terminals, GET /terminals/{id}/str
       stop_h.stop()
       rt.shutdown()
     }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+fn term_ws_dial(o: Os, base: Str, p: Str, extra: Map[Str, Str] = {}) -> websocket.WsConn ! websocket.WsErr uses net.dial {
+  let req = authed_request(http.new_request("GET", base, extra, b""))
+  websocket.dial(o.net, plain_url(base).replace("http://", "ws://") + p, req.headers)
+}
+
+/// Reads output until it has `want` (or 10 s pass, or the terminal is gone):
+/// (the output, the last frame's number, whether there was a gap).
+fn term_ws_until(o: Os, conn: websocket.WsConn, want: Str) -> (Str, Int, Bool) uses (clock, net.dial) {
+  conn.set_read_deadline(o.clock, Some(o.clock.now() + 10s))
+  var out = ""
+  var seq = 0
+  var gap = false
+  while !out.contains(want) {
+    let m = conn.read() ?? _ => break
+    if m.kind == websocket.Kind.Text {
+      let t = m.data.to_str_lossy()
+      if t.contains("\"gap\"") { gap = true }
+      if t.contains("\"gone\"") { break }
+      continue
+    }
+    var n = 0
+    for i in 0..8 { n = n * 256 + Int(m.data[i]) }
+    expect(n > seq) == true
+    seq = n
+    out = out + m.data[8..m.data.len()].to_str_lossy()
+  }
+  (out, seq, gap)
+}
+
+test "terminal: output is kept to a bound, and a viewer is told of a gap" uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let mgr = new_terminal_manager("/tmp", "test-mac", "")
+    let meta = mgr.spawn(o, 80, 24, "/tmp", "/bin/sh", []) ?? e => fault(e)
+    let ts = mgr.get(meta.id) ?? fault("missing terminal")
+    // Nothing reads the PTY here (run_terminal_manager is not running).
+    expect(ts.output_after(0).seq) == 0
+    ts.record(b"one ")
+    ts.record(b"two ")
+    ts.record(b"three")
+    let all = ts.output_after(0)
+    expect(all.data) == b"one two three"
+    expect(all.seq) == 3
+    expect(all.gap) == false
+    expect(ts.output_after(2).data) == b"three"
+    expect(ts.output_after(3).data) == b""
+    // A message ends between frames, and the next goes on from there.
+    let part = ts.output_after(0, 8)
+    expect(part.data) == b"one two "
+    expect(ts.output_after(part.seq, 8).data) == b"three"
+    // Ahead of this terminal: another one had this id.
+    let other = ts.output_after(99)
+    expect(other.gap) == true
+    expect(other.data) == b"one two three"
+
+    let block = "0123456789abcdef".repeat(1024).bytes()
+    for _ in 0..80 { ts.record(block) }
+    let late = ts.output_after(2, 0)
+    expect(late.gap) == true
+    expect(late.data.len() <= TERM_RING_MAX) == true
+    expect(late.data.len() > TERM_RING_MAX - 20000) == true
+    expect(late.seq) == 83
+    expect(ts.output_after(82).gap) == false
+    let _ = mgr.close(o, meta.id)
     Ok(())
   }, os)
   expect(rc) == 0

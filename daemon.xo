@@ -8,6 +8,7 @@ use std/http
 use std/json
 use std/time
 use std/path
+use std/websocket
 
 /// Cache-Control for a Web UI file: kept for good when the URL names its
 /// version (`?v=`, a content hash), else checked again on each load.
@@ -875,6 +876,12 @@ pub fn build_daemon_router(
   r.handle("GET /assets/app.js", fn(_req: http.Request) -> http.Response ! Str {
     Ok(http.text(200, WEB_APP_JS).with_header("Content-Type", "application/javascript; charset=utf-8").with_header("Cache-Control", asset_cache(_req)))
   })
+
+  for (p, body, ct) in [("xterm.js", WEB_XTERM_JS, "application/javascript"), ("xterm.css", WEB_XTERM_CSS, "text/css"), ("term.js", WEB_TERM_JS, "application/javascript")] {
+    r.handle("GET /assets/${p}", fn(req: http.Request) -> http.Response ! Str {
+      Ok(http.text(200, body).with_header("Content-Type", "${ct}; charset=utf-8").with_header("Cache-Control", asset_cache(req)))
+    })
+  }
 
   mount_push_routes(os, r, st.push, "Hxo")
 
@@ -2078,18 +2085,24 @@ pub fn build_daemon_router(
       Some(m) => m
       None => return Ok(json_err(503, "Terminal manager unavailable"))
     }
-    if tm.get(tid).is_none() {
-      return Ok(json_err(404, "terminal not found: ${tid}"))
+    // Ids start again with the daemon: `created` says which terminal is meant.
+    let created = Int.parse(req.query("created") ?? "0") ?? 0
+    match tm.get(tid) {
+      Some(x) => if created != 0 && created != x.created_ms { return Ok(json_err(404, "terminal not found: ${tid}")) }
+      None => return Ok(json_err(404, "terminal not found: ${tid}"))
     }
-    let start_after = Int.parse(req.query("after") ?? "0") ?? 0
+    // A browser that reconnects sends the last event's id, and goes on from there.
+    let start_after = Int.parse(req.header("Last-Event-ID") ?? req.query("after") ?? "0") ?? 0
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       w.set_header("Content-Type", "text/event-stream")
       w.set_header("Cache-Control", "no-cache")
       w.set_header("X-Accel-Buffering", "no")
       let _ = w.write(": connected\n\n".bytes())?
       w.flush()?
+      let ts = tm.get(tid) ?? return Ok(())
+      let (vid, wake) = ts.watch()
+      defer { ts.unwatch(vid) }
       var cursor = start_after
-      var first_pass = start_after == 0
       var idle_ticks = 0
       while true {
         match server_alive {
@@ -2100,51 +2113,66 @@ pub fn build_daemon_router(
           Some(sp) => if sp.stopped() { break }
           None => {}
         }
-        match tm.poll_output(tid, if first_pass { 0 } else { cursor }, first_pass) {
-          Some((sb_b64, chunks, alive, exit_code, latest_seq)) => {
-            if first_pass {
-              first_pass = false
-              cursor = latest_seq
-              if sb_b64 != "" {
-                let ev = "event: data\ndata: ${ambient.jobj([("b64", ambient.jstr(sb_b64)), ("seq", ambient.jint(cursor))]).encode()}\n\n"
-                let _ = w.write(ev.bytes())?
-                w.flush()?
-                idle_ticks = 0
-              }
-            } else if !chunks.is_empty() {
-              idle_ticks = 0
-              for c in chunks {
-                if c.seq > cursor { cursor = c.seq }
-                let ev = "event: data\ndata: ${ambient.jobj([("b64", ambient.jstr(c.data_b64)), ("seq", ambient.jint(c.seq))]).encode()}\n\n"
-                let _ = w.write(ev.bytes())?
-              }
-              w.flush()?
-            } else {
-              idle_ticks = idle_ticks + 1
-              if idle_ticks >= 400 {
-                idle_ticks = 0
-                let _ = w.write(": ping\n\n".bytes())?
-                w.flush()?
-              }
-            }
-            if !alive {
-              let ev = "event: exit\ndata: ${ambient.jobj([("code", ambient.jint(exit_code))]).encode()}\n\n"
-              let _ = w.write(ev.bytes())?
-              w.flush()?
-              break
-            }
-          }
-          None => {
-            let ev = "event: exit\ndata: ${ambient.jobj([("code", ambient.jint(0))]).encode()}\n\n"
-            let _ = w.write(ev.bytes())?
-            w.flush()?
-            break
-          }
+        let alive = ts.alive.get()
+        let out = ts.output_after(cursor)
+        if out.gap { let _ = w.write("event: gap\ndata: {}\n\n".bytes())? }
+        cursor = out.seq
+        if !out.data.is_empty() {
+          idle_ticks = 0
+          let ev = "event: data\nid: ${cursor}\ndata: ${ambient.jobj([("b64", ambient.jstr(base64.encode(out.data))), ("seq", ambient.jint(cursor))]).encode()}\n\n"
+          let _ = w.write(ev.bytes())?
+          w.flush()?
+          continue
         }
-        os.clock.sleep(25ms)
+        if !alive {
+          let _ = w.write("event: exit\ndata: ${ambient.jobj([("code", ambient.jint(ts.exit_code.get()))]).encode()}\n\n".bytes())?
+          w.flush()?
+          break
+        }
+        select {
+          _ = wake.recv() => {}
+          after 250ms => { idle_ticks = idle_ticks + 1 }
+        }
+        if idle_ticks >= 40 {
+          idle_ticks = 0
+          let _ = w.write(": ping\n\n".bytes())?
+          w.flush()?
+        }
       }
       Ok(())
     }))
+  })
+
+  // The same over a WebSocket (terminal.xo, serve_terminal_ws); on a hub it is
+  // carried to the computer over a WebSocket that computer opens (tunnel.xo).
+  r.handle("GET /terminals/{id}/ws", fn(req: http.Request) -> http.Response ! Str {
+    let tid = req.param("id")
+    let want_m = (req.query("machine") ?? "").trim()
+    let stopping = fn() -> Bool uses sync {
+      let dead = match server_alive {
+        Some(al) => !al.get()
+        None => false
+      }
+      dead || match stopper {
+        Some(sp) => sp.stopped()
+        None => false
+      }
+    }
+    if is_hub || want_m != "" {
+      match tunnels {
+        Some(h) => match resolve_machine_tunnel(tunnels, want_m, is_hub) {
+          Some(t) => return Ok(relay_terminal(os, h, t, req, tid, stopping))
+          None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
+        }
+        None => if is_hub { return Ok(no_machine_err(tunnels, want_m)) }
+      }
+    }
+    let tm = match term_mgr {
+      Some(m) => m
+      None => return Ok(json_err(503, "Terminal manager unavailable"))
+    }
+    let (created, seq) = term_ws_query(fn(k: Str) -> Str? { req.query(k) })
+    Ok(websocket.upgrade(req, fn(conn) { serve_terminal_ws(os.clock, tm, conn, tid, created, seq, stopping) }))
   })
 
   r.handle("POST /terminals/{id}/input", fn(req: http.Request) -> http.Response ! Str {

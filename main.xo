@@ -5064,7 +5064,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
         computer_name(os)
       }
       let profile_inbox: Chan[Str] = Chan.new(8)
-      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push), if is_hub { None } else { Some(mcp_link.inbox) }, if is_hub { None } else { Some(profile_inbox) }) })
+      wsc.spawn(fn() { run_tunnel_client(os, hub_of, rc_local, rc_name, waker_alive, rc_connected, Some(rc_kick), Some(hub_rel), Some(st.push), if is_hub { None } else { Some(mcp_link.inbox) }, if is_hub { None } else { Some(profile_inbox) }, if is_hub { None } else { Some(term_mgr) }) })
       if !is_hub {
         wsc.spawn(fn() {
           while waker_alive.get() {

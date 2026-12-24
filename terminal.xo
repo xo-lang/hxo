@@ -1,21 +1,45 @@
 // Pure-Xo PTY terminal manager (`terminal.xo`) using `std/pty`.
 //
 // Spawns interactive user shells on macOS/Linux (POSIX PTY) and Windows (ConPTY),
-// maintains a bounded 128 KiB scrollback ring buffer per terminal for instant
-// replay on reconnect/refresh, streams live output chunks over SSE, supports
-// raw input + resize + clean teardown, and logs open/close audit events to
-// `~/.hxo/daemon.log`.
-use std/base64
+// keeps each terminal's last 1 MB of output as numbered frames, so a viewer
+// that reconnects resumes from the last one it drew, and serves viewers over a
+// WebSocket (serve_terminal_ws) or an event stream (daemon.xo). Supports raw
+// input + resize + clean teardown, and logs open/close audit events to
+// `~/.hxo/daemon.log`. Design: knowledgebase/designs/web-ui-terminal.md.
+use std/deque
+use std/json
 use std/path
 use std/pty
+use std/websocket
 
-pub const TERM_SCROLLBACK_MAX: Int = 131072
-pub const TERM_MAX_CHUNKS: Int = 512
+/// How much output a terminal keeps for replay, in bytes and in frames (a
+/// program that prints a character at a time would keep a million).
+pub const TERM_RING_MAX: Int = 1048576
+pub const TERM_RING_FRAMES: Int = 65536
+/// The most output sent to a viewer in one message.
+pub const TERM_SEND_MAX: Int = 65536
 
-pub struct TermChunk {
-  pub seq: Int
-  pub data_b64: Str
-  pub ts_ms: Int
+/// One read of a terminal's output, numbered from 1.
+struct TermFrame {
+  seq: Int
+  data: Bytes
+}
+
+/// A terminal's kept output. Frames are numbered without gaps, so the frame
+/// after seq is found by its place.
+struct TermRing {
+  frames: deque.Deque[TermFrame] = deque.new()
+  bytes: Int = 0
+  seq: Int = 0
+}
+
+/// What a viewer that has drawn everything up to a frame is sent next.
+pub struct TermOutput {
+  pub data: Bytes = b""
+  /// The last frame in data (what was asked for when there is none).
+  pub seq: Int = 0
+  /// Output between the frame asked for and data was let go of.
+  pub gap: Bool = false
 }
 
 pub struct TermMeta {
@@ -42,9 +66,11 @@ pub struct TermSession {
   pub created_ms: Int
   pub p: pty.Pty
   pub child: Child
-  pub scrollback: Mutex[Bytes]
-  pub chunks: Mutex[List[TermChunk]]
-  pub next_seq: Atomic[Int]
+  ring: Mutex[TermRing]
+  /// One channel per viewer, holding at most one wake-up: the ring is the
+  /// record of the output, this only says that there is more of it.
+  viewers: Mutex[Map[Int, Chan[()]]]
+  viewer_seq: Atomic[Int]
 }
 
 pub struct TerminalManager {
@@ -127,32 +153,69 @@ pub fn (ts: TermSession) meta(machine_name: Str = "", machine_id: Str = "") -> T
   }
 }
 
-fn append_scrollback(scrollback: Mutex[Bytes], chunk: Bytes) uses sync {
-  if chunk.is_empty() { return }
-  let _ = scrollback.with(fn(var buf: Bytes) -> Int {
-    let combined = if buf.is_empty() { chunk } else { Bytes.join([buf, chunk], b"") }
-    if combined.len() > TERM_SCROLLBACK_MAX {
-      buf = combined[combined.len() - TERM_SCROLLBACK_MAX..combined.len()]
-    } else {
-      buf = combined
+/// Records output and wakes the viewers.
+fn (ts: TermSession) record(data: Bytes) uses sync {
+  if data.is_empty() { return }
+  ts.ring.with(fn(var r: TermRing) {
+    r.seq += 1
+    r.frames.push_back(TermFrame{seq: r.seq, data: data})
+    r.bytes += data.len()
+    while (r.bytes > TERM_RING_MAX || r.frames.len() > TERM_RING_FRAMES) && r.frames.len() > 1 {
+      match r.frames.pop_front() {
+        Some(old) => { r.bytes -= old.data.len() }
+        None => break
+      }
     }
-    0
+  })
+  ts.wake()
+}
+
+/// Output after frame `seq`, at most about `max` bytes of it (0: all of it).
+/// A seq this terminal has not reached is another terminal's: a gap, from the start.
+pub fn (ts: TermSession) output_after(seq: Int, max: Int = TERM_SEND_MAX) -> TermOutput uses sync {
+  ts.ring.with(fn(r: TermRing) -> TermOutput {
+    let first = match r.frames.front() {
+      Some(f) => f.seq
+      None => return TermOutput{seq: r.seq, gap: seq > r.seq}
+    }
+    let gap = seq > r.seq || seq > 0 && seq < first - 1
+    var i = if gap || seq < first { 0 } else { seq - first + 1 }
+    var parts: List[Bytes] = []
+    var n = 0
+    var last = if gap { 0 } else { seq }
+    while i < r.frames.len() {
+      let f = match r.frames.get(i) {
+        Some(x) => x
+        None => break
+      }
+      if max > 0 && n > 0 && n + f.data.len() > max { break }
+      parts.push(f.data)
+      n += f.data.len()
+      last = f.seq
+      i += 1
+    }
+    TermOutput{data: Bytes.join(parts, b""), seq: last, gap: gap}
   })
 }
 
-fn push_term_chunk(ts: TermSession, clock: Clock, data: Bytes) uses (clock, sync) {
-  if data.is_empty() { return }
-  append_scrollback(ts.scrollback, data)
-  let b64 = base64.encode(data)
-  let seq = ts.next_seq.add(1)
-  let now = clock.now().unix_millis()
-  let _ = ts.chunks.with(fn(var xs: List[TermChunk]) -> Int {
-    xs.push(TermChunk{seq: seq, data_b64: b64, ts_ms: now})
-    if xs.len() > TERM_MAX_CHUNKS {
-      xs = xs[xs.len() - TERM_MAX_CHUNKS..xs.len()]
-    }
-    0
+/// Wakes every viewer: there is output, or the terminal ended.
+fn (ts: TermSession) wake() uses sync {
+  ts.viewers.with(fn(m: Map[Int, Chan[()]]) {
+    for (_, ch) in m { let _ = ch.try_send(()) }
   })
+}
+
+/// A viewer's wake-ups, until unwatch. Watch before reading the output, so
+/// nothing printed in between is missed.
+pub fn (ts: TermSession) watch() -> (Int, Chan[()]) uses sync {
+  let id = ts.viewer_seq.add(1)
+  let ch: Chan[()] = Chan.new(1)
+  ts.viewers.with(fn(var m: Map[Int, Chan[()]]) { m.put(id, ch) })
+  (id, ch)
+}
+
+pub fn (ts: TermSession) unwatch(id: Int) uses sync {
+  ts.viewers.with(fn(var m: Map[Int, Chan[()]]) { let _ = m.remove(id) })
 }
 
 fn drain_pty_session(os: Os, ts: TermSession, audit_log: Str) uses (clock, fs, proc, sync) {
@@ -160,7 +223,7 @@ fn drain_pty_session(os: Os, ts: TermSession, audit_log: Str) uses (clock, fs, p
     match ts.p.read(8192) {
       Ok(Some(chunk)) => {
         if !chunk.is_empty() {
-          push_term_chunk(ts, os.clock, chunk)
+          ts.record(chunk)
         }
       }
       Ok(None) => break
@@ -170,6 +233,7 @@ fn drain_pty_session(os: Os, ts: TermSession, audit_log: Str) uses (clock, fs, p
   let code = ts.child.wait() ?? _ => 0
   ts.exit_code.set(code)
   ts.alive.set(false)
+  ts.wake()
   ts.p.close()
   append_term_audit(os.fs, os.clock, audit_log, "exited id=${ts.id} shell=${ts.shell} code=${code}")
 }
@@ -229,9 +293,9 @@ pub fn (mgr: TerminalManager) spawn(
     created_ms: now,
     p: p,
     child: ch,
-    scrollback: Mutex.new(b""),
-    chunks: Mutex.new([]),
-    next_seq: Atomic.new(0),
+    ring: Mutex.new(TermRing{}),
+    viewers: Mutex.new({}),
+    viewer_seq: Atomic.new(0),
   }
   let _ = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> Int { m.put(id, ts); 0 })
   let _ = mgr.spawn_ch.try_send(ts)
@@ -290,28 +354,6 @@ pub fn (mgr: TerminalManager) resize(id: Str, cols_in: Int, rows_in: Int) -> () 
   Ok(())
 }
 
-/// Snapshot scrollback (when `want_scrollback` is true) or return live chunks after `after_seq`.
-/// Returns `(scrollback_b64_opt, chunks, alive, exit_code, latest_seq)`.
-pub fn (mgr: TerminalManager) poll_output(id: Str, after_seq: Int, want_scrollback: Bool = false) -> (Str, List[TermChunk], Bool, Int, Int)? uses sync {
-  let ts = mgr.get(id) ?? return None
-  let cur_seq = ts.next_seq.get()
-  let is_alive = ts.alive.get()
-  let code = ts.exit_code.get()
-  if want_scrollback {
-    let sb_bytes = ts.scrollback.with(fn(b: Bytes) -> Bytes { b })
-    let sb_b64 = if !sb_bytes.is_empty() { base64.encode(sb_bytes) } else { "" }
-    return Some((sb_b64, [], is_alive, code, cur_seq))
-  }
-  let xs = ts.chunks.with(fn(all: List[TermChunk]) -> List[TermChunk] {
-    var out: List[TermChunk] = []
-    for c in all {
-      if c.seq > after_seq { out.push(c) }
-    }
-    out
-  })
-  Some(("", xs, is_alive, code, cur_seq))
-}
-
 pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, proc, sync) {
   let ts_opt = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> TermSession? {
     let found = m.get(id)
@@ -325,6 +367,7 @@ pub fn (mgr: TerminalManager) close(os: Os, id: Str) -> Bool uses (clock, fs, pr
       }
       ts.p.close()
       ts.alive.set(false)
+      ts.wake()
       append_term_audit(os.fs, os.clock, mgr.audit_log, "closed id=${id} shell=${ts.shell}")
       true
     }
@@ -341,4 +384,121 @@ pub fn (mgr: TerminalManager) close_all(os: Os) uses (clock, fs, proc, sync) {
   for id in ids {
     let _ = mgr.close(os, id)
   }
+}
+
+struct TermClientMsg {
+  kind as "type": Str = ""
+  cols: Int = 0
+  rows: Int = 0
+} derive Json
+
+/// How often a viewer is pinged, and how long it may be silent before its
+/// connection is given up. Proxies also close connections that say nothing.
+pub const TERM_PING: Duration = 20s
+pub const TERM_SILENCE: Duration = 60s
+
+/// Gives up on a connection that has not answered a ping for TERM_SILENCE.
+pub fn keep_ws_alive(clock: Clock, conn: websocket.WsConn) uses clock {
+  conn.set_read_deadline(clock, Some(clock.now() + TERM_SILENCE))
+  conn.on_pong(fn(_d: Bytes) uses clock { conn.set_read_deadline(clock, Some(clock.now() + TERM_SILENCE)) })
+}
+
+/// A frame as a viewer reads it: the last sequence number in it (8 bytes, big
+/// endian), then the output.
+fn term_ws_frame(o: TermOutput) -> Bytes {
+  var b = BytesBuilder.with_capacity(8 + o.data.len())
+  for i in 0..8 { b.write_byte(UInt8((o.seq >> (56 - 8 * i)) & 0xff)) }
+  b.write(o.data)
+  b.freeze()
+}
+
+/// Serves terminal `id` to one viewer until either side ends.
+///
+/// To the viewer: binary messages are output (term_ws_frame); text messages
+/// are JSON: {"type":"gap"} (the output that follows does not continue what
+/// was sent before), {"type":"live"} (the replay is over), {"type":"exit",
+/// "code"} and {"type":"gone"} (no such terminal). From the viewer: binary
+/// messages are input, {"type":"resize","cols","rows"} is its size.
+///
+/// `created`: when the viewer's terminal was opened (0: any). Ids start again
+/// with the daemon, so an id alone may name another terminal. `seq`: the last
+/// frame the viewer has drawn. `stop`: true when the server is stopping.
+pub fn serve_terminal_ws(clock: Clock, mgr: TerminalManager, conn: websocket.WsConn, id: Str, created: Int, seq: Int, stop: fn() -> Bool uses sync) uses (clock, net.dial, proc, sync) {
+  let found = match mgr.get(id) {
+    Some(x) => if created == 0 || created == x.created_ms { Some(x) } else { None }
+    None => None
+  }
+  let ts = match found {
+    Some(x) => x
+    None => {
+      conn.write_text("{\"type\":\"gone\"}").ignore_err("the viewer went away")
+      conn.close(1000, "no such terminal").ignore_err("closing")
+      return
+    }
+  }
+  keep_ws_alive(clock, conn)
+  let (vid, wake) = ts.watch()
+  defer { ts.unwatch(vid) }
+  let left = Atomic.new(false)
+  scope sc {
+    sc.spawn(fn() {
+      while true {
+        let m = conn.read() ?? _ => break
+        match m.kind {
+          websocket.Kind.Binary => { mgr.write_input(id, m.data).ignore_err("it exited: the viewer is told") }
+          websocket.Kind.Text => match json.decode[TermClientMsg](m.data) {
+            Ok(c) => if c.kind == "resize" { mgr.resize(id, c.cols, c.rows).ignore_err("it exited: the viewer is told") }
+            Err(_) => {}
+          }
+        }
+      }
+      left.set(true)
+      let _ = wake.try_send(())
+    })
+    var at = seq
+    var live = false
+    var last_ping = clock.now()
+    while !left.get() {
+      if stop() {
+        conn.close(1001, "server stopping").ignore_err("closing")
+        break
+      }
+      // Read before the output: a terminal that ends after this is seen on the next turn.
+      let alive = ts.alive.get()
+      let out = ts.output_after(at)
+      if out.gap {
+        if conn.write_text("{\"type\":\"gap\"}").is_err() { break }
+      }
+      at = out.seq
+      if !out.data.is_empty() {
+        if conn.write(websocket.Message{kind: websocket.Kind.Binary, data: term_ws_frame(out)}).is_err() { break }
+        continue
+      }
+      if !live {
+        live = true
+        if conn.write_text("{\"type\":\"live\"}").is_err() { break }
+      }
+      if !alive {
+        conn.write_text("{\"type\":\"exit\",\"code\":${ts.exit_code.get()}}").ignore_err("the viewer went away")
+        conn.close(1000, "exited").ignore_err("closing")
+        break
+      }
+      select {
+        _ = wake.recv() => {}
+        after 1s => {}
+      }
+      if clock.now() - last_ping >= TERM_PING {
+        last_ping = clock.now()
+        if conn.ping().is_err() { break }
+      }
+    }
+    // Ends the reader, which is waiting for the viewer.
+    conn.close(1000, "").ignore_err("closed already")
+  }
+}
+
+/// The terminal a viewer's WebSocket request asks for: (created, seq).
+pub fn term_ws_query(query: fn(Str) -> Str?) -> (Int, Int) {
+  let num = fn(k: Str) -> Int { Int.parse(query(k) ?? "") ?? 0 }
+  (num("created"), num("seq"))
 }

@@ -14,6 +14,11 @@ pub const WEB_INDEX_HTML: Str = embed("web/index.html")
 pub const WEB_APP_CSS: Str = embed("web/app.css")
 pub const WEB_APP_JS: Str = embed("web/app.js")
 pub const WEB_VENDOR_JS: Str = embed("web/vendor.js")
+/// The desktop terminal: xterm.js with its add-ons, and the code around it.
+/// The page loads them the first time a terminal is opened.
+pub const WEB_XTERM_JS: Str = embed("web/xterm.js")
+pub const WEB_XTERM_CSS: Str = embed("web/xterm.css")
+pub const WEB_TERM_JS: Str = embed("web/term.js")
 const DEFAULT_THEME_CSS: Str = embed("web/theme_default.css")
 const HXO_THEME_CSS: Str = embed("web/theme_hxo.css")
 /// The terminal's accent: Hxo cyan #00D2FF as a truecolor escape.
@@ -225,6 +230,9 @@ pub fn render_web_ui_html(rt: ambient.Ambient, cfg: HxoConfig, initial_sid: Str 
     ("css_v", ambient.jstr(asset_version(WEB_APP_CSS))),
     ("js_v", ambient.jstr(asset_version(WEB_APP_JS))),
     ("vendor_v", ambient.jstr(asset_version(WEB_VENDOR_JS))),
+    ("xterm_v", ambient.jstr(asset_version(WEB_XTERM_JS))),
+    ("xterm_css_v", ambient.jstr(asset_version(WEB_XTERM_CSS))),
+    ("term_v", ambient.jstr(asset_version(WEB_TERM_JS))),
   ])
   let tmpl = match template.parse_html("index", WEB_INDEX_HTML) {
     Ok(t) => t
