@@ -19,4 +19,4 @@ deleted; it is marked Superseded and points at the new one.
 - [permission-rules.md](permission-rules.md): what `permissions` rules match (each command of a shell line, worked-out paths), and that they bind subagents (Built).
 - [live-panels.md](live-panels.md): a plugin's own screen in the Web UI, sent as plain data and also shown on a hub (Built).
 - [hub-computers.md](hub-computers.md): how a hub names its computers, what a computer may answer, and requests that name none (Built).
-- [web-ui-terminal.md](web-ui-terminal.md): the Web UI's terminal: xterm.js over a WebSocket that resumes, how a hub carries it, the fallback, and why its odd parts are there (Built for desktop browsers; phones and surviving restarts proposed).
+- [web-ui-terminal.md](web-ui-terminal.md): the Web UI's terminal: xterm.js over a WebSocket that resumes, the host process that keeps shells across daemon restarts, how a hub carries it, touch, the fallback, and why its odd parts are there (Built; the host is off on Windows).

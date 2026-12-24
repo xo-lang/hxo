@@ -1377,25 +1377,22 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
 }
 .term-btn:hover { background: #30363d; }
 .term-btn.danger:hover { border-color: #f85149; color: #f85149; }
-.term-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: auto;
-  padding: 10px 14px;
-  outline: none;
-  cursor: text;
-  user-select: text;
-  -webkit-user-select: text;
-  -webkit-overflow-scrolling: touch;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  font-size: 13px;
-  line-height: 1.38;
-}
-/* The desktop terminal (web/term.js). The strip around xterm is still the
-   terminal to the pointer, so it keeps the text cursor. */
-.term-body.xt-host { padding: 0; overflow: hidden; line-height: normal; }
+.term-body { flex: 1; min-height: 0; overflow: hidden; }
+/* The terminal (web/term.js). The strip around xterm is still the terminal to
+   the pointer, so it keeps the text cursor. */
 .xt-pane { position: relative; width: 100%; height: 100%; padding: 6px 0 0 8px; box-sizing: border-box; cursor: text; }
+.xt-pane.touch { padding: 4px 0 0 4px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+/* The ends of a selection: a finger's width to press, a dot to see. */
+.xt-handle { position: absolute; z-index: 12; width: 40px; height: 40px; margin: -8px 0 0 -20px; touch-action: none; }
+.xt-handle::after { content: ''; position: absolute; left: 13px; top: 8px; width: 14px; height: 14px; border-radius: 50%; background: #58a6ff; }
+.xt-handle.start::after { border-top-right-radius: 0; left: 6px; }
+.xt-handle.end::after { border-top-left-radius: 0; left: 20px; }
+.xt-seltools { position: absolute; z-index: 13; top: 8px; left: 50%; transform: translateX(-50%); display: flex; border: 1px solid #30363d; border-radius: 9px; background: #161b22; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); overflow: hidden; }
+.xt-seltools.low { top: auto; bottom: 12px; }
+.xt-seltools button { padding: 11px 13px; border: 0; background: transparent; color: #e6edf3; font-size: 14px; white-space: nowrap; }
+.xt-seltools button + button { border-left: 1px solid #30363d; }
+.xt-seltools button:active { background: #30363d; }
+.xt-handle[hidden], .xt-seltools[hidden] { display: none; }
 .xt-surface { width: 100%; height: 100%; overflow: hidden; }
 .xt-follow {
   position: absolute;
@@ -1449,19 +1446,6 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
 .xt-menu button:hover:not(:disabled) { background: #30363d; }
 .xt-menu button:disabled { color: #6e7681; cursor: default; }
 .term-status.waiting { background: rgba(210, 153, 34, 0.16); color: #e3b341; }
-.term-screen {
-  margin: 0;
-  white-space: pre;
-  font: inherit;
-  color: inherit;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.term-cursor {
-  background: #e6edf3;
-  color: #0d1017;
-  border-radius: 1px;
-}
 .term-bar {
   display: flex;
   align-items: center;
@@ -1473,6 +1457,7 @@ body:not(.turn-running) .composer-stop-btn { display: none; }
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
+.term-bar[hidden] { display: none; }
 html.kb-open .term-bar { padding-bottom: 6px; }
 .term-bar-sep {
   width: 1px;

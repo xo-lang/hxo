@@ -279,7 +279,8 @@ fn term_ws_dial(o: Os, base: Str, p: Str, extra: Map[Str, Str] = {}) -> websocke
 /// Reads output until it has `want` (or 10 s pass, or the terminal is gone):
 /// (the output, the last frame's number, whether there was a gap).
 fn term_ws_until(o: Os, conn: websocket.WsConn, want: Str) -> (Str, Int, Bool) uses (clock, net.dial) {
-  conn.set_read_deadline(o.clock, Some(o.clock.now() + 10s))
+  // The person's own login shell answers, which a busy computer starts slowly.
+  conn.set_read_deadline(o.clock, Some(o.clock.now() + 40s))
   var out = ""
   var seq = 0
   var gap = false

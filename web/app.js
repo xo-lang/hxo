@@ -6667,7 +6667,7 @@ if (window.visualViewport) {
     if (!isNarrow()) return;
     const a = document.activeElement;
     const field = (n) => n && n.closest && n.closest('input, textarea, select, [contenteditable="true"]');
-    if (a && field(a) && !field(e.target) && !e.target.closest('.composer-box, .ui-dialog, .fp')) a.blur();
+    if (a && field(a) && !field(e.target) && !e.target.closest('.composer-box, .ui-dialog, .fp, .term-view')) a.blur();
   }, { passive: true });
   // Decided once per gesture (on its first move), not on every move.
   let verdict = null;
@@ -6817,263 +6817,7 @@ async function showInstallHelp() {
   });
 }
 
-// ---- Machines sidebar & zero-CDN VT100/ANSI interactive remote terminals ----
-const ANSI_16 = [
-  '#0d1017', '#f85149', '#3fb950', '#d29922', '#58a6ff', '#bc8cff', '#39c5cf', '#b1bac4',
-  '#6e7681', '#ff7b72', '#56d364', '#e3b341', '#79c0ff', '#d2a8ff', '#56d4dd', '#f0f6fc',
-];
-
-function ansi256Color(n) {
-  if (n < 0 || n > 255) return '';
-  if (n < 16) return ANSI_16[n];
-  if (n >= 232) {
-    const v = 8 + (n - 232) * 10;
-    return `rgb(${v},${v},${v})`;
-  }
-  const idx = n - 16;
-  const r = Math.floor(idx / 36);
-  const g = Math.floor((idx % 36) / 6);
-  const b = idx % 6;
-  const lv = [0, 95, 135, 175, 215, 255];
-  return `rgb(${lv[r]},${lv[g]},${lv[b]})`;
-}
-
-class MiniTerm {
-  constructor(cols, rows) {
-    this.cols = Math.max(10, cols || 80);
-    this.rows = Math.max(4, rows || 24);
-    this.scrollback = [];
-    this.maxScrollback = 800;
-    this.grid = this._makeGrid(this.cols, this.rows);
-    this.altSaved = null;
-    this.r = 0;
-    this.c = 0;
-    this.savedCursor = [0, 0];
-    this.showCursor = true;
-    this.attr = { fg: '', bg: '', bold: false, dim: false, italic: false, ul: false, inv: false };
-    this.state = 0; // 0=text, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC
-    this.csi = '';
-    this.decoder = new TextDecoder('utf-8', { fatal: false });
-  }
-  _blankCell() { return { ch: ' ', fg: '', bg: '', bold: false, dim: false, italic: false, ul: false, inv: false }; }
-  _makeRow(cols) { const row = new Array(cols); for (let i = 0; i < cols; i++) row[i] = this._blankCell(); return row; }
-  _makeGrid(cols, rows) { const g = new Array(rows); for (let i = 0; i < rows; i++) g[i] = this._makeRow(cols); return g; }
-  resize(cols, rows) {
-    const nc = Math.max(10, cols || 80);
-    const nr = Math.max(4, rows || 24);
-    if (nc === this.cols && nr === this.rows) return;
-    const ng = this._makeGrid(nc, nr);
-    const mr = Math.min(this.rows, nr);
-    const mc = Math.min(this.cols, nc);
-    for (let r = 0; r < mr; r++) {
-      for (let c = 0; c < mc; c++) ng[r][c] = this.grid[r][c];
-    }
-    this.grid = ng;
-    this.cols = nc;
-    this.rows = nr;
-    if (this.r >= nr) this.r = nr - 1;
-    if (this.c >= nc) this.c = nc - 1;
-  }
-  _scrollUp() {
-    const top = this.grid.shift();
-    if (!this.altSaved) {
-      this.scrollback.push(top);
-      if (this.scrollback.length > this.maxScrollback) this.scrollback.shift();
-    }
-    this.grid.push(this._makeRow(this.cols));
-  }
-  _newline() {
-    if (this.r + 1 >= this.rows) this._scrollUp();
-    else this.r++;
-  }
-  _putChar(ch) {
-    if (this.c >= this.cols) {
-      this.c = 0;
-      this._newline();
-    }
-    const a = this.attr;
-    this.grid[this.r][this.c] = { ch, fg: a.fg, bg: a.bg, bold: a.bold, dim: a.dim, italic: a.italic, ul: a.ul, inv: a.inv };
-    this.c++;
-  }
-  writeBytes(bytes) {
-    const text = this.decoder.decode(bytes, { stream: true });
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const code = text.charCodeAt(i);
-      if (this.state === 0) {
-        if (code === 0x1b) { this.state = 1; continue; }
-        if (code === 0x0d) { this.c = 0; continue; }
-        if (code === 0x0a || code === 0x0b || code === 0x0c) { this._newline(); continue; }
-        if (code === 0x08) { if (this.c > 0) this.c--; continue; }
-        if (code === 0x09) { const next = (Math.floor(this.c / 8) + 1) * 8; this.c = Math.min(this.cols - 1, next); continue; }
-        if (code < 0x20 || code === 0x7f) continue;
-        this._putChar(ch);
-      } else if (this.state === 1) {
-        if (ch === '[') { this.state = 2; this.csi = ''; }
-        else if (ch === ']') { this.state = 3; }
-        else if (ch === '7') { this.savedCursor = [this.r, this.c]; this.state = 0; }
-        else if (ch === '8') { this.r = Math.min(this.rows - 1, this.savedCursor[0]); this.c = Math.min(this.cols - 1, this.savedCursor[1]); this.state = 0; }
-        else if (ch === 'c') { this.grid = this._makeGrid(this.cols, this.rows); this.r = 0; this.c = 0; this.state = 0; }
-        else { this.state = 0; }
-      } else if (this.state === 2) {
-        if (code >= 0x40 && code <= 0x7e) {
-          this._execCsi(this.csi, ch);
-          this.state = 0;
-        } else {
-          this.csi += ch;
-        }
-      } else if (this.state === 3) {
-        if (code === 0x07) this.state = 0;
-        else if (code === 0x1b) this.state = 4;
-      } else if (this.state === 4) {
-        this.state = 0;
-      }
-    }
-  }
-  _execCsi(raw, cmd) {
-    const priv = raw.startsWith('?');
-    const clean = priv ? raw.slice(1) : raw;
-    const nums = clean === '' ? [] : clean.split(';').map((x) => parseInt(x, 10) || 0);
-    const n1 = nums[0] || 1;
-    if (priv) {
-      if (cmd === 'h' || cmd === 'l') {
-        const on = cmd === 'h';
-        for (const p of nums) {
-          if (p === 25) this.showCursor = on;
-          else if (p === 1049 || p === 47) {
-            if (on && !this.altSaved) {
-              this.altSaved = { grid: this.grid, r: this.r, c: this.c };
-              this.grid = this._makeGrid(this.cols, this.rows);
-              this.r = 0; this.c = 0;
-            } else if (!on && this.altSaved) {
-              this.grid = this.altSaved.grid;
-              this.r = Math.min(this.rows - 1, this.altSaved.r);
-              this.c = Math.min(this.cols - 1, this.altSaved.c);
-              this.altSaved = null;
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (cmd === 'A') this.r = Math.max(0, this.r - n1);
-    else if (cmd === 'B') this.r = Math.min(this.rows - 1, this.r + n1);
-    else if (cmd === 'C') this.c = Math.min(this.cols - 1, this.c + n1);
-    else if (cmd === 'D') this.c = Math.max(0, this.c - n1);
-    else if (cmd === 'G') this.c = Math.max(0, Math.min(this.cols - 1, (nums[0] || 1) - 1));
-    else if (cmd === 'd') this.r = Math.max(0, Math.min(this.rows - 1, (nums[0] || 1) - 1));
-    else if (cmd === 'H' || cmd === 'f') {
-      this.r = Math.max(0, Math.min(this.rows - 1, (nums[0] || 1) - 1));
-      this.c = Math.max(0, Math.min(this.cols - 1, (nums[1] || 1) - 1));
-    } else if (cmd === 'J') {
-      const m = nums[0] || 0;
-      if (m === 2 || m === 3) {
-        this.grid = this._makeGrid(this.cols, this.rows);
-        if (m === 3) this.scrollback = [];
-      } else if (m === 0) {
-        for (let c = this.c; c < this.cols; c++) this.grid[this.r][c] = this._blankCell();
-        for (let r = this.r + 1; r < this.rows; r++) this.grid[r] = this._makeRow(this.cols);
-      } else if (m === 1) {
-        for (let r = 0; r < this.r; r++) this.grid[r] = this._makeRow(this.cols);
-        for (let c = 0; c <= this.c; c++) this.grid[this.r][c] = this._blankCell();
-      }
-    } else if (cmd === 'K') {
-      const m = nums[0] || 0;
-      if (m === 0) { for (let c = this.c; c < this.cols; c++) this.grid[this.r][c] = this._blankCell(); }
-      else if (m === 1) { for (let c = 0; c <= this.c; c++) this.grid[this.r][c] = this._blankCell(); }
-      else if (m === 2) { this.grid[this.r] = this._makeRow(this.cols); }
-    } else if (cmd === 'P') {
-      const row = this.grid[this.r];
-      row.splice(this.c, n1);
-      while (row.length < this.cols) row.push(this._blankCell());
-    } else if (cmd === '@') {
-      const row = this.grid[this.r];
-      for (let i = 0; i < n1; i++) row.splice(this.c, 0, this._blankCell());
-      if (row.length > this.cols) row.length = this.cols;
-    } else if (cmd === 's') {
-      this.savedCursor = [this.r, this.c];
-    } else if (cmd === 'u') {
-      this.r = Math.min(this.rows - 1, this.savedCursor[0]);
-      this.c = Math.min(this.cols - 1, this.savedCursor[1]);
-    } else if (cmd === 'm') {
-      const ps = nums.length ? nums : [0];
-      for (let i = 0; i < ps.length; i++) {
-        const p = ps[i];
-        if (p === 0) this.attr = { fg: '', bg: '', bold: false, dim: false, italic: false, ul: false, inv: false };
-        else if (p === 1) this.attr.bold = true;
-        else if (p === 2) this.attr.dim = true;
-        else if (p === 3) this.attr.italic = true;
-        else if (p === 4) this.attr.ul = true;
-        else if (p === 7) this.attr.inv = true;
-        else if (p === 22) { this.attr.bold = false; this.attr.dim = false; }
-        else if (p === 23) this.attr.italic = false;
-        else if (p === 24) this.attr.ul = false;
-        else if (p === 27) this.attr.inv = false;
-        else if (p >= 30 && p <= 37) this.attr.fg = ANSI_16[p - 30];
-        else if (p === 39) this.attr.fg = '';
-        else if (p >= 40 && p <= 47) this.attr.bg = ANSI_16[p - 40];
-        else if (p === 49) this.attr.bg = '';
-        else if (p >= 90 && p <= 97) this.attr.fg = ANSI_16[p - 90 + 8];
-        else if (p >= 100 && p <= 107) this.attr.bg = ANSI_16[p - 100 + 8];
-        else if ((p === 38 || p === 48) && i + 1 < ps.length) {
-          const isFg = p === 38;
-          if (ps[i + 1] === 5 && i + 2 < ps.length) {
-            const col = ansi256Color(ps[i + 2]);
-            if (isFg) this.attr.fg = col; else this.attr.bg = col;
-            i += 2;
-          } else if (ps[i + 1] === 2 && i + 4 < ps.length) {
-            const col = `rgb(${ps[i + 2]},${ps[i + 3]},${ps[i + 4]})`;
-            if (isFg) this.attr.fg = col; else this.attr.bg = col;
-            i += 4;
-          }
-        }
-      }
-    }
-  }
-  _rowHtml(row, cursorCol) {
-    let end = row.length - 1;
-    while (end >= 0 && end !== cursorCol && row[end].ch === ' ' && !row[end].bg && !row[end].inv) end--;
-    let out = '';
-    for (let c = 0; c <= end; c++) {
-      const cell = row[c];
-      const ch = esc(cell.ch);
-      const isCur = c === cursorCol;
-      let st = '';
-      const fg = cell.inv ? (cell.bg || '#0d1017') : cell.fg;
-      const bg = cell.inv ? (cell.fg || '#e6edf3') : cell.bg;
-      if (fg && !isCur) st += `color:${fg};`;
-      if (bg && !isCur) st += `background:${bg};`;
-      if (cell.bold) st += 'font-weight:700;';
-      if (cell.dim) st += 'opacity:0.65;';
-      if (cell.italic) st += 'font-style:italic;';
-      if (cell.ul) st += 'text-decoration:underline;';
-      if (isCur) out += `<span class="term-cursor">${ch}</span>`;
-      else if (st) out += `<span style="${st}">${ch}</span>`;
-      else out += ch;
-    }
-    return out;
-  }
-  renderHtml() {
-    const lines = [];
-    if (!this.altSaved) {
-      for (const row of this.scrollback) lines.push(this._rowHtml(row, -1));
-    }
-    for (let r = 0; r < this.rows; r++) {
-      const curCol = (this.showCursor && r === this.r) ? this.c : -1;
-      lines.push(this._rowHtml(this.grid[r], curCol));
-    }
-    return lines.join('\n');
-  }
-}
-
-let termES = null;
-let termEmu = null;
-let termRO = null;
-let termRaf = 0;
-let termResizeTimer = null;
-let termCleanupVV = null;
-let termCleanupSel = null;
-
+// ---- Machines sidebar and terminals ----
 function MachinesSection() {
   const isHub = isHubSig.value;
   const onlineMs = isHub
@@ -7166,12 +6910,6 @@ async function closeTerminal(t, ev) {
 
 function hideTerminalView(restoreChat = false) {
   closeXterm();
-  if (termES) { termES.close(); termES = null; }
-  if (termRO) { termRO.disconnect(); termRO = null; }
-  if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
-  if (termCleanupSel) { termCleanupSel(); termCleanupSel = null; }
-  if (termRaf) { cancelAnimationFrame(termRaf); termRaf = 0; }
-  clearTimeout(termResizeTimer);
   activeTermSig.value = null;
   const tv = el('term-view');
   if (tv) { tv.hidden = true; tv.innerHTML = ''; }
@@ -7182,14 +6920,7 @@ function hideTerminalView(restoreChat = false) {
   }
 }
 
-function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-// Input by POST (phones, and computers without the WebSocket): one request at
+// Input by POST (computers without the WebSocket): one request at
 // a time for each terminal, with what was typed meanwhile in the next, so keys
 // arrive in the order they were pressed.
 const termPosts = new Map();
@@ -7211,57 +6942,12 @@ async function postTermInput(t, bytes) {
   termPosts.delete(key);
 }
 
-function sendTermInput(t, str) {
-  if (str) postTermInput(t, new TextEncoder().encode(str));
-}
-
 function postTermSize(t, cols, rows) {
   return api(`/terminals/${encodeURIComponent(t.id)}/resize${termQueryFor(t)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ cols, rows }),
   });
-}
-
-function mapTermSpecialKey(e) {
-  if (e.metaKey) return null;
-  if (e.ctrlKey && !e.altKey) {
-    const k = e.key.toLowerCase();
-    // Let Ctrl+V / Ctrl+Shift+V paste via the native paste event.
-    if (k === 'v') return null;
-    // Let Ctrl+C copy when text is selected; otherwise send ETX (\x03).
-    if (k === 'c') {
-      const sel = window.getSelection ? window.getSelection().toString() : '';
-      if (sel) return null;
-      return '\x03';
-    }
-    if (e.shiftKey) return null;
-    if (k.length === 1 && k >= 'a' && k <= 'z') {
-      return String.fromCharCode(k.charCodeAt(0) - 96);
-    }
-    if (k === '[') return '\x1b';
-    if (k === '\\') return '\x1c';
-    if (k === ']') return '\x1d';
-    return null;
-  }
-  if (e.key === 'Enter') return '\r';
-  if (e.key === 'Backspace') return '\x7f';
-  if (e.key === 'Tab') return '\t';
-  if (e.key === 'Escape') return '\x1b';
-  if (e.key === 'ArrowUp') return '\x1b[A';
-  if (e.key === 'ArrowDown') return '\x1b[B';
-  if (e.key === 'ArrowRight') return '\x1b[C';
-  if (e.key === 'ArrowLeft') return '\x1b[D';
-  if (e.key === 'Home') return '\x1b[H';
-  if (e.key === 'End') return '\x1b[F';
-  if (e.key === 'Delete') return '\x1b[3~';
-  if (e.key === 'PageUp') return '\x1b[5~';
-  if (e.key === 'PageDown') return '\x1b[6~';
-  return null;
-}
-
-function normalizePastedTermText(txt) {
-  return String(txt || '').replace(/\r\n/g, '\r').replace(/\n/g, '\r');
 }
 
 async function copyTextWithFallback(txt) {
@@ -7286,17 +6972,7 @@ async function copyTextWithFallback(txt) {
   }
 }
 
-// Desktop browsers draw terminals with xterm.js (web/term.js). Touch screens
-// keep MiniTerm, whose text the phone can select. For trying the other one:
-// localStorage hxo-term = 'xterm' or 'mini'.
-let termAssetsFailed = false;
-function useXterm() {
-  let want = '';
-  try { want = localStorage.getItem('hxo-term') || ''; } catch (_) {}
-  if (termAssetsFailed || want === 'mini') return false;
-  return want === 'xterm' || !matchMedia('(pointer: coarse)').matches;
-}
-
+// xterm.js and web/term.js, which draw terminals: loaded with the first one.
 let termAssets = null;
 function loadTermAssets() {
   if (termAssets) return termAssets;
@@ -7309,6 +6985,7 @@ function loadTermAssets() {
     add('link', { rel: 'stylesheet', href: css }),
     add('script', { src: xterm }).then(() => add('script', { src: term })),
   ]);
+  termAssets.catch(() => { termAssets = null; }); // the next terminal tries again
   return termAssets;
 }
 
@@ -7323,16 +7000,17 @@ function closeXterm() {
 async function openXterm(t) {
   const shown = activeTermSig.value;
   const host = el('term-body');
-  host.className = 'term-body xt-host';
-  host.innerHTML = '';
-  el('term-bar').remove();
-  el('term-input').remove();
+  // A touch screen types in a text box of the page's own, with a bar of the
+  // keys its keyboard lacks (web/term.js, typeFrom and touchControls).
+  const touch = matchMedia('(pointer: coarse)').matches;
+  const bar = el('term-bar');
+  bar.hidden = !touch;
+  if (!touch) el('term-input').remove();
   try {
     await loadTermAssets();
   } catch (_) {
     // A page older than the server asks for files it no longer has.
-    termAssetsFailed = true;
-    if (activeTermSig.value === shown) openTerminalView(t);
+    if (activeTermSig.value === shown) host.textContent = 'The terminal could not be loaded. Reload the page to try again.';
     return;
   }
   if (activeTermSig.value !== shown) return; // another view was opened meanwhile
@@ -7347,20 +7025,48 @@ async function openXterm(t) {
     streamUrl: (seq) => `${base}/stream${q('after', seq)}`,
     post: (what, body) => (what === 'input' ? postTermInput(t, body) : postTermSize(t, body.cols, body.rows)),
     copy: copyTextWithFallback,
+    input: touch ? el('term-input') : null,
     onSize: (cols, rows) => { termLastSize = { cols, rows }; },
     onState: (s) => state(s, s === 'running' ? 'alive' : 'waiting'),
     onExit: (code) => { state(`exited (${code})`, 'exited'); loadTerminals(); },
     onGone: () => { state('closed', 'exited'); loadTerminals(); },
+  });
+  if (touch) bindTermBar(bar, xtermView);
+}
+
+// The key bar. A press must not take the focus, or the keyboard would close.
+function bindTermBar(bar, view) {
+  const copyKey = el('tk-copy');
+  const actions = {
+    'tk-copy': async () => {
+      if (!(await copyTextWithFallback(view.copyText()))) return;
+      copyKey.textContent = 'Copied';
+      setTimeout(() => { copyKey.textContent = 'Copy'; }, 1200);
+    },
+    'tk-paste': () => view.paste(),
+    'tk-kbd': () => {
+      const input = el('term-input');
+      if (document.activeElement === input) input.blur(); else view.focus();
+    },
+  };
+  bar.querySelectorAll('button').forEach((btn) => {
+    const act = actions[btn.id] || (() => view.key(btn.dataset.key));
+    let from = null;
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+    btn.addEventListener('touchstart', (e) => { from = e.touches[0]; }, { passive: true });
+    btn.addEventListener('touchend', (e) => {
+      e.preventDefault();
+      const to = e.changedTouches[0];
+      // A swipe scrolls the bar.
+      if (from && Math.hypot(to.clientX - from.clientX, to.clientY - from.clientY) <= 12) act();
+    });
+    btn.addEventListener('click', act);
   });
 }
 
 function openTerminalView(t) {
   hideMachineView();
   closeNarrowOverlays();
-  if (termES) { termES.close(); termES = null; }
-  if (termRO) { termRO.disconnect(); termRO = null; }
-  if (termCleanupVV) { termCleanupVV(); termCleanupVV = null; }
-  if (termCleanupSel) { termCleanupSel(); termCleanupSel = null; }
   closeXterm();
   activeTermSig.value = { ...t };
   const mp = el('main-pane');
@@ -7382,302 +7088,27 @@ function openTerminalView(t) {
         `<button class="term-btn danger" id="term-close-btn">Close Terminal</button>` +
       `</div>` +
     `</div>` +
-    `<div id="term-body" class="term-body"><pre id="term-screen" class="term-screen"></pre></div>` +
-    `<div class="term-bar" id="term-bar">` +
-      `<button type="button" class="term-key" id="tk-copy" title="Copy selection or visible output">Copy</button>` +
+    `<div id="term-body" class="term-body"></div>` +
+    `<div class="term-bar" id="term-bar" hidden>` +
+      `<button type="button" class="term-key" id="tk-copy" title="Copy the selection, or what is on screen">Copy</button>` +
       `<button type="button" class="term-key" id="tk-paste" title="Paste from clipboard">Paste</button>` +
       `<span class="term-bar-sep"></span>` +
-      `<button type="button" class="term-key" data-seq="ctrl-c" title="Send Ctrl+C">Ctrl+C</button>` +
-      `<button type="button" class="term-key" data-seq="esc" title="Send Escape">Esc</button>` +
-      `<button type="button" class="term-key" data-seq="tab" title="Send Tab">Tab</button>` +
+      `<button type="button" class="term-key" data-key="Ctrl+C" title="Send Ctrl+C">Ctrl+C</button>` +
+      `<button type="button" class="term-key" data-key="Escape" title="Send Escape">Esc</button>` +
+      `<button type="button" class="term-key" data-key="Tab" title="Send Tab">Tab</button>` +
       `<span class="term-bar-sep"></span>` +
-      `<button type="button" class="term-key" data-seq="up" aria-label="Up arrow">↑</button>` +
-      `<button type="button" class="term-key" data-seq="down" aria-label="Down arrow">↓</button>` +
-      `<button type="button" class="term-key" data-seq="left" aria-label="Left arrow">←</button>` +
-      `<button type="button" class="term-key" data-seq="right" aria-label="Right arrow">→</button>` +
+      `<button type="button" class="term-key" data-key="ArrowUp" aria-label="Up arrow">↑</button>` +
+      `<button type="button" class="term-key" data-key="ArrowDown" aria-label="Down arrow">↓</button>` +
+      `<button type="button" class="term-key" data-key="ArrowLeft" aria-label="Left arrow">←</button>` +
+      `<button type="button" class="term-key" data-key="ArrowRight" aria-label="Right arrow">→</button>` +
       `<span class="term-bar-sep"></span>` +
-      `<button type="button" class="term-key" id="tk-kbd" title="Open keyboard">⌨</button>` +
+      `<button type="button" class="term-key" id="tk-kbd" title="Show or hide the keyboard">⌨</button>` +
     `</div>`;
 
   el('term-back-btn').onclick = () => hideTerminalView(true);
   el('term-close-btn').onclick = () => closeTerminal(t);
 
-  if (useXterm()) { openXterm(t); return; }
-
-  const inputEl = el('term-input');
-  const body = el('term-body');
-  const screen = el('term-screen');
-  termEmu = new MiniTerm(t.cols || 100, t.rows || 30);
-
-  // Keep a single sentinel space in the textarea so mobile Backspace always
-  // triggers beforeinput/input even when no characters were typed yet.
-  const SENTINEL = ' ';
-  const resetInput = () => {
-    if (!inputEl) return;
-    inputEl.value = SENTINEL;
-    try { inputEl.setSelectionRange(SENTINEL.length, SENTINEL.length); } catch (_) {}
-  };
-  const focusInput = () => {
-    if (!inputEl) return;
-    resetInput();
-    try { inputEl.focus({ preventScroll: true }); } catch (_) { inputEl.focus(); }
-  };
-  resetInput();
-
-  const isTermTextSelected = () => {
-    if (!window.getSelection) return false;
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.toString()) return false;
-    return !!(body && (body.contains(sel.anchorNode) || body.contains(sel.focusNode)));
-  };
-
-  let dirtyWhileSelected = false;
-  const flushRender = () => {
-    termRaf = 0;
-    if (!termEmu || !screen) return;
-    // Do not replace DOM nodes while the user is selecting text (preserves iOS/Android copy menu).
-    if (isTermTextSelected()) {
-      dirtyWhileSelected = true;
-      return;
-    }
-    dirtyWhileSelected = false;
-    screen.innerHTML = termEmu.renderHtml();
-    body.scrollTop = body.scrollHeight;
-  };
-  const scheduleRender = () => {
-    if (!termRaf) termRaf = requestAnimationFrame(flushRender);
-  };
-  const onSelectionChange = () => {
-    if (dirtyWhileSelected && !isTermTextSelected()) {
-      dirtyWhileSelected = false;
-      scheduleRender();
-    }
-  };
-  document.addEventListener('selectionchange', onSelectionChange);
-  termCleanupSel = () => document.removeEventListener('selectionchange', onSelectionChange);
-
-  let composing = false;
-  let handledBeforeInput = false;
-
-  inputEl.addEventListener('compositionstart', () => { composing = true; });
-  inputEl.addEventListener('compositionend', () => {
-    composing = false;
-    let val = inputEl.value;
-    if (val.startsWith(SENTINEL)) val = val.slice(SENTINEL.length);
-    if (val) sendTermInput(t, normalizePastedTermText(val));
-    resetInput();
-  });
-
-  inputEl.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    const seq = mapTermSpecialKey(e);
-    if (seq !== null) {
-      e.preventDefault();
-      sendTermInput(t, seq);
-      resetInput();
-    }
-  });
-
-  inputEl.addEventListener('beforeinput', (e) => {
-    handledBeforeInput = false;
-    if (composing) return;
-    if (e.inputType === 'deleteContentBackward') {
-      e.preventDefault();
-      handledBeforeInput = true;
-      sendTermInput(t, '\x7f');
-      resetInput();
-      return;
-    }
-    if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') {
-      e.preventDefault();
-      handledBeforeInput = true;
-      sendTermInput(t, '\r');
-      resetInput();
-      return;
-    }
-  });
-
-  inputEl.addEventListener('input', () => {
-    if (composing) return;
-    if (handledBeforeInput) {
-      handledBeforeInput = false;
-      resetInput();
-      return;
-    }
-    let val = inputEl.value;
-    if (val === '') {
-      // Backspace deleted the sentinel space on browsers that skip beforeinput.
-      sendTermInput(t, '\x7f');
-      resetInput();
-      return;
-    }
-    if (val.startsWith(SENTINEL)) val = val.slice(SENTINEL.length);
-    if (val) sendTermInput(t, normalizePastedTermText(val));
-    resetInput();
-  });
-
-  inputEl.addEventListener('paste', (e) => {
-    const txt = (e.clipboardData || window.clipboardData).getData('text');
-    if (txt) {
-      e.preventDefault();
-      sendTermInput(t, normalizePastedTermText(txt));
-      resetInput();
-    }
-  });
-
-  // Focus the real textarea on a short tap/click unless the user is selecting text
-  // or long-pressing (iOS/Android long-press opens the native selection/Copy menu).
-  let downX = 0;
-  let downY = 0;
-  let downAt = 0;
-  body.addEventListener('pointerdown', (e) => {
-    downX = e.clientX;
-    downY = e.clientY;
-    downAt = Date.now();
-  });
-  body.addEventListener('click', (e) => {
-    const dx = Math.abs(e.clientX - downX);
-    const dy = Math.abs(e.clientY - downY);
-    const dt = Date.now() - downAt;
-    if (!isTermTextSelected() && dx < 8 && dy < 8 && dt < 350) {
-      focusInput();
-    }
-  });
-
-  // Accessory bar: prevent focus loss on BOTH touchstart and mousedown so the
-  // iOS virtual keyboard stays up when tapping keys like Ctrl+C, Copy, Paste.
-  const bar = el('term-bar');
-  const seqMap = {
-    'ctrl-c': '\x03',
-    'esc': '\x1b',
-    'tab': '\t',
-    'up': '\x1b[A',
-    'down': '\x1b[B',
-    'left': '\x1b[D',
-    'right': '\x1b[C',
-  };
-  const bindTermKey = (btn, handler) => {
-    if (!btn) return;
-    let tx = 0;
-    let ty = 0;
-    let lastTouchAt = 0;
-    btn.addEventListener('mousedown', (e) => e.preventDefault());
-    btn.addEventListener('touchstart', (e) => {
-      if (e.touches && e.touches[0]) {
-        tx = e.touches[0].clientX;
-        ty = e.touches[0].clientY;
-      }
-      e.preventDefault();
-    }, { passive: false });
-    btn.addEventListener('touchend', (e) => {
-      e.preventDefault();
-      const ct = e.changedTouches && e.changedTouches[0];
-      if (ct && (Math.abs(ct.clientX - tx) > 12 || Math.abs(ct.clientY - ty) > 12)) return;
-      lastTouchAt = Date.now();
-      handler();
-    }, { passive: false });
-    btn.addEventListener('click', (e) => {
-      if (Date.now() - lastTouchAt < 500) {
-        e.preventDefault();
-        return;
-      }
-      handler();
-    });
-  };
-  bar.querySelectorAll('[data-seq]').forEach((btn) => {
-    bindTermKey(btn, () => {
-      const seq = seqMap[btn.getAttribute('data-seq')];
-      if (seq) sendTermInput(t, seq);
-      if (document.activeElement !== inputEl) focusInput();
-    });
-  });
-  bindTermKey(el('tk-kbd'), () => focusInput());
-  bindTermKey(el('tk-copy'), async () => {
-    const sel = window.getSelection ? window.getSelection().toString() : '';
-    const txt = sel || (screen ? screen.innerText.replace(/\n+$/, '') : '');
-    const ok = await copyTextWithFallback(txt);
-    const btn = el('tk-copy');
-    if (btn && ok) {
-      btn.textContent = 'Copied';
-      setTimeout(() => { if (el('tk-copy')) el('tk-copy').textContent = 'Copy'; }, 1200);
-    }
-  });
-  bindTermKey(el('tk-paste'), async () => {
-    if (navigator.clipboard && navigator.clipboard.readText) {
-      try {
-        const txt = await navigator.clipboard.readText();
-        if (txt) {
-          sendTermInput(t, normalizePastedTermText(txt));
-          return;
-        }
-      } catch (_) {}
-    }
-    if (document.activeElement !== inputEl) focusInput();
-  });
-
-  focusInput();
-
-  // Measure monospace cell dimensions and sync PTY size via ResizeObserver.
-  const measureAndResize = () => {
-    const probe = document.createElement('span');
-    probe.textContent = 'MMMMMMMMMM';
-    probe.style.cssText = 'position:absolute;visibility:hidden;font:inherit;white-space:pre;';
-    body.appendChild(probe);
-    const rect = probe.getBoundingClientRect();
-    probe.remove();
-    const cw = (rect.width / 10) || 8;
-    const ch = rect.height || 18;
-    const cols = Math.max(20, Math.floor((body.clientWidth - 28) / cw));
-    const rows = Math.max(8, Math.floor((body.clientHeight - 20) / ch));
-    if (termEmu && (cols !== termEmu.cols || rows !== termEmu.rows)) {
-      termEmu.resize(cols, rows);
-      scheduleRender();
-      clearTimeout(termResizeTimer);
-      termResizeTimer = setTimeout(() => {
-        postTermSize(t, cols, rows);
-      }, 120);
-    }
-  };
-  if (typeof ResizeObserver !== 'undefined') {
-    termRO = new ResizeObserver(measureAndResize);
-    termRO.observe(body);
-  }
-  if (window.visualViewport) {
-    const onVV = () => {
-      requestAnimationFrame(() => {
-        if (!el('term-body')) return;
-        measureAndResize();
-        body.scrollTop = body.scrollHeight;
-      });
-    };
-    window.visualViewport.addEventListener('resize', onVV);
-    termCleanupVV = () => {
-      window.visualViewport.removeEventListener('resize', onVV);
-    };
-  }
-  setTimeout(measureAndResize, 40);
-
-  // Connect SSE output stream (scrollback replay + live chunks + exit).
-  const es = new EventSource(`/terminals/${encodeURIComponent(t.id)}/stream${termQueryFor(t)}`);
-  termES = es;
-  es.addEventListener('data', (ev) => {
-    try {
-      const msg = JSON.parse(ev.data);
-      if (msg && msg.b64 && termEmu) {
-        termEmu.writeBytes(b64ToBytes(msg.b64));
-        scheduleRender();
-      }
-    } catch (_) {}
-  });
-  es.addEventListener('exit', (ev) => {
-    let code = 0;
-    try { code = JSON.parse(ev.data).code || 0; } catch (_) {}
-    const pill = el('term-status-pill');
-    if (pill) { pill.className = 'term-status exited'; pill.textContent = `exited (${code})`; }
-    es.close();
-    if (termES === es) termES = null;
-    loadTerminals();
-  });
+  openXterm(t);
 }
 
 function fmtUptime(secs) {

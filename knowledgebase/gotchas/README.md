@@ -14,3 +14,4 @@ cause, the fix, and `Observed: YYYY-MM-DD` (it happened) or `Anticipated`
 - [mcp-connected-terminals-run-their-own-servers.md](mcp-connected-terminals-run-their-own-servers.md): `connection: connected` publishes a terminal's sessions to the daemon but the terminal still runs them, with its own MCP servers.
 - [str-slice-inside-a-character.md](str-slice-inside-a-character.md): `s[0..n]` inside a character faults and ends the process; cut with `clip_utf8`.
 - [std-fs-helpers-in-real-tests.md](std-fs-helpers-in-real-tests.md): before xo 0.65.3, `write_atomic` and `path.eval_symlinks` fail under `xo test --real`; run the tests with 0.65.3 or newer.
+- [terminal-emulated-phone-draws-too-big.md](terminal-emulated-phone-draws-too-big.md): Chromium's emulated 3x screen makes the terminal's text huge or blank; a true scale factor or WebKit shows what a phone does.

@@ -62,6 +62,13 @@ check('a wrapped sentence is joined', T.cleanCopy('  The quick brown fox jumps o
 check('a list keeps its lines', T.cleanCopy('- one\n- two'), '- one\n- two');
 check('a prompt marker goes', T.cleanCopy('$ make test'), 'make test');
 
+// ---- touch ----
+check('the link under a finger', T.linkAt('see https://a.io/x(1). ok', 10), 'https://a.io/x(1)');
+check('a bracket around a link is not in it', T.linkAt('(https://a.io/x), ok', 5), 'https://a.io/x');
+check('beside a link', T.linkAt('see https://a.io ok', 1), null);
+check('the word under a finger', T.wordAt('ls  foo/bar.txt  x', 6), [4, 11]);
+check('a blank', T.wordAt('ls  foo', 2), [2, 1]);
+
 // ---- the connection ----
 function rig() {
   const log = [];
@@ -110,7 +117,16 @@ function rig() {
   b.onmessage({ data: '{"type":"exit","code":3}' });
   check('the output, once each', log, ['running', 'data hello', 'reconnecting', 'running', 'gap', 'data more', 'exit 3']);
   drop(b);
+  c.renew();
+  check('an ended terminal is not renewed', env.sockets.length, 2);
   check('an ended terminal does not reconnect', timers.length, 0);
+}
+{
+  const { c, env, frame, accept, timers } = rig();
+  accept(env.sockets[0]);
+  env.sockets[0].onmessage(frame(5, 'x'));
+  c.renew();
+  check('a phone that slept goes on from the last frame', [env.sockets.length, env.sockets[1].url, env.sockets[0].readyState, timers.length], [2, 'ws:5', 3, 0]);
 }
 {
   const { c, env, log, drop } = rig();

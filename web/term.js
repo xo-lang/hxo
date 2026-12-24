@@ -1,4 +1,4 @@
-// The Web UI's terminal on desktop browsers: xterm.js, a WebSocket to the
+// The Web UI's terminal: xterm.js, a WebSocket to the
 // computer it runs on, and the fixes that make it feel right. Loaded with
 // web/xterm.js the first time a terminal is opened (loadTermAssets, app.js).
 // Design: knowledgebase/designs/web-ui-terminal.md. Tests: scripts/term_test.js.
@@ -611,6 +611,16 @@ class Connection {
     else if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(this.size));
   }
 
+  // The page was put to sleep: a phone may have dropped the socket without a
+  // word, so a new one goes on from the last frame.
+  renew() {
+    if (this.ended || !this.ws || !this.opened) return;
+    const ws = this.ws;
+    this.ws = null;
+    ws.close();
+    this.connect();
+  }
+
   // The page is back (shown again, online): do not wait out the delay.
   wake() {
     if (this.timer === null || this.ended) return;
@@ -748,6 +758,305 @@ class Output {
   }
 }
 
+// ---- Touch ----
+
+const LONG_PRESS_MS = 450;
+const TAP_SLOP_PX = 10;
+// A flick goes on scrolling, and loses this much of its speed each 16 ms.
+const FLICK_DECAY = 0.95;
+const FLICK_MIN = 0.02; // px a ms
+const LINK = /https?:\/\/[^\s"'<>`\u2500-\u257f]+/gi;
+
+// The link in `text` that covers position `at`, or null. Closing punctuation
+// belongs to the sentence, a closing bracket only if the link opened one.
+function linkAt(text, at) {
+  for (const m of text.matchAll(LINK)) {
+    let url = m[0].replace(/[.,;:!?]+$/, '');
+    while (/[)\]}]$/.test(url)) {
+      const close = url[url.length - 1];
+      const openers = { ')': '(', ']': '[', '}': '{' };
+      if (url.split(openers[close]).length >= url.split(close).length) break;
+      url = url.slice(0, -1).replace(/[.,;:!?]+$/, '');
+    }
+    if (at >= m.index && at < m.index + url.length) return url;
+  }
+  return null;
+}
+
+// The run of non-blank characters around column `at`: [start, length].
+function wordAt(row, at) {
+  if (at >= row.length || /\s/.test(row[at])) return [at, 1];
+  let a = at;
+  let b = at;
+  while (a > 0 && !/\s/.test(row[a - 1])) a--;
+  while (b + 1 < row.length && !/\s/.test(row[b + 1])) b++;
+  return [a, b - a + 1];
+}
+
+// xterm.js neither scrolls well by touch nor selects by it, so this does: a
+// drag scrolls, a long press selects a word and a drag from there or of a
+// handle changes the selection, a tap opens a link or brings the keyboard. A
+// program that asked for the mouse, or that has the alternate screen, gets a
+// drag as a wheel and a tap as a click.
+function touchControls({ term, pane, surface, listen, copy, focus, cleanups }) {
+  const screen = surface.querySelector('.xterm-screen');
+  const buffer = () => term.buffer.active;
+  const box = () => screen.getBoundingClientRect();
+  const cellH = () => box().height / term.rows || 17;
+  const cellAt = (x, y) => {
+    const b = box();
+    const col = Math.floor((x - b.left) / (b.width / term.cols));
+    const row = Math.floor((y - b.top) / cellH());
+    return { col: Math.max(0, Math.min(term.cols - 1, col)), row: Math.max(0, Math.min(term.rows - 1, row)) + buffer().viewportY };
+  };
+  const mouse = (type, Kind, x, y, more = {}) => screen.dispatchEvent(new Kind(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, ...more }));
+
+  // One character a cell, so that a column is a place in the text.
+  const rowText = (y) => {
+    const line = buffer().getLine(y);
+    if (!line) return '';
+    let out = '';
+    for (let x = 0; x < term.cols; x++) {
+      const c = line.getCell(x);
+      const ch = c ? c.getChars() : '';
+      out += ch.length === 1 ? ch : ch ? '\u25a1' : c && c.getWidth() === 0 ? '\u25a1' : ' ';
+    }
+    return out;
+  };
+  const linkUnder = ({ col, row }) => {
+    let top = row;
+    while (top > 0 && buffer().getLine(top)?.isWrapped) top--;
+    let text = '';
+    for (let y = top; y === top || buffer().getLine(y)?.isWrapped; y++) text += rowText(y);
+    return linkAt(text, (row - top) * term.cols + col);
+  };
+
+  // ---- scrolling ----
+  let left = 0; // px not yet scrolled: less than a row
+  let flick = 0;
+  const scrollBy = (px, x, y) => {
+    left += px;
+    const h = cellH();
+    const rows = Math.trunc(left / h);
+    if (!rows) return;
+    left -= rows * h;
+    if (buffer().type === 'normal' && term.modes.mouseTrackingMode === 'none') { term.scrollLines(rows); return; }
+    for (let i = 0; i < Math.abs(rows); i++) mouse('wheel', WheelEvent, x, y, { deltaY: Math.sign(rows), deltaMode: 1 });
+  };
+  const stopFlick = () => { cancelAnimationFrame(flick); flick = 0; };
+  const startFlick = (v, x, y) => {
+    let last = performance.now();
+    const step = (now) => {
+      const dt = Math.min(64, now - last);
+      last = now;
+      scrollBy(v * dt, x, y);
+      v *= FLICK_DECAY ** (dt / 16);
+      flick = Math.abs(v) > FLICK_MIN ? requestAnimationFrame(step) : 0;
+    };
+    flick = requestAnimationFrame(step);
+  };
+  cleanups.push(stopFlick);
+
+  // ---- selecting ----
+  // The first and last cell of the selection, both in it.
+  let sel = null;
+  const start = make('div', 'xt-handle start');
+  const end = make('div', 'xt-handle end');
+  const tools = make('div', 'xt-seltools');
+  const tool = (label, f) => {
+    const b = make('button', '', label);
+    b.onclick = () => f(b);
+    tools.appendChild(b);
+  };
+  const clear = () => { sel = null; term.clearSelection(); place(); };
+  const copied = (text) => { copy(text); clear(); };
+  tool('Copy', () => copied(term.getSelection()));
+  tool('Copy clean', () => copied(cleanCopy(term.getSelection(), term.cols)));
+  tool('All', () => { sel = { a: { col: 0, row: 0 }, b: { col: term.cols - 1, row: buffer().length - 1 } }; apply(); });
+  tool('Cancel', clear);
+  for (const n of [start, end, tools]) { n.hidden = true; pane.appendChild(n); }
+  const before = (p, q) => p.row < q.row || (p.row === q.row && p.col <= q.col);
+  const place = () => {
+    // The program redrew what was selected, and xterm let go of it.
+    if (sel && !term.hasSelection()) sel = null;
+    if (!sel) { start.hidden = end.hidden = tools.hidden = true; return; }
+    const b = box();
+    const p = pane.getBoundingClientRect();
+    const [w, h] = [b.width / term.cols, cellH()];
+    const put = (n, cell, right) => {
+      const y = cell.row - buffer().viewportY;
+      n.hidden = y < 0 || y >= term.rows;
+      n.style.left = `${b.left - p.left + (cell.col + right) * w}px`;
+      n.style.top = `${b.top - p.top + (y + 1) * h}px`;
+    };
+    put(start, sel.a, 0);
+    put(end, sel.b, 1);
+    tools.hidden = false;
+    // Out of the way of what is selected.
+    tools.classList.toggle('low', sel.a.row - buffer().viewportY < 3);
+  };
+  const apply = () => {
+    term.select(sel.a.col, sel.a.row, (sel.b.row - sel.a.row) * term.cols + sel.b.col - sel.a.col + 1);
+    place();
+  };
+  const selectWord = (cell) => {
+    const [col, n] = wordAt(rowText(cell.row), cell.col);
+    sel = { a: { col, row: cell.row }, b: { col: col + n - 1, row: cell.row } };
+    apply();
+  };
+  // Moves one end; past the other, they change places.
+  const extend = (fixed, cell) => {
+    sel = before(fixed, cell) ? { a: fixed, b: cell } : { a: cell, b: fixed };
+    apply();
+  };
+  term.onRender(place);
+  term.onScroll(place);
+
+  // ---- the finger ----
+  let g = null; // { mode: 'wait'|'scroll'|'select', x, y, ... }
+  let press = 0;
+  let edge = 0;
+  const stopEdge = () => { clearInterval(edge); edge = 0; };
+  const drag = () => extend(g.fixed, cellAt(g.x, g.y - (g.lift || 0)));
+  // Held at the top or bottom edge, a selection goes on past it.
+  const edges = () => {
+    const b = box();
+    const dir = g.y - (g.lift || 0) < b.top + 8 ? -1 : g.y - (g.lift || 0) > b.bottom - 8 ? 1 : 0;
+    if (!dir) { stopEdge(); return; }
+    if (!edge) edge = setInterval(() => { if (g && g.mode === 'select') { term.scrollLines(dir); drag(); } }, 60);
+  };
+  const cancel = () => { clearTimeout(press); stopEdge(); g = null; };
+  cleanups.push(cancel);
+
+  listen(pane, 'touchstart', (e) => {
+    if (e.target.closest('.xt-seltools, .xt-follow, .xt-find')) return;
+    const moving = flick !== 0;
+    stopFlick();
+    cancel();
+    if (e.touches.length !== 1) return;
+    const { clientX: x, clientY: y } = e.touches[0];
+    g = { mode: 'wait', x, y, x0: x, y0: y, moving, points: [{ y, t: e.timeStamp }] };
+    left = 0;
+    const handle = e.target.closest('.xt-handle');
+    if (handle && sel) {
+      e.preventDefault();
+      // The finger is on the handle, below the row it moves.
+      const lift = handle.getBoundingClientRect().height / 2 + cellH() / 2;
+      Object.assign(g, { mode: 'select', lift, fixed: handle === start ? sel.b : sel.a });
+      return;
+    }
+    press = setTimeout(() => {
+      const cell = cellAt(x, y);
+      selectWord(cell);
+      if (navigator.vibrate) navigator.vibrate(10);
+      const word = sel;
+      Object.assign(g, { mode: 'select', word, fixed: word.a });
+    }, LONG_PRESS_MS);
+  }, { passive: false });
+  listen(pane, 'touchmove', (e) => {
+    if (!g) return;
+    e.preventDefault(); // the page stays where it is
+    const { clientX: x, clientY: y } = e.touches[0];
+    const dy = g.y - y;
+    g.x = x;
+    g.y = y;
+    if (g.mode === 'wait') {
+      if (Math.hypot(x - g.x0, y - g.y0) < TAP_SLOP_PX) return;
+      clearTimeout(press);
+      g.mode = 'scroll';
+      scrollBy(g.y0 - y, x, y);
+    } else if (g.mode === 'scroll') scrollBy(dy, x, y);
+    else {
+      if (g.word) {
+        // From a long press, the word stays selected whichever way it goes.
+        const cell = cellAt(x, y);
+        if (before(g.word.a, cell) && before(cell, g.word.b)) { sel = g.word; apply(); return; }
+        g.fixed = before(cell, g.word.a) ? g.word.b : g.word.a;
+      }
+      drag();
+      edges();
+    }
+    g.points.push({ y, t: e.timeStamp });
+    if (g.points.length > 6) g.points.shift();
+  }, { passive: false });
+  listen(pane, 'touchend', (e) => {
+    if (!g) return;
+    e.preventDefault(); // no mouse events after it: xterm would take the focus
+    const was = g;
+    cancel();
+    if (was.mode === 'scroll') {
+      const p = was.points.filter((q) => e.timeStamp - q.t < 100);
+      if (p.length > 1) startFlick((p[0].y - p[p.length - 1].y) / Math.max(1, p[p.length - 1].t - p[0].t), was.x, was.y);
+      return;
+    }
+    if (was.mode !== 'wait' || was.moving) return;
+    if (sel) { clear(); return; }
+    const url = linkUnder(cellAt(was.x, was.y));
+    if (url) { window.open(url, '_blank', 'noopener,noreferrer'); return; }
+    if (term.modes.mouseTrackingMode !== 'none') {
+      mouse('mousedown', MouseEvent, was.x, was.y, { button: 0, buttons: 1, detail: 1 });
+      mouse('mouseup', MouseEvent, was.x, was.y, { button: 0, detail: 1 });
+    }
+    focus();
+  }, { passive: false });
+  listen(pane, 'touchcancel', cancel);
+  return { clear, copyAll: () => (term.hasSelection() ? term.getSelection() : visibleText(term)) };
+}
+
+// The rows on screen as text, wrapped ones joined.
+function visibleText(term) {
+  const b = term.buffer.active;
+  let out = '';
+  for (let y = b.viewportY; y < b.viewportY + term.rows; y++) {
+    const line = b.getLine(y);
+    if (!line) break;
+    const wraps = !!b.getLine(y + 1)?.isWrapped;
+    out += line.translateToString(!wraps) + (wraps ? '' : '\n');
+  }
+  return out.replace(/\n+$/, '');
+}
+
+// Typing on a phone: a text box of the page's own, since xterm's loses what
+// input methods and autocorrection do. It always holds one space, so that
+// Backspace has something to delete and is heard.
+function typeFrom(input, { listen, send, paste, key }) {
+  const HELD = ' ';
+  const reset = () => {
+    input.value = HELD;
+    try { input.setSelectionRange(HELD.length, HELD.length); } catch (_) { /* not shown */ }
+  };
+  const typed = () => {
+    const v = input.value.startsWith(HELD) ? input.value.slice(HELD.length) : input.value;
+    if (v) send(v.replace(/\r?\n/g, '\r'));
+    reset();
+  };
+  let composing = false;
+  listen(input, 'compositionstart', () => { composing = true; });
+  listen(input, 'compositionend', () => { composing = false; typed(); });
+  listen(input, 'keydown', (e) => { if (!e.isComposing && e.keyCode !== 229 && key(e)) reset(); });
+  listen(input, 'beforeinput', (e) => {
+    if (composing) return;
+    const bytes = { deleteContentBackward: '\x7f', insertLineBreak: '\r', insertParagraph: '\r' }[e.inputType];
+    if (!bytes) return;
+    e.preventDefault();
+    send(bytes);
+    reset();
+  });
+  listen(input, 'input', () => {
+    if (composing) return;
+    if (input.value === '') { send('\x7f'); reset(); } else typed();
+  });
+  listen(input, 'paste', (e) => {
+    const text = e.clipboardData ? e.clipboardData.getData('text') : '';
+    if (!text) return;
+    e.preventDefault();
+    paste(text);
+    reset();
+  });
+  reset();
+  return () => { reset(); input.focus({ preventScroll: true }); };
+}
+
 // ---- The terminal ----
 
 // CAN first: the lost bytes may have been part of an escape sequence, and it
@@ -757,6 +1066,8 @@ const GAP_NOTICE = '\x18\r\n\x1b[0m\x1b[2m[some output was skipped]\x1b[0m\r\n';
 // while its box has no size, so it is asked for until it took.
 const FIT_RETRY_MS = 16;
 const FIT_ATTEMPTS = 20;
+// A phone hidden this long may have lost its connection without being told.
+const SLEEP_MS = 10000;
 
 const THEME = {
   background: '#0d1017', foreground: '#e6edf3', cursor: '#e6edf3', cursorAccent: '#0d1017',
@@ -784,7 +1095,9 @@ function make(tag, cls, text) {
 //   wsUrl(seq), streamUrl(seq), post(what, body): how it is reached (Connection)
 //   copy(text): puts text on the clipboard
 //   onState(text), onExit(code), onGone(), onSize(cols, rows)
-// Returns { focus(), wake(), dispose(), term }.
+//   input: on a touch screen, the text box the keyboard types in
+// Returns { focus(), wake(), dispose(), term, and for the key bar:
+// key(name), paste(), copyText() }.
 function open(host, opts) {
   const pane = make('div', 'xt-pane');
   const surface = make('div', 'xt-surface');
@@ -799,7 +1112,7 @@ function open(host, opts) {
     // Only scrolling to the bottom, or asking for it, follows the output again.
     scrollOnUserInput: false,
     fontFamily: '"Cascadia Code", "Fira Code", "JetBrains Mono", Menlo, Consolas, "Courier New", monospace',
-    fontSize: 14,
+    fontSize: opts.input ? 13 : 14,
   });
   const fitter = new FitAddon.FitAddon();
   const search = new SearchAddon.SearchAddon();
@@ -832,6 +1145,17 @@ function open(host, opts) {
     gl.onContextLoss(() => gl.dispose()); // xterm draws with the DOM again
     term.loadAddon(gl);
   } catch (_) { /* no WebGL: drawn with the DOM */ }
+  // xterm's own text box would bring the keyboard, and lose what it types.
+  let focusTouch = null;
+  const focus = () => { if (focusTouch) focusTouch(); else term.focus(); };
+  if (opts.input) {
+    term.textarea.disabled = true;
+    pane.classList.add('touch');
+    // It never has the focus, before which xterm draws no cursor (and has no
+    // option for that in 6.0.0).
+    term._core.coreService.isCursorInitialized = true;
+    term.options.cursorInactiveStyle = 'block';
+  }
 
   // ---- output and input ----
 
@@ -905,7 +1229,12 @@ function open(host, opts) {
   // Another browser may have given the program its own size since.
   listen(window, 'focus', () => fit(true));
   listen(window, 'online', () => conn.wake());
-  listen(document, 'visibilitychange', () => { if (document.visibilityState === 'visible') conn.wake(); });
+  let hiddenAt = 0;
+  listen(document, 'visibilitychange', () => {
+    if (document.visibilityState !== 'visible') { hiddenAt = Date.now(); return; }
+    if (opts.input && Date.now() - hiddenAt > SLEEP_MS) conn.renew();
+    conn.wake();
+  });
 
   // ---- following the output ----
 
@@ -919,7 +1248,7 @@ function open(host, opts) {
     follow.hidden = n === 0;
     if (n) follow.textContent = `↓ ${n.toLocaleString()} ${n === 1 ? 'line' : 'lines'} below`;
   };
-  const toBottom = () => { term.scrollToBottom(); countBehind(); term.focus(); };
+  const toBottom = () => { term.scrollToBottom(); countBehind(); if (!opts.input) focus(); };
   follow.onclick = toBottom;
   term.onScroll(countBehind);
   // xterm reports its own scrolling, not the person's (onScroll), so both are watched.
@@ -934,7 +1263,7 @@ function open(host, opts) {
     find.remove();
     find = null;
     search.clearDecorations();
-    term.focus();
+    focus();
   };
   const openFind = () => {
     if (find) { find.querySelector('input').select(); return; }
@@ -979,7 +1308,7 @@ function open(host, opts) {
     // term.paste marks it as pasted (bracketed paste) when the program asks for
     // that, so a shell does not run its lines as they arrive.
     if (text && !disposed) term.paste(text);
-    if (!disposed) term.focus();
+    if (!disposed) focus();
   };
   let menu = null;
   const closeMenu = () => { if (menu) { menu.remove(); menu = null; } };
@@ -997,9 +1326,9 @@ function open(host, opts) {
       b.onclick = () => { closeMenu(); f(); };
       menu.appendChild(b);
     };
-    item('Copy', selection !== '', () => { opts.copy(selection); term.focus(); });
-    item('Copy clean', selection !== '', () => { opts.copy(cleanCopy(selection, term.cols)); term.focus(); });
-    if (uri) item('Copy link', true, () => { opts.copy(uri); term.focus(); });
+    item('Copy', selection !== '', () => { opts.copy(selection); focus(); });
+    item('Copy clean', selection !== '', () => { opts.copy(cleanCopy(selection, term.cols)); focus(); });
+    if (uri) item('Copy link', true, () => { opts.copy(uri); focus(); });
     item('Paste', !!(navigator.clipboard && navigator.clipboard.readText), paste);
     item('Find', true, openFind);
     menu.style.left = '0px';
@@ -1010,7 +1339,7 @@ function open(host, opts) {
   };
   cleanups.push(closeMenu);
   listen(document, 'mousedown', (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
-  listen(document, 'keydown', (e) => { if (menu && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); term.focus(); } }, true);
+  listen(document, 'keydown', (e) => { if (menu && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); focus(); } }, true);
   listen(pane, 'contextmenu', (e) => {
     if (e.target.closest('.xt-find')) return;
     e.preventDefault();
@@ -1030,7 +1359,7 @@ function open(host, opts) {
       case 'native': return;
       case 'copy':
       case 'copy-or-interrupt':
-        if (term.hasSelection()) { take(); opts.copy(term.getSelection()); term.clearSelection(); term.focus(); return; }
+        if (term.hasSelection()) { take(); opts.copy(term.getSelection()); term.clearSelection(); focus(); return; }
         // Ctrl+Shift+C with nothing selected must not interrupt the program.
         if (e.shiftKey) { take(); return; }
         break;
@@ -1049,13 +1378,13 @@ function open(host, opts) {
       if (e.button !== 0 || !held(e) || !screen.classList.contains('xterm-cursor-pointer')) return;
       e.preventDefault();
       e.stopPropagation();
-      term.focus();
+      focus();
     });
   }
   // The strip around xterm (padding, the part of a row left over) belongs to
   // the terminal: a press there is a press on the nearest cell.
   listen(pane, 'mousedown', (e) => {
-    if (e.button !== 0 || !screen || e.target.closest('.xterm, .xt-find, .xt-follow')) return;
+    if (e.button !== 0 || !screen || !e.isTrusted || e.target.closest('.xterm, .xt-find, .xt-follow, .xt-seltools, .xt-handle')) return;
     const box = screen.getBoundingClientRect();
     const x = Math.min(Math.max(e.clientX, box.left + 1), box.right - 1);
     const y = Math.min(Math.max(e.clientY, box.top + 1), box.bottom - 1);
@@ -1065,10 +1394,38 @@ function open(host, opts) {
     }));
   });
 
-  term.focus();
+  let touch = null;
+  if (opts.input) {
+    focusTouch = typeFrom(opts.input, {
+      listen,
+      send: (text) => conn.send(encoder.encode(text)),
+      paste: (text) => term.paste(text),
+      // A keyboard connected to a tablet.
+      key: (e) => {
+        const c = commandFor(e);
+        if (c === 'native') return false;
+        if (c === 'find' || c === 'follow') { e.preventDefault(); if (c === 'find') openFind(); else toBottom(); return true; }
+        const bytes = keyEventSequence(e, term.modes.applicationCursorKeysMode);
+        if (bytes === null) return false;
+        e.preventDefault();
+        conn.send(encoder.encode(bytes));
+        return true;
+      },
+    });
+    touch = touchControls({ term, pane, surface, listen, copy: opts.copy, focus, cleanups });
+  }
+
+  focus();
   return {
     term,
-    focus: () => term.focus(),
+    focus,
+    key: (name) => {
+      const e = { key: name, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };
+      if (name === 'Ctrl+C') Object.assign(e, { key: 'c', ctrlKey: true });
+      conn.send(encoder.encode(keyEventSequence(e, term.modes.applicationCursorKeysMode)));
+    },
+    paste,
+    copyText: () => { const text = touch ? touch.copyAll() : term.getSelection(); if (touch) touch.clear(); return text; },
     wake: () => conn.wake(),
     dispose: () => {
       if (disposed) return;
@@ -1087,6 +1444,6 @@ function open(host, opts) {
   };
 }
 
-return { open, Connection, RepaintGuard, cleanCopy, keyEventSequence, commandFor, isTerminalStatusResponse };
+return { open, Connection, RepaintGuard, cleanCopy, linkAt, wordAt, keyEventSequence, commandFor, isTerminalStatusResponse };
 })();
 if (typeof module !== 'undefined') module.exports = HxoTerm;
