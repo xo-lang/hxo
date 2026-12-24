@@ -160,6 +160,8 @@ pointer and the keys.
     ([gotcha](../gotchas/mac-vnc-server-size-changes.md)). The helper waits for the
     unlocking, and when the Mac is locked later it starts again in place, which puts
     the display back.
+    A trial: with `?fitlocked` in the page's address it does not wait, and the daemon
+    asks for whole pictures of the lock screen over and over (`poll_locked`).
   - After each new size the VNC server is asked for a whole picture until all of its
     pixels have come (`lacks`, `whole_or_again`).
   - A video whose display changed under it gets no more frames, also when the pixels
@@ -218,6 +220,16 @@ the next key is passed on, so Cmd+V there finds it.
 - Only after a sign-in, and nothing to the computer with View only. Without the
   helper: VNC's message.
 
+## The sound
+
+On by default (`desktop_audio.xo`, the helper's `audio` mode): ScreenCaptureKit gives
+what the Mac plays under the same permission as the video, Opus at 128 kbit/s in
+packets of 20 ms, base64 in WebSocket text messages, and none while it is silent. The
+page decodes with WebCodecs and plays 120 ms behind, to cover late packets; what would
+be 300 ms behind is left out. A capture ends when the displays change, so the helper
+begins another. It goes on playing at the Mac too. A page open on the very computer it
+shows would hear itself.
+
 ## The controls
 
 A panel over the picture, at the bottom right until it is dragged elsewhere,
@@ -238,10 +250,27 @@ arrow when that is none or empty (`alwaysAPointer`, which replaces noVNC's
 `_refreshCursor`: check it when noVNC is updated). macOS sends it in points (28x40 for
 the arrow, `CGSGetGlobalCursorData`) also when the display has two pixels to one.
 
+**Scrolling.** noVNC sends one click of a wheel for each event, however far that went,
+and a Mac scrolls a line for each click. The page sends a click for every 10 pixels
+instead (`_handleWheel`, replaced on the class, as each connection binds it when made).
+
+**Shortcuts.** In a window a browser keeps Cmd+Q, W, T and N, and no page gets them. On
+the full screen Chrome and Edge give all to a page that asks (`navigator.keyboard.lock`);
+holding Esc leaves. Elsewhere the panel's buttons send some.
+
 The keys go to the picture whenever nothing else on the page takes them (`elsewhere`).
 The mouse works without the focus and the keys do not, so after a sign-in nobody could
 type until a click on a switch gave the focus back. When the browser's window has no
 focus, the page says to click.
+
+## Dragging a window: where the time goes
+
+Measured 2026-12-24 with a window of text moved in a circle, 3764x1940 pixels: from the
+screen to the encoder nothing to speak of, encoding 13 ms at 3386x1744, 8 at 2540x1308,
+5 at 1694x872. A frame weighs 27 to 30 KB at each of these, as the encoder spends its
+budget, so a smaller picture in motion saves 5 to 8 ms and is not made. The rest is
+the way: about 20 ms there and back from the Mac to the hub, and as much again from the
+hub to the browser. Next: straight to the computer.
 
 ## Next
 

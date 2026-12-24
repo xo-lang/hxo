@@ -1,0 +1,68 @@
+// What this computer plays, for the page (desktop.xo): a process of the video's
+// helper (helpers/screen, "audio") captures it as Opus, and each packet of 20 ms
+// goes in a WebSocket text message beside VNC's binary ones:
+//
+//   the page   {"type":"audio","on":true}   from now on, or no more
+//   the daemon {"type":"audio","data":"<an Opus packet, base64>"}
+use std/base64
+use std/json
+use std/websocket
+
+struct AudioMsg {
+  kind as "type": Str = ""
+  on: Bool = false
+} derive Json
+
+struct AudioNews {
+  kind as "type": Str = "audio"
+  data: Str = ""
+} derive Json
+
+/// No packet of the helper's is longer.
+const AUDIO_MAX: Int = 8192
+
+fn audio_msg(data: Bytes) -> Bool? {
+  match json.decode[AudioMsg](data) {
+    Ok(m) => if m.kind == "audio" { Some(m.on) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Sends it while the page wants it, after a sign-in only, until `asks` is closed.
+pub fn share_audio(h: ScreenHelper, asks: Chan[Bool], sign_in: Mutex[SignIn], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+  var held: Child? = None
+  scope sc {
+    while true {
+      let ask = asks.recv()
+      match held {
+        Some(p) => p.kill()
+        None => {}
+      }
+      held = None
+      if !(ask ?? break) || !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) { continue }
+      let child = h.proc.cmd(h.path, ["audio"]).stderr_file("/dev/null", true).spawn() ?? _ => continue
+      held = Some(child)
+      sc.spawn(fn() {
+        audio_news(child, page, conn)
+        child.kill()
+        let _ = child.wait().ignore_err("it was killed")
+      })
+    }
+  }
+}
+
+fn audio_news(child: Child, page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+  var buf = b""
+  while true {
+    while buf.len() < 4 { buf = Bytes.join([buf, child_more(child) ?? return], b"") }
+    let n = be(buf, 0, 4)
+    if n > AUDIO_MAX { return }
+    while buf.len() < 4 + n { buf = Bytes.join([buf, child_more(child) ?? return], b"") }
+    let news = AudioNews{data: base64.encode(buf[4..4 + n])}
+    buf = buf[4 + n..buf.len()]
+    page.send(())
+    let sent = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(news)}).is_ok()
+    let _ = page.recv()
+    if !sent { return }
+  }
+}

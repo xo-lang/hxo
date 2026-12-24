@@ -34,8 +34,14 @@
 // ends: "css NAME" where browsers have the same one, or "image WIDTH HEIGHT X Y
 // PNG", its size and hot spot in points and the picture (two pixels each) as base64.
 //
+//   hxo-screen audio
+//
+// What this Mac plays, until its input ends: 4 bytes of length (big endian) and an
+// Opus packet of 20 ms, 48 kHz, two channels. Nothing while it is silent.
+//
 // It is a program of its own because macOS ties the Screen Recording permission
 // to a signature, and hxo's changes with each update.
+import AVFoundation
 import AppKit
 import CoreMedia
 import IOKit.pwr_mgt
@@ -193,7 +199,7 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
   // On a sleeping screen macOS changes nothing, and a virtual display that is gone
   // stays in the list until it wakes.
   keepAwake()
-  if isLocked() {
+  if isLocked(), !alsoLocked {
     say("locked")
     while isLocked() { RunLoop.main.run(until: Date() + 0.2) }
   }
@@ -209,11 +215,14 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
     say("fit \(now.pixelWidth) \(now.pixelHeight)")
     while !other {
       RunLoop.main.run(until: Date() + 0.1)
-      if isLocked() { again(size.0, size.1) }
+      if !alsoLocked, isLocked() { again(size.0, size.1) }
     }
     say("changing")
   }
 }
+
+/// "locked" after the size: also while the Mac is locked (a trial).
+let alsoLocked = CommandLine.arguments.last == "locked"
 
 /// This program from its start, in place: macOS puts the display back as when it
 /// ends, and it waits until the Mac is unlocked.
@@ -224,7 +233,7 @@ func again(_ w: Double, _ h: Double) -> Never {
   stop(6, "it did not start again")
 }
 
-if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {
+if [4, 5].contains(CommandLine.arguments.count), CommandLine.arguments[1] == "display" {
   guard let w = Double(CommandLine.arguments[2]), let h = Double(CommandLine.arguments[3]), w >= 1, h >= 1 else { stop(2, "wants display WIDTH HEIGHT") }
   holdDisplay(w, h)
 }
@@ -352,6 +361,113 @@ func sharePointer() -> Never {
 if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "pointer" {
   signal(SIGPIPE, SIG_IGN)
   sharePointer()
+}
+
+final class Sound: NSObject, SCStreamOutput, SCStreamDelegate {
+  let q = DispatchQueue(label: "sound", qos: .userInteractive)
+  let out = DispatchQueue(label: "write", qos: .userInteractive)
+  /// Packets not written yet: a page that falls behind misses some.
+  let room = DispatchSemaphore(value: 15)
+  var stream: SCStream?
+  var encoder: AVAudioConverter?
+  var quiet = 0
+
+  /// The capture ends when the displays change or the Mac is locked: again, then.
+  func run() async {
+    while true {
+      let ended = AsyncStream<Void> { c in q.sync { self.over = { c.finish() } } }
+      do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        if let d = content.displays.first {
+          let c = SCStreamConfiguration()
+          (c.width, c.height) = (16, 16)
+          c.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+          c.capturesAudio = true
+          (c.sampleRate, c.channelCount) = (48_000, 2)
+          let s = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: c, delegate: self)
+          try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: q)
+          stream = s
+          try await s.startCapture()
+          for await _ in ended {}
+          try? await s.stopCapture()
+        }
+      } catch {}
+      try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+  }
+  /// Ends this capture, so that the next begins.
+  var over: () -> Void = {}
+
+  func stream(_ stream: SCStream, didStopWithError error: Error) { q.async { self.over() } }
+
+  func stream(_ stream: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of type: SCStreamOutputType) {
+    guard type == .audio, let d = b.formatDescription else { return }
+    let f = AVAudioFormat(cmAudioFormatDescription: d)
+    try? b.withAudioBufferList { list, _ in
+      if let p = AVAudioPCMBuffer(pcmFormat: f, bufferListNoCopy: list.unsafePointer) { self.encode(p) }
+    }
+  }
+
+  func encode(_ p: AVAudioPCMBuffer) {
+    guard let data = p.floatChannelData else { return }
+    let n = Int(p.frameLength), step = p.stride, channels = p.format.isInterleaved ? 1 : Int(p.format.channelCount)
+    let loud = (0..<channels).contains { c in stride(from: 0, to: n * step, by: 1).contains { abs(data[c][$0]) > 0.00001 } }
+    quiet = loud ? 0 : quiet + n
+    // Half a second more, for the end of a sound.
+    if quiet > 24_000 { return }
+    if encoder?.inputFormat != p.format {
+      var d = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 960, mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+      guard let opus = AVAudioFormat(streamDescription: &d), let c = AVAudioConverter(from: p.format, to: opus) else { stop(6, "no Opus encoder") }
+      c.bitRate = 128_000
+      encoder = c
+    }
+    guard let encoder else { return }
+    var given = false
+    while true {
+      let packets = AVAudioCompressedBuffer(format: encoder.outputFormat, packetCapacity: 4, maximumPacketSize: max(encoder.maximumOutputPacketSize, 1500))
+      var e: NSError?
+      let r = encoder.convert(to: packets, error: &e) { _, status in
+        status.pointee = given ? .noDataNow : .haveData
+        defer { given = true }
+        return given ? nil : p
+      }
+      for i in 0..<Int(packets.packetCount) {
+        guard let at = packets.packetDescriptions?[i], at.mDataByteSize > 0, room.wait(timeout: .now()) == .success else { continue }
+        var d = withUnsafeBytes(of: at.mDataByteSize.bigEndian) { Data($0) }
+        d.append(Data(bytes: packets.data + Int(at.mStartOffset), count: Int(at.mDataByteSize)))
+        out.async {
+          writeAll(d)
+          self.room.signal()
+        }
+      }
+      if r != .haveData || packets.packetCount == 0 { return }
+    }
+  }
+}
+
+func shareSound() -> Never {
+  answerForItself()
+  let sound = Sound()
+  Thread {
+    var b = [UInt8](repeating: 0, count: 16)
+    while read(0, &b, b.count) > 0 {}
+    exit(0)
+  }.start()
+  guard CGPreflightScreenCaptureAccess() else { stop(3, "macOS has not allowed Screen Recording") }
+  CGDisplayRegisterReconfigurationCallback({ _, flags, me in
+    guard !flags.contains(.beginConfigurationFlag), let me else { return }
+    let s = Unmanaged<Sound>.fromOpaque(me).takeUnretainedValue()
+    s.q.async { s.over() }
+  }, Unmanaged.passUnretained(sound).toOpaque())
+  Task { await sound.run() }
+  NSApplication.shared.setActivationPolicy(.prohibited)
+  NSApplication.shared.run()
+  exit(0)
+}
+
+if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "audio" {
+  signal(SIGPIPE, SIG_IGN)
+  shareSound()
 }
 
 let numbers = CommandLine.arguments.dropFirst().compactMap { Int($0) }

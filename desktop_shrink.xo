@@ -36,6 +36,8 @@ struct DisplayMsg {
   on: Bool = false
   width: Int = 0
   height: Int = 0
+  /// Also while the computer is locked (a trial, `poll_locked`).
+  locked: Bool = false
 } derive Json
 
 /// A wider screen than this is halved.
@@ -80,6 +82,8 @@ struct Picture {
   /// Seconds without any of it, and how often it was asked for again.
   waited: Int = 0
   tries: Int = 0
+  /// A lock screen on a virtual display, whose changes the server does not tell.
+  poll: Bool = false
 }
 
 /// Seconds without a part of a whole picture until it is asked for again, and
@@ -129,7 +133,7 @@ const TILE_H: Int = 128
 /// Whose bytes a reader reads.
 enum RfbFrom {
   /// The page's; its text messages set the picture on the way.
-  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard)
+  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool])
   Server(vnc: Conn)
 }
 
@@ -142,7 +146,7 @@ struct RfbReader {
 /// The next bytes, None when the side is gone.
 fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
   match r.from {
-    RfbFrom.Page(conn, p, vnc, wants, displays, clipboard) => {
+    RfbFrom.Page(conn, p, vnc, wants, displays, clipboard, audio) => {
       while true {
         let m = conn.read() ?? _ => return None
         if m.kind == websocket.Kind.Binary { return Some(m.data) }
@@ -155,7 +159,10 @@ fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
             Some(d) => { let _ = displays.try_send(d) }
             None => match clipboard_msg(m.data) {
               Some(c) => clipboard.take(c)
-              None => {}
+              None => match audio_msg(m.data) {
+                Some(on) => { let _ = audio.try_send(on) }
+                None => {}
+              }
             }
           }
         }
@@ -303,6 +310,17 @@ fn ask_next(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
     let whole = s.whole_next
     s.whole_next = false
     vnc.write(ask_for(!whole, s.width, s.height)).ignore_err("the read finds it")
+  })
+}
+
+/// Asks for a whole picture of the lock screen on a virtual display, over and
+/// over, while the page keeps up: macOS's server tells no changes there.
+pub fn poll_locked(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
+  p.with(fn(var s: Picture) uses net.dial {
+    if !s.poll || s.playing || s.lacks > 0 || s.width == 0 || s.ahead >= PICTURES_AHEAD { return }
+    s.asked = true
+    want_whole(s)
+    vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
   })
 }
 

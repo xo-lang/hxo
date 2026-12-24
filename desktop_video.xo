@@ -183,9 +183,11 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
         None => {}
       }
       held = None
+      p.with(fn(var s: Picture) { s.poll = false })
       let want = m ?? break
       if !want.on || !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) { continue }
-      let child = h.proc.cmd(h.path, ["display", "${want.width}", "${want.height}"]).stderr_file("/dev/null", true).spawn() ?? _ => {
+      p.with(fn(var s: Picture) { s.poll = want.locked })
+      let child = h.proc.cmd(h.path, if want.locked { ["display", "${want.width}", "${want.height}", "locked"] } else { ["display", "${want.width}", "${want.height}"] }).stderr_file("/dev/null", true).spawn() ?? _ => {
         tell_display(page, conn, "failed")
         continue
       }

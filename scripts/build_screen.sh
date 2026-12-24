@@ -22,7 +22,7 @@ swiftc -O -swift-version 5 -import-objc-header "$ROOT/helpers/screen/display.h" 
 cp "$ROOT/helpers/screen/Info.plist" "$APP/Contents/Info.plist"
 codesign -f -s "${ID:--}" --options runtime --timestamp=none "$APP"
 # A way of running it that got lost ends with 2, and hxo would go on without it.
-for mode in clipboard pointer; do
+for mode in clipboard pointer audio; do
   HXO_CLIPBOARD=hxo-build-check "$APP/Contents/MacOS/hxo-screen" "$mode" </dev/null >/dev/null || { echo "error: the helper has no $mode" >&2; exit 1; }
 done
 echo "Built: $APP"

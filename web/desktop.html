@@ -51,7 +51,11 @@
   @keyframes turn { to { transform: rotate(1turn); } }
   #screen canvas { transition: opacity .15s; }
   #screen.changing canvas { opacity: .45; }
-  #fit-note { padding: 0 8px 6px; color: var(--muted); font-size: 12px; line-height: 1.35; }
+  #keys { display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px; }
+  #keys span { flex: 1; }
+  #keys button { height: 24px; padding: 0 6px; border: 0; border-radius: 6px; background: var(--surface); font-size: 12px; }
+  #keys button:hover { background: #34343B; }
+  #fit-note, #whole-note { padding: 0 8px 6px; color: var(--muted); font-size: 12px; line-height: 1.35; }
   form { display: flex; flex-direction: column; gap: 12px; width: min(320px, 90vw); margin: 12vh auto 0; }
   form input { width: 100%; font-size: 16px; padding: 8px 10px; background: var(--surface); border: 1px solid #3a3a42; border-radius: 8px; }
   form .main { height: 36px; border-radius: 8px; margin: 4px 0 0; }
@@ -89,8 +93,18 @@
       <button id="bigger" type="button" aria-label="Bigger" title="Bigger, and faster">+</button>
     </div>
     <button id="clip" class="switch" type="button" role="switch" aria-checked="true" title="Text you copy on either computer can be pasted on the other" hidden>Clipboard</button>
+    <button id="audio" class="switch" type="button" role="switch" aria-checked="true" title="What that computer plays, here. It goes on playing there too" hidden>Audio</button>
     <button id="detail" class="switch" type="button" role="switch" aria-checked="false" title="Every pixel of a big screen: sharper, slower, and several times the data" hidden>Full detail</button>
     <button id="view" class="switch" type="button" role="switch" aria-checked="false" title="Your mouse and keyboard do nothing there" hidden>View only</button>
+    <button id="whole" class="switch" type="button" role="switch" aria-checked="false" title="In Chrome and Edge the computer there also gets the shortcuts this browser keeps for itself in a window" hidden>Full screen</button>
+    <div id="whole-note" role="status" hidden></div>
+    <div id="keys" role="group" aria-label="Send a shortcut there" hidden>
+      <span>Send</span>
+      <button type="button" data-key="q" title="Quit the app there">&#8984;Q</button>
+      <button type="button" data-key="w" title="Close the window there">&#8984;W</button>
+      <button type="button" data-key="Tab" title="The app used before, there" aria-label="Command Tab">&#8984;&#8677;</button>
+      <button type="button" data-key=" " title="Spotlight there" aria-label="Command Space">&#8984;&#9251;</button>
+    </div>
     <button id="end" class="plain" type="button" hidden>Disconnect</button>
     <button id="confirm" type="button" class="main" hidden>Confirm with a passkey</button>
     <button id="again" type="button" class="main" hidden>Connect</button>

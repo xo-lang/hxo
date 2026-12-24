@@ -133,6 +133,42 @@ function toldPointer() {
   g.drawImage(told.picture, 0, 0, 2 * w, 2 * h);
   return `image-set(url(${c.toDataURL()}) 2x) ${x} ${y}, default`;
 }
+// noVNC sends one click of a wheel for each event, however far that went, and a
+// Mac scrolls a line for it: a touchpad crawled. So a click for each line of the
+// way, with what is left kept for the next, all in one message. Turned back, or
+// after a rest, it begins anew.
+const LINE = 10;
+const CLICKS = 30;
+{
+  let [x, y, last] = [0, 0, 0];
+  // On the class: each connection binds it as it is made.
+  RFB.prototype._handleWheel = function (ev) {
+    if (this._rfbConnectionState !== 'connected' || this._viewOnly) return;
+    ev.stopPropagation();
+    ev.preventDefault();
+    const px = ev.deltaMode === 1 ? 2 * LINE : ev.deltaMode === 2 ? 400 : 1;
+    const [dx, dy] = [ev.deltaX * px, ev.deltaY * px];
+    if (ev.timeStamp - last > 300 || dx * x < 0) x = 0;
+    if (ev.timeStamp - last > 300 || dy * y < 0) y = 0;
+    last = ev.timeStamp;
+    x += dx;
+    y += dy;
+    const line = LINE * (isOn('display') ? zoom / 100 : 1);
+    const [across, down] = [Math.trunc(x / line), Math.trunc(y / line)];
+    x -= across * line;
+    y -= down * line;
+    const box = this._canvas.getBoundingClientRect();
+    const at = [this._display.absX(ev.clientX - box.left), this._display.absY(ev.clientY - box.top)].map((n) => Math.max(0, Math.round(n)));
+    const held = (ev.buttons & 1) | (ev.buttons & 4 ? 2 : 0) | (ev.buttons & 2 ? 4 : 0);
+    const out = [];
+    for (const [n, less, more] of [[down, 8, 16], [across, 32, 64]]) {
+      for (let i = Math.min(Math.abs(n), CLICKS); i > 0; i--) {
+        for (const mask of [held | (n < 0 ? less : more), held]) out.push(5, mask, at[0] >> 8, at[0] & 255, at[1] >> 8, at[1] & 255);
+      }
+    }
+    if (out.length) this._sock._websocket.send(new Uint8Array(out));
+  };
+}
 function alwaysAPointer(r) {
   told = null;
   r._refreshCursor = function () {
@@ -258,10 +294,11 @@ function say(text, on = false) {
 const isOn = (id) => $(id).getAttribute('aria-checked') === 'true';
 
 function show(connected) {
-  for (const id of ['display', 'clip', 'detail', 'view', 'end']) $(id).hidden = !connected;
+  for (const id of ['display', 'clip', 'audio', 'detail', 'view', 'whole', 'keys', 'end']) $(id).hidden = !connected;
   $('again').hidden = connected;
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
+  if (!('AudioDecoder' in window)) $('audio').hidden = true;
   fitNews('');
   if (connected && !$('display').hidden && isOn('display')) fitDisplay(); else $('zoom').hidden = true;
 }
@@ -366,6 +403,7 @@ function openScreen(ticket) {
     say('Connected', true);
     show(true);
     askClipboard();
+    askAudio();
     mine._refreshCursor();
     mine.focus();
   });
@@ -373,6 +411,7 @@ function openScreen(ticket) {
     if (rfb !== mine) return;
     rfb = null;
     clip.ready = false;
+    noSound();
     $('signin').hidden = true;
     $('pass').value = '';
     show(false);
@@ -417,6 +456,7 @@ function shareOver(ws) {
     try { m = JSON.parse(ev.data); } catch { /* not ours */ }
     if (m.type === 'display') fitNews(m.state);
     if (m.type === 'pointer') pointerNews(m);
+    if (m.type === 'audio') heard(m.data);
     if (m.type !== 'clipboard') return;
     if (m.ready) clip.ready = true;
     else if (isOn('clip')) copiedThere(m.text || '');
@@ -426,6 +466,59 @@ function shareOver(ws) {
 function askClipboard() {
   if (!isOn('clip')) clip.ready = false;
   if (clip.sock?.readyState === 1) clip.sock.send(JSON.stringify({ type: 'clipboard', on: isOn('clip') }));
+}
+
+// What that computer plays (desktop_audio.xo), Opus in packets of 20 ms. Each is
+// put after the last, a little ahead of now, so that a late one leaves no gap;
+// what would be heard too late is left out, so that it stays beside the picture.
+const LISTEN = 'hxo-desktop-audio';
+const AHEAD = 0.12;
+const LATE = 0.3;
+const sound = { ctx: null, decoder: null, until: 0, at: 0 };
+try { $('audio').setAttribute('aria-checked', String(localStorage.getItem(LISTEN) !== '0')); } catch { /* no storage */ }
+
+function askAudio() {
+  const on = isOn('audio') && 'AudioDecoder' in window;
+  if (clip.sock?.readyState === 1) clip.sock.send(JSON.stringify({ type: 'audio', on }));
+  if (!on) return noSound();
+  sound.ctx ||= new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  wakeSound();
+}
+// A browser lets a page play only after a click or a key.
+function wakeSound() {
+  if (sound.ctx?.state === 'suspended') sound.ctx.resume().catch(() => {});
+}
+for (const kind of ['pointerdown', 'keydown']) addEventListener(kind, wakeSound, true);
+
+function noSound() {
+  if (sound.decoder && sound.decoder.state !== 'closed') sound.decoder.close();
+  sound.ctx?.close();
+  Object.assign(sound, { ctx: null, decoder: null, until: 0, at: 0 });
+}
+function heard(data) {
+  if (!sound.ctx || sound.ctx.state !== 'running') return;
+  if (!sound.decoder || sound.decoder.state === 'closed') {
+    sound.decoder = new AudioDecoder({ output: play, error: () => {} });
+    sound.decoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+  }
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  sound.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: sound.at, data: bytes }));
+  sound.at += 20000;
+}
+function play(d) {
+  const { ctx } = sound;
+  const now = ctx?.currentTime;
+  if (ctx && sound.until < now) sound.until = now + AHEAD;
+  if (ctx && sound.until < now + LATE) {
+    const b = ctx.createBuffer(d.numberOfChannels, d.numberOfFrames, d.sampleRate);
+    for (let i = 0; i < d.numberOfChannels; i++) d.copyTo(b.getChannelData(i), { planeIndex: i, format: 'f32-planar' });
+    const s = ctx.createBufferSource();
+    s.buffer = b;
+    s.connect(ctx.destination);
+    s.start(sound.until);
+    sound.until += b.duration;
+  }
+  d.close();
 }
 
 function copiedThere(text) {
@@ -508,6 +601,39 @@ function toggle(id, apply) {
   });
 }
 toggle('view', (on) => { rfb.viewOnly = on; });
+// In a window a browser keeps some shortcuts (Cmd+Q, W, T, N), and no page gets
+// them. On the full screen Chrome and Edge give them to a page that asks; holding
+// Esc leaves. Elsewhere, and in a window, a button sends each.
+$('whole').addEventListener('click', async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+  } catch { /* a browser without it, or that says no */ }
+  rfb?.focus();
+});
+document.addEventListener('fullscreenchange', async () => {
+  const on = !!document.fullscreenElement;
+  let all = false;
+  if (on) { try { await navigator.keyboard.lock(); all = true; } catch { /* a browser without it */ } }
+  else navigator.keyboard?.unlock?.();
+  $('whole').setAttribute('aria-checked', String(on));
+  $('whole-note').textContent = !on ? '' : all ? 'Shortcuts go to that computer. Hold Esc to leave.' : 'This browser keeps shortcuts such as \u2318Q for itself: use the buttons below.';
+  $('whole-note').hidden = !on;
+  rfb?.focus();
+});
+if (!document.fullscreenEnabled) $('whole').style.display = 'none';
+// macOS's server takes the left Alt for Command.
+const COMMAND = 0xffe9;
+$('keys').addEventListener('click', (ev) => {
+  const key = ev.target.dataset?.key;
+  if (!key || !rfb || rfb.viewOnly) return;
+  const sym = key === 'Tab' ? 0xff09 : key.charCodeAt(0);
+  rfb.sendKey(COMMAND, 'MetaLeft', true);
+  rfb.sendKey(sym, null, true);
+  rfb.sendKey(sym, null, false);
+  rfb.sendKey(COMMAND, 'MetaLeft', false);
+  rfb.focus();
+});
 // The other computer's display itself, in this window's shape, also when that
 // changes. It goes back when this is switched off or the connection ends.
 // Zoomed, it has fewer points for the same window: bigger, and less to send.
@@ -535,7 +661,7 @@ function fitDisplay() {
   showZoom();
   const box = $('screen').getBoundingClientRect();
   const [width, height] = [box.width, box.height].map((n) => Math.round(n * 100 / zoom));
-  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width, height }));
+  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width, height, locked: new URLSearchParams(location.search).has('fitlocked') }));
 }
 function showZoom() {
   rfb?._refreshCursor();
@@ -563,6 +689,10 @@ toggle('clip', (on) => {
   try { localStorage.setItem(SHARE, on ? '1' : '0'); } catch { /* no storage */ }
   askClipboard();
   if (on) readHere();
+});
+toggle('audio', (on) => {
+  try { localStorage.setItem(LISTEN, on ? '1' : '0'); } catch { /* no storage */ }
+  askAudio();
 });
 toggle('detail', (on) => {
   picture.full = on;

@@ -608,3 +608,74 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
   }, os)
   expect(rc) == 0
 }
+
+test "desktop: what the computer plays, only after a sign-in and while the page wants it" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_desktop_audio_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop audio test") }
+    let path = "${tmp}/helper"
+    // Two packets, "abc" and "de".
+    o.fs.write(path, "#!/bin/sh\n[ \"$1\" = audio ] || exit 1\necho $$ > ${tmp}/plays\nprintf '\\000\\000\\000\\003abc\\000\\000'\nsleep 0.1\nprintf '\\000\\002de'\nexec cat\n".bytes())?
+    o.proc.cmd("chmod", ["+x", path]).output()?
+    let helper = Some(ScreenHelper{proc: o.proc, path: path})
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let page_ln = o.net.listen("127.0.0.1:0")?
+    let stop = http.stopper()
+    var r = http.router()
+    r.handle("GET /ws", fn(req) {
+      Ok(websocket.upgrade(req, fn(conn) {
+        let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
+        serve_desktop_ws(o.clock, conn, vnc, helper, fn() -> Bool uses sync { false })
+      }))
+    })
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(page_ln, r).with_stopper(stop).serve().ignore_err("stop") })
+      for accepted in [false, true] {
+        let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
+        conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+        let vnc = vnc_ln.accept()?
+        let sent = fn(n: Int) uses net.dial, net.listen {
+          var had = 0
+          while had < n {
+            match vnc.read(n - had) {
+              Ok(Some(x)) => { had = had + x.len() }
+              _ => fault("the VNC server's side ended")
+            }
+          }
+        }
+        let tell = fn(kind: websocket.Kind, b: Bytes) uses net.dial { conn.write(websocket.Message{kind: kind, data: b}) ?? e => fault("${e}") }
+        let heard = fn() -> Bytes uses net.dial { (conn.read() ?? e => fault("page: ${e}")).data }
+        vnc.write("RFB 003.889\n\x01\x01".bytes()) ?? e => fault("${e}")
+        let _ = heard()
+        tell(websocket.Kind.Binary, "RFB 003.008\n\x01".bytes())
+        sent(13)
+        vnc.write(if accepted { b"\x00\x00\x00\x00" } else { b"\x00\x00\x00\x01" }) ?? e => fault("${e}")
+        let _ = heard()
+        tell(websocket.Kind.Text, "{\"type\":\"audio\",\"on\":true}".bytes())
+        if accepted {
+          expect(heard().to_str_lossy()) == "{\"type\":\"audio\",\"data\":\"YWJj\"}"
+          expect(heard().to_str_lossy()) == "{\"type\":\"audio\",\"data\":\"ZGU=\"}"
+          let pid = o.fs.read_text("${tmp}/plays")?.trim()
+          let plays = fn() -> Bool uses proc { (o.proc.cmd("kill", ["-0", pid]).output() ?? e => fault("${e}")).code == 0 }
+          expect(plays()) == true
+          tell(websocket.Kind.Text, "{\"type\":\"audio\",\"on\":false}".bytes())
+          for _ in 0..100 {
+            if !plays() { break }
+            o.clock.sleep(50ms)
+          }
+          expect(plays()) == false
+        } else {
+          o.clock.sleep(300ms)
+          expect(o.fs.exists("${tmp}/plays")?) == false
+        }
+        conn.close().ignore_err("over")
+        vnc.close()
+      }
+      vnc_ln.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
