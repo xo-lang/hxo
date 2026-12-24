@@ -76,13 +76,17 @@ const VIDEO_H: Int = 2304
 /// A smaller one than this is not made, however small the window: it can grow.
 const VIDEO_LEAST: Int = 640
 
-/// The video's size: the screen's by `by`, or as much of that as the browser's
-/// pixels show (`fit`), in the screen's shape. Each pixel more costs the encoder
+/// The video's size: the screen's by `by`, or as much of the screen as the
+/// browser's pixels show (`fit`), in its shape. Each pixel more costs the encoder
 /// time and shows nothing. Even, as the encoder takes no others.
 fn video_size(w: Int, h: Int, by: Int, fit_w: Int, fit_h: Int) -> (Int, Int) {
-  // Halved only where the encoder needs it, when the window says what is seen.
-  let part = if fit_w > 0 && fit_h > 0 && w <= VIDEO_W && h <= VIDEO_H { 1 } else { by }
-  let (fw, fh) = (w / part, h / part)
+  var (fw, fh) = (w / by, h / by)
+  // The window says what is seen: then as much as the encoder takes, not half.
+  if fit_w > 0 && fit_h > 0 {
+    (fw, fh) = (w, h)
+    if fw > VIDEO_W { (fw, fh) = (VIDEO_W, VIDEO_W * h / w) }
+    if fh > VIDEO_H { (fw, fh) = (VIDEO_H * w / h, VIDEO_H) }
+  }
   var width = fw
   if fit_w > 0 && fit_h > 0 {
     if fit_w < width { width = fit_w }

@@ -340,14 +340,17 @@ test "desktop: only a sign-in the VNC server accepted counts" {
 test "desktop: a video has the window's size, and the pointer lands where it is shown" {
   // No window size: the screen's by two. A bigger window: no more than that.
   expect(video_size(7680, 3240, 2, 0, 0)) == (3840, 1620)
-  expect(video_size(7680, 3240, 2, 5000, 5000)) == (3840, 1620)
-  expect(video_size(7680, 3240, 2, 3780, 3000)) == (3840, 1620)
+  expect(video_size(7680, 3240, 2, 5000, 5000)) == (4096, 1728)
+  expect(video_size(7680, 3240, 2, 3780, 3000)) == (3780, 1594)
   // As wide as the window, or as high.
   expect(video_size(7680, 3240, 2, 3024, 1800)) == (3024, 1274)
   expect(video_size(7680, 3240, 2, 3024, 810)) == (1920, 810)
   expect(video_size(1920, 1080, 1, 10, 10)) == (640, 360)
   expect(video_size(1001, 701, 1, 0, 0)) == (1000, 700)
-  // One the encoder takes whole is not halved first.
+  // A screen with more pixels than the window is not halved, nor one higher than
+  // the encoder takes.
+  expect(video_size(3840, 2408, 2, 3456, 2168)) == (3456, 2166)
+  expect(video_size(2048, 4202, 1, 1170, 2400)) == (1122, 2304)
   expect(video_size(4096, 2160, 2, 3024, 1600)) == (3024, 1594)
   let s = Picture{width: 7680, height: 3240, by: 2, video_width: 3024, video_height: 1274}
   expect(s.on_server(0, 0)) == (1, 1)

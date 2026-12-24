@@ -136,7 +136,7 @@ pointer and the keys.
 - **Which screen.** Only when the Mac has one screen, of the VNC server's size.
 - **Size.** No more than the browser's own pixels for the picture (`fit_width`,
   `fit_height` in the picture message; `video_size`), in the screen's shape, and
-  no more than half a big screen. The page asks again when its window has rested
+  no more than the encoder takes (4096x2304). The page asks again when its window has rested
   at another size. The daemon tells noVNC the video's size and scales the pointer
   back (`on_server`). Encoding a frame took 12 to 13 ms at 3840x1620, 8 to 9 at
   3024x1276 and 4 to 8 at 1920x810 on a load of 20 to 30, but 67 to 82, 16 to 19
@@ -155,9 +155,12 @@ pointer and the keys.
   - `CGVirtualDisplay` is in no public header (`helpers/screen/display.h`; linked
     weakly). Without it the helper picks the real display's best sharp mode, which
     can leave bars: a 21:9 one had none in 16:10 above 960x600.
-  - After another size the mirroring is set again, or the real display stays in an
-    800x600 mode.
-  - By hand on 2026-12-24: 1.6 to 2.3 s to switch, 0.5 to 1.1 more for the video,
+  - The order matters:
+    [the gotcha](../gotchas/mac-virtual-display-modes-and-sleep.md).
+  - **Zoom** (75 to 200%, kept in the browser): the window's size divided by it, so
+    bigger is also less to encode: 14 ms a frame at 3456x2234, 10 at 2764x1786, 7 at
+    2304x1490, 5 at 1728x1116 (a load of 16).
+  - By hand on 2026-12-24: 1.6 to 2.3 s to switch, 0.6 s for another size, 0.5 to 1.1 more for the video,
     no window moved afterwards (three did with the fallback). macOS's own VNC
     server gave the virtual display's size. Only with one screen; two viewers who
     both ask are not handled.

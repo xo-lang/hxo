@@ -200,6 +200,7 @@ function show(connected) {
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
   $('display').setAttribute('aria-checked', 'false');
+  $('zoom').hidden = true;
 }
 
 function askSignIn(types) {
@@ -441,9 +442,33 @@ function toggle(id, apply) {
 toggle('view', (on) => { rfb.viewOnly = on; });
 // The other computer's display itself, in this window's shape, also when that
 // changes. It goes back when this is switched off or the connection ends.
+// Zoomed, it has fewer points for the same window: bigger, and less to send.
+const ZOOM = 'hxo-desktop-zoom';
+const ZOOMS = [75, 90, 100, 110, 125, 150, 175, 200];
+let zoom = 100;
+try { if (ZOOMS.includes(Number(localStorage.getItem(ZOOM)))) zoom = Number(localStorage.getItem(ZOOM)); } catch { /* no storage */ }
 function fitDisplay() {
+  showZoom();
   const box = $('screen').getBoundingClientRect();
-  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width: Math.round(box.width), height: Math.round(box.height) }));
+  const [width, height] = [box.width, box.height].map((n) => Math.round(n * 100 / zoom));
+  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width, height }));
+}
+function showZoom() {
+  $('zoom').hidden = $('display').hidden || !isOn('display');
+  $('percent').textContent = `${zoom}%`;
+  $('smaller').disabled = zoom === ZOOMS[0];
+  $('bigger').disabled = zoom === ZOOMS[ZOOMS.length - 1];
+}
+// Several presses are one change of the display.
+let zooming = 0;
+for (const [id, step] of [['smaller', -1], ['bigger', 1]]) {
+  $(id).addEventListener('click', () => {
+    zoom = ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, ZOOMS.indexOf(zoom) + step))];
+    try { localStorage.setItem(ZOOM, String(zoom)); } catch { /* no storage */ }
+    showZoom();
+    clearTimeout(zooming);
+    zooming = setTimeout(() => { if (rfb && isOn('display')) { fitDisplay(); rfb.focus(); } }, 500);
+  });
 }
 toggle('display', fitDisplay);
 toggle('clip', (on) => {

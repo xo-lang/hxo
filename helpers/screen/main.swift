@@ -54,6 +54,13 @@ func answerForItself() {
   _ = posix_spawn(&pid, Bundle.main.executablePath ?? CommandLine.arguments[0], nil, &attr, CommandLine.unsafeArgv, environ)
 }
 
+/// Wakes the screen as a key does, and keeps it awake while this runs.
+func keepAwake() {
+  var awake = IOPMAssertionID(0), woken = IOPMAssertionID(0)
+  IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "hxo remote desktop" as CFString, &awake)
+  IOPMAssertionDeclareUserActivity("hxo remote desktop" as CFString, kIOPMUserActiveRemote, &woken)
+}
+
 /// How badly a mode suits the window: another shape leaves bars, and text should
 /// be about three quarters of its size there.
 func misfit(_ m: CGDisplayMode, _ w: Double, _ h: Double) -> Double {
@@ -72,7 +79,7 @@ final class Display {
   /// The window's own shape and size, or as many times that as gives a usable
   /// desktop; no more than an encoder's half of 7680x4320.
   static func points(_ w: Double, _ h: Double) -> (Int, Int) {
-    let up = max(1, 1024 / w, 600 / h), down = min(1, 3840 / (w * up), 2160 / (h * up))
+    let up = max(1, 640 / w, 400 / h), down = min(1, 3840 / (w * up), 2160 / (h * up))
     return (Int((w * up * down).rounded()), Int((h * up * down).rounded()))
   }
 
@@ -100,21 +107,37 @@ final class Display {
     s.hiDPI = 1
     s.modes = [CGVirtualDisplayMode(width: UInt32(x), height: UInt32(y), refreshRate: 60)!]
     guard let v = made, v.apply(s) else { made = nil; return false }
-    if !first {
-      // The real one is left in a small mode otherwise.
-      _ = configure { CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID) }
-      return true
-    }
     for _ in 0..<60 where !online().contains(v.displayID) { RunLoop.main.run(until: Date() + 0.05) }
-    let ok = online().contains(v.displayID) && configure { CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID) }
-    if !ok { made = nil }
-    return ok
+    // A new size counts only once the mirroring is set (again): before that it is
+    // not even among the modes.
+    var ok = false
+    for _ in 0..<20 where !ok {
+      ok = configure { CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID) }
+      if !ok { RunLoop.main.run(until: Date() + 0.1) }
+    }
+    // The same pixels are also a mode of that many points, where all is half as
+    // big, and macOS takes either: the sharp one is asked for.
+    var right = false
+    for _ in 0..<30 where ok && !right {
+      let now = CGDisplayCopyDisplayMode(v.displayID)
+      right = now?.width == x && now?.height == y && now?.pixelWidth == 2 * x
+      if right { break }
+      if let sharp = modes(v.displayID).first(where: { $0.width == x && $0.height == y && $0.pixelWidth == 2 * x }) {
+        _ = configure { CGConfigureDisplayWithDisplayMode($0, v.displayID, sharp, nil) }
+      }
+      RunLoop.main.run(until: Date() + 0.1)
+    }
+    if !right { made = nil }
+    return right
+  }
+
+  func modes(_ id: CGDirectDisplayID) -> [CGDisplayMode] {
+    CGDisplayCopyAllDisplayModes(id, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? []
   }
 
   /// The real one's own sharp mode that suits best.
   func mode(_ w: Double, _ h: Double) {
-    let all = CGDisplayCopyAllDisplayModes(real, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode] ?? []
-    let sharp = all.filter { $0.isUsableForDesktopGUI() && $0.pixelWidth == 2 * $0.width }
+    let sharp = modes(real).filter { $0.isUsableForDesktopGUI() && $0.pixelWidth == 2 * $0.width }
     guard let best = sharp.min(by: { (misfit($0, w, h), -$0.refreshRate) < (misfit($1, w, h), -$1.refreshRate) }) else { stop(5, "no sharp modes") }
     let now = CGDisplayCopyDisplayMode(real)
     if now?.width == best.width, now?.height == best.height, now?.pixelWidth == best.pixelWidth { return }
@@ -123,7 +146,9 @@ final class Display {
 
   func configure(_ f: (CGDisplayConfigRef?) -> CGError) -> Bool {
     var c: CGDisplayConfigRef?
-    return CGBeginDisplayConfiguration(&c) == .success && f(c) == .success && CGCompleteDisplayConfiguration(c, .forAppOnly) == .success
+    guard CGBeginDisplayConfiguration(&c) == .success else { return false }
+    guard f(c) == .success else { CGCancelDisplayConfiguration(c); return false }
+    return CGCompleteDisplayConfiguration(c, .forAppOnly) == .success
   }
 }
 
@@ -134,6 +159,10 @@ func online() -> [CGDirectDisplayID] {
 }
 
 func holdDisplay(_ w: Double, _ h: Double) -> Never {
+  // On a sleeping screen macOS changes nothing, and a virtual display that is gone
+  // stays in the list until it wakes.
+  keepAwake()
+  for _ in 0..<60 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 || online().count != 1 { RunLoop.main.run(until: Date() + 0.05) }
   let ids = online()
   guard ids.count == 1 else { stop(5, "\(ids.count) screens") }
   let display = Display(ids[0])
@@ -389,10 +418,7 @@ func writeAll(_ d: Data) {
 }
 
 guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { stop(3, "macOS has not allowed Screen Recording") }
-// Wakes the screen as a key does, and keeps it awake while this runs.
-var awake = IOPMAssertionID(0), woken = IOPMAssertionID(0)
-IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "hxo remote desktop" as CFString, &awake)
-IOPMAssertionDeclareUserActivity("hxo remote desktop" as CFString, kIOPMUserActiveRemote, &woken)
+keepAwake()
 let screen = Screen()
 CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
   // Waking the screen comes here too, before there is a picture.

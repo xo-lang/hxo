@@ -34,6 +34,12 @@
   .switch:hover, .plain:hover { background: var(--surface); }
   .switch::after { content: ""; width: 30px; height: 18px; border-radius: 9px; background: radial-gradient(circle at 9px 9px, #F5F5F7 6.5px, transparent 7px) no-repeat #3A3A42; transition: background-color .15s, background-position .15s; }
   .switch[aria-checked="true"]::after { background-color: var(--accent); background-position: 12px 0; background-image: radial-gradient(circle at 9px 9px, var(--on-accent) 6.5px, transparent 7px); }
+  #zoom { display: flex; align-items: center; height: 32px; padding: 0 8px 0 20px; }
+  #zoom span { flex: 1; color: var(--muted); }
+  #zoom button { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: var(--surface); font-size: 15px; line-height: 1; }
+  #zoom button:hover:not(:disabled) { background: #34343B; }
+  #zoom button:disabled { opacity: .35; cursor: default; }
+  #percent { width: 46px; text-align: center; font-variant-numeric: tabular-nums; }
   .plain { height: 32px; padding: 0 8px; border: 0; border-radius: 7px; background: none; color: var(--muted); text-align: left; }
   .plain:hover { color: var(--text); }
   .main { height: 32px; margin: 3px; padding: 0 12px; border: 0; border-radius: 7px; background: var(--accent); color: var(--on-accent); font-weight: 500; }
@@ -66,6 +72,12 @@
   </div>
   <div id="controls">
     <button id="display" class="switch" type="button" role="switch" aria-checked="false" title="Gives that computer's display a resolution that fits this window, until you disconnect" hidden>Fit display</button>
+    <div id="zoom" role="group" aria-label="Zoom" hidden>
+      <span>Zoom</span>
+      <button id="smaller" type="button" aria-label="Smaller" title="Smaller, with more room">&minus;</button>
+      <output id="percent" aria-live="polite">100%</output>
+      <button id="bigger" type="button" aria-label="Bigger" title="Bigger, and faster">+</button>
+    </div>
     <button id="clip" class="switch" type="button" role="switch" aria-checked="true" title="Text you copy on either computer can be pasted on the other" hidden>Clipboard</button>
     <button id="detail" class="switch" type="button" role="switch" aria-checked="false" title="Every pixel of a big screen: sharper, slower, and several times the data" hidden>Full detail</button>
     <button id="view" class="switch" type="button" role="switch" aria-checked="false" title="Your mouse and keyboard do nothing there" hidden>View only</button>
