@@ -23,7 +23,7 @@ test "desktop: off by default, set in the config file, not from the Web UI" {
   expect(bad.has_desktop_vnc_port) == false
 }
 
-test "desktop: bytes both ways, refusals, and turning it off ends it" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+test "desktop: bytes both ways, refusals, and turning it off ends it" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_test_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(tmp)?
@@ -111,7 +111,7 @@ test "desktop: bytes both ways, refusals, and turning it off ends it" uses (cloc
   expect(rc) == 0
 }
 
-test "desktop: through a hub, only with a fresh passkey for that computer, and the computer's own yes" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+test "desktop: through a hub, only with a fresh passkey for that computer, and the computer's own yes" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_hub_test_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(tmp)?
@@ -159,7 +159,7 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
         }
       })
       scope tc {
-        tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_d, "dev-box", alive, connected, desktop: Some(fn() -> HxoConfig uses sync { read_cfg_box(bx) })) })
+        tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses clock, env, fs, net.dial, proc, stdio, sync { url_h }, url_d, "dev-box", alive, connected, desktop: Some(fn() -> HxoConfig uses sync { read_cfg_box(bx) })) })
         var waited = 0
         while tunnel_hub_url(connected) == "" && waited < 5000 {
           o.clock.sleep(50ms)
@@ -185,7 +185,7 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
           let sig = crypto.sign(o.rand, priv, crypto.Hash.Sha256, pk_cat([ad, crypto.sha256(cd)])) ?? _ => b""
           "{\"id\":\"Y3JlZC0x\",\"clientDataJSON\":\"${pk_u64(cd)}\",\"authenticatorData\":\"${pk_u64(ad)}\",\"signature\":\"${pk_u64(sig)}\"}"
         }
-        let ticket = fn() -> Str uses (net.dial, rand) {
+        let ticket = fn() -> Str uses net.dial, rand {
           let (_, ov) = daemon_http_json(o.net, "POST", "${url_h}/desktop/passkey/options${q}", "{}") ?? e => fault(e)
           let (_, tv) = daemon_http_json(o.net, "POST", "${url_h}/desktop/passkey${q}", answer(ambient.get_str(ov, "challenge"))) ?? e => fault(e)
           ambient.get_str(tv, "ticket")
@@ -256,7 +256,7 @@ test "desktop: a picture is halved to the mean of the pixels it covers, at odd e
   expect(Int(odd[20])) == 70
 }
 
-test "desktop: the daemon asks the VNC server itself, halves its picture, and doubles the pointer" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+test "desktop: the daemon asks the VNC server itself, halves its picture, and doubles the pointer" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let vnc_ln = o.net.listen("127.0.0.1:0")?
     let page_ln = o.net.listen("127.0.0.1:0")?
@@ -274,7 +274,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
       conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
       let vnc = vnc_ln.accept()?
       // Reads n of the bytes the VNC server is sent.
-      let sent = fn(n: Int) -> Bytes uses (net.dial, net.listen) {
+      let sent = fn(n: Int) -> Bytes uses net.dial, net.listen {
         var b = BytesBuilder.with_capacity(n)
         while b.len() < n {
           match vnc.read(n - b.len()) {
@@ -360,7 +360,7 @@ test "desktop: a video has the window's size, and the pointer lands where it is 
   expect(Picture{width: 7680, height: 3240, by: 2}.on_server(100, 50)) == (200, 100)
 }
 
-test "desktop: one clipboard, only after a sign-in, and a paste is there before the next key" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+test "desktop: one clipboard, only after a sign-in, and a paste is there before the next key" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_clip_test_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(tmp)?
@@ -386,7 +386,7 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
         let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
         conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
         let vnc = vnc_ln.accept()?
-        let sent = fn(n: Int) -> Bytes uses (net.dial, net.listen) {
+        let sent = fn(n: Int) -> Bytes uses net.dial, net.listen {
           var b = BytesBuilder.with_capacity(n)
           while b.len() < n {
             match vnc.read(n - b.len()) {
@@ -430,15 +430,16 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
   expect(rc) == 0
 }
 
-test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_video_test_${o.clock.now().unix_millis()}"
     o.fs.create_dir_all(tmp)?
     defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop video test") }
     // A stand-in helper: a frame, and once that is drawn a pause; then a frame,
-    // and once that is drawn it ends.
+    // and once that is drawn it ends. Once, when the screens change, at its start.
+    // For the display: locked at first, then it has another size.
     let path = "${tmp}/helper"
-    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; exec cat > ${tmp}/sizes; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
+    o.fs.write(path, "#!/bin/sh\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; printf 'locked\\nchanging\\nfit 16 6\\n'; exec tee ${tmp}/sizes; fi\nif [ -e ${tmp}/moved ]; then rm ${tmp}/moved; exit 4; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
     let helper = Some(ScreenHelper{proc: o.proc, path: path})
 
@@ -458,7 +459,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
         conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
         let vnc = vnc_ln.accept()?
-        let sent = fn(n: Int) -> Bytes uses (net.dial, net.listen) {
+        let sent = fn(n: Int) -> Bytes uses net.dial, net.listen {
           var b = BytesBuilder.with_capacity(n)
           while b.len() < n {
             match vnc.read(n - b.len()) {
@@ -468,10 +469,27 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
           }
           b.freeze()
         }
-        let page = fn(n: Int) -> Bytes uses net.dial {
+        let news: Mutex[List[Str]] = Mutex.new([])
+        let page = fn(n: Int) -> Bytes uses net.dial, sync {
           var b = BytesBuilder.with_capacity(n)
-          while b.len() < n { b.write((conn.read() ?? e => fault("page: ${e}")).data) }
+          while b.len() < n {
+            let m = conn.read() ?? e => fault("page: ${e}")
+            if m.kind == websocket.Kind.Binary { b.write(m.data) } else { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
+          }
           b.freeze()
+        }
+        // What the page is told of the display, up to this.
+        let told = fn(last: Str) -> Str uses net.dial, sync {
+          let end = "{\"type\":\"display\",\"state\":\"${last}\"}"
+          while news.with(fn(l: List[Str]) -> Bool { l.is_empty() || l[l.len() - 1] != end }) {
+            let m = conn.read() ?? e => fault("page: ${e}")
+            if m.kind != websocket.Kind.Binary { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
+          }
+          news.with(fn(var l: List[Str]) -> Str {
+            let all = l.map(fn(x: Str) -> Str { x.replace("{\"type\":\"display\",\"state\":\"", "").replace("\"}", "") }).join(" ")
+            l = []
+            all
+          })
         }
         let tell = fn(b: Bytes) uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}) ?? e => fault("${e}") }
         let serve = fn(b: Bytes) uses net.listen { vnc.write(b) ?? e => fault("${e}") }
@@ -508,25 +526,28 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         expect(sent(10) == whole) == true
         // The display for a window, which a process holds.
         let text = fn(t: Str) uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Text, data: t.bytes()}) ?? e => fault("${e}") }
-        let holds = fn() -> Bool uses (fs, proc) {
+        let holds = fn() -> Bool uses fs, proc {
           let pid = (o.fs.read_text("${tmp}/holds") ?? _ => "").trim()
           pid != "" && (o.proc.cmd("kill", ["-0", pid]).output() ?? e => fault("${e}")).code == 0
         }
-        let until = fn(want: Bool) -> Bool uses (clock, fs, proc) {
+        let until = fn(want: Bool) -> Bool uses clock, fs, proc {
           for _ in 0..100 {
             if holds() == want { return true }
             o.clock.sleep(50ms)
           }
           false
         }
+        o.fs.write("${tmp}/moved", b"")?
         text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
-        expect(until(true)) == true
-        expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n"
-        // The server tells the new size: the page gets it, and a video of it.
-        serve(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 16, 6, -223)], b""))
-        expect(page(4 + 12 + 12 + 12) == Bytes.join([b"\x00\x00\xff\xff", rect_head(0, 0, 4, 2, -223), rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 0, 0, -224)], b"")) == true
+        // A video of the new size, before the server tells it, and again as the
+        // screens changed under the first.
         expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
-        expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n"
+        expect(told("shown")) == "waiting changing shown"
+        expect(holds()) == true
+        expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n16 6 16 6\n"
+        // The server tells it: the page has it from the video.
+        serve(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 16, 6, -223)], b""))
+        expect(page(4 + 12) == Bytes.join([b"\x00\x00\xff\xff", rect_head(0, 0, 0, 0, -224)], b"")) == true
         // Another size goes to the same process.
         text("{\"type\":\"display\",\"on\":true,\"width\":1728,\"height\":1117}")
         for _ in 0..100 {
@@ -538,8 +559,11 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         // As it was; and again, until the connection ends.
         text("{\"type\":\"display\",\"on\":false}")
         expect(until(false)) == true
+        expect(told("changing")) == "changing"
         text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
         expect(until(true)) == true
+        // It has that size already.
+        expect(told("shown")) == "waiting changing shown"
         conn.close().ignore_err("over")
         vnc.close()
         expect(until(false)) == true

@@ -199,8 +199,8 @@ function show(connected) {
   $('again').hidden = connected;
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
-  $('display').setAttribute('aria-checked', 'false');
-  $('zoom').hidden = true;
+  fitNews('');
+  if (connected && !$('display').hidden && isOn('display')) fitDisplay(); else $('zoom').hidden = true;
 }
 
 function askSignIn(types) {
@@ -349,6 +349,7 @@ function shareOver(ws) {
     ev.stopImmediatePropagation();
     let m = {};
     try { m = JSON.parse(ev.data); } catch { /* not ours */ }
+    if (m.type === 'display') fitNews(m.state);
     if (m.type !== 'clipboard') return;
     if (m.ready) clip.ready = true;
     else if (isOn('clip')) copiedThere(m.text || '');
@@ -447,6 +448,22 @@ const ZOOM = 'hxo-desktop-zoom';
 const ZOOMS = [75, 90, 100, 110, 125, 150, 175, 200];
 let zoom = 100;
 try { if (ZOOMS.includes(Number(localStorage.getItem(ZOOM)))) zoom = Number(localStorage.getItem(ZOOM)); } catch { /* no storage */ }
+const FIT = 'hxo-desktop-fit';
+try { $('display').setAttribute('aria-checked', String(localStorage.getItem(FIT) !== '0')); } catch { /* no storage */ }
+
+// What the daemon says of it (desktop_video.xo): macOS takes a second or two,
+// and a locked computer keeps its own resolution, so that it can be unlocked.
+let changing = 0;
+function fitNews(state) {
+  clearTimeout(changing);
+  const busy = state === 'changing';
+  $('busy').hidden = !busy;
+  $('screen').classList.toggle('changing', busy);
+  if (busy) changing = setTimeout(() => fitNews(''), 12000);
+  $('fit-note').textContent = state === 'waiting' ? 'Starts once you unlock that computer.' : state === 'failed' ? 'That computer did not change its display.' : '';
+  $('fit-note').hidden = !$('fit-note').textContent;
+  if (state === 'failed') { $('display').setAttribute('aria-checked', 'false'); showZoom(); }
+}
 function fitDisplay() {
   showZoom();
   const box = $('screen').getBoundingClientRect();
@@ -470,7 +487,10 @@ for (const [id, step] of [['smaller', -1], ['bigger', 1]]) {
     zooming = setTimeout(() => { if (rfb && isOn('display')) { fitDisplay(); rfb.focus(); } }, 500);
   });
 }
-toggle('display', fitDisplay);
+toggle('display', (on) => {
+  try { localStorage.setItem(FIT, on ? '1' : '0'); } catch { /* no storage */ }
+  fitDisplay();
+});
 toggle('clip', (on) => {
   try { localStorage.setItem(SHARE, on ? '1' : '0'); } catch { /* no storage */ }
   askClipboard();
