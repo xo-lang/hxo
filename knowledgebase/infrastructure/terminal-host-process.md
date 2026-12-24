@@ -24,7 +24,7 @@ It is meant to be there after `hxo daemon stop`. To end it and its shells:
 | --- | --- |
 | `scripts/term_host_test.js` | macOS and Linux; part of `scripts/check.sh` |
 | `scripts/term_host_systemd_test.sh hxo-linux` | by hand, with Docker: the daemon as a systemd user service in a container |
-| `scripts/term_host_windows_test.sh hxo.exe` | by hand, in Git Bash on Windows |
+| `scripts/term_host_windows_test.sh hxo.exe` | in Git Bash on Windows, by hand, and by `scripts/release.sh` when `~/.hxo/release-windows-test` exists (its header says what that is) |
 
 The last two are not in `check.sh`: they need Docker or a Windows machine. Run
 them after a change to how the host or the daemon starts. `UPDATE=1` has the
