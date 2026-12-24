@@ -16,7 +16,10 @@
 // input ends; a line "WIDTH HEIGHT" there is another size. It makes a virtual
 // display of that shape, which the real one mirrors, or, where macOS has none,
 // picks the real one's best mode. macOS puts the old state back when this
-// program is gone, however it ended.
+// program is gone, however it ended. While the Mac is locked the display is as
+// it was: its lock screen takes no password after a change. It says what it does
+// on stdout, a line each: "locked" (it waits), "changing", and "fit W H", the
+// display's pixels now.
 //
 //   hxo-screen clipboard
 //
@@ -59,6 +62,12 @@ func keepAwake() {
   var awake = IOPMAssertionID(0), woken = IOPMAssertionID(0)
   IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "hxo remote desktop" as CFString, &awake)
   IOPMAssertionDeclareUserActivity("hxo remote desktop" as CFString, kIOPMUserActiveRemote, &woken)
+}
+
+/// Whether the Mac is locked. HXO_LOCKED_FILE: when that file is there (tests).
+func isLocked() -> Bool {
+  if let f = getenv("HXO_LOCKED_FILE") { return access(f, F_OK) == 0 }
+  return (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
 }
 
 /// How badly a mode suits the window: another shape leaves bars, and text should
@@ -108,11 +117,19 @@ final class Display {
     s.modes = [CGVirtualDisplayMode(width: UInt32(x), height: UInt32(y), refreshRate: 60)!]
     guard let v = made, v.apply(s) else { made = nil; return false }
     for _ in 0..<60 where !online().contains(v.displayID) { RunLoop.main.run(until: Date() + 0.05) }
-    // A new size counts only once the mirroring is set (again): before that it is
-    // not even among the modes.
+    let sharp = { self.modes(v.displayID).first { $0.width == x && $0.height == y && $0.pixelWidth == 2 * x } }
+    // At first both in one change: each takes a second, and what starts between two
+    // sees a display that is gone right after. A new size counts only once the
+    // mirroring is set again: before that it is not even among the modes.
+    if first { for _ in 0..<10 where sharp() == nil { RunLoop.main.run(until: Date() + 0.05) } }
+    let mode = first ? sharp() : nil
     var ok = false
     for _ in 0..<20 where !ok {
-      ok = configure { CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID) }
+      ok = configure {
+        let e = CGConfigureDisplayMirrorOfDisplay($0, real, v.displayID)
+        guard e == .success, let mode else { return e }
+        return CGConfigureDisplayWithDisplayMode($0, v.displayID, mode, nil)
+      }
       if !ok { RunLoop.main.run(until: Date() + 0.1) }
     }
     // The same pixels are also a mode of that many points, where all is half as
@@ -122,9 +139,7 @@ final class Display {
       let now = CGDisplayCopyDisplayMode(v.displayID)
       right = now?.width == x && now?.height == y && now?.pixelWidth == 2 * x
       if right { break }
-      if let sharp = modes(v.displayID).first(where: { $0.width == x && $0.height == y && $0.pixelWidth == 2 * x }) {
-        _ = configure { CGConfigureDisplayWithDisplayMode($0, v.displayID, sharp, nil) }
-      }
+      if let m = sharp() { _ = configure { CGConfigureDisplayWithDisplayMode($0, v.displayID, m, nil) } }
       RunLoop.main.run(until: Date() + 0.1)
     }
     if !right { made = nil }
@@ -159,24 +174,48 @@ func online() -> [CGDirectDisplayID] {
 }
 
 func holdDisplay(_ w: Double, _ h: Double) -> Never {
-  // On a sleeping screen macOS changes nothing, and a virtual display that is gone
-  // stays in the list until it wakes.
-  keepAwake()
-  for _ in 0..<60 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 || online().count != 1 { RunLoop.main.run(until: Date() + 0.05) }
-  let ids = online()
-  guard ids.count == 1 else { stop(5, "\(ids.count) screens") }
-  let display = Display(ids[0])
-  display.fit(w, h)
+  let say = { (line: String) in writeAll((line + "\n").data(using: .utf8)!) }
+  var size = (w, h), other = false
   // Another size, "WIDTH HEIGHT", a line each.
   Thread {
     while let line = readLine() {
       let n = line.split(separator: " ").compactMap { Double($0) }
-      if n.count == 2, n[0] >= 1, n[1] >= 1 { DispatchQueue.main.async { display.fit(n[0], n[1]) } }
+      if n.count == 2, n[0] >= 1, n[1] >= 1 { DispatchQueue.main.async { size = (n[0], n[1]); other = true } }
     }
     exit(0)
   }.start()
-  RunLoop.main.run()
-  exit(0)
+  // On a sleeping screen macOS changes nothing, and a virtual display that is gone
+  // stays in the list until it wakes.
+  keepAwake()
+  if isLocked() {
+    say("locked")
+    while isLocked() { RunLoop.main.run(until: Date() + 0.2) }
+  }
+  say("changing")
+  for _ in 0..<60 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 || online().count != 1 { RunLoop.main.run(until: Date() + 0.05) }
+  let ids = online()
+  guard ids.count == 1 else { stop(5, "\(ids.count) screens") }
+  let display = Display(ids[0])
+  while true {
+    other = false
+    display.fit(size.0, size.1)
+    guard let now = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { stop(6, "no mode") }
+    say("fit \(now.pixelWidth) \(now.pixelHeight)")
+    while !other {
+      RunLoop.main.run(until: Date() + 0.1)
+      if isLocked() { again(size.0, size.1) }
+    }
+    say("changing")
+  }
+}
+
+/// This program from its start, in place: macOS puts the display back as when it
+/// ends, and it waits until the Mac is unlocked.
+func again(_ w: Double, _ h: Double) -> Never {
+  var args = [CommandLine.arguments[0], "display", "\(Int(w))", "\(Int(h))"].map { strdup($0) }
+  args.append(nil)
+  execv(Bundle.main.executablePath ?? CommandLine.arguments[0], args)
+  stop(6, "it did not start again")
 }
 
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {
@@ -222,10 +261,13 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   var room: Int { min(12, max(3, Int((quickest * 60).rounded(.up)) + 2)) }
 
   func start() async throws {
+    onMain { looked = true }
     var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     // A sleeping screen is none: it was just woken, which takes a moment.
     for _ in 0..<20 where content.displays.isEmpty {
+      onMain { looked = false }
       try await Task.sleep(nanoseconds: 250_000_000)
+      onMain { looked = true }
       content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     }
     guard content.displays.count == 1, let d = content.displays.first else { stop(5, "\(content.displays.count) screens") }
@@ -281,7 +323,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
 
   /// Whether the Mac is locked now, or its screen asleep: looked at twice a second.
   func look() {
-    let now = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false || CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    let now = isLocked() || CGDisplayIsAsleep(CGMainDisplayID()) != 0
     if now != locked {
       locked = now
       if now {
@@ -420,9 +462,14 @@ func writeAll(_ d: Data) {
 guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { stop(3, "macOS has not allowed Screen Recording") }
 keepAwake()
 let screen = Screen()
+/// Whether macOS has been asked for the screens (on the main thread). A change
+/// after that ends this: a capture of the old display gives a frame and no more,
+/// and the mode still reads as the old one.
+var looked = false
+func onMain(_ f: () -> Void) { DispatchQueue.main.sync(execute: f) }
 CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
-  // Waking the screen comes here too, before there is a picture.
-  if !flags.contains(.beginConfigurationFlag), screen.stream != nil { stop(4, "the screens changed") }
+  // Waking the screen comes here too, before there is one.
+  if !flags.contains(.beginConfigurationFlag), looked { stop(4, "the screens changed") }
 }, nil)
 Thread {
   var b = [UInt8](repeating: 0, count: 256)

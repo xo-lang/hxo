@@ -66,6 +66,11 @@ struct Picture {
   /// the server is asked for none.
   video: Child? = None
   playing: Bool = false
+  /// The size the VNC server has told, and one the display is getting, until
+  /// the page has a picture of it (`is_due`).
+  told_width: Int = 0
+  told_height: Int = 0
+  due: (Int, Int)? = None
 }
 
 /// Where on the server's screen the page's pixel is: its middle, in a video.
@@ -294,6 +299,8 @@ fn set_picture(p: Mutex[Picture], vnc: Conn, m: PictureMsg) uses (net.dial, sync
     if first {
       s.width = m.width
       s.height = m.height
+      s.told_width = m.width
+      s.told_height = m.height
     }
     s.by = if m.by == 2 { 2 } else { 1 }
     s.quality = if m.quality < 10 { 10 } else if m.quality > 95 { 95 } else { m.quality }
@@ -399,6 +406,7 @@ fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], 
   page.send(())
   let on = pass_message(r, p, wants, conn, vnc)
   let _ = page.recv()
+  if on && p.with(fn(var s: Picture) -> Bool { !s.playing && is_due(s) }) { tell_display(page, conn, "shown") }
   on
 }
 
@@ -437,8 +445,14 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
     let enc = if raw_enc >= 1 << 31 { raw_enc - (1 << 32) } else { raw_enc }
     if enc == -223 {
       new_size(p, wants, w, h)
-      by = p.with(fn(s: Picture) -> Int { s.by })
-      if !to_page(conn, rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
+      let (now, video) = p.with(fn(var s: Picture) -> (Int, Bool) {
+        s.told_width = w
+        s.told_height = h
+        (s.by, s.playing)
+      })
+      by = now
+      // A video of it may have begun: the page has that one's size.
+      if !video && !to_page(conn, rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
     } else if enc == -239 {
       let data = r.take(w * h * 4 + (w + 7) / 8 * h) ?? return false
       if !to_page(conn, cursor_rect(x, y, w, h, data, by)) { return false }

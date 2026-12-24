@@ -45,12 +45,18 @@
   .main { height: 32px; margin: 3px; padding: 0 12px; border: 0; border-radius: 7px; background: var(--accent); color: var(--on-accent); font-weight: 500; }
   [hidden] { display: none !important; }
   #screen { flex: 1; min-height: 0; overflow: hidden; }
+  #busy { position: fixed; z-index: 9; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 11px; padding: 12px 18px 12px 15px; border: 1px solid #34343B; border-radius: 12px; background: rgba(23, 23, 27, .94); box-shadow: 0 10px 32px rgba(0, 0, 0, .45); font-weight: 500; pointer-events: none; }
+  #busy::before { content: ""; width: 16px; height: 16px; border: 2px solid #3A3A42; border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
+  @keyframes turn { to { transform: rotate(1turn); } }
+  #screen canvas { transition: opacity .15s; }
+  #screen.changing canvas { opacity: .45; }
+  #fit-note { padding: 0 8px 6px; color: var(--muted); font-size: 12px; line-height: 1.35; }
   form { display: flex; flex-direction: column; gap: 12px; width: min(320px, 90vw); margin: 12vh auto 0; }
   form input { width: 100%; font-size: 16px; padding: 8px 10px; background: var(--surface); border: 1px solid #3a3a42; border-radius: 8px; }
   form .main { height: 36px; border-radius: 8px; margin: 4px 0 0; }
   label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
   label input { color: var(--text); }
-  @media (prefers-reduced-motion: reduce) { .switch::after { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .switch::after, #screen canvas { transition: none; } #busy::before { animation-duration: 3s; } }
 </style>
 </head>
 <body>
@@ -61,6 +67,7 @@
   <button class="main">Sign in</button>
 </form>
 <div id="screen"></div>
+<div id="busy" role="status" hidden>Changing the resolution...</div>
 <section id="panel" aria-label="Remote desktop">
   <div id="grip">
     <span id="dot"></span>
@@ -71,7 +78,8 @@
     </button>
   </div>
   <div id="controls">
-    <button id="display" class="switch" type="button" role="switch" aria-checked="false" title="Gives that computer's display a resolution that fits this window, until you disconnect" hidden>Fit display</button>
+    <button id="display" class="switch" type="button" role="switch" aria-checked="true" title="Gives that computer's display a resolution that fits this window, until you disconnect" hidden>Fit display</button>
+    <div id="fit-note" role="status" hidden></div>
     <div id="zoom" role="group" aria-label="Zoom" hidden>
       <span>Zoom</span>
       <button id="smaller" type="button" aria-label="Smaller" title="Smaller, with more room">&minus;</button>

@@ -143,15 +143,23 @@ pointer and the keys.
   and 4 to 5 while the encoder was slower for a reason not found. On a screen
   change to the browser's canvas, three runs each: 56 to 76 ms at 3840, 46 to 59
   at 3024.
-- **Fit display** (a switch, off at each connection). The computer's own display in
+- **Fit display** (a switch, on unless the person turned it off in that browser). The computer's own display in
   the window's shape: `{"type":"display","on":true,"width":W,"height":H}`, in
   points, again whenever the window has another size. `hxo-screen display W H`
   makes a virtual display of just that size, with two pixels to a point, which the
   real one mirrors, so nothing is scaled and no bars are left. The daemon holds
   one process for the connection (`hold_display`), after a sign-in only, and tells
-  it other sizes on its stdin. The VNC server tells the new size and the video
-  starts again at it (`new_size`), as it does when someone changes the mode there.
+  it other sizes on its stdin. The helper says "locked", "changing" and "fit W H" on
+  its stdout; at the last the video starts again (`new_size`), as macOS's VNC server
+  tells a new size only 1.5 s after the last change. The page gets
+  `{"type":"display","state":"waiting|changing|shown|failed"}` and shows that the
+  resolution is changing until a picture of the new size is there.
   macOS puts the old state back when that process is gone, killed or not.
+  - **Not while the Mac is locked**: after a change there its lock screen took no
+    password. The helper waits for the unlocking, and when the Mac is locked later it
+    starts itself again, which gives the display back.
+  - A video whose display changed under it gets no more frames, also when the pixels
+    are as many: the helper ends with 4 and the daemon starts it again.
   - `CGVirtualDisplay` is in no public header (`helpers/screen/display.h`; linked
     weakly). Without it the helper picks the real display's best sharp mode, which
     can leave bars: a 21:9 one had none in 16:10 above 960x600.

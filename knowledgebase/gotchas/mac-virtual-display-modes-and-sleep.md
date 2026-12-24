@@ -17,3 +17,17 @@ apply, mirror, then the mode if it is wrong.
 virtual display whose process ends then stays in the list until the screen wakes,
 and a new one cannot be set up. Fix: wake the screen first and keep it awake
 (`keepAwake`), then wait until only one display is listed.
+
+**The lock screen takes no password.** After the display became a virtual one on a
+locked Mac, the lock screen got one key of a password typed through macOS's own
+screen sharing, and all of them once the display was back. Cause not found. Fix:
+no change while the Mac is locked (`isLocked`).
+
+**The picture stands still, with windows where they were before.** With the
+mirroring and the sharp mode as two changes, the size in pixels is the same after
+the first, but the points are not. A capture that began between them gave one frame
+and no more: macOS's notice of the change came while the capture was being set up,
+and was ignored. Fix: both in one change at first, and any change since the helper
+asked for the screens ends it (`looked`); the daemon starts it again. By hand, with
+the change 30 to 900 ms after the helper's start: it ended each of 17 times, where
+the one before stayed stuck for changes at 30 to 140 ms.

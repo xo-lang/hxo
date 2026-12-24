@@ -90,7 +90,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
     match screen {
       Some(h) => {
         sc.spawn(fn() { videos(h, wants, sign_in, picture, page, conn, vnc) })
-        sc.spawn(fn() { hold_display(h, displays, sign_in) })
+        sc.spawn(fn() { hold_display(h, displays, sign_in, picture, wants, page, conn) })
         sc.spawn(fn() { share_clipboard(h, clipboard, sign_in, page, conn) })
       }
       None => {}
