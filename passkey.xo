@@ -42,7 +42,7 @@ pub const COSE_ES256: Int = -7
 /// answered, and where the keys are kept.
 pub struct PasskeyState {
   file: Str
-  /// challenge (base64url) -> (purpose "create" or "get", expiry ms).
+  /// challenge (base64url) -> (purpose "create", "get" or "desktop:COMPUTER", expiry ms).
   challenges: Mutex[Map[Str, (Str, Int)]]
   seq: Atomic[Int]
   /// Held while the list is read, changed and written back.
@@ -170,11 +170,12 @@ pub fn check_ceremony(
   origin: Str,
   rp_id: Str,
   now_ms: Int,
+  purpose: Str = "",
 ) -> Str uses sync {
   let cd = json.parse_value(client_data.to_str_lossy()) ?? _ => return "the client data is not JSON"
   if ambient.get_str(cd, "type") != want_type { return "wrong ceremony type" }
-  let purpose = if want_type == "webauthn.create" { "create" } else { "get" }
-  if !s.take_challenge(ambient.get_str(cd, "challenge"), purpose, now_ms) { return "the challenge is unknown or expired: try again" }
+  let want = if purpose != "" { purpose } else if want_type == "webauthn.create" { "create" } else { "get" }
+  if !s.take_challenge(ambient.get_str(cd, "challenge"), want, now_ms) { return "the challenge is unknown or expired: try again" }
   if ambient.get_str(cd, "origin") != origin { return "the page's origin does not match this server" }
   if ambient.get_bool(cd, "crossOrigin", false) { return "cross-origin passkey ceremony refused" }
   if auth_data.len() < 37 { return "the authenticator data is too short" }
@@ -210,6 +211,8 @@ pub fn verify_registration(
 }
 
 /// The passkey (by index in `keys`) a sign-in response proves, or what was wrong.
+/// `purpose`: what its challenge was handed out for, so one asked for to sign in
+/// cannot open something else.
 pub fn verify_assertion(
   s: PasskeyState,
   keys: List[Passkey],
@@ -217,6 +220,7 @@ pub fn verify_assertion(
   origin: Str,
   rp_id: Str,
   now_ms: Int,
+  purpose: Str = "get",
 ) -> Int ! Str uses sync {
   let id = ambient.get_str(body, "id")
   var at = -1
@@ -225,7 +229,7 @@ pub fn verify_assertion(
   let cd = b64url(ambient.get_str(body, "clientDataJSON")) ?? return Err("clientDataJSON is not base64url")
   let ad = b64url(ambient.get_str(body, "authenticatorData")) ?? return Err("authenticatorData is not base64url")
   let sig = b64url(ambient.get_str(body, "signature")) ?? return Err("signature is not base64url")
-  let bad = check_ceremony(s, cd, ad, "webauthn.get", origin, rp_id, now_ms)
+  let bad = check_ceremony(s, cd, ad, "webauthn.get", origin, rp_id, now_ms, purpose)
   if bad != "" { return Err(bad) }
   let der = Bytes.from_base64(keys[at].key) ?? return Err("the stored key is damaged")
   let key = crypto.parse_public_key(der) ?? _ => return Err("the stored key is damaged")

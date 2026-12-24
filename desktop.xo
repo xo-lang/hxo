@@ -3,7 +3,14 @@
 // the daemon passes the bytes to the VNC server on this computer (macOS:
 // Screen Sharing). The VNC server asks for its own password.
 // knowledgebase/designs/web-ui-desktop.md.
+//
+// Through a hub the same bytes go over a WebSocket the computer opens to it, as
+// a terminal's do (tunnel.xo). A hub is reached from anywhere, so there each
+// connection first takes a passkey: the page asks for a challenge, its answer
+// gives a ticket, and the ticket opens one connection to one computer.
+use github.com/xo-lang/ambient
 use std/http
+use std/json
 use std/websocket
 
 /// The most of the VNC server's bytes in one message (a WebSocket's limit
@@ -12,6 +19,63 @@ const DESKTOP_CHUNK: Int = 65536
 
 /// Always this computer: a browser cannot choose what is dialled.
 fn desktop_addr(port: Int) -> Str { "127.0.0.1:${port}" }
+
+pub fn dial_desktop(net: Net, port: Int) -> Conn? uses net.dial {
+  match net.dial_timeout(desktop_addr(port), 3s) {
+    Ok(c) => Some(c)
+    Err(_) => None
+  }
+}
+
+/// How long a ticket may wait for its connection.
+const DESKTOP_TICKET_MS: Int = 60000
+
+/// What a hub needs to open its computers' screens.
+pub struct DesktopHub {
+  tunnels: TunnelHub?
+  passkeys: PasskeyState
+  /// The server's secret, for challenges.
+  secret: Str
+  /// ticket -> (the computer's id, expiry ms).
+  tickets: Mutex[Map[Str, (Str, Int)]]
+}
+
+fn (d: DesktopHub) grant(rand: Rand, computer: Str, now_ms: Int) -> Str uses (rand, sync) {
+  let ticket = rand.bytes(32).to_hex()
+  d.tickets.with(fn(var m: Map[Str, (Str, Int)]) {
+    var keep: Map[Str, (Str, Int)] = {}
+    for (k, (c, exp)) in m { if exp > now_ms { keep.put(k, (c, exp)) } }
+    keep.put(ticket, (computer, now_ms + DESKTOP_TICKET_MS))
+    m = keep
+  })
+  ticket
+}
+
+/// Whether `ticket` opens `computer` now; used up either way.
+fn (d: DesktopHub) take(ticket: Str, computer: Str, now_ms: Int) -> Bool uses sync {
+  d.tickets.with(fn(var m: Map[Str, (Str, Int)]) -> Bool {
+    match m.get(ticket) {
+      Some((c, exp)) => {
+        m.remove(ticket)
+        c == computer && exp > now_ms
+      }
+      None => false
+    }
+  })
+}
+
+/// The computer a hub's request names, or the answer that says why not.
+fn (d: DesktopHub) computer(req: http.Request) -> Tunnel ! http.Response uses sync {
+  let q = (req.query("machine") ?? "").trim()
+  let t = match d.tunnels {
+    Some(h) => h.machine(q) ?? return Err(no_machine_err(d.tunnels, q))
+    None => return Err(no_machine_err(None, q))
+  }
+  if !t.desktop_ws { return Err(json_err(501, "That computer's hxo cannot show its screen through a hub: update it.")) }
+  Ok(t)
+}
+
+const NO_PASSKEY: Str = "A computer's screen opens through a hub only with a passkey. Set one up in this hub's Settings first."
 
 /// Joins a viewer's WebSocket and the VNC server's connection until either
 /// ends or `stop` says so.
@@ -53,32 +117,40 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, stop: f
   }
 }
 
-/// `GET /desktop` (the page), `/desktop/status` and `/desktop/ws`. Only for
-/// this server's own computer: a hub does not carry them yet.
+/// `GET /desktop` (the page), `/desktop/status` and `/desktop/ws`; on a hub,
+/// for the computer `?machine=` names, with `POST /desktop/passkey/options` and
+/// `/desktop/passkey` before it.
 /// `cur`: the settings now; turning the desktop off ends open connections.
-pub fn mount_desktop_routes(os: Os, var r: http.Router, is_hub: Bool, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
-  /// Why it cannot be served, "" when it can.
-  let refused = fn(req: http.Request) -> (Int, Str) uses sync {
-    if is_hub || (req.query("machine") ?? "").trim() != "" { return (501, "A hub does not carry the remote desktop yet: open it on the computer's own daemon.") }
-    if !cur().allow_remote_desktop { return (403, "Remote desktop is off on this computer. Set \"allow_remote_desktop\": true in its ~/.hxo/config.json and restart the daemon.") }
-    (0, "")
-  }
-
+pub fn mount_desktop_routes(os: Os, var r: http.Router, hub: DesktopHub?, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, fs, net.dial, rand, stdio, sync) {
   r.handle("GET /desktop", fn(_req: http.Request) -> http.Response ! Str {
     Ok(http.text(200, WEB_DESKTOP_HTML).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-cache"))
   })
+
+  match hub {
+    Some(d) => mount_desktop_hub(os, r, d, stopping)
+    None => mount_desktop_own(os, r, cur, stopping)
+  }
+}
+
+fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+  /// Why it cannot be served, "" when it can.
+  let refused = fn(req: http.Request) -> (Int, Str) uses sync {
+    if (req.query("machine") ?? "").trim() != "" { return (501, "Only a hub shows another computer's screen.") }
+    if !cur().allow_remote_desktop { return (403, "Remote desktop is off on this computer. Set \"allow_remote_desktop\": true in its ~/.hxo/config.json and restart the daemon.") }
+    (0, "")
+  }
 
   // Why the WebSocket would be refused: a browser does not tell its page.
   r.handle("GET /desktop/status", fn(req: http.Request) -> http.Response ! Str {
     let (code, why) = refused(req)
     if code != 0 { return Ok(json_err(code, why)) }
     let port = cur().desktop_vnc_port
-    match os.net.dial_timeout(desktop_addr(port), 3s) {
-      Ok(c) => {
+    match dial_desktop(os.net, port) {
+      Some(c) => {
         c.close()
         Ok(json_resp(200, "{\"ok\":true}"))
       }
-      Err(_) => Ok(json_err(503, "No VNC server answers on port ${port} of this computer. On a Mac, turn on Screen Sharing in System Settings, General, Sharing."))
+      None => Ok(json_err(503, "No VNC server answers on port ${port} of this computer. On a Mac, turn on Screen Sharing in System Settings, General, Sharing."))
     }
   })
 
@@ -87,9 +159,55 @@ pub fn mount_desktop_routes(os: Os, var r: http.Router, is_hub: Bool, cur: fn() 
     if !ws_same_origin(req) { return Ok(json_err(403, "hxo: cross-site request refused")) }
     let (code, why) = refused(req)
     if code != 0 { return Ok(json_err(code, why)) }
-    let vnc = os.net.dial_timeout(desktop_addr(cur().desktop_vnc_port), 3s) ?? _ => return Ok(json_err(503, "No VNC server answers on this computer."))
+    let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return Ok(json_err(503, "No VNC server answers on this computer."))
     Ok(websocket.upgrade(req, fn(conn) {
       serve_desktop_ws(os.clock, conn, vnc, fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
     }))
+  })
+}
+
+fn mount_desktop_hub(os: Os, var r: http.Router, d: DesktopHub, stopping: fn() -> Bool uses sync) uses (clock, fs, net.dial, rand, stdio, sync) {
+  r.handle("GET /desktop/status", fn(req: http.Request) -> http.Response ! Str {
+    let t = d.computer(req) ?? e => return Ok(e)
+    if load_passkeys(os.fs, d.passkeys.file).is_empty() { return Ok(json_err(403, NO_PASSKEY)) }
+    let h = d.tunnels ?? return Ok(no_machine_err(None, ""))
+    let resp = tunnel_call(h, t, "GET", "/desktop/status", "", {"Accept": "application/json"}, b"", 8s)
+    if resp.status != 200 { return Ok(resp) }
+    Ok(json_resp(200, "{\"ok\":true,\"passkey\":true}"))
+  })
+
+  r.handle("POST /desktop/passkey/options", fn(req: http.Request) -> http.Response ! Str {
+    let t = d.computer(req) ?? e => return Ok(e)
+    let keys = load_passkeys(os.fs, d.passkeys.file)
+    if keys.is_empty() { return Ok(json_err(403, NO_PASSKEY)) }
+    let (_, rp_id) = passkey_site(req, request_host(req))
+    var ids: List[json.Value] = []
+    for k in keys { ids.push(ambient.jstr(k.id)) }
+    Ok(passkey_json(200, ambient.jobj([
+      ("challenge", ambient.jstr(d.passkeys.new_challenge(d.secret, "desktop:${t.id}", os.clock.now().unix_millis()))),
+      ("rpId", ambient.jstr(rp_id)),
+      ("allow", ambient.jlist(ids)),
+    ])))
+  })
+
+  r.handle("POST /desktop/passkey", fn(req: http.Request) -> http.Response ! Str {
+    let t = d.computer(req) ?? e => return Ok(e)
+    let body = json.parse_value(req.body.to_str_lossy()) ?? _ => return Ok(passkey_err(400, "The request is not JSON."))
+    let (origin, rp_id) = passkey_site(req, request_host(req))
+    let now = os.clock.now().unix_millis()
+    match verify_assertion(d.passkeys, load_passkeys(os.fs, d.passkeys.file), body, origin, rp_id, now, "desktop:${t.id}") {
+      Ok(_) => Ok(passkey_json(200, ambient.jobj([("ticket", ambient.jstr(d.grant(os.rand, t.id, now)))])))
+      Err(e) => Ok(passkey_err(401, "The passkey was not accepted: ${e}"))
+    }
+  })
+
+  r.handle("GET /desktop/ws", fn(req: http.Request) -> http.Response ! Str {
+    if !websocket.is_upgrade(req) { return Ok(json_err(426, "a WebSocket is needed here")) }
+    if !ws_same_origin(req) { return Ok(json_err(403, "hxo: cross-site request refused")) }
+    let t = d.computer(req) ?? e => return Ok(e)
+    if !d.take(req.query("ticket") ?? "", t.id, os.clock.now().unix_millis()) { return Ok(json_err(403, "A fresh passkey check is needed.")) }
+    let h = d.tunnels ?? return Ok(no_machine_err(None, ""))
+    os.stdio.println("hub: screen of ${t.name} opened from ${tunnel_client_ip(req)}")
+    Ok(relay_ws(os, h, t, req, "desktop_ws", [], stopping, "that computer did not open its screen"))
   })
 }

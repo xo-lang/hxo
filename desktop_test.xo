@@ -1,6 +1,7 @@
 // desktop.xo: the settings, and the bytes between a browser and a VNC server
 // (a stand-in one).
 use github.com/xo-lang/ambient
+use std/crypto
 use std/http
 use std/testing
 use std/websocket
@@ -73,11 +74,11 @@ test "desktop: bytes both ways, refusals, and turning it off ends it" uses (cloc
       write_cfg_box(bx, HxoConfig{workspace: tmp, state_dir: tmp, desktop_vnc_port: port, allow_remote_desktop: true})
       let (s1, _) = daemon_http_json(o.net, "GET", "${url}/desktop/status", "") ?? e => fault(e)
       expect(s1) == 200
-      // Not another site's page, not without the token, not on a hub.
+      // Not another site's page, not without the token, not a hub's own screen.
       expect(term_ws_dial(o, url, "/desktop/ws", {"Origin": "https://evil.example"}).is_err()) == true
       expect(websocket.dial(o.net, "ws://${ln.addr()}/desktop/ws").is_err()) == true
       let (s2, _) = daemon_http_json(o.net, "GET", "${urlh}/desktop/status", "") ?? e => fault(e)
-      expect(s2) == 501
+      expect(s2) == 503
       expect(term_ws_dial(o, urlh, "/desktop/ws").is_err()) == true
 
       let conn = term_ws_dial(o, url, "/desktop/ws") ?? e => fault("dial: ${e}")
@@ -101,6 +102,133 @@ test "desktop: bytes both ways, refusals, and turning it off ends it" uses (cloc
       expect(conn.read().is_err()) == true
 
       alive.set(false)
+      vnc_ln.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "desktop: through a hub, only with a fresh passkey for that computer, and the computer's own yes" uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_desktop_hub_test_${o.clock.now().unix_millis()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop hub test") }
+
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let port = Int.parse(vnc_ln.addr().split(":").last() ?? "") ?? 0
+    let alive = Atomic.new(true)
+    let rt = ambient.new_ambient({"mode": "edit"})
+    let jobs: Chan[WorkJob] = Chan.new(4)
+    let cfg = HxoConfig{workspace: tmp, state_dir: tmp, desktop_vnc_port: port, allow_remote_desktop: true}
+    let bx = Mutex.new(cfg)
+    let rd = build_daemon_router(o, rt, new_session_store("${tmp}/d", tmp), cfg, jobs, None, Some(bx), None, Some(alive), None, None, "tok-d", None, false, Some(new_tunnel_hub()))
+    let ln_d = o.net.listen("127.0.0.1:0")?
+    let url_d = url_with_token("http://${ln_d.addr()}", "tok-d")
+
+    // The hub: its routes alone, so its passkeys are this test's file.
+    let hub = new_tunnel_hub()
+    let ln_h = o.net.listen("127.0.0.1:0")?
+    let host = ln_h.addr()
+    let url_h = "http://${host}"
+    let d = DesktopHub{tunnels: Some(hub), passkeys: new_passkey_state("${tmp}/passkeys.json"), secret: "tok-h", tickets: Mutex.new({})}
+    var rh = http.router()
+    mount_tunnel_routes(o, rh, hub, Some(alive))
+    mount_desktop_routes(o, rh, Some(d), fn() -> HxoConfig { HxoConfig{} }, fn() -> Bool uses sync { !alive.get() })
+
+    let stop = http.stopper()
+    let connected: Mutex[(Str, Str)] = Mutex.new(("", ""))
+    scope sc {
+      sc.spawn(fn() { let _ = http.server(ln_d, rd).with_stopper(stop).serve().ignore_err("stop") })
+      sc.spawn(fn() { let _ = http.server(ln_h, rh).with_stopper(stop).serve().ignore_err("stop") })
+      sc.spawn(fn() {
+        while true {
+          let c = vnc_ln.accept() ?? _ => break
+          sc.spawn(fn() {
+            c.write("RFB 003.889\n".bytes()).ignore_err("gone")
+            while true {
+              match c.read(4096) {
+                Ok(Some(b)) => if c.write(b).is_err() { break }
+                _ => break
+              }
+            }
+            c.close()
+          })
+        }
+      })
+      scope tc {
+        tc.spawn(fn() { run_tunnel_client(o, fn() -> Str uses (clock, env, fs, net.dial, proc, stdio, sync) { url_h }, url_d, "dev-box", alive, connected, desktop: Some(fn() -> HxoConfig uses sync { read_cfg_box(bx) })) })
+        var waited = 0
+        while tunnel_hub_url(connected) == "" && waited < 5000 {
+          o.clock.sleep(50ms)
+          waited = waited + 50
+        }
+        let mid = hub.list()[0].id
+        let q = "?machine=${mid}"
+
+        // No passkey on the hub: nothing opens.
+        let (s0, _) = daemon_http_json(o.net, "GET", "${url_h}/desktop/status${q}", "") ?? e => fault(e)
+        expect(s0) == 403
+
+        let priv = crypto.ecdsa_private_key(crypto.KeyAlg.EcdsaP256, crypto.sha256("phone".bytes())) ?? e => fault("${e}")
+        expect(save_passkeys(o.fs, d.passkeys.file, [Passkey{id: "Y3JlZC0x", key: crypto.marshal_public_key(priv.public_key()).to_base64(), name: "phone", created_ms: 1}])) == true
+        let (s1, v1) = daemon_http_json(o.net, "GET", "${url_h}/desktop/status${q}", "") ?? e => fault(e)
+        expect(s1) == 200
+        expect(ambient.get_bool(v1, "passkey", false)) == true
+
+        let (origin, rp) = ("http://${host}", "127.0.0.1")
+        let answer = fn(challenge: Str) -> Str uses rand {
+          let cd = pk_client_data("webauthn.get", challenge, origin)
+          let ad = pk_auth_data(rp, 5)
+          let sig = crypto.sign(o.rand, priv, crypto.Hash.Sha256, pk_cat([ad, crypto.sha256(cd)])) ?? _ => b""
+          "{\"id\":\"Y3JlZC0x\",\"clientDataJSON\":\"${pk_u64(cd)}\",\"authenticatorData\":\"${pk_u64(ad)}\",\"signature\":\"${pk_u64(sig)}\"}"
+        }
+        let ticket = fn() -> Str uses (net.dial, rand) {
+          let (_, ov) = daemon_http_json(o.net, "POST", "${url_h}/desktop/passkey/options${q}", "{}") ?? e => fault(e)
+          let (_, tv) = daemon_http_json(o.net, "POST", "${url_h}/desktop/passkey${q}", answer(ambient.get_str(ov, "challenge"))) ?? e => fault(e)
+          ambient.get_str(tv, "ticket")
+        }
+        // A challenge for signing in, or for another computer, gives none.
+        for purpose in ["get", "desktop:other"] {
+          let c = d.passkeys.new_challenge("tok-h", purpose, o.clock.now().unix_millis())
+          let (sc1, _) = daemon_http_json(o.net, "POST", "${url_h}/desktop/passkey${q}", answer(c)) ?? e => fault(e)
+          expect(sc1) == 401
+        }
+
+        // Without a ticket, with a made up one, and with one for another computer.
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}").is_err()) == true
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=abc").is_err()) == true
+        let other = d.grant(o.rand, "other", o.clock.now().unix_millis())
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${other}").is_err()) == true
+        let old = d.grant(o.rand, mid, o.clock.now().unix_millis() - 61000)
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${old}").is_err()) == true
+
+        let t1 = ticket()
+        expect(t1.len()) == 64
+        let conn = term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${t1}") ?? e => fault("dial: ${e}")
+        conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+        conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x00\xffping"}) ?? e => fault("${e}")
+        var got = b""
+        while got.len() < 18 {
+          let m = conn.read() ?? e => fault("read: ${e}")
+          got = Bytes.join([got, m.data], b"")
+        }
+        expect(got == b"RFB 003.889\n\x00\xffping") == true
+        // One use only.
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${t1}").is_err()) == true
+
+        // The computer turns it off: over, and no ticket opens it.
+        let off = HxoConfig{workspace: tmp, state_dir: tmp, desktop_vnc_port: port}
+        write_cfg_box(bx, off)
+        expect(conn.read().is_err()) == true
+        let (s2, _) = daemon_http_json(o.net, "GET", "${url_h}/desktop/status${q}", "") ?? e => fault(e)
+        expect(s2) == 403
+
+        alive.set(false)
+        tunnel_goodbye(o, connected)
+        tc.cancel()
+      }
       vnc_ln.close()
       stop.stop()
     }

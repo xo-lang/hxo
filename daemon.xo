@@ -1392,6 +1392,7 @@ pub fn build_daemon_router(
       ("provider", ambient.jstr(cur_cfg.provider)),
       ("model", ambient.jstr(cur_cfg.model)),
       ("allow_remote_terminal", ambient.jbool(cur_cfg.allow_remote_terminal)),
+      ("allow_remote_desktop", ambient.jbool(!is_hub && cur_cfg.allow_remote_desktop)),
       ("update_mode", ambient.jstr(upd_mode)),
       ("update_channel", ambient.jstr(upd_channel)),
       ("open_terminals_count", ambient.jint(open_terms_n)),
@@ -2256,7 +2257,7 @@ pub fn build_daemon_router(
   })
 
   // ---- This computer's screen (`desktop.xo`) ----
-  mount_desktop_routes(os, r, is_hub, fn() -> HxoConfig {
+  mount_desktop_routes(os, r, if is_hub { Some(DesktopHub{tunnels: tunnels, passkeys: new_passkey_state(passkey_file(env_home(os.env) ?? "")), secret: auth_token, tickets: Mutex.new({})}) } else { None }, fn() -> HxoConfig {
     match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg

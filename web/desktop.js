@@ -150,13 +150,59 @@ function askSignIn(types) {
   (types.includes('username') && !$('user').value ? $('user') : $('pass')).focus();
 }
 
+// On a hub, ?machine= names the computer.
+const machine = new URLSearchParams(location.search).get('machine') || '';
+const where = machine ? `?machine=${encodeURIComponent(machine)}` : '';
+const bytesOf = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const textOf = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+let challenge = null;
+
+async function post(path, body) {
+  const r = await fetch(path + where, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `Refused (${r.status}).`);
+  return d;
+}
+
+function failed(text) {
+  say(text);
+  $('confirm').hidden = true;
+  $('again').hidden = false;
+}
+
+// The challenge is fetched ahead: Safari asks for a passkey only straight from a click.
+async function askPasskey() {
+  if (!window.PublicKeyCredential || !window.isSecureContext) { failed('This browser offers no passkeys here: open the hub over HTTPS.'); return; }
+  try { challenge = await post('/desktop/passkey/options'); } catch (e) { failed(e.message); return; }
+  say('Confirm it is you');
+  $('confirm').hidden = false;
+}
+
+$('confirm').addEventListener('click', async () => {
+  const o = challenge;
+  challenge = null;
+  $('confirm').hidden = true;
+  if (!o) return;
+  try {
+    const c = await navigator.credentials.get({ publicKey: {
+      challenge: bytesOf(o.challenge), rpId: o.rpId, userVerification: 'required', timeout: 60000,
+      allowCredentials: o.allow.map((id) => ({ type: 'public-key', id: bytesOf(id) })) } });
+    const { ticket } = await post('/desktop/passkey', {
+      id: c.id, clientDataJSON: textOf(c.response.clientDataJSON),
+      authenticatorData: textOf(c.response.authenticatorData), signature: textOf(c.response.signature) });
+    openScreen(ticket);
+  } catch (e) {
+    failed(e.name === 'NotAllowedError' ? 'The passkey was not confirmed.' : e.message);
+  }
+});
+
 async function connect() {
   $('again').hidden = true;
   refusal = '';
   say('Connecting...');
   let r;
   try {
-    r = await fetch('/desktop/status');
+    r = await fetch(`/desktop/status${where}`);
   } catch {
     say('The daemon does not answer.');
     $('again').hidden = false;
@@ -168,7 +214,13 @@ async function connect() {
     $('again').hidden = false;
     return;
   }
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws`);
+  const ok = await r.json().catch(() => ({}));
+  if (ok.passkey) await askPasskey(); else openScreen('');
+}
+
+function openScreen(ticket) {
+  say('Connecting...');
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws${where}${ticket ? `&ticket=${ticket}` : ''}`);
   ws.addEventListener('message', (ev) => { pace.bytes += ev.data.byteLength; });
   Object.assign(pace, { bytes: 0, asked: 0, waiting: null });
   colours.fewer = colours.wanted;

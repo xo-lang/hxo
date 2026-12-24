@@ -1,7 +1,7 @@
 # The Web UI's remote desktop
 
-Status: Accepted 2026-12-24. Built: a prototype on the computer's own daemon.
-Not built: through a hub, and what is listed under Next.
+Status: Built 2026-12-24, on the computer's own daemon and through a hub. Not
+built: what is listed under Next.
 
 A page, `/desktop`, shows a computer's screen and controls it. noVNC draws it
 and speaks VNC's protocol (RFB) to the VNC server already on the computer
@@ -35,6 +35,30 @@ licenses put on top. It must stay a module: noVNC awaits at its top level.
 
 VNC itself does not encrypt the picture or the keys. Between browser and
 daemon they are as safe as that connection: use https or an SSH tunnel.
+
+## Through a hub
+
+`/desktop?machine=ID`, or Screen on the computer's page under Machines. The bytes
+go as a terminal's do ([web-ui-terminal.md](web-ui-terminal.md)): the hub sends
+the computer a `desktop_ws` event, the computer opens a WebSocket to the hub, and
+the hub joins the two (`relay_ws`, `tunnel_desktop` in `tunnel.xo`). A computer
+says it can with `desktop_ws=1` when it connects; one that pins its hub's
+certificate does not.
+
+- **A passkey for each connection.** `POST /desktop/passkey/options` gives a
+  challenge kept for that computer's screen (one for signing in does not do),
+  and its answer to `POST /desktop/passkey` gives a ticket: random, 60 seconds,
+  one connection, one computer. A hub with no passkey opens no screen.
+- **The computer decides too:** it checks its own `allow_remote_desktop` when
+  asked and all through the connection. The hub's word is not enough.
+- The hub logs each opening with the computer and the address.
+
+What this does not stop:
+
+- A signed-in session can add a passkey in Settings and then use it. The VNC
+  server's password still stands behind it.
+- The hub carries the picture and the keys and serves the page, so whoever runs
+  the hub could read them, and the password typed in the page.
 
 ## What was found
 
@@ -71,13 +95,11 @@ Measured on that Mac, five seconds each and not the same five: 0.74 MB/s paced,
 ## Next
 
 1. From a second device: clicks, typing and shortcuts on a real screen.
-2. Through a hub: a second kind of stream beside `term_ws` (`tunnel.xo`), which
-   a computer announces with `desktop_ws=1`. The hub could then read the
-   screen and the keys, so it wants a fresh passkey check for each connection.
-3. If a hub still finds it heavy: the daemon reads the picture, halves it and
+2. If a hub still finds it heavy: the daemon reads the picture, halves it and
    sends that. macOS will not.
-4. An entry under Machines, touch, and a row for special keys. (macOS shows its own
-   notice while someone controls the screen.)
+3. Touch, and a row for special keys. (macOS shows its own notice while someone
+   controls the screen.)
+4. Adding a passkey when there is one already takes that one.
 
 ## Turned down for now
 
@@ -89,8 +111,12 @@ Measured on that Mac, five seconds each and not the same five: 0.74 MB/s paced,
 ## Tests
 
 `desktop_test.xo`: the settings, bytes both ways against a stand-in VNC server,
-the refusals (off, foreign origin, no token, a hub), and turning it off. By
+the refusals (off, foreign origin, no token), turning it off, and through a hub
+with a signed passkey: wrong challenges, and tickets that are missing, made up,
+old, used, or for another computer. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen
 Sharing on the same Mac: sign-in, the picture, the pointer, modifier
 keys, and fewer colors (the same picture within 4 of 255 for 90% of samples).
+Through a real hub and daemon: headless Chromium with a virtual passkey, against
+the stand-in server.

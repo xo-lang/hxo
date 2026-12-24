@@ -7183,6 +7183,7 @@ async function openMachineView(m) {
         `</div>` +
         `<div class="md-actions">` +
           (isOnline ? `<button class="btn btn-sm btn-accent" id="md-new-term-btn">+ New Terminal</button>` : '') +
+          (isOnline && info.allow_remote_desktop ? `<a class="btn btn-sm" style="text-decoration:none" id="md-desktop-btn" href="/desktop${isHubSig.value ? `?machine=${encodeURIComponent(machId)}` : ''}" target="_blank" rel="noopener">Screen</a>` : '') +
           (isOnline ? `<button class="btn btn-sm" id="md-new-chat-btn">+ New Chat</button>` : '') +
           (isHubSig.value && devId ? `<button class="btn btn-sm" id="md-rename-btn">Rename</button>` : '') +
           `<button class="btn btn-sm" id="md-refresh-btn">Refresh</button>` +
@@ -7213,6 +7214,7 @@ async function openMachineView(m) {
             `<div class="md-row"><span class="md-k">Workspace</span><span class="md-v" title="${esc(info.workspace || '—')}">${esc(info.workspace || '—')}</span></div>` +
             `<div class="md-row"><span class="md-k">Provider / Model</span><span class="md-v" title="${esc(modelText)}">${esc(modelText)}</span></div>` +
             `<div class="md-row"><span class="md-k">Remote terminal</span><span class="md-v ${info.allow_remote_terminal === false ? 'off' : (isOnline ? 'ok' : 'off')}">${!isOnline ? '—' : (info.allow_remote_terminal === false ? 'Disabled' : 'Enabled')}</span></div>` +
+            `<div class="md-row"><span class="md-k">Remote desktop</span><span class="md-v ${isOnline && info.allow_remote_desktop ? 'ok' : 'off'}">${!isOnline ? 'Offline' : (info.allow_remote_desktop ? 'Enabled' : 'Disabled')}</span></div>` +
           `</div>` +
         `</div>` +
         `<div class="md-card">` +
