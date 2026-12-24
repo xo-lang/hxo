@@ -149,12 +149,19 @@ pointer and the keys.
   makes a virtual display of just that size, with two pixels to a point, which the
   real one mirrors, so nothing is scaled and no bars are left. The daemon holds
   one process for the connection (`hold_display`), after a sign-in only, and tells
-  it other sizes on its stdin. The helper says "changing" and "fit W H" on
+  it other sizes on its stdin. The helper says "locked", "changing" and "fit W H" on
   its stdout; at the last the video starts again (`new_size`), as macOS's VNC server
   tells a new size only 1.5 s after the last change. The page gets
-  `{"type":"display","state":"changing|shown|failed"}` and shows that the
+  `{"type":"display","state":"waiting|changing|shown|failed"}` and shows that the
   resolution is changing until a picture of the new size is there.
   macOS puts the old state back when that process is gone, killed or not.
+  - **Not while the Mac is locked**: macOS's VNC server tells no changes of a
+    virtual display's lock screen
+    ([gotcha](../gotchas/mac-vnc-server-size-changes.md)). The helper waits for the
+    unlocking, and when the Mac is locked later it starts again in place, which puts
+    the display back.
+  - After each new size the VNC server is asked for a whole picture until all of its
+    pixels have come (`lacks`, `whole_or_again`).
   - A video whose display changed under it gets no more frames, also when the pixels
     are as many: the helper ends with 4 and the daemon starts it again.
   - `CGVirtualDisplay` is in no public header (`helpers/screen/display.h`; linked

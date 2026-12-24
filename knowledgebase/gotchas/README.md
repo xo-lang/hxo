@@ -17,5 +17,6 @@ cause, the fix, and `Observed: YYYY-MM-DD` (it happened) or `Anticipated`
 - [std-fs-helpers-in-real-tests.md](std-fs-helpers-in-real-tests.md): before xo 0.65.3, `write_atomic` and `path.eval_symlinks` fail under `xo test --real`; run the tests with 0.65.3 or newer.
 - [terminal-emulated-phone-draws-too-big.md](terminal-emulated-phone-draws-too-big.md): Chromium's emulated 3x screen makes the terminal's text huge or blank; a true scale factor or WebKit shows what a phone does.
 - [mac-virtual-display-modes-and-sleep.md](mac-virtual-display-modes-and-sleep.md): a virtual display takes a new size only when mirrored again, may pick the mode where all is half as big, stays behind on a sleeping screen, and a capture stands still when it changes under it.
+- [mac-vnc-server-size-changes.md](mac-vnc-server-size-changes.md): macOS's VNC server tells no changes of a virtual display's lock screen (typing seems lost), and sends no whole picture after a new size.
 - [web-desktop-video-check-fails-on-a-mac.md](web-desktop-video-check-fails-on-a-mac.md): noVNC's 32x34 H.264 test picture is too small for a Mac's decoder, so Chrome silently got JPEG; the page now asks about a real size itself.
 - [web-desktop-video-stays-grainy.md](web-desktop-video-stays-grainy.md): after a big change the encoder's budget is spent; small frames do not mean a sharp picture

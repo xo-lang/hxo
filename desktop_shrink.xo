@@ -71,6 +71,41 @@ struct Picture {
   told_width: Int = 0
   told_height: Int = 0
   due: (Int, Int)? = None
+  /// The server's pixels that the page still lacks of a whole picture. macOS's
+  /// server sends only what changes after a new size, and drops what it is asked
+  /// while the displays change: so it is asked until they are there.
+  lacks: Int = 0
+  /// The next picture asked for is a whole one.
+  whole_next: Bool = false
+  /// Seconds without any of it, and how often it was asked for again.
+  waited: Int = 0
+  tries: Int = 0
+}
+
+/// Seconds without a part of a whole picture until it is asked for again, and
+/// how often: a server that never sends all of it is not asked for ever.
+const WHOLE_WAIT: Int = 2
+const WHOLE_TRIES: Int = 8
+
+fn want_whole(var s: Picture) {
+  s.lacks = s.width * s.height
+  s.whole_next = false
+  s.waited = 0
+  s.tries = 0
+}
+
+/// Once a second: asks for the whole picture again when it does not come.
+pub fn whole_or_again(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
+  p.with(fn(var s: Picture) uses net.dial {
+    if s.lacks <= 0 || s.playing || s.ahead >= PICTURES_AHEAD || s.tries >= WHOLE_TRIES { return }
+    s.waited = s.waited + 1
+    if s.waited < WHOLE_WAIT { return }
+    s.waited = 0
+    s.tries = s.tries + 1
+    s.lacks = s.width * s.height
+    s.asked = true
+    vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
+  })
 }
 
 /// Where on the server's screen the page's pixel is: its middle, in a video.
@@ -265,7 +300,9 @@ fn ask_next(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
   p.with(fn(var s: Picture) uses net.dial {
     if s.asked || s.playing || s.ahead >= PICTURES_AHEAD { return }
     s.asked = true
-    vnc.write(ask_for(true, s.width, s.height)).ignore_err("the read finds it")
+    let whole = s.whole_next
+    s.whole_next = false
+    vnc.write(ask_for(!whole, s.width, s.height)).ignore_err("the read finds it")
   })
 }
 
@@ -292,6 +329,7 @@ fn set_picture(p: Mutex[Picture], vnc: Conn, m: PictureMsg) uses (net.dial, sync
       None => {}
     }
     s.video = None
+    want_whole(s)
     if first { vnc.write(picture_setup()).ignore_err("the read finds it") }
     vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
   })
@@ -425,6 +463,8 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
       let (now, video) = p.with(fn(var s: Picture) -> (Int, Bool) {
         s.told_width = w
         s.told_height = h
+        want_whole(s)
+        s.whole_next = true
         (s.by, s.playing)
       })
       by = now
@@ -442,6 +482,10 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
         let end = if next < y + h { next } else { y + h }
         let src = r.take(w * (end - at) * 4) ?? return false
         if !late { for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } } }
+        p.with(fn(var s: Picture) {
+          s.lacks = s.lacks - w * (end - at)
+          s.waited = 0
+        })
         at = end
       }
     } else {

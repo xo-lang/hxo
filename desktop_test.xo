@@ -310,6 +310,28 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
       // A click at (2, 1) of the page's, then a key, whole.
       conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x05\x01\x00\x02\x00\x01\x04\x01\x00\x00\x00\x00\x00\x61"}) ?? e => fault("${e}")
       expect(sent(14) == b"\x05\x01\x00\x04\x00\x02\x04\x01\x00\x00\x00\x00\x00\x61") == true
+
+      // Another size, without a picture: a whole one is asked for, and not only
+      // what changes. A part of it comes, then nothing: asked again.
+      let whole = b"\x03\x00\x00\x00\x00\x00\x00\x04\x00\x04"
+      let part = b"\x03\x01\x00\x00\x00\x00\x00\x04\x00\x04"
+      let raw = fn(w: Int, h: Int) uses net.listen { vnc.write(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, w, h, 0), "\u{40}".repeat(w * h * 4).bytes()], b"")) ?? e => fault("${e}") }
+      let drawn = fn() uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x03\x01\x00\x00\x00\x00\x00\x02\x00\x02"}) ?? e => fault("${e}") }
+      drawn()
+      vnc.write(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 4, 4, -223)], b"")) ?? e => fault("${e}")
+      expect(sent(10) == whole) == true
+      drawn()
+      raw(2, 1)
+      expect(sent(10) == part) == true
+      drawn()
+      expect(sent(10) == whole) == true
+      raw(4, 4)
+      drawn()
+      expect(sent(10) == part) == true
+      drawn()
+      // It is there: not asked again.
+      vnc.set_read_deadline(o.clock, Some(o.clock.now() + 3s))
+      expect((vnc.read(1) ?? _ => None).is_none()) == true
       conn.close().ignore_err("over")
       vnc.close()
       vnc_ln.close()
@@ -437,9 +459,9 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop video test") }
     // A stand-in helper: a frame, and once that is drawn a pause; then a frame,
     // and once that is drawn it ends. Once, when the screens change, at its start.
-    // The display has another size at once.
+    // For the display: locked at first, then it has another size.
     let path = "${tmp}/helper"
-    o.fs.write(path, "#!/bin/sh\nif [ \"$1\" = pointer ]; then printf 'css text\\nimage 28 40 5 5 QUJD\\n'; exec cat; fi\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; printf 'changing\\nfit 16 6\\n'; exec tee ${tmp}/sizes; fi\nif [ -e ${tmp}/moved ]; then rm ${tmp}/moved; exit 4; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
+    o.fs.write(path, "#!/bin/sh\nif [ \"$1\" = pointer ]; then printf 'css text\\nimage 28 40 5 5 QUJD\\n'; exec cat; fi\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; printf 'locked\\nchanging\\nfit 16 6\\n'; exec tee ${tmp}/sizes; fi\nif [ -e ${tmp}/moved ]; then rm ${tmp}/moved; exit 4; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
     let helper = Some(ScreenHelper{proc: o.proc, path: path})
 
@@ -543,7 +565,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         // A video of the new size, before the server tells it, and again as the
         // screens changed under the first.
         expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
-        expect(told("shown")) == "changing shown"
+        expect(told("shown")) == "waiting changing shown"
         expect(holds()) == true
         expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n16 6 16 6\n"
         // The server tells it: the page has it from the video.
@@ -574,7 +596,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
         expect(until(true)) == true
         // It has that size already.
-        expect(told("shown")) == "changing shown"
+        expect(told("shown")) == "waiting changing shown"
         conn.close().ignore_err("over")
         vnc.close()
         expect(until(false)) == true

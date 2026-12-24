@@ -116,7 +116,8 @@ pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], 
   }
 }
 
-/// What the page is told of the display: "changing", "shown" (a picture of the new size is there), "failed".
+/// What the page is told of the display: "waiting" (until the computer is
+/// unlocked), "changing", "shown" (a picture of the new size is there), "failed".
 struct DisplayNews {
   kind as "type": Str = "display"
   state: Str = ""
@@ -138,10 +139,10 @@ fn due(p: Mutex[Picture], w: Int, h: Int) -> Bool uses sync {
 }
 
 /// Whether the picture just sent is the first one of the display's new size.
-/// Without a video it is when the VNC server has told that size.
+/// Without a video it is when the VNC server has told that size and sent all of it.
 fn is_due(var s: Picture) -> Bool {
   let (w, h) = s.due ?? return false
-  if s.width != w || s.height != h || (!s.playing && (s.told_width != w || s.told_height != h)) { return false }
+  if s.width != w || s.height != h || (!s.playing && (s.told_width != w || s.told_height != h || s.lacks > 0)) { return false }
   s.due = None
   true
 }
@@ -209,6 +210,7 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
 /// One line of the display helper's. The VNC server takes 1.5 s to tell a new
 /// size (`new_size`), so the video does not wait for it.
 fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+  if line == "locked" { return tell_display(page, conn, "waiting") }
   if line == "changing" {
     let now = p.with(fn(s: Picture) -> (Int, Int) { (s.width, s.height) })
     own.with(fn(var o: (Int, Int)?) { if o.is_none() { o = Some(now) } })
@@ -252,6 +254,7 @@ fn whole_again(var s: Picture, vnc: Conn) uses net.dial {
   s.playing = false
   s.asked = true
   s.ahead = 0
+  want_whole(s)
   vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
 }
 

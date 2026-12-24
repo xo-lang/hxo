@@ -135,6 +135,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
         _ = over.recv() => break
         after 1s => {}
       }
+      whole_or_again(picture, vnc)
       if clock.now() - last_ping >= TERM_PING {
         last_ping = clock.now()
         if conn.ping().is_err() { break }

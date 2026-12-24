@@ -16,8 +16,10 @@
 // input ends; a line "WIDTH HEIGHT" there is another size. It makes a virtual
 // display of that shape, which the real one mirrors, or, where macOS has none,
 // picks the real one's best mode. macOS puts the old state back when this
-// program is gone, however it ended. It says what it does on stdout, a line
-// each: "changing", and "fit W H", the display's pixels now.
+// program is gone, however it ended. While the Mac is locked the display is as
+// it was: macOS's VNC server tells no changes of a virtual display's lock screen,
+// so nobody would see what they type. It says what it does on stdout, a line each:
+// "locked" (it waits), "changing", and "fit W H", the display's pixels now.
 //
 //   hxo-screen clipboard
 //
@@ -191,6 +193,10 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
   // On a sleeping screen macOS changes nothing, and a virtual display that is gone
   // stays in the list until it wakes.
   keepAwake()
+  if isLocked() {
+    say("locked")
+    while isLocked() { RunLoop.main.run(until: Date() + 0.2) }
+  }
   say("changing")
   for _ in 0..<60 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 || online().count != 1 { RunLoop.main.run(until: Date() + 0.05) }
   let ids = online()
@@ -201,9 +207,21 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
     display.fit(size.0, size.1)
     guard let now = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { stop(6, "no mode") }
     say("fit \(now.pixelWidth) \(now.pixelHeight)")
-    while !other { RunLoop.main.run(until: Date() + 0.1) }
+    while !other {
+      RunLoop.main.run(until: Date() + 0.1)
+      if isLocked() { again(size.0, size.1) }
+    }
     say("changing")
   }
+}
+
+/// This program from its start, in place: macOS puts the display back as when it
+/// ends, and it waits until the Mac is unlocked.
+func again(_ w: Double, _ h: Double) -> Never {
+  var args = [CommandLine.arguments[0], "display", "\(Int(w))", "\(Int(h))"].map { strdup($0) }
+  args.append(nil)
+  execv(Bundle.main.executablePath ?? CommandLine.arguments[0], args)
+  stop(6, "it did not start again")
 }
 
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "display" {

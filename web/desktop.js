@@ -518,7 +518,8 @@ try { if (ZOOMS.includes(Number(localStorage.getItem(ZOOM)))) zoom = Number(loca
 const FIT = 'hxo-desktop-fit';
 try { $('display').setAttribute('aria-checked', String(localStorage.getItem(FIT) !== '0')); } catch { /* no storage */ }
 
-// What the daemon says of it (desktop_video.xo): macOS takes a second or two.
+// What the daemon says of it (desktop_video.xo): macOS takes a second or two,
+// and a locked computer keeps its own resolution, so that its lock screen is seen.
 let changing = 0;
 function fitNews(state) {
   clearTimeout(changing);
@@ -526,7 +527,7 @@ function fitNews(state) {
   $('busy').hidden = !busy;
   $('screen').classList.toggle('changing', busy);
   if (busy) changing = setTimeout(() => fitNews(''), 12000);
-  $('fit-note').textContent = state === 'failed' ? 'That computer did not change its display.' : '';
+  $('fit-note').textContent = state === 'waiting' ? 'Starts once you unlock that computer.' : state === 'failed' ? 'That computer did not change its display.' : '';
   $('fit-note').hidden = !$('fit-note').textContent;
   if (state === 'failed') { $('display').setAttribute('aria-checked', 'false'); showZoom(); }
 }
