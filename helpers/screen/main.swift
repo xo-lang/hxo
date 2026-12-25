@@ -502,6 +502,12 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   // has the budget for it. In motion: since when, and whether its quality is held.
   var restedAt = 0.0, small = 0, sharpening = false
   var movedAt = 0.0, held = false
+  /// When the last changes came: many in a row are a video or a scroll.
+  var changes: [Double] = []
+  /// How long nothing must change before the same picture is sent again. A video has
+  /// 24 to 30 pictures a second: after 25 ms a copy went between every two, and the
+  /// next one waited for the encoder.
+  var rest: Double { changes.count == 6 && changes[5] - changes[0] < 0.6 ? 0.15 : 0.025 }
 
   /// How many frames may be on their way: enough to fill the line, few enough
   /// to stay new.
@@ -551,6 +557,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     latest = px
     fresh = true
     let now = seconds()
+    changes.append(now)
+    if changes.count > 6 { changes.removeFirst() }
     if repeats > 0 || movedAt == 0 { movedAt = now }
     repeats = 0
     small = 0
@@ -645,7 +653,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     // After the last change, the same picture some more: each time sharper. Right
     // after a big one the frames can be small as the budget is spent, so for a
     // while that is no sign of a picture that has no more to gain.
-    q.asyncAfter(deadline: .now() + 0.025) {
+    q.asyncAfter(deadline: .now() + (still ? 0.025 : rest)) {
       let rested = seconds() - self.restedAt
       guard mine == self.turn, !self.fresh, rested < 4, rested < 1.5 || self.small < 5 else { return }
       self.repeats += 1
