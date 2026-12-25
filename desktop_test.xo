@@ -133,7 +133,7 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
     let ln_h = o.net.listen("127.0.0.1:0")?
     let host = ln_h.addr()
     let url_h = "http://${host}"
-    let d = DesktopHub{tunnels: Some(hub), passkeys: new_passkey_state("${tmp}/passkeys.json"), secret: "tok-h", tickets: Mutex.new({})}
+    let d = DesktopHub{tunnels: Some(hub), passkeys: new_passkey_state("${tmp}/passkeys.json"), secret: "tok-h", tickets: Mutex.new({}), pairs: Mutex.new({})}
     var rh = http.router()
     mount_tunnel_routes(o, rh, hub, Some(alive))
     mount_desktop_routes(o, rh, Some(d), fn() -> HxoConfig { HxoConfig{} }, fn() -> Bool uses sync { !alive.get() })
@@ -230,6 +230,42 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
         // One use only.
         expect(term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${t1}").is_err()) == true
 
+        // Two connections: the hub names the key on the first, and only that key
+        // opens the second, only for this computer and while the first is open.
+        let one = term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${ticket()}&pair=1") ?? e => fault("dial: ${e}")
+        one.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+        let key = ambient.get_str(json.parse_value((one.read() ?? e => fault("read: ${e}")).data.to_str_lossy()) ?? e => fault("${e}"), "key")
+        expect(key.len()) == 64
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&second=${"0".repeat(64)}").is_err()) == true
+        d.pairs.with(fn(var m: Map[Str, Str]) { m.put("elsewhere", "other") })
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&second=elsewhere").is_err()) == true
+        let hello = one.read() ?? e => fault("read: ${e}")
+        expect(hello.data == b"\x00\x00\x00\x00\x01RFB 003.889\n") == true
+        let two = term_ws_dial(o, url_h, "/desktop/ws${q}&second=${key}") ?? e => fault("dial: ${e}")
+        two.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+        // Its second message comes by the second one first: it waits for the first.
+        two.write(websocket.Message{kind: websocket.Kind.Binary, data: from_page(2, 1, "pong")}) ?? e => fault("${e}")
+        one.write(websocket.Message{kind: websocket.Kind.Binary, data: from_page(1, 1, "ping")}) ?? e => fault("${e}")
+        one.write(websocket.Message{kind: websocket.Kind.Binary, data: from_page(2, 1, "pong")}) ?? e => fault("${e}")
+        for c in [one, two] {
+          var back = ""
+          while back.len() < 8 {
+            let m = c.read() ?? e => fault("read: ${e}")
+            // The first message may come here too.
+            if m.data[4] != 1 { back = back + m.data[5..m.data.len()].to_str_lossy() }
+          }
+          expect(back) == "pingpong"
+        }
+        // The first one ends both, and the key.
+        one.close(1000, "").ignore_err("over")
+        while two.read().is_ok() {}
+        var left = 0
+        while d.pairs.with(fn(m: Map[Str, Str]) -> Bool { m.contains(key) }) && left < 5000 {
+          o.clock.sleep(50ms)
+          left = left + 50
+        }
+        expect(term_ws_dial(o, url_h, "/desktop/ws${q}&second=${key}").is_err()) == true
+
         // The computer turns it off: over, and no ticket opens it.
         let off = HxoConfig{workspace: tmp, state_dir: tmp, desktop_vnc_port: port}
         write_cfg_box(bx, off)
@@ -276,7 +312,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, conn, vnc, None, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, None, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -410,7 +446,7 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, conn, vnc, Some(ScreenHelper{proc: o.proc, path: path}), fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path}), fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -483,7 +519,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, conn, vnc, helper, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, helper, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -637,7 +673,7 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, conn, vnc, helper, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, helper, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {

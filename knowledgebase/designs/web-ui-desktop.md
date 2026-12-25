@@ -299,6 +299,40 @@ drawing took 3 ms at 2400 pixels across.
 What cannot be tuned: the hub's TCP. Fly's proxy ends the connections from outside, so the
 hub's own settings (BBR is on) reach only as far as that proxy.
 
+What stalls are, measured on 2026-12-24 over the internet: lost packets. While video ran, a
+Mac on a cable sent about 0.1% of its data again, and a laptop lost 3 of 300 pings to the hub.
+TCP gives nothing after a gap until it is filled, so one lost packet holds up pictures,
+sound and keys together. Tried without gain: smaller pictures from the encoder (they queue
+34 ms at most), and spreading a picture out over time (as many pictures lost a packet).
+
+## Two connections
+
+`desktop_lanes.xo` and `Lanes` in `web/desktop.js`, through a hub only; "Two connections" in
+the panel, on by default. Everything is numbered and sent over two WebSockets the whole way,
+and the first copy counts, in order. A browser opens a TCP connection for each: Fly's proxy
+does not offer WebSockets inside HTTP/2 (its SETTINGS lack `ENABLE_CONNECT_PROTOCOL`), which
+would put both on one.
+
+- The page asks with `pair=1`, and only where `/desktop/status` said `pair`, so an older page,
+  hub or computer has one plain connection.
+- The hub makes a key, tells the page on the first connection and the computer in its event.
+  The key opens a second connection to that computer while the first one is open. It takes no
+  passkey of its own: only the page that gave one was told the key.
+- The first connection carries the desktop and ends it. The second is opened again when lost.
+- A connection that is behind leaves out what the page has by the other one (each message of
+  the page's says how far it has got).
+- Twice the data can be too much. A line with 0.7 MB/s to spare took 113 ms there and back
+  with two against 72 with one, and carried a third fewer pictures. So when the usual time
+  of the last ten seconds is 30 ms over the best seen, the page pauses the second one for a
+  minute, and twice as long each time after that (16 at most).
+- It cannot help when the whole line pauses, as Wi-Fi does: both wait.
+
+Measured with a real hub, daemon and browser on one Mac, each TCP connection by itself 13 ms
+long and losing 0.4% of its packets (far more than was seen), 140 s each way in all: 86
+stalls with one, 34 with two (without those of the busy browser itself: 61 and 26). On two
+connections from the Mac to the real hub at once, answers more than 50 ms late: about 23 on
+each, 4 on the first of both.
+
 ## Next
 
 1. From a second device: clicks, typing and shortcuts on a real screen.
@@ -322,7 +356,8 @@ hub's own settings (BBR is on) reach only as far as that proxy.
 `desktop_test.xo`: the settings, bytes both ways against a stand-in VNC server,
 the refusals (off, foreign origin, no token), turning it off, and through a hub
 with a signed passkey: wrong challenges, and tickets that are missing, made up,
-old, used, or for another computer. By
+old, used, or for another computer; the same for the key to a second connection.
+`desktop_lanes_test.xo`: the numbering. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen
 Sharing on the same Mac: sign-in, the picture, the pointer, modifier

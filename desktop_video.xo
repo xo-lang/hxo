@@ -103,7 +103,7 @@ fn video_size(w: Int, h: Int, by: Int, fit_w: Int, fit_h: Int) -> (Int, Int) {
 const VIDEO_CHUNK: Int = 524288
 
 /// Plays each video the page asks for, until `wants` is closed.
-pub fn videos(h: ScreenHelper, clock: Clock, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) uses (net.dial, proc, sync) {
+pub fn videos(h: ScreenHelper, clock: Clock, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], page: Chan[()], conn: PageConn, vnc: Conn) uses (net.dial, proc, sync, clock) {
   while true {
     let want = wants.recv() ?? break
     // Only the one asked for last.
@@ -123,7 +123,7 @@ struct DisplayNews {
   state: Str = ""
 } derive Json
 
-fn tell_display(page: Chan[()], conn: websocket.WsConn, state: Str) uses (net.dial, sync) {
+fn tell_display(page: Chan[()], conn: PageConn, state: Str) uses (net.dial, sync, clock) {
   page.send(())
   let _ = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(DisplayNews{state: state})}).ignore_err("the read finds it")
   let _ = page.recv()
@@ -150,7 +150,7 @@ fn is_due(var s: Picture) -> Bool {
 /// Holds this computer's display in the shape the page asked for, until it asks
 /// for the old one or `displays` is closed. Another size goes to the same helper:
 /// it going is what puts the old one back.
-pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
   // The helper's turn: what an earlier one says no longer counts.
   let turn = Mutex.new(0)
   // The size before the first change.
@@ -211,7 +211,7 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
 
 /// One line of the display helper's. The VNC server takes 1.5 s to tell a new
 /// size (`new_size`), so the video does not wait for it.
-fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
   if line == "locked" { return tell_display(page, conn, "waiting") }
   if line == "changing" {
     let now = p.with(fn(s: Picture) -> (Int, Int) { (s.width, s.height) })
@@ -229,7 +229,7 @@ fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Ch
 /// Shows the video until the helper ends or the page wants something else;
 /// then the VNC server's pictures again, if the page still wants this one.
 /// True when it ended as the screens changed: then another one is wanted.
-fn play(h: ScreenHelper, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
+fn play(h: ScreenHelper, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
   let args = [want.width, want.height, want.screen_width, want.screen_height].map(fn(n: Int) -> Str { "${n}" })
   let child = h.proc.cmd(h.path, args).stderr_file("/dev/null", true).spawn() ?? _ => return false
   let ours = p.with(fn(var s: Picture) -> Bool {
@@ -262,7 +262,7 @@ fn whole_again(var s: Picture, vnc: Conn) uses net.dial {
 }
 
 /// True when the helper has ended.
-fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
+fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
   var buf = b""
   while true {
     // A frame: its length, whether it is a key frame, the frame.

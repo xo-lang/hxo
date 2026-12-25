@@ -51,6 +51,8 @@ pub struct Tunnel {
   term_ws: Bool = false
   /// It opens one for its screen (a "desktop_ws" event, desktop.xo).
   desktop_ws: Bool = false
+  /// It takes a second connection for it (desktop_lanes.xo).
+  desktop_pair: Bool = false
 }
 
 /// A browser's terminal, or its view of a screen, waiting for the WebSocket its computer opens, then
@@ -187,9 +189,9 @@ pub fn (h: TunnelHub) rename_device(device_id: Str, new_name: Str) -> Int uses s
   })
 }
 
-fn (h: TunnelHub) add(name: Str, device_id: Str = "", term_ws: Bool = false, desktop_ws: Bool = false) -> Tunnel uses sync {
+fn (h: TunnelHub) add(name: Str, device_id: Str = "", term_ws: Bool = false, desktop_ws: Bool = false, desktop_pair: Bool = false) -> Tunnel uses sync {
   let key = "t${h.seq.add(1)}"
-  let t = Tunnel{id: if device_id != "" { device_id } else { key }, key: key, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([]), claimed: Mutex.new([]), term_ws: term_ws, desktop_ws: desktop_ws}
+  let t = Tunnel{id: if device_id != "" { device_id } else { key }, key: key, name: name, device_id: device_id, outbox: Chan.new(256), pending: Mutex.new({}), alive: Atomic.new(true), owned: Mutex.new([]), claimed: Mutex.new([]), term_ws: term_ws, desktop_ws: desktop_ws, desktop_pair: desktop_pair}
   h.tunnels.with(fn(var ts: List[Tunnel]) { ts.push(t) })
   t
 }
@@ -495,7 +497,7 @@ pub fn relay_terminal(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, tid: S
 /// Asks the computer behind `t`, with the event `kind` and its `fields`, to open
 /// a WebSocket to this hub, and joins it to the browser's. The caller has
 /// checked that the browser may have it.
-pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, fields: List[(Str, json.Value)], stopping: fn() -> Bool uses sync, failed: Str) -> http.Response uses (clock, net.dial, rand, sync) {
+pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, fields: List[(Str, json.Value)], stopping: fn() -> Bool uses sync, failed: Str, hello: Str = "", over: (fn() -> () uses sync)? = None) -> http.Response uses (clock, net.dial, rand, sync) {
   let rid = os.rand.bytes(16).to_hex()
   let relay = TermRelay{key: t.key, arrived: Chan.new(1), running: Atomic.new(false), done: Chan.new(1)}
   h.relays.with(fn(var m: Map[Str, TermRelay]) { m.put(rid, relay) })
@@ -522,7 +524,14 @@ pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, f
   }
   let resp = websocket.upgrade(req, fn(near) {
     relay.running.set(true)
-    defer { relay.done.close() }
+    defer {
+      relay.done.close()
+      match over {
+        Some(f) => f()
+        None => {}
+      }
+    }
+    if hello != "" { let _ = near.write_text(hello).ignore_err("the read finds it") }
     join_ws(os.clock, near, far, kind == "desktop_ws", fn() -> Bool uses sync { stopping() || !t.alive.get() })
   })
   if resp.status >= 400 { relay.done.close() }
@@ -614,13 +623,25 @@ fn tunnel_terminal(os: Os, hub: Str, tid: Str, mgr: TerminalManager, v: json.Val
 
 /// Serves this computer's screen to the hub's viewer, while its own setting
 /// allows it: the hub's word is not enough.
-fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool]) uses (clock, env, fs, net.dial, proc, rand, sync) {
+fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool], pairs: Mutex[Map[Str, PageConn]]) uses (clock, env, fs, net.dial, proc, rand, sync) {
   if !cur().allow_remote_desktop { return }
-  let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return
-  match tunnel_ws(os, hub, tid, v) {
-    Some(conn) => serve_desktop_ws(os.clock, conn, vnc, find_screen_helper(os), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop })
-    None => vnc.close()
+  let second = ambient.get_str(v, "second")
+  if second != "" {
+    // Only beside a first one that is open here.
+    let page = pairs.with(fn(m: Map[Str, PageConn]) -> PageConn? { m.get(second) }) ?? return
+    let conn = tunnel_ws(os, hub, tid, v) ?? return
+    return page.join(os.clock, conn)
   }
+  let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return
+  let conn = tunnel_ws(os, hub, tid, v) ?? {
+    vnc.close()
+    return
+  }
+  let key = ambient.get_str(v, "pair")
+  let page = page_conn(conn, key != "")
+  if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { m.put(key, page) }) }
+  serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop })
+  if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { let _ = m.remove(key) }) }
 }
 
 /// The hub's routes: `GET /tunnel/connect` (a CLI dials in) and `POST /tunnel/{tid}/reply/{rid}`.
@@ -655,7 +676,7 @@ pub fn mount_tunnel_routes(os: Os, var r: http.Router, h: TunnelHub, server_aliv
       None => ""
     }
     if who != "" { os.stdio.println("hub: computer connected: ${who}") }
-    let t = h.add(eff_name, computer, req.query("term_ws") == Some("1"), req.query("desktop_ws") == Some("1"))
+    let t = h.add(eff_name, computer, req.query("term_ws") == Some("1"), req.query("desktop_ws") == Some("1"), req.query("desktop_pair") == Some("1"))
     Ok(http.stream(200, fn(w) -> () ! IoErr {
       defer {
         if who != "" { os.stdio.println("hub: computer disconnected: ${who}") }
@@ -830,11 +851,12 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
   // no such option), so such a hub gets terminals over the event stream.
   let terms = if url_pin(hub) == "" { term_mgr } else { None }
   let screen = if url_pin(hub) == "" { desktop } else { None }
-  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}&version=${url_escape_q(hxo_version())}${if terms.is_some() { "&term_ws=1" } else { "" }}${if screen.is_some() { "&desktop_ws=1" } else { "" }}", {"Accept": "text/event-stream"}, b""))
+  let req = hub_request(os, http.new_request("GET", "${hub}/tunnel/connect?name=${url_escape_q(name)}&version=${url_escape_q(hxo_version())}${if terms.is_some() { "&term_ws=1" } else { "" }}${if screen.is_some() { "&desktop_ws=1&desktop_pair=1" } else { "" }}", {"Accept": "text/event-stream"}, b""))
   var stream = c.open(req) ?? _ => return false
   var tid = ""
   // Notes go up this connection while it lasts (push.xo).
   let live = Atomic.new(true)
+  let pairs: Mutex[Map[Str, PageConn]] = Mutex.new({})
   defer {
     live.set(false)
     match push {
@@ -893,7 +915,7 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                 } else if kind == "desktop_ws" && tid != "" {
                   let my_tid = tid
                   match screen {
-                    Some(cur) => { sc.spawn(fn() { tunnel_desktop(os, hub, my_tid, cur, v, alive, live) }) }
+                    Some(cur) => { sc.spawn(fn() { tunnel_desktop(os, hub, my_tid, cur, v, alive, live, pairs) }) }
                     None => {}
                   }
                 } else if kind == "req" && tid != "" {

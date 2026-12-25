@@ -2257,7 +2257,7 @@ pub fn build_daemon_router(
   })
 
   // ---- This computer's screen (`desktop.xo`) ----
-  mount_desktop_routes(os, r, if is_hub { Some(DesktopHub{tunnels: tunnels, passkeys: new_passkey_state(passkey_file(env_home(os.env) ?? "")), secret: auth_token, tickets: Mutex.new({})}) } else { None }, fn() -> HxoConfig {
+  mount_desktop_routes(os, r, if is_hub { Some(DesktopHub{tunnels: tunnels, passkeys: new_passkey_state(passkey_file(env_home(os.env) ?? "")), secret: auth_token, tickets: Mutex.new({}), pairs: Mutex.new({})}) } else { None }, fn() -> HxoConfig {
     match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg

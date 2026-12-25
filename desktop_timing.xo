@@ -79,7 +79,7 @@ fn (var t: Timing) drew(now_ms: Int) {
 
 /// Answers the page's pings. A task of its own: an answer that waits must not
 /// hold up the keys that come after its question.
-pub fn answer_pings(clock: Clock, pings: Chan[(Int, Int)], p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn) uses (clock, net.dial, sync) {
+pub fn answer_pings(clock: Clock, pings: Chan[(Int, Int)], p: Mutex[Picture], page: Chan[()], conn: PageConn) uses (clock, net.dial, sync) {
   while true {
     let (n, came) = pings.recv() ?? break
     page.send(())

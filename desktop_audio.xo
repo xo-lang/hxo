@@ -29,7 +29,7 @@ fn audio_msg(data: Bytes) -> Bool? {
 }
 
 /// Sends it while the page wants it, after a sign-in only, until `asks` is closed.
-pub fn share_audio(h: ScreenHelper, asks: Chan[Bool], sign_in: Mutex[SignIn], page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+pub fn share_audio(h: ScreenHelper, asks: Chan[Bool], sign_in: Mutex[SignIn], page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
   var held: Child? = None
   scope sc {
     while true {
@@ -51,7 +51,7 @@ pub fn share_audio(h: ScreenHelper, asks: Chan[Bool], sign_in: Mutex[SignIn], pa
   }
 }
 
-fn audio_news(child: Child, page: Chan[()], conn: websocket.WsConn) uses (net.dial, proc, sync) {
+fn audio_news(child: Child, page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
   var buf = b""
   while true {
     while buf.len() < 4 { buf = Bytes.join([buf, child_more(child) ?? return], b"") }

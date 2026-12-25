@@ -162,7 +162,7 @@ const TILE_H: Int = 128
 /// Whose bytes a reader reads.
 enum RfbFrom {
   /// The page's; its text messages set the picture on the way.
-  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool], pings: Chan[(Int, Int)], clock: Clock)
+  Page(conn: PageConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool], pings: Chan[(Int, Int)], clock: Clock)
   Server(vnc: Conn)
 }
 
@@ -208,7 +208,7 @@ fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
   }
 }
 
-fn to_page(conn: websocket.WsConn, b: Bytes) -> Bool uses net.dial {
+fn to_page(conn: PageConn, b: Bytes) -> Bool uses net.dial, clock {
   conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}).is_ok()
 }
 
@@ -475,7 +475,7 @@ fn page_message(var r: RfbReader, clock: Clock, p: Mutex[Picture], vnc: Conn) ->
 }
 
 /// One message of the server's, for the page; false when it is over.
-fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
+fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
   page.send(())
   let on = pass_message(r, p, wants, conn, vnc)
   let _ = page.recv()
@@ -483,7 +483,7 @@ fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], 
   on
 }
 
-fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
+fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
   let head = r.take(1) ?? return false
   let kind = Int(head[0])
   if kind == 2 { return to_page(conn, head) }

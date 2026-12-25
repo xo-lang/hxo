@@ -311,6 +311,7 @@ function show(connected) {
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
   if (!('AudioDecoder' in window)) $('audio').hidden = true;
+  $('twice').hidden = !connected || !canPair;
   fitNews('');
   if (connected && !$('display').hidden && isOn('display')) fitDisplay(); else $('zoom').hidden = true;
 }
@@ -389,12 +390,132 @@ async function connect() {
     return;
   }
   const ok = await r.json().catch(() => ({}));
+  canPair = ok.pair === true;
   if (ok.passkey) await askPasskey(); else openScreen('');
+}
+
+// Two connections at once (desktop_lanes.xo): everything goes over both, numbered,
+// and the first copy counts, so a packet lost on one holds nothing up. noVNC
+// sees one WebSocket. The hub names the key to the second one on the first.
+const TWICE = 'hxo-desktop-two-connections';
+try { $('twice').setAttribute('aria-checked', String(localStorage.getItem(TWICE) !== '0')); } catch { /* no storage */ }
+let canPair = false;
+const socketTo = (more) => {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws${where}${more}`);
+  ws.binaryType = 'arraybuffer';
+  return ws;
+};
+
+class Lanes extends EventTarget {
+  constructor(first) {
+    super();
+    Object.assign(this, { first, second: null, key: '', on: isOn('twice'), wait: 1000, retry: 0, paused: false, sent: 0, there: 0, early: new Map(), won: [0, 0], binaryType: 'arraybuffer', protocol: '', onopen: null, onmessage: null, onerror: null, onclose: null });
+    first.addEventListener('open', () => this.tell(new Event('open')));
+    first.addEventListener('error', () => this.tell(new Event('error')));
+    first.addEventListener('message', (ev) => this.heard(ev.data, 0));
+    first.addEventListener('close', (ev) => {
+      this.pair(false);
+      this.tell(new CloseEvent('close', { code: ev.code, reason: ev.reason, wasClean: ev.wasClean }));
+    });
+  }
+
+  get readyState() { return this.first.readyState; }
+
+  tell(ev) {
+    if (this.dispatchEvent(ev)) this[`on${ev.type}`]?.(ev);
+  }
+
+  heard(data, lane) {
+    if (typeof data === 'string') {
+      // The hub's own words, not numbered: the key, and its answers to pings.
+      let m = {};
+      try { m = JSON.parse(data); } catch { /* not ours */ }
+      if (m.type === 'pair') { this.key = m.key; this.pair(this.on); } else this.say(data);
+      return;
+    }
+    const v = new DataView(data);
+    const n = v.getUint32(1);
+    if (n <= this.there || this.early.has(n)) return;
+    this.won[lane] += 1;
+    this.early.set(n, v.getUint8(0) ? new TextDecoder().decode(data.slice(5)) : data.slice(5));
+    while (this.early.has(this.there + 1)) {
+      this.there += 1;
+      const next = this.early.get(this.there);
+      this.early.delete(this.there);
+      this.say(next);
+    }
+  }
+
+  // A listener before noVNC's may keep a message from it.
+  say(data) {
+    let kept = false;
+    const ev = new MessageEvent('message', { data });
+    ev.stopImmediatePropagation = () => { kept = true; MessageEvent.prototype.stopImmediatePropagation.call(ev); };
+    this.dispatchEvent(ev);
+    if (!kept) this.onmessage?.(ev);
+  }
+
+  send(data) {
+    const text = typeof data === 'string';
+    const b = text ? new TextEncoder().encode(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    const all = new Uint8Array(9 + b.length);
+    const v = new DataView(all.buffer);
+    v.setUint8(0, text ? 1 : 0);
+    v.setUint32(1, this.sent += 1);
+    v.setUint32(5, this.there);
+    all.set(b, 9);
+    this.both(all);
+  }
+
+  /// As it is, on each: what the hub answers itself.
+  both(data) {
+    this.first.send(data);
+    if (this.second?.readyState === 1) this.second.send(data);
+  }
+
+  /// Opens the second connection, and again when it is lost; or closes it.
+  pair(on) {
+    this.on = on;
+    this.paused = false;
+    clearTimeout(this.retry);
+    if (!on) {
+      const ws = this.second;
+      this.second = null;
+      ws?.close();
+      return;
+    }
+    if (this.second || !this.key || this.first.readyState !== 1) return;
+    const ws = this.second = socketTo(`&second=${this.key}`);
+    ws.addEventListener('open', () => {
+      this.wait = 1000;
+      // Judged by answers that came since.
+      if (timing?.ws === this) timing.from = timing.n + 40;
+    });
+    ws.addEventListener('message', (ev) => this.heard(ev.data, 1));
+    ws.addEventListener('close', () => {
+      if (this.second !== ws) return;
+      this.second = null;
+      this.retry = setTimeout(() => this.pair(this.on), this.wait);
+      this.wait = Math.min(30000, this.wait * 2);
+    });
+  }
+
+  pause(ms) {
+    this.pair(false);
+    this.paused = true;
+    this.retry = setTimeout(() => this.pair(true), ms);
+  }
+
+  close(code, reason) {
+    this.pair(false);
+    this.first.close(code, reason);
+  }
 }
 
 function openScreen(ticket) {
   say('Connecting...');
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws${where}${ticket ? `&ticket=${ticket}` : ''}`);
+  const more = ticket ? `&ticket=${ticket}` : '';
+  const ws = canPair ? new Lanes(socketTo(`${more}&pair=1`)) : socketTo(more);
   held = [];
   shareOver(ws);
   timeOver(ws);
@@ -715,6 +836,13 @@ toggle('detail', (on) => {
   sendPicture();
 });
 $('detail').setAttribute('aria-checked', String(picture.full));
+toggle('twice', (on) => {
+  try { localStorage.setItem(TWICE, on ? '1' : '0'); } catch { /* no storage */ }
+  timing.ws.pair(on);
+  // Counted anew, to compare with and without.
+  Object.assign(timing, { began: Date.now(), stalls: [], stall: null, all: [], hub: [], pauses: 0 });
+  timing.ws.won = [0, 0];
+});
 // How long the connection takes, and where it stands still (desktop_timing.xo).
 // Four times a second a question to the hub and one to the computer, on the
 // pictures' own connection. An answer much later than usual is a stall, and
@@ -732,7 +860,7 @@ const middle = (list, at = 0.5) => [...list].sort((a, b) => a - b)[Math.min(list
 
 function timeOver(ws) {
   clearInterval(timing?.timer);
-  const t = timing = { ws, began: Date.now(), n: 0, asked: new Map(), all: [], hub: [], draws: [], stalls: [], stall: null, frames: 0, write: 0, trip: 0, ticked: 0, looked: 0, skip: true, came: [] };
+  const t = timing = { ws, began: Date.now(), n: 0, asked: new Map(), all: [], hub: [], draws: [], stalls: [], stall: null, frames: 0, write: 0, trip: 0, ticked: 0, looked: 0, skip: true, came: [], best: 0, pauses: 0, from: 0 };
   // From a video frame's arrival (an update whose first part is encoding 50, or
   // the new size, -223) until noVNC has drawn it. It asks for one more once it has
   // read it, and holds the next one back until this one is drawn.
@@ -745,9 +873,10 @@ function timeOver(ws) {
   });
   ws.addEventListener('close', () => { clearInterval(t.timer); });
   t.timer = setInterval(() => {
-    if (ws.readyState !== 1 || !rfb || $('screen').hidden) return;
-    // A hidden page's timers and pictures stand still: that is no stall.
-    if (document.hidden) { t.skip = true; t.asked.clear(); return; }
+    if (ws.readyState !== 1 || !rfb) return;
+    // Nothing is asked over the sign in form, and a hidden page's timers and
+    // pictures stand still: that is no stall.
+    if (document.hidden || $('screen').hidden) { t.skip = true; t.asked.clear(); return; }
     const now = performance.now();
     const froze = t.skip ? 0 : now - t.looked - LOOK;
     t.skip = false;
@@ -763,7 +892,7 @@ function timeOver(ws) {
     t.asked.set(n, { at: now, froze: 0, hub: 0 });
     // An older hub or computer never answers.
     t.asked.delete(n - 120);
-    if (machine) ws.send(JSON.stringify({ type: 'ping', to: 'hub', n }));
+    if (machine) (ws.both ? ws.both.bind(ws) : ws.send.bind(ws))(JSON.stringify({ type: 'ping', to: 'hub', n }));
     ws.send(JSON.stringify({ type: 'ping', to: 'computer', n }));
     if (n % 4 === 0) showTimes();
   }, LOOK);
@@ -795,8 +924,9 @@ function answered(m) {
   // Heard before the timer that is late as well.
   const froze = a.froze + Math.max(0, now - t.looked - LOOK);
   if (m.to === 'hub') {
-    a.hub = took;
-    keep(t.hub, took);
+    // Over two connections it answers twice.
+    if (!a.hub) keep(t.hub, took);
+    a.hub ||= took;
     return;
   }
   t.asked.delete(m.n);
@@ -806,9 +936,23 @@ function answered(m) {
   const usual = t.all.length < 8 ? took : middle(t.all);
   const late = took - usual;
   keep(t.all, took);
+  tooMuch(t);
   if (late < LATE_BY) { t.stall = null; return; }
   const where = froze > late / 2 ? 'page' : a.hub && a.hub - middle(t.hub) > late / 2 ? 'near' : Math.max(m.waited, m.busy) > late / 2 ? 'there' : a.hub ? 'far' : 'way';
   stalled(late, where);
+}
+
+// Twice the data can be more than a line carries: then everything takes longer,
+// not one answer now and then. Ten seconds of that pause the second connection, for
+// a minute, and twice as long each time it comes to that again.
+const FULL_BY = 30;
+function tooMuch(t) {
+  if (t.all.length < 40 || t.n % 8) return;
+  const lately = middle(t.all.slice(-40));
+  t.best = Math.min(t.best || lately, lately);
+  if (t.ws.second?.readyState !== 1 || t.n < t.from || lately < t.best + FULL_BY) return;
+  t.pauses += 1;
+  t.ws.pause(Math.min(16, 2 ** (t.pauses - 1)) * 60000);
 }
 
 function stalled(late, where) {
@@ -838,6 +982,8 @@ function showTimes() {
   if (t.hub.length) rows.push(['You to hub', ms(middle(t.hub))], ['Hub to Mac', ms(Math.max(0, middle(t.all) - middle(t.hub)))]);
   rows.push(['Slowest 5%', ms(middle(t.all, 0.95))]);
   if (t.draws.length) rows.push(['Drawing', ms(middle(t.draws))]);
+  if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
+  if (t.ws.paused) rows.push(['Second one', 'paused, line full']);
   const minutes = Math.max(1, Math.round((Date.now() - t.began) / 60000));
   rows.push([`Stalls in ${minutes} min`, String(t.stalls.length)]);
   for (const [k, name] of Object.entries(PLACES)) {
@@ -860,7 +1006,7 @@ $('time').addEventListener('click', () => {
 $('copy-times').addEventListener('click', () => {
   const t = timing;
   const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
-  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, two_connections: t.ws.second?.readyState === 1, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
   navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
   setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
 });

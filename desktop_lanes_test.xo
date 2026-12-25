@@ -1,0 +1,53 @@
+use std/websocket
+
+fn lane_msg(text: Str) -> websocket.Message { websocket.Message{kind: websocket.Kind.Binary, data: text.bytes()} }
+
+/// As the page sends it.
+fn from_page(n: Int, there: Int, text: Str) -> Bytes {
+  var b = BytesBuilder.with_capacity(16)
+  b.write_be(0, 1)
+  b.write_be(n, 4)
+  b.write_be(there, 4)
+  b.write(text.bytes())
+  b.freeze()
+}
+
+fn lane_texts(ms: List[websocket.Message]) -> Str { ms.map(fn(m: websocket.Message) -> Str { m.data.to_str_lossy() }).join(",") }
+
+test "desktop lanes: each connection sends all, and leaves out what the page has" {
+  var s = LaneState{at: [1, 1]}
+  for t in ["a", "b", "c"] { s.put(lane_msg(t)) }
+  expect((s.take(0) ?? fault("none")).n) == 1
+  expect((s.take(0) ?? fault("none")).n) == 2
+  expect((s.take(1) ?? fault("none")).n) == 1
+  // The page has two by the first: the second one, behind, goes on with the third.
+  expect(lane_texts(s.receive(from_page(1, 2, "x")))) == "x"
+  expect((s.take(1) ?? fault("none")).n) == 3
+  expect(s.log.len()) == 1
+  expect((s.take(0) ?? fault("none")).n) == 3
+  expect(s.log.len()) == 0
+  expect(s.take(0).is_none()) == true
+}
+
+test "desktop lanes: a message counts once, and in order" {
+  var s = LaneState{}
+  expect(lane_texts(s.receive(from_page(2, 0, "b")))) == ""
+  expect(lane_texts(s.receive(from_page(2, 0, "b")))) == ""
+  expect(lane_texts(s.receive(from_page(1, 0, "a")))) == "a,b"
+  expect(lane_texts(s.receive(from_page(1, 0, "a")))) == ""
+  expect(lane_texts(s.receive(from_page(3, 0, "c")))) == "c"
+  // Too short, and a page that claims more than was sent.
+  expect(lane_texts(s.receive(b"\x00\x00"))) == ""
+  expect(lane_texts(s.receive(from_page(4, 99, "d")))) == "d"
+  expect(s.there) == 0
+}
+
+test "desktop lanes: a connection that is gone keeps nothing" {
+  var s = LaneState{at: [1, 1]}
+  s.put(lane_msg("a"))
+  let _ = s.take(0)
+  expect(s.log.len()) == 1
+  s.at[1] = 0
+  s.trim()
+  expect(s.log.len()) == 0
+}
