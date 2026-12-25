@@ -216,6 +216,17 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
           got = Bytes.join([got, m.data], b"")
         }
         expect(got == b"RFB 003.889\n\x00\xffping") == true
+        // The hub answers its own pings and passes the computer's on.
+        conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"ping\",\"to\":\"hub\",\"n\":7}".bytes()}) ?? e => fault("${e}")
+        let from_hub = json.decode[Pong]((conn.read() ?? e => fault("read: ${e}")).data) ?? e => fault("${e}")
+        expect(from_hub.kind) == "pong"
+        expect(from_hub.to) == "hub"
+        expect(from_hub.n) == 7
+        conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"ping\",\"to\":\"computer\",\"n\":8}".bytes()}) ?? e => fault("${e}")
+        let from_it = json.decode[Pong]((conn.read() ?? e => fault("read: ${e}")).data) ?? e => fault("${e}")
+        expect(from_it.to) == "computer"
+        expect(from_it.n) == 8
+        expect(from_it.waited < 5000) == true
         // One use only.
         expect(term_ws_dial(o, url_h, "/desktop/ws${q}&ticket=${t1}").is_err()) == true
 
@@ -699,4 +710,30 @@ test "desktop: of the lock screen's pictures only what is new goes to the page" 
   // Not polled: all of it goes.
   s.poll = false
   expect(is_new(s, part(0, 4, b"a"))) == true
+}
+
+test "desktop: what the frames took, and whose ping it is" {
+  let text = fn(t: Str) -> websocket.Message { websocket.Message{kind: websocket.Kind.Text, data: t.bytes()} }
+  expect(ping_for(text("{\"type\":\"ping\",\"to\":\"hub\",\"n\":3}"), "hub")) == Some(3)
+  expect(ping_for(text("{\"type\":\"ping\",\"to\":\"hub\",\"n\":3}"), "computer")) == None
+  expect(ping_for(text("{\"type\":\"paste\",\"to\":\"hub\",\"n\":3}"), "hub")) == None
+  expect(ping_for(text("no json"), "hub")) == None
+  expect(ping_for(websocket.Message{kind: websocket.Kind.Binary, data: b"\x03\x01"}, "hub")) == None
+
+  var t = Timing{sent: [100, 120]}
+  t.wrote(100, 104)
+  t.wrote(120, 180)
+  t.drew(150)
+  expect(t.trip) == 50
+  t.drew(260)
+  t.drew(9000)
+  expect(t.trip) == 140
+  expect(t.write) == 60
+  expect(t.frames) == 2
+  t.turn(1000, true)
+  t.turn(1260, true)
+  expect(t.busy) == 10
+  t.turn(1900, false)
+  expect(t.busy) == 390
+  expect(t.turned) == 1260
 }

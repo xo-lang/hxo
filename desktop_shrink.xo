@@ -90,6 +90,8 @@ struct Picture {
   still: Int = 0
   /// What the page has of the polled pictures.
   bands: List[Band] = []
+  /// What the video's frames took (desktop_timing.xo).
+  timing: Timing = Timing{}
 }
 
 /// A part of the server's screen that the page has, and its pixels' hash.
@@ -160,7 +162,7 @@ const TILE_H: Int = 128
 /// Whose bytes a reader reads.
 enum RfbFrom {
   /// The page's; its text messages set the picture on the way.
-  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool])
+  Page(conn: websocket.WsConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool], pings: Chan[(Int, Int)], clock: Clock)
   Server(vnc: Conn)
 }
 
@@ -173,7 +175,7 @@ struct RfbReader {
 /// The next bytes, None when the side is gone.
 fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
   match r.from {
-    RfbFrom.Page(conn, p, vnc, wants, displays, clipboard, audio) => {
+    RfbFrom.Page(conn, p, vnc, wants, displays, clipboard, audio, pings, clock) => {
       while true {
         let m = conn.read() ?? _ => return None
         if m.kind == websocket.Kind.Binary { return Some(m.data) }
@@ -188,7 +190,10 @@ fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
               Some(c) => clipboard.take(c)
               None => match audio_msg(m.data) {
                 Some(on) => { let _ = audio.try_send(on) }
-                None => {}
+                None => match ping_for(m, "computer") {
+                  Some(n) => { let _ = pings.try_send((n, clock.now().unix_millis())) }
+                  None => {}
+                }
               }
             }
           }
@@ -426,7 +431,7 @@ fn new_size(p: Mutex[Picture], wants: Chan[PictureMsg], w: Int, h: Int) uses (pr
 }
 
 /// One message of the page's, for the server; false when it is over.
-fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
+fn page_message(var r: RfbReader, clock: Clock, p: Mutex[Picture], vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
   let head = r.take(1) ?? return false
   let kind = Int(head[0])
   let size = if kind == 0 { 19 } else if kind == 2 { 3 } else if kind == 3 { 9 } else if kind == 4 { 7 } else if kind == 5 { 5 } else if kind == 6 { 7 } else if kind == 255 { 11 } else { return false }
@@ -438,7 +443,9 @@ fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (ne
     // A whole picture was asked for where the size was set; the rest says
     // that one more has been drawn.
     if rest[0] != 0 {
+      let now = clock.now().unix_millis()
       p.with(fn(var s: Picture) uses proc {
+        s.timing.drew(now)
         if s.ahead > 0 { s.ahead = s.ahead - 1 }
         match s.video {
           Some(c) => { let _ = c.write(b"a").ignore_err("its reader finds it") }

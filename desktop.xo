@@ -76,7 +76,7 @@ const NO_PASSKEY: Str = "A computer's screen opens through a hub only with a pas
 /// Joins a viewer's WebSocket and the VNC server's connection until either
 /// ends or `stop` says so.
 /// `screen`: what makes video of this computer's screen, if there is one.
-pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen: ScreenHelper?, stop: fn() -> Bool uses sync) uses (clock, net.dial, proc, sync) {
+pub fn serve_desktop_ws(clock: Clock[clock], conn: websocket.WsConn, vnc: Conn, screen: ScreenHelper?, stop: fn() -> Bool uses sync) uses (clock, net.dial, proc, sync) {
   keep_ws_alive(clock, conn)
   let over: Chan[()] = Chan.new(2)
   let picture = Mutex.new(Picture{})
@@ -85,13 +85,14 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
   let displays: Chan[DisplayMsg] = Chan.new(8)
   let clipboard = new_clipboard()
   let audio: Chan[Bool] = Chan.new(8)
+  let pings: Chan[(Int, Int)] = Chan.new(16)
   let pointer_over: Chan[()] = Chan.new(1)
   // Full while a message to the page is being written: two tasks write them.
   let page: Chan[()] = Chan.new(1)
   scope sc {
     match screen {
       Some(h) => {
-        sc.spawn(fn() { videos(h, wants, sign_in, picture, page, conn, vnc) })
+        sc.spawn(fn() { videos(h, clock, wants, sign_in, picture, page, conn, vnc) })
         sc.spawn(fn() { hold_display(h, displays, sign_in, picture, wants, page, conn) })
         sc.spawn(fn() { share_pointer(h, pointer_over, clock, sign_in, page, conn) })
         sc.spawn(fn() { share_audio(h, audio, sign_in, page, conn) })
@@ -99,8 +100,9 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
       }
       None => {}
     }
+    sc.spawn(fn() { answer_pings(clock, pings, picture, page, conn) })
     sc.spawn(fn() {
-      var r = RfbReader{from: RfbFrom.Page(conn: conn, picture: picture, vnc: vnc, wants: wants, displays: displays, clipboard: clipboard, audio: audio)}
+      var r = RfbReader{from: RfbFrom.Page(conn: conn, picture: picture, vnc: vnc, wants: wants, displays: displays, clipboard: clipboard, audio: audio, pings: pings, clock: clock)}
       while true {
         let b = r.more() ?? break
         if !made_here(picture) {
@@ -110,7 +112,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
         }
         r.buf = b
         var on = true
-        while on && !r.buf.is_empty() { on = page_message(r, picture, vnc) }
+        while on && !r.buf.is_empty() { on = page_message(r, clock, picture, vnc) }
         if !on { break }
       }
       let _ = over.try_send(())
@@ -138,6 +140,8 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
         _ = over.recv() => break
         after 250ms => {}
       }
+      let turned = clock.now().unix_millis()
+      picture.with(fn(var s: Picture) { s.timing.turn(turned, true) })
       poll_locked(picture, vnc)
       turn = turn + 1
       if turn % 4 != 0 { continue }
@@ -159,6 +163,7 @@ pub fn serve_desktop_ws(clock: Clock, conn: websocket.WsConn, vnc: Conn, screen:
     displays.close()
     pointer_over.close()
     audio.close()
+    pings.close()
     clipboard.asks.close()
     conn.close(1000, "").ignore_err("closed already")
     vnc.close()

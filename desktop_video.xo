@@ -103,7 +103,7 @@ fn video_size(w: Int, h: Int, by: Int, fit_w: Int, fit_h: Int) -> (Int, Int) {
 const VIDEO_CHUNK: Int = 524288
 
 /// Plays each video the page asks for, until `wants` is closed.
-pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) uses (net.dial, proc, sync) {
+pub fn videos(h: ScreenHelper, clock: Clock, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) uses (net.dial, proc, sync) {
   while true {
     let want = wants.recv() ?? break
     // Only the one asked for last.
@@ -112,7 +112,7 @@ pub fn videos(h: ScreenHelper, wants: Chan[PictureMsg], sign_in: Mutex[SignIn], 
       let (w, h) = video_size(s.width, s.height, s.by, want.fit_width, want.fit_height)
       VideoWant{turn: s.turn, width: w, height: h, screen_width: s.width, screen_height: s.height}
     })
-    if v.width <= VIDEO_W && v.height <= VIDEO_H && play(h, v, p, page, conn, vnc) { let _ = wants.try_send(want) }
+    if v.width <= VIDEO_W && v.height <= VIDEO_H && play(h, clock, v, p, page, conn, vnc) { let _ = wants.try_send(want) }
   }
 }
 
@@ -229,14 +229,14 @@ fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Ch
 /// Shows the video until the helper ends or the page wants something else;
 /// then the VNC server's pictures again, if the page still wants this one.
 /// True when it ended as the screens changed: then another one is wanted.
-fn play(h: ScreenHelper, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
+fn play(h: ScreenHelper, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
   let args = [want.width, want.height, want.screen_width, want.screen_height].map(fn(n: Int) -> Str { "${n}" })
   let child = h.proc.cmd(h.path, args).stderr_file("/dev/null", true).spawn() ?? _ => return false
   let ours = p.with(fn(var s: Picture) -> Bool {
     if s.turn == want.turn { s.video = Some(child) }
     s.turn == want.turn
   })
-  let ended = ours && video_frames(child, want, p, page, conn, vnc)
+  let ended = ours && video_frames(child, clock, want, p, page, conn, vnc)
   if !ended { child.kill() }
   let code = child.wait() ?? _ => 0
   p.with(fn(var s: Picture) -> Bool uses net.dial {
@@ -256,12 +256,13 @@ fn whole_again(var s: Picture, vnc: Conn) uses net.dial {
   s.playing = false
   s.asked = true
   s.ahead = 0
+  s.timing.sent = []
   want_whole(s)
   vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
 }
 
 /// True when the helper has ended.
-fn video_frames(child: Child, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
+fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: websocket.WsConn, vnc: Conn) -> Bool uses (net.dial, proc, sync) {
   var buf = b""
   while true {
     // A frame: its length, whether it is a key frame, the frame.
@@ -310,6 +311,9 @@ fn video_frames(child: Child, want: VideoWant, p: Mutex[Picture], page: Chan[()]
     out.write(buf[5..5 + n])
     buf = buf[5 + n..buf.len()]
     let data = out.freeze()
+    let began = clock.now().unix_millis()
+    // Before it is written: the page can have drawn it before that is over.
+    p.with(fn(var s: Picture) { if s.timing.sent.len() < SENT_MAX { s.timing.sent.push(began) } })
     var at = 0
     var sent = true
     while sent && at < data.len() {
@@ -319,6 +323,8 @@ fn video_frames(child: Child, want: VideoWant, p: Mutex[Picture], page: Chan[()]
     }
     let _ = page.recv()
     if !sent { return false }
+    let ended = clock.now().unix_millis()
+    p.with(fn(var s: Picture) { s.timing.wrote(began, ended) })
     if p.with(fn(var s: Picture) -> Bool { s.turn == want.turn && is_due(s) }) { tell_display(page, conn, "shown") }
   }
   false

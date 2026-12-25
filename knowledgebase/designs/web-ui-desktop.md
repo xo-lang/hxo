@@ -177,7 +177,7 @@ pointer and the keys.
     no window moved afterwards (three did with the fallback). macOS's own VNC
     server gave the virtual display's size. Only with one screen; two viewers who
     both ask are not handled.
-- **Pace.** The page's request for the next picture says that one was drawn; the
+- **Pace.** The page's request for the next picture says that one was read, and the one before it drawn; the
   daemon passes it on ("a"). The helper keeps 3 to 12 frames on their way, by the
   line's delay, and skips what changed in between before encoding. When frames
   take 120 ms longer than the quickest, it lowers the bit rate (12 Mbit/s, at
@@ -270,7 +270,34 @@ screen to the encoder nothing to speak of, encoding 13 ms at 3386x1744, 8 at 254
 5 at 1694x872. A frame weighs 27 to 30 KB at each of these, as the encoder spends its
 budget, so a smaller picture in motion saves 5 to 8 ms and is not made. The rest is
 the way: about 20 ms there and back from the Mac to the hub, and as much again from the
-hub to the browser. Next: straight to the computer.
+hub to the browser. Straight to the computer was tried on 2026-12-24 (a WebRTC data
+channel, branch `desktop-direct`, not merged): from another network 42 ms there and back
+against about 54 through the hub, too little for what it adds.
+
+## Delay and stalls
+
+`desktop_timing.xo`, "Connection" in the panel. Four times a second the page asks the hub
+and the computer, in text messages on the pictures' own connection, so that an answer
+waits where a picture would. An answer 100 ms later than the usual one (the median of the
+last two minutes) is a stall; late ones in a row are one. Whose it is, in this order:
+
+1. **this browser**: the page's own 50 ms timer stood still meanwhile;
+2. **you to hub**: the hub's answer was late too;
+3. **the Mac**: the answer waited for its turn to be written, or the daemon's own
+   loop came late (a busy Mac);
+4. **hub to Mac**: what is left. Another cause seen in the same stall wins, as
+   the hub may have answered just before its line stood still.
+
+"Copy the numbers" gives them as text with the time of each stall. Nothing is sent
+anywhere or kept. With an older hub or daemon there are no answers, and the panel says
+"measuring".
+
+Checked in Chrome on a busy Mac with a stand-in hub and 400 ms stops, 32 in two runs: 30
+had the right cause, one was laid on another and one ran into the stall before it. Decoding and
+drawing took 3 ms at 2400 pixels across.
+
+What cannot be tuned: the hub's TCP. Fly's proxy ends the connections from outside, so the
+hub's own settings (BBR is on) reach only as far as that proxy.
 
 ## Next
 

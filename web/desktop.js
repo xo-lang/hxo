@@ -69,7 +69,7 @@ for (const kind of ['error', 'unhandledrejection']) {
   });
 }
 
-// Each time noVNC asks for more, a picture has been drawn; the daemon keeps two
+// Each time noVNC asks for more, a picture has been read and the last one drawn; the daemon keeps two
 // on their way. Nobody sees a hidden page: it asks again when it is shown.
 const askNow = RFB.messages.fbUpdateRequest;
 let held = [];
@@ -306,7 +306,7 @@ function say(text, on = false) {
 const isOn = (id) => $(id).getAttribute('aria-checked') === 'true';
 
 function show(connected) {
-  for (const id of ['display', 'clip', 'audio', 'detail', 'view', 'scroll', 'whole', 'keys', 'end']) $(id).hidden = !connected;
+  for (const id of ['display', 'clip', 'audio', 'detail', 'view', 'scroll', 'whole', 'keys', 'time', 'end']) $(id).hidden = !connected;
   $('again').hidden = connected;
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
@@ -397,6 +397,7 @@ function openScreen(ticket) {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws${where}${ticket ? `&ticket=${ticket}` : ''}`);
   held = [];
   shareOver(ws);
+  timeOver(ws);
   const mine = new RFB($('screen'), ws);
   alwaysAPointer(mine);
   rfb = mine;
@@ -469,6 +470,7 @@ function shareOver(ws) {
     if (m.type === 'display') fitNews(m.state);
     if (m.type === 'pointer') pointerNews(m);
     if (m.type === 'audio') heard(m.data);
+    if (m.type === 'pong') answered(m);
     if (m.type !== 'clipboard') return;
     if (m.ready) clip.ready = true;
     else if (isOn('clip')) copiedThere(m.text || '');
@@ -713,6 +715,155 @@ toggle('detail', (on) => {
   sendPicture();
 });
 $('detail').setAttribute('aria-checked', String(picture.full));
+// How long the connection takes, and where it stands still (desktop_timing.xo).
+// Four times a second a question to the hub and one to the computer, on the
+// pictures' own connection. An answer much later than usual is a stall, and
+// late ones in a row are the same one. Whose it is, in this order: this page did
+// not run in time; the hub's own answer was late too, so it is the way between
+// here and the hub; the answer waited at the computer, or that was too busy to run; else it is the way
+// between the hub and the computer.
+const EACH = 250;
+// How often this page looks whether it has stood still itself.
+const LOOK = 50;
+const LATE_BY = 100;
+const PLACES = { page: 'this browser', near: 'you to hub', there: 'the Mac', far: 'hub to Mac', way: 'on the way' };
+let timing = null;
+const middle = (list, at = 0.5) => [...list].sort((a, b) => a - b)[Math.min(list.length - 1, Math.floor(list.length * at))];
+
+function timeOver(ws) {
+  clearInterval(timing?.timer);
+  const t = timing = { ws, began: Date.now(), n: 0, asked: new Map(), all: [], hub: [], draws: [], stalls: [], stall: null, frames: 0, write: 0, trip: 0, ticked: 0, looked: 0, skip: true, came: [] };
+  // From a video frame's arrival (an update whose first part is encoding 50, or
+  // the new size, -223) until noVNC has drawn it. It asks for one more once it has
+  // read it, and holds the next one back until this one is drawn.
+  ws.addEventListener('message', (ev) => {
+    if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 16) return;
+    const v = new DataView(ev.data);
+    if (v.getUint32(0) > 2 || ![50, -223].includes(v.getInt32(12))) return;
+    t.came.push(performance.now());
+    if (t.came.length > 24) t.came = [];
+  });
+  ws.addEventListener('close', () => { clearInterval(t.timer); });
+  t.timer = setInterval(() => {
+    if (ws.readyState !== 1 || !rfb || $('screen').hidden) return;
+    // A hidden page's timers and pictures stand still: that is no stall.
+    if (document.hidden) { t.skip = true; t.asked.clear(); return; }
+    const now = performance.now();
+    const froze = t.skip ? 0 : now - t.looked - LOOK;
+    t.skip = false;
+    t.looked = now;
+    if (froze > LATE_BY) {
+      for (const a of t.asked.values()) a.froze += froze;
+      // Also when no answer was due meanwhile.
+      stalled(froze, 'page');
+    }
+    if (now - t.ticked < EACH - LOOK / 2) return;
+    t.ticked = now;
+    const n = t.n += 1;
+    t.asked.set(n, { at: now, froze: 0, hub: 0 });
+    // An older hub or computer never answers.
+    t.asked.delete(n - 120);
+    if (machine) ws.send(JSON.stringify({ type: 'ping', to: 'hub', n }));
+    ws.send(JSON.stringify({ type: 'ping', to: 'computer', n }));
+    if (n % 4 === 0) showTimes();
+  }, LOOK);
+}
+const askMore = RFB.messages.fbUpdateRequest;
+RFB.messages.fbUpdateRequest = (sock, incremental, ...area) => {
+  const at = incremental ? timing?.came.shift() : 0;
+  if (at) {
+    const t = timing;
+    // Its last frame, still in the decoder, is waited for.
+    Promise.resolve(rfb._display.pending() && rfb._display.flush()).then(() => { if (!document.hidden) keep(t.draws, performance.now() - at); });
+  }
+  askMore(sock, incremental, ...area);
+};
+document.addEventListener('visibilitychange', () => { if (timing) { timing.skip = true; timing.came = []; timing.asked.clear(); } });
+
+// The last two minutes.
+function keep(list, x) {
+  list.push(x);
+  if (list.length > 480) list.shift();
+}
+
+function answered(m) {
+  const t = timing;
+  const a = t?.asked.get(m.n);
+  if (!a) return;
+  const now = performance.now();
+  const took = now - a.at;
+  // Heard before the timer that is late as well.
+  const froze = a.froze + Math.max(0, now - t.looked - LOOK);
+  if (m.to === 'hub') {
+    a.hub = took;
+    keep(t.hub, took);
+    return;
+  }
+  t.asked.delete(m.n);
+  t.frames += m.frames;
+  t.write = Math.max(t.write, m.write);
+  t.trip = Math.max(t.trip, m.trip);
+  const usual = t.all.length < 8 ? took : middle(t.all);
+  const late = took - usual;
+  keep(t.all, took);
+  if (late < LATE_BY) { t.stall = null; return; }
+  const where = froze > late / 2 ? 'page' : a.hub && a.hub - middle(t.hub) > late / 2 ? 'near' : Math.max(m.waited, m.busy) > late / 2 ? 'there' : a.hub ? 'far' : 'way';
+  stalled(late, where);
+}
+
+function stalled(late, where) {
+  const t = timing;
+  const ms = Math.round(late);
+  if (t.stall) {
+    t.stall.ms = Math.max(t.stall.ms, ms);
+    // "far" is what is left when nothing else was seen: the hub may have answered
+    // just before the way to it stood still.
+    if (t.stall.where === 'far') t.stall.where = where;
+    return;
+  }
+  t.stall = { at: Date.now(), ms, where };
+  t.stalls.push(t.stall);
+  if (t.stalls.length > 500) t.stalls.shift();
+}
+
+function showTimes() {
+  const t = timing;
+  if (!t?.all.length || $('time').hidden) return;
+  const ms = (x) => `${Math.round(x)} ms`;
+  const lately = t.stalls.filter((s) => s.at > Date.now() - 60000).length;
+  $('took').textContent = `${ms(middle(t.all))}${lately ? `, ${lately} stall${lately > 1 ? 's' : ''}` : ''}`;
+  $('took').toggleAttribute('data-bad', lately > 0);
+  if ($('times-note').hidden) return;
+  const rows = [['Round trip', ms(middle(t.all))]];
+  if (t.hub.length) rows.push(['You to hub', ms(middle(t.hub))], ['Hub to Mac', ms(Math.max(0, middle(t.all) - middle(t.hub)))]);
+  rows.push(['Slowest 5%', ms(middle(t.all, 0.95))]);
+  if (t.draws.length) rows.push(['Drawing', ms(middle(t.draws))]);
+  const minutes = Math.max(1, Math.round((Date.now() - t.began) / 60000));
+  rows.push([`Stalls in ${minutes} min`, String(t.stalls.length)]);
+  for (const [k, name] of Object.entries(PLACES)) {
+    const s = t.stalls.filter((x) => x.where === k);
+    if (s.length) rows.push([`\u00a0\u00a0${name}`, `${s.length}, max ${ms(Math.max(...s.map((x) => x.ms)))}`]);
+  }
+  $('times-note').querySelector('dl').replaceChildren(...rows.flatMap(([k, v]) => [['dt', k], ['dd', v]].map(([tag, text]) => {
+    const e = document.createElement(tag);
+    e.textContent = text;
+    return e;
+  })));
+}
+$('time').addEventListener('click', () => {
+  const on = $('times-note').hidden;
+  $('times-note').hidden = !on;
+  $('time').setAttribute('aria-expanded', String(on));
+  showTimes();
+  keepPanel();
+});
+$('copy-times').addEventListener('click', () => {
+  const t = timing;
+  const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
+  setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
+});
 $('end').addEventListener('click', () => rfb?.disconnect());
 $('again').addEventListener('click', connect);
 connect();

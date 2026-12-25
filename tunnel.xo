@@ -523,7 +523,7 @@ pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, f
   let resp = websocket.upgrade(req, fn(near) {
     relay.running.set(true)
     defer { relay.done.close() }
-    join_ws(os.clock, near, far, fn() -> Bool uses sync { stopping() || !t.alive.get() })
+    join_ws(os.clock, near, far, kind == "desktop_ws", fn() -> Bool uses sync { stopping() || !t.alive.get() })
   })
   if resp.status >= 400 { relay.done.close() }
   resp
@@ -540,14 +540,26 @@ pub fn ws_same_origin(req: http.Request) -> Bool {
 }
 
 /// Passes messages between two WebSockets until either ends, then ends the other.
-fn join_ws(clock: Clock, a: websocket.WsConn, b: websocket.WsConn, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+/// `timed`: the page's pings for the hub are answered here (desktop_timing.xo).
+fn join_ws(clock: Clock, a: websocket.WsConn, b: websocket.WsConn, timed: Bool, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
   keep_ws_alive(clock, a)
   keep_ws_alive(clock, b)
   let over: Chan[()] = Chan.new(2)
-  let pass = fn(from: websocket.WsConn, to: websocket.WsConn) uses (net.dial, sync) {
+  let pings: Chan[Int] = Chan.new(16)
+  let pass = fn(from: websocket.WsConn, to: websocket.WsConn, timed: Bool) uses (net.dial, sync) {
     while true {
       match from.read() {
-        Ok(m) => if to.write(m).is_err() { break }
+        Ok(m) => {
+          let ours = if timed { ping_for(m, "hub") } else { None }
+          match ours {
+            Some(n) => {
+              let _ = pings.try_send(n)
+              continue
+            }
+            None => {}
+          }
+          if to.write(m).is_err() { break }
+        }
         Err(websocket.WsErr.Closed(code, reason)) => {
           to.close(if code == 1005 { 1000 } else { code }, reason).ignore_err("closed already")
           break
@@ -558,8 +570,9 @@ fn join_ws(clock: Clock, a: websocket.WsConn, b: websocket.WsConn, stop: fn() ->
     let _ = over.try_send(())
   }
   scope sc {
-    sc.spawn(fn() { pass(a, b) })
-    sc.spawn(fn() { pass(b, a) })
+    sc.spawn(fn() { pass(a, b, timed) })
+    sc.spawn(fn() { pass(b, a, false) })
+    if timed { sc.spawn(fn() { answer_hub_pings(pings, a) }) }
     var last_ping = clock.now()
     while !stop() {
       select {
@@ -571,6 +584,7 @@ fn join_ws(clock: Clock, a: websocket.WsConn, b: websocket.WsConn, stop: fn() ->
         if a.ping().is_err() || b.ping().is_err() { break }
       }
     }
+    pings.close()
     a.close(1001, "").ignore_err("closed already")
     b.close(1001, "").ignore_err("closed already")
   }
