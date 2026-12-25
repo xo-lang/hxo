@@ -323,8 +323,10 @@ would put both on one.
   the page's says how far it has got).
 - Twice the data can be too much. A line with 0.7 MB/s to spare took 113 ms there and back
   with two against 72 with one, and carried a third fewer pictures. So when the usual time
-  of the last ten seconds is 30 ms over the best seen, the page pauses the second one for a
-  minute, and twice as long each time after that (16 at most).
+  of the last twenty seconds is 30 ms over the best seen, the page pauses the second one.
+  If ten seconds without it are no quicker, the line is slow by itself, and it comes back at
+  once; else after 20 seconds, and twice as long each time after that. (At first any ten
+  slow seconds paused it for a minute: on a real line most stalls then came in the pause.)
 - It cannot help when the whole line pauses, as Wi-Fi does: both wait.
 
 Measured with a real hub, daemon and browser on one Mac, each TCP connection by itself 13 ms

@@ -489,7 +489,7 @@ class Lanes extends EventTarget {
     ws.addEventListener('open', () => {
       this.wait = 1000;
       // Judged by answers that came since.
-      if (timing?.ws === this) timing.from = timing.n + 40;
+      if (timing?.ws === this) timing.from = timing.n + 80;
     });
     ws.addEventListener('message', (ev) => this.heard(ev.data, 1));
     ws.addEventListener('close', () => {
@@ -860,7 +860,7 @@ const middle = (list, at = 0.5) => [...list].sort((a, b) => a - b)[Math.min(list
 
 function timeOver(ws) {
   clearInterval(timing?.timer);
-  const t = timing = { ws, began: Date.now(), n: 0, asked: new Map(), all: [], hub: [], draws: [], stalls: [], stall: null, frames: 0, write: 0, trip: 0, ticked: 0, looked: 0, skip: true, came: [], best: 0, pauses: 0, from: 0 };
+  const t = timing = { ws, began: Date.now(), n: 0, asked: new Map(), all: [], hub: [], draws: [], stalls: [], stall: null, frames: 0, write: 0, trip: 0, ticked: 0, looked: 0, skip: true, came: [], best: 0, pauses: 0, from: 0, slow: 0, judged: false };
   // From a video frame's arrival (an update whose first part is encoding 50, or
   // the new size, -223) until noVNC has drawn it. It asks for one more once it has
   // read it, and holds the next one back until this one is drawn.
@@ -943,16 +943,27 @@ function answered(m) {
 }
 
 // Twice the data can be more than a line carries: then everything takes longer,
-// not one answer now and then. Ten seconds of that pause the second connection, for
-// a minute, and twice as long each time it comes to that again.
+// not one answer now and then. Twenty seconds of that pause the second connection.
+// If ten seconds without it are no quicker, the line is slow by itself and it comes
+// back at once; else after 20 seconds, and twice as long each time after that.
 const FULL_BY = 30;
 function tooMuch(t) {
-  if (t.all.length < 40 || t.n % 8) return;
-  const lately = middle(t.all.slice(-40));
+  if (t.all.length < 80 || t.n % 8 || t.n < t.from) return;
+  if (t.ws.paused) {
+    if (t.judged) return;
+    t.judged = true;
+    const without = middle(t.all.slice(-32));
+    if (without < t.slow - FULL_BY / 2) return;
+    t.best = without;
+    t.pauses -= 1;
+    t.ws.pair(true);
+    return;
+  }
+  const lately = middle(t.all.slice(-80));
   t.best = Math.min(t.best || lately, lately);
-  if (t.ws.second?.readyState !== 1 || t.n < t.from || lately < t.best + FULL_BY) return;
-  t.pauses += 1;
-  t.ws.pause(Math.min(16, 2 ** (t.pauses - 1)) * 60000);
+  if (t.ws.second?.readyState !== 1 || lately < t.best + FULL_BY) return;
+  Object.assign(t, { slow: middle(t.all.slice(-32)), judged: false, from: t.n + 40, pauses: t.pauses + 1 });
+  t.ws.pause(Math.min(32, 2 ** (t.pauses - 1)) * 20000);
 }
 
 function stalled(late, where) {
