@@ -1,0 +1,29 @@
+test "desktop cross: the first copy goes on at once, over each connection" {
+  var w = CrossWay{lanes: {1: 1, 2: 1}}
+  expect(w.came(2, b"b")) == true
+  expect(w.came(2, b"b")) == false
+  // Not held for the one before it.
+  expect(w.take(1) == Some(b"b")) == true
+  expect(w.came(1, b"a")) == true
+  expect(w.came(1, b"a")) == false
+  expect(w.take(1) == Some(b"a")) == true
+  expect(w.take(1).is_none()) == true
+  expect(w.waiting()) == 0
+  expect(w.take(2) == Some(b"b")) == true
+  expect(w.log.len()) == 1
+  expect(w.take(2) == Some(b"a")) == true
+  expect(w.log.len()) == 0
+}
+
+test "desktop cross: what the page has is left out, and a connection that is gone holds nothing" {
+  var w = CrossWay{lanes: {1: 1, 2: 1}}
+  for (n, b) in [(1, b"a"), (2, b"b"), (3, b"c")] { expect(w.came(n, b)) == true }
+  let _ = w.take(1)
+  let _ = w.take(1)
+  w.there = 2
+  expect(w.take(2) == Some(b"c")) == true
+  expect(w.log.len()) == 1
+  w.lanes.remove(1)
+  w.trim()
+  expect(w.log.len()) == 0
+}

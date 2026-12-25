@@ -34,9 +34,9 @@ pub struct DesktopHub {
   secret: Str
   /// ticket -> (the computer's id, expiry ms).
   tickets: Mutex[Map[Str, (Str, Int)]]
-  /// The key to a second connection -> the computer's id, while the first one is
-  /// open (desktop_lanes.xo).
-  pairs: Mutex[Map[Str, Str]]
+  /// The key to a second connection -> the computer's id and what the first one
+  /// goes through, while that is open (desktop_lanes.xo, desktop_cross.xo).
+  pairs: Mutex[Map[Str, (Str, Crossing)]]
 }
 
 fn (d: DesktopHub) grant(rand: Rand, computer: Str, now_ms: Int) -> Str uses (rand, sync) {
@@ -211,6 +211,7 @@ fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses syn
     }
   })
 
+  let display: Mutex[(Int, Child)?] = Mutex.new(None)
   r.handle("GET /desktop/ws", fn(req: http.Request) -> http.Response ! Str {
     if !websocket.is_upgrade(req) { return Ok(json_err(426, "a WebSocket is needed here")) }
     if !ws_same_origin(req) { return Ok(json_err(403, "hxo: cross-site request refused")) }
@@ -218,7 +219,7 @@ fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses syn
     if code != 0 { return Ok(json_err(code, why)) }
     let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return Ok(json_err(503, "No VNC server answers on this computer."))
     Ok(websocket.upgrade(req, fn(conn) {
-      serve_desktop_ws(os.clock, page_conn(conn, false), vnc, find_screen_helper(os), fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
+      serve_desktop_ws(os.clock, page_conn(conn, false), vnc, find_screen_helper(os, display), fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
     }))
   })
 }
@@ -265,19 +266,21 @@ fn mount_desktop_hub(os: Os, var r: http.Router, d: DesktopHub, stopping: fn() -
     // A second connection beside an open one, whose page alone was told the key.
     let second = req.query("second") ?? ""
     if second != "" {
-      if d.pairs.with(fn(m: Map[Str, Str]) -> Str? { m.get(second) }) != Some(t.id) { return Ok(json_err(403, "The first connection is over.")) }
+      let (id, cross) = d.pairs.with(fn(m: Map[Str, (Str, Crossing)]) -> (Str, Crossing)? { m.get(second) }) ?? return Ok(json_err(403, "The first connection is over."))
+      if id != t.id { return Ok(json_err(403, "The first connection is over.")) }
       let h = d.tunnels ?? return Ok(no_machine_err(None, ""))
-      return Ok(relay_ws(os, h, t, req, "desktop_ws", [("second", ambient.jstr(second))], stopping, "that computer did not open its screen"))
+      return Ok(relay_ws(os, h, t, req, "desktop_ws", [("second", ambient.jstr(second))], stopping, "that computer did not open its screen", cross: Some(cross)))
     }
     if !d.take(req.query("ticket") ?? "", t.id, os.clock.now().unix_millis()) { return Ok(json_err(403, "A fresh passkey check is needed.")) }
     let h = d.tunnels ?? return Ok(no_machine_err(None, ""))
     os.stdio.println("hub: screen of ${t.name} opened from ${tunnel_client_ip(req)}")
     if req.query("pair") != Some("1") || !t.desktop_pair { return Ok(relay_ws(os, h, t, req, "desktop_ws", [], stopping, "that computer did not open its screen")) }
     let key = os.rand.bytes(32).to_hex()
-    d.pairs.with(fn(var m: Map[Str, Str]) { m.put(key, t.id) })
+    let cross = new_crossing()
+    d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { m.put(key, (t.id, cross)) })
     let hello = ambient.jobj([("type", ambient.jstr("pair")), ("key", ambient.jstr(key))]).encode()
-    let forget = fn() uses sync { d.pairs.with(fn(var m: Map[Str, Str]) { let _ = m.remove(key) }) }
-    let resp = relay_ws(os, h, t, req, "desktop_ws", [("pair", ambient.jstr(key))], stopping, "that computer did not open its screen", hello, forget)
+    let forget = fn() uses sync { d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { let _ = m.remove(key) }) }
+    let resp = relay_ws(os, h, t, req, "desktop_ws", [("pair", ambient.jstr(key))], stopping, "that computer did not open its screen", hello, forget, Some(cross))
     if resp.status >= 400 { forget() }
     Ok(resp)
   })

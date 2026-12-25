@@ -175,15 +175,17 @@ pointer and the keys.
     2304x1490, 5 at 1728x1116 (a load of 16).
   - By hand on 2026-12-24: 1.6 to 2.3 s to switch, 0.6 s for another size, 0.5 to 1.1 more for the video,
     no window moved afterwards (three did with the fallback). macOS's own VNC
-    server gave the virtual display's size. Only with one screen; two viewers who
-    both ask are not handled.
+    server gave the virtual display's size. Only with one screen; of two
+    viewers the one who asked last has it (`take_display`).
 - **Pace.** The page's request for the next picture says that one was read, and the one before it drawn; the
   daemon passes it on ("a"). The helper keeps 3 to 12 frames on their way, by the
   line's delay, and skips what changed in between before encoding. When frames
   take 120 ms longer than the quickest, it lowers the bit rate (12 Mbit/s, at
   least 2) and raises it again later.
 - **Sharp at rest.** After the last change it sends the same picture again every
-  25 ms, with more bit rate while the line keeps up, for 1.5 s and until five
+  25 ms (first after 150 ms where the last six changes came within 0.6 s: a video has 24
+  to 30 pictures a second, and a copy went between every two, 36 a second instead of 28,
+  in an uneven rhythm), with more bit rate while the line keeps up, for 1.5 s and until five
   frames in a row are small (4 s at most). A big change begins at a lower quality
   (`MinAllowedFrameQP` 34 for half a second). Why:
   [the gotcha](../gotchas/web-desktop-video-stays-grainy.md).
@@ -318,6 +320,10 @@ would put both on one.
 - The hub makes a key, tells the page on the first connection and the computer in its event.
   The key opens a second connection to that computer while the first one is open. It takes no
   passkey of its own: only the page that gave one was told the key.
+- The hub passes on the first copy of each message at once, over both connections to the
+  other side (`desktop_cross.xo`), so a stall takes a loss on both in the same half of the
+  way. The messages stay as they came: neither end knows. With 0.4% loss, 100 s each: 8
+  stalls on the way instead of 19.
 - The first connection carries the desktop and ends it. The second is opened again when lost.
 - A connection that is behind leaves out what the page has by the other one (each message of
   the page's says how far it has got).
@@ -334,6 +340,9 @@ long and losing 0.4% of its packets (far more than was seen), 140 s each way in 
 stalls with one, 34 with two (without those of the busy browser itself: 61 and 26). On two
 connections from the Mac to the real hub at once, answers more than 50 ms late: about 23 on
 each, 4 on the first of both.
+
+In use, a laptop on Wi-Fi to the same Mac, by the panel: 82 stalls in 14 minutes with one
+(5.9 a minute, 455 ms at most), 11 in 5 with two (2.2 a minute, 191 ms at most).
 
 ## Next
 

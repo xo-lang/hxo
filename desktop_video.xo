@@ -11,13 +11,44 @@ use std/websocket
 pub struct ScreenHelper {
   proc: Proc
   path: Str
+  /// What holds the display now, for whichever page (`take_display`).
+  display: Mutex[(Int, Child)?]
+}
+
+/// Sets what holds the display, and ends an earlier one: there is one display, and
+/// the page that asked last has it. A page that went without a word stays for up to
+/// a minute; what it held kept a new one from its size, and a locked Mac then sent it
+/// a black picture. Gives a number for `leave_display`.
+fn (h: ScreenHelper) take_display(c: Child) -> Int uses (proc, sync) {
+  h.display.with(fn(var d: (Int, Child)?) -> Int uses proc {
+    let n = match d {
+      Some((n, old)) => {
+        old.kill()
+        n + 1
+      }
+      None => 1
+    }
+    d = Some((n, c))
+    n
+  })
+}
+
+/// It has ended, and is not to be ended again.
+fn (h: ScreenHelper) leave_display(n: Int) uses sync {
+  h.display.with(fn(var d: (Int, Child)?) {
+    match d {
+      Some((m, _)) if m == n => { d = None }
+      _ => {}
+    }
+  })
 }
 
 /// The helper, when it is installed. HXO_SCREEN_HELPER names another (tests).
-pub fn find_screen_helper(os: Os) -> ScreenHelper? uses (env, fs) {
+/// `display`: shared by all pages this computer serves.
+pub fn find_screen_helper(os: Os, display: Mutex[(Int, Child)?]) -> ScreenHelper? uses (env, fs) {
   let named = os.env.get("HXO_SCREEN_HELPER") ?? ""
   let path = if named != "" { named } else { "${env_home(os.env) ?? ""}/Applications/Hxo Screen.app/Contents/MacOS/hxo-screen" }
-  if os.fs.exists(path) ?? _ => false { Some(ScreenHelper{proc: os.proc, path: path}) } else { None }
+  if os.fs.exists(path) ?? _ => false { Some(ScreenHelper{proc: os.proc, path: path, display: display}) } else { None }
 }
 
 /// The start of what the VNC server and the page sent each other: the sign-in.
@@ -156,6 +187,7 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
   // The size before the first change.
   let own: Mutex[(Int, Int)?] = Mutex.new(None)
   var held: Child? = None
+  var number = 0
   scope sc {
     while true {
       let m = displays.recv()
@@ -173,6 +205,7 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
       })
       match held {
         Some(c) => {
+          h.leave_display(number)
           c.kill()
           let _ = c.wait().ignore_err("it has ended")
           if m.is_some() && !on {
@@ -192,6 +225,7 @@ pub fn hold_display(h: ScreenHelper, displays: Chan[DisplayMsg], sign_in: Mutex[
         continue
       }
       held = Some(child)
+      number = h.take_display(child)
       sc.spawn(fn() {
         while true {
           let line = match child.read_line() {

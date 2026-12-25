@@ -497,7 +497,7 @@ pub fn relay_terminal(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, tid: S
 /// Asks the computer behind `t`, with the event `kind` and its `fields`, to open
 /// a WebSocket to this hub, and joins it to the browser's. The caller has
 /// checked that the browser may have it.
-pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, fields: List[(Str, json.Value)], stopping: fn() -> Bool uses sync, failed: Str, hello: Str = "", over: (fn() -> () uses sync)? = None) -> http.Response uses (clock, net.dial, rand, sync) {
+pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, fields: List[(Str, json.Value)], stopping: fn() -> Bool uses sync, failed: Str, hello: Str = "", over: (fn() -> () uses sync)? = None, cross: Crossing? = None) -> http.Response uses (clock, net.dial, rand, sync) {
   let rid = os.rand.bytes(16).to_hex()
   let relay = TermRelay{key: t.key, arrived: Chan.new(1), running: Atomic.new(false), done: Chan.new(1)}
   h.relays.with(fn(var m: Map[Str, TermRelay]) { m.put(rid, relay) })
@@ -532,7 +532,11 @@ pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, f
       }
     }
     if hello != "" { let _ = near.write_text(hello).ignore_err("the read finds it") }
-    join_ws(os.clock, near, far, kind == "desktop_ws", fn() -> Bool uses sync { stopping() || !t.alive.get() })
+    let ends = fn() -> Bool uses sync { stopping() || !t.alive.get() }
+    match cross {
+      Some(c) => c.carry(os.clock, near, far, hello != "", ends)
+      None => join_ws(os.clock, near, far, kind == "desktop_ws", ends)
+    }
   })
   if resp.status >= 400 { relay.done.close() }
   resp
@@ -623,7 +627,7 @@ fn tunnel_terminal(os: Os, hub: Str, tid: Str, mgr: TerminalManager, v: json.Val
 
 /// Serves this computer's screen to the hub's viewer, while its own setting
 /// allows it: the hub's word is not enough.
-fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool], pairs: Mutex[Map[Str, PageConn]]) uses (clock, env, fs, net.dial, proc, rand, sync) {
+fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool], pairs: Mutex[Map[Str, PageConn]], display: Mutex[(Int, Child)?]) uses (clock, env, fs, net.dial, proc, rand, sync) {
   if !cur().allow_remote_desktop { return }
   let second = ambient.get_str(v, "second")
   if second != "" {
@@ -640,7 +644,7 @@ fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, 
   let key = ambient.get_str(v, "pair")
   let page = page_conn(conn, key != "")
   if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { m.put(key, page) }) }
-  serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop })
+  serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os, display), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop })
   if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { let _ = m.remove(key) }) }
 }
 
@@ -857,6 +861,7 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
   // Notes go up this connection while it lasts (push.xo).
   let live = Atomic.new(true)
   let pairs: Mutex[Map[Str, PageConn]] = Mutex.new({})
+  let display: Mutex[(Int, Child)?] = Mutex.new(None)
   defer {
     live.set(false)
     match push {
@@ -915,7 +920,7 @@ fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Boo
                 } else if kind == "desktop_ws" && tid != "" {
                   let my_tid = tid
                   match screen {
-                    Some(cur) => { sc.spawn(fn() { tunnel_desktop(os, hub, my_tid, cur, v, alive, live, pairs) }) }
+                    Some(cur) => { sc.spawn(fn() { tunnel_desktop(os, hub, my_tid, cur, v, alive, live, pairs, display) }) }
                     None => {}
                   }
                 } else if kind == "req" && tid != "" {

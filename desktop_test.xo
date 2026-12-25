@@ -237,7 +237,7 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
         let key = ambient.get_str(json.parse_value((one.read() ?? e => fault("read: ${e}")).data.to_str_lossy()) ?? e => fault("${e}"), "key")
         expect(key.len()) == 64
         expect(term_ws_dial(o, url_h, "/desktop/ws${q}&second=${"0".repeat(64)}").is_err()) == true
-        d.pairs.with(fn(var m: Map[Str, Str]) { m.put("elsewhere", "other") })
+        d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { m.put("elsewhere", ("other", new_crossing())) })
         expect(term_ws_dial(o, url_h, "/desktop/ws${q}&second=elsewhere").is_err()) == true
         let hello = one.read() ?? e => fault("read: ${e}")
         expect(hello.data == b"\x00\x00\x00\x00\x01RFB 003.889\n") == true
@@ -260,7 +260,7 @@ test "desktop: through a hub, only with a fresh passkey for that computer, and t
         one.close(1000, "").ignore_err("over")
         while two.read().is_ok() {}
         var left = 0
-        while d.pairs.with(fn(m: Map[Str, Str]) -> Bool { m.contains(key) }) && left < 5000 {
+        while d.pairs.with(fn(m: Map[Str, (Str, Crossing)]) -> Bool { m.contains(key) }) && left < 5000 {
           o.clock.sleep(50ms)
           left = left + 50
         }
@@ -446,7 +446,7 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path}), fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)}), fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -510,7 +510,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     let path = "${tmp}/helper"
     o.fs.write(path, "#!/bin/sh\nif [ \"$1\" = pointer ]; then printf 'css text\\nimage 28 40 5 5 QUJD\\n'; exec cat; fi\necho \"$@\" >> ${tmp}/started\nif [ \"$1\" = display ]; then echo $$ > ${tmp}/holds; printf 'locked\\nchanging\\nfit 16 6\\n'; exec tee ${tmp}/sizes; fi\nif [ -e ${tmp}/moved ]; then rm ${tmp}/moved; exit 4; fi\nprintf '\\000\\000\\000\\003\\001abc'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\000\\000'\nhead -c 1 >/dev/null\nprintf '\\000\\000\\000\\002\\000de'\nhead -c 1 >/dev/null\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
-    let helper = Some(ScreenHelper{proc: o.proc, path: path})
+    let helper = Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)})
 
     let vnc_ln = o.net.listen("127.0.0.1:0")?
     let page_ln = o.net.listen("127.0.0.1:0")?
@@ -644,6 +644,17 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         expect(until(true)) == true
         // It has that size already.
         expect(told("shown")) == "waiting changing shown"
+        // Another page takes the display: this one is told. Asked again, it is this one's.
+        let h = helper ?? fault("no helper")
+        let theirs = o.proc.cmd("sleep", ["30"]).spawn()?
+        let _ = h.take_display(theirs)
+        expect(told("failed")) == "failed"
+        let since = o.clock.now()
+        text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
+        expect(told("shown")) == "waiting changing shown"
+        expect(until(true)) == true
+        let _ = theirs.wait().ignore_err("TODO: reason")
+        expect(o.clock.now() - since < 10s) == true
         conn.close().ignore_err("over")
         vnc.close()
         expect(until(false)) == true
@@ -665,7 +676,7 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
     // Two packets, "abc" and "de".
     o.fs.write(path, "#!/bin/sh\n[ \"$1\" = audio ] || exit 1\necho $$ > ${tmp}/plays\nprintf '\\000\\000\\000\\003abc\\000\\000'\nsleep 0.1\nprintf '\\000\\002de'\nexec cat\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
-    let helper = Some(ScreenHelper{proc: o.proc, path: path})
+    let helper = Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)})
     let vnc_ln = o.net.listen("127.0.0.1:0")?
     let page_ln = o.net.listen("127.0.0.1:0")?
     let stop = http.stopper()

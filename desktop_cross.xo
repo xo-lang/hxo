@@ -1,0 +1,201 @@
+// The hub's part in a desktop over two connections (desktop_lanes.xo). It passes
+// each message on as soon as the first copy is here, over every connection to the
+// other side: a stall then takes a loss on both in the same half of the way, not one
+// in each half. The messages go on as they came, so neither end knows.
+use std/websocket
+
+struct Passed {
+  /// The place in which it came here, and its sender's number.
+  at: Int
+  n: Int
+  data: Bytes
+}
+
+/// One direction.
+struct CrossWay {
+  log: List[Passed] = []
+  next: Int = 1
+  /// All of the sender's up to before this one were here, and those after it.
+  want: Int = 1
+  early: Map[Int, Bool] = {}
+  /// The receiver has all up to this one (only the page says so).
+  there: Int = 0
+  /// The next place each open connection sends.
+  lanes: Map[Int, Int] = {}
+}
+
+/// Takes a message; false for another copy.
+fn (var w: CrossWay) came(n: Int, data: Bytes) -> Bool {
+  if n < w.want || w.early.contains(n) { return false }
+  w.early.put(n, true)
+  while w.early.contains(w.want) {
+    w.early.remove(w.want)
+    w.want = w.want + 1
+  }
+  w.log.push(Passed{at: w.next, n: n, data: data})
+  w.next = w.next + 1
+  true
+}
+
+/// The next one for a connection, without those the receiver has.
+fn (var w: CrossWay) take(lane: Int) -> Bytes? {
+  let from = w.lanes.get(lane)?
+  var out: Bytes? = None
+  for x in w.log {
+    if x.at < from || x.n <= w.there { continue }
+    out = Some(x.data)
+    w.lanes.put(lane, x.at + 1)
+    break
+  }
+  if out.is_none() { w.lanes.put(lane, w.next) }
+  w.trim()
+  out
+}
+
+fn (var w: CrossWay) trim() {
+  var gone = 0
+  while gone < w.log.len() {
+    let x = w.log[gone]
+    var due = false
+    if x.n > w.there { for (_, at) in w.lanes { if at <= x.at { due = true } } }
+    if due { break }
+    gone = gone + 1
+  }
+  if gone > 0 { w.log = w.log[gone..w.log.len()] }
+}
+
+/// What waits for the connection that is furthest, in bytes.
+fn (w: CrossWay) waiting() -> Int {
+  var least = -1
+  for (_, at) in w.lanes {
+    var n = 0
+    for x in w.log { if x.at >= at && x.n > w.there { n = n + x.data.len() } }
+    if least < 0 || n < least { least = n }
+  }
+  if least < 0 { 0 } else { least }
+}
+
+struct CrossState {
+  to_page: CrossWay = CrossWay{}
+  to_computer: CrossWay = CrossWay{}
+  /// Something to send, for each connection's two writers.
+  wake: Map[Int, (Chan[()], Chan[()])] = {}
+  ids: Int = 0
+  over: Bool = false
+}
+
+/// All the connections of one desktop at the hub.
+pub struct Crossing {
+  state: Mutex[CrossState]
+}
+
+pub fn new_crossing() -> Crossing uses sync { Crossing{state: Mutex.new(CrossState{})} }
+
+fn (c: Crossing) over() -> Bool uses sync { c.state.with(fn(s: CrossState) -> Bool { s.over }) }
+
+/// Takes a message from one side, and holds its reader while the other side is behind.
+fn (c: Crossing) pass(m: websocket.Message, from_page: Bool) uses sync, clock {
+  let b = m.data
+  if m.kind != websocket.Kind.Binary || b.len() < (if from_page { 9 } else { 5 }) { return }
+  c.state.with(fn(var s: CrossState) uses sync {
+    let n = be(b, 1, 4)
+    if from_page {
+      let there = be(b, 5, 4)
+      if there > s.to_page.there && there < s.to_page.want {
+        s.to_page.there = there
+        s.to_page.trim()
+      }
+      if !s.to_computer.came(n, b) { return }
+    } else if !s.to_page.came(n, b) {
+      return
+    }
+    if s.to_page.early.len() > LANE_EARLY || s.to_computer.early.len() > LANE_EARLY { s.over = true }
+    for (_, (page, computer)) in s.wake { let _ = (if from_page { computer } else { page }).try_send(()) }
+  })
+  while c.state.with(fn(s: CrossState) -> Bool { !s.over && (if from_page { s.to_computer.waiting() } else { s.to_page.waiting() }) > LANE_MAX }) {
+    select { after 2ms => {} }
+  }
+}
+
+/// Carries a connection to the page and one to the computer until either ends. The
+/// `first` two end all.
+pub fn (c: Crossing) carry(clock: Clock, near: websocket.WsConn, far: websocket.WsConn, first: Bool, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+  keep_ws_alive(clock, near)
+  keep_ws_alive(clock, far)
+  let over: Chan[()] = Chan.new(4)
+  let on = Atomic.new(true)
+  let pings: Chan[Int] = Chan.new(16)
+  let (to_near, to_far) = (Chan.new(1), Chan.new(1))
+  let id = c.state.with(fn(var s: CrossState) -> Int {
+    s.ids = s.ids + 1
+    s.wake.put(s.ids, (to_near, to_far))
+    // With what others still have to send.
+    s.to_page.lanes.put(s.ids, 1)
+    s.to_computer.lanes.put(s.ids, 1)
+    s.ids
+  })
+  let read = fn(from: websocket.WsConn, to: websocket.WsConn, page: Bool) uses net.dial, sync, clock {
+    while on.get() {
+      match from.read() {
+        Ok(m) => match if page { ping_for(m, "hub") } else { None } {
+          Some(n) => { let _ = pings.try_send(n) }
+          None => c.pass(m, page)
+        }
+        Err(websocket.WsErr.Closed(code, reason)) => {
+          to.close(if code == 1005 { 1000 } else { code }, reason).ignore_err("closed already")
+          break
+        }
+        Err(_) => break
+      }
+    }
+    let _ = over.try_send(())
+  }
+  let write = fn(to: websocket.WsConn, wake: Chan[()], page: Bool) uses net.dial, sync, clock {
+    while on.get() {
+      // xo:allow XO0804 `id` is this connection's own and never changes
+      match c.state.with(fn(var s: CrossState) -> Bytes? { if page { s.to_page.take(id) } else { s.to_computer.take(id) } }) {
+        Some(b) => if to.write(websocket.Message{kind: websocket.Kind.Binary, data: b}).is_err() { break }
+        None => {
+          select {
+            _ = wake.recv() => {}
+            after 250ms => {}
+          }
+        }
+      }
+    }
+    let _ = over.try_send(())
+  }
+  scope sc {
+    sc.spawn(fn() { read(near, far, true) })
+    sc.spawn(fn() { read(far, near, false) })
+    sc.spawn(fn() { write(near, to_near, true) })
+    sc.spawn(fn() { write(far, to_far, false) })
+    sc.spawn(fn() { answer_hub_pings(pings, near) })
+    var last_ping = clock.now()
+    while !stop() && !c.over() {
+      select {
+        _ = over.recv() => break
+        after 1s => {}
+      }
+      if clock.now() - last_ping >= TERM_PING {
+        last_ping = clock.now()
+        if near.ping().is_err() || far.ping().is_err() { break }
+      }
+    }
+    on.set(false)
+    c.state.with(fn(var s: CrossState) {
+      if first { s.over = true }
+      // xo:allow XO0804 `id` is this connection's own and never changes
+      s.wake.remove(id)
+      s.to_page.lanes.remove(id)
+      s.to_computer.lanes.remove(id)
+      s.to_page.trim()
+      s.to_computer.trim()
+    })
+    pings.close()
+    to_near.close()
+    to_far.close()
+    near.close(1001, "").ignore_err("closed already")
+    far.close(1001, "").ignore_err("closed already")
+  }
+}
