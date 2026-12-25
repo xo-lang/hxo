@@ -684,7 +684,7 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
     defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup desktop audio test") }
     let path = "${tmp}/helper"
     // Two packets, "abc" and "de".
-    o.fs.write(path, "#!/bin/sh\n[ \"$1\" = audio ] || exit 1\necho $$ > ${tmp}/plays\nprintf '\\000\\000\\000\\003abc\\000\\000'\nsleep 0.1\nprintf '\\000\\002de'\nexec cat\n".bytes())?
+    o.fs.write(path, "#!/bin/sh\n[ \"$1 $2\" = 'locked pat' ] && echo yes && exit\n[ \"$1\" = locked ] && echo no && exit\n[ \"$1\" = audio ] || exit 1\necho $$ > ${tmp}/plays\nprintf '\\000\\000\\000\\003abc\\000\\000'\nsleep 0.1\nprintf '\\000\\002de'\nexec cat\n".bytes())?
     o.proc.cmd("chmod", ["+x", path]).output()?
     let helper = Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)})
     let vnc_ln = o.net.listen("127.0.0.1:0")?
@@ -720,6 +720,11 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
         sent(13)
         vnc.write(if accepted { b"\x00\x00\x00\x00" } else { b"\x00\x00\x00\x01" }) ?? e => fault("${e}")
         let _ = heard()
+        // Whether the lock screen is up is told after a sign-in only, to its own user.
+        for (user, yes) in [("pat", accepted), ("sam", false)] {
+          tell(websocket.Kind.Text, "{\"type\":\"lock\",\"user\":\"${user}\"}".bytes())
+          expect(heard().to_str_lossy()) == "{\"type\":\"lock\",\"locked\":${yes}}"
+        }
         tell(websocket.Kind.Text, "{\"type\":\"audio\",\"on\":true}".bytes())
         if accepted {
           expect(heard().to_str_lossy()) == "{\"type\":\"audio\",\"data\":\"YWJj\"}"

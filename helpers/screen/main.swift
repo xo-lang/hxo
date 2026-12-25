@@ -1,6 +1,6 @@
 // hxo-screen: this Mac's screen as H.264, for the remote desktop (desktop_video.xo).
 //
-//   hxo-screen WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT]
+//   hxo-screen WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT [MBIT_FOR_A_FILM]]
 //
 // Captures with ScreenCaptureKit, encodes on the video hardware, and writes each
 // frame to stdout: 4 bytes of length (big endian), 1 byte (1: a key frame), then
@@ -231,6 +231,15 @@ func again(_ w: Double, _ h: Double) -> Never {
   args.append(nil)
   execv(Bundle.main.executablePath ?? CommandLine.arguments[0], args)
   stop(6, "it did not start again")
+}
+
+// "locked NAME": "yes" when this user's screen is locked and NAME is this user.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "locked" {
+  let name = CommandLine.arguments[2]
+  let ours = [NSUserName(), NSFullUserName()].contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+  let here = (CGSessionCopyCurrentDictionary() as? [String: Any])?["kCGSSessionOnConsoleKey"] as? Bool ?? false
+  print(ours && here && isLocked() ? "yes" : "no")
+  exit(0)
 }
 
 if [4, 5].contains(CommandLine.arguments.count), CommandLine.arguments[1] == "display" {
@@ -471,9 +480,10 @@ if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "audio" {
 }
 
 let numbers = CommandLine.arguments.dropFirst().compactMap { Int($0) }
-guard numbers.count >= 4, numbers[0] >= 16, numbers[1] >= 16, numbers[0] <= 4096, numbers[1] <= 4096 else { stop(2, "wants WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT]") }
+guard numbers.count >= 4, numbers[0] >= 16, numbers[1] >= 16, numbers[0] <= 4096, numbers[1] <= 4096 else { stop(2, "wants WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT [MBIT_FOR_A_FILM]]") }
 let (width, height, screenWidth, screenHeight) = (numbers[0], numbers[1], numbers[2], numbers[3])
 let startBits = (numbers.count > 4 ? min(max(numbers[4], 1), 50) : 12) * 1_000_000
+let playBits = (numbers.count > 5 ? min(max(numbers[5], 1), 50) : 5) * 1_000_000
 signal(SIGPIPE, SIG_IGN)
 answerForItself()
 
@@ -507,6 +517,9 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   /// How long nothing must change before the same picture is sent again. A video has
   /// 24 to 30 pictures a second: after 25 ms a copy went between every two, and the
   /// next one waited for the encoder.
+  /// Since when changes have followed each other, and whether that is a film by now:
+  /// it gets fewer bits, as it would fill the line for as long as it plays.
+  var playsSince = 0.0, plays = false
   var rest: Double { changes.count == 6 && changes[5] - changes[0] < 0.6 ? 0.15 : 0.025 }
 
   /// How many frames may be on their way: enough to fill the line, few enough
@@ -559,6 +572,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let now = seconds()
     changes.append(now)
     if changes.count > 6 { changes.removeFirst() }
+    if rest < 0.1 { playsSince = now }
+    if (now - playsSince > 3) != plays {
+      plays.toggle()
+      budget()
+    }
     if repeats > 0 || movedAt == 0 { movedAt = now }
     repeats = 0
     small = 0
@@ -617,7 +635,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   /// More of it for a picture at rest, where nothing newer waits behind it, as
   /// far as the line has kept up.
   func budget() {
-    let n = !sharpening ? bits : bits == startBits ? bits * 5 / 2 : bits * 6 / 5
+    let n = !sharpening ? (plays ? min(bits, playBits) : bits) : bits == startBits ? bits * 5 / 2 : bits * 6 / 5
     VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: n as CFTypeRef)
   }
 

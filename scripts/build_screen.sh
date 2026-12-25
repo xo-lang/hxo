@@ -25,4 +25,5 @@ codesign -f -s "${ID:--}" --options runtime --timestamp=none "$APP"
 for mode in clipboard pointer audio; do
   HXO_CLIPBOARD=hxo-build-check "$APP/Contents/MacOS/hxo-screen" "$mode" </dev/null >/dev/null || { echo "error: the helper has no $mode" >&2; exit 1; }
 done
+"$APP/Contents/MacOS/hxo-screen" locked "" </dev/null | grep -qx no || { echo "error: the helper has no locked" >&2; exit 1; }
 echo "Built: $APP"

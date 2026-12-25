@@ -75,6 +75,9 @@
   label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
   label input { color: var(--text); }
   @media (prefers-reduced-motion: reduce) { .switch::after, #screen canvas { transition: none; } #busy::before { animation-duration: 3s; } }
+  #signin #unlock-row { display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; }
+  #signin #unlock-row[hidden] { display: none; }
+  #signin #unlock { width: 16px; height: 16px; margin: 0; flex: none; }
 </style>
 </head>
 <body>
@@ -82,6 +85,7 @@
   <div id="why">Sign in to this computer's screen sharing.</div>
   <label id="user-row">User name <input id="user" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
   <label id="pass-row">Password <input id="pass" type="password" autocomplete="current-password"></label>
+  <label id="unlock-row"><input id="unlock" type="checkbox"> Also unlock it with this password</label>
   <button class="main">Sign in</button>
 </form>
 <div id="screen"></div>

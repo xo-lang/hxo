@@ -319,6 +319,8 @@ function show(connected) {
 function askSignIn(types) {
   $('user-row').hidden = !types.includes('username');
   $('pass-row').hidden = !types.includes('password');
+  // The lock screen is the user's: without a name it is not known whose this is.
+  $('unlock-row').hidden = !types.includes('username');
   $('signin').hidden = false;
   $('screen').hidden = true;
   say('Sign in needed');
@@ -625,12 +627,14 @@ function openScreen(ticket) {
     show(true);
     askClipboard();
     askAudio();
+    startUnlock();
     mine._refreshCursor();
     mine.focus();
   });
   mine.addEventListener('disconnect', (ev) => {
     if (rfb !== mine) return;
     rfb = null;
+    forget();
     clip.ready = false;
     noSound();
     $('signin').hidden = true;
@@ -646,9 +650,77 @@ $('signin').addEventListener('submit', (ev) => {
   $('signin').hidden = true;
   $('screen').hidden = false;
   say('Signing in...');
+  forget();
+  if ($('unlock').checked && !$('unlock-row').hidden) Object.assign(unlock, { user: $('user').value.trim(), pass: $('pass').value });
+  try { localStorage.setItem(UNLOCK, $('unlock').checked ? '1' : '0'); } catch { /* no storage */ }
   rfb.sendCredentials({ username: $('user').value, password: $('pass').value });
   $('pass').value = '';
 });
+
+// The same password on the lock screen (desktop_unlock.xo), when the box is ticked:
+// once the picture has its size, the computer is asked whether this user's lock screen
+// is up, and only after a yes it is typed, once. Then, or after 15 s, it is forgotten.
+// Only the tick is kept in the browser.
+const UNLOCK = 'hxo-desktop-unlock';
+const unlock = { user: '', pass: '', timer: 0, asked: false, typed: false };
+try { $('unlock').checked = localStorage.getItem(UNLOCK) === '1'; } catch { /* no storage */ }
+
+function forget() {
+  clearTimeout(unlock.timer);
+  Object.assign(unlock, { user: '', pass: '', asked: false, typed: false });
+}
+
+function startUnlock() {
+  if (!unlock.pass) return;
+  // The display gets its size first (`fitNews`), or says nothing of it.
+  unlock.timer = setTimeout(askLocked, isOn('display') && !$('display').hidden ? 6000 : 800);
+}
+
+function askLocked() {
+  if (!unlock.user || unlock.asked || !rfb) return;
+  clearTimeout(unlock.timer);
+  unlock.asked = true;
+  picture.sock?._websocket.send(JSON.stringify({ type: 'lock', user: unlock.user }));
+  // No answer: an older computer.
+  unlock.timer = setTimeout(forget, 9000);
+}
+
+function lockSays(locked) {
+  if (unlock.typed) {
+    // Asked again after the typing.
+    if (locked) say('Connected. That password did not unlock it.', true);
+    forget();
+    return;
+  }
+  const pass = unlock.pass;
+  unlock.pass = '';
+  clearTimeout(unlock.timer);
+  if (!locked || !pass || !rfb || rfb.viewOnly) { forget(); return; }
+  unlock.typed = true;
+  typeThere(pass);
+  unlock.timer = setTimeout(() => {
+    picture.sock?._websocket.send(JSON.stringify({ type: 'lock', user: unlock.user }));
+    unlock.timer = setTimeout(forget, 5000);
+  }, 3000);
+}
+
+// As from a keyboard: Shift is held for what needs it on a US one. Command+A first, so
+// that nothing typed there before stays in front.
+function typeThere(text) {
+  const [shift, enter] = [0xffe1, 0xff0d];
+  rfb.sendKey(COMMAND, 'MetaLeft', true);
+  rfb.sendKey(97, 'KeyA');
+  rfb.sendKey(COMMAND, 'MetaLeft', false);
+  for (const c of text) {
+    const point = c.codePointAt(0);
+    const sym = point < 0x100 ? point : 0x1000000 + point;
+    const up = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(c);
+    if (up) rfb.sendKey(shift, 'ShiftLeft', true);
+    rfb.sendKey(sym, null);
+    if (up) rfb.sendKey(shift, 'ShiftLeft', false);
+  }
+  rfb.sendKey(enter, 'Enter');
+}
 
 // One clipboard, as text (desktop_clipboard.xo): copied there, it is put in this
 // browser's; pasted there with this computer's keys, this browser's goes first.
@@ -677,6 +749,7 @@ function shareOver(ws) {
     try { m = JSON.parse(ev.data); } catch { /* not ours */ }
     if (m.type === 'display') fitNews(m.state);
     if (m.type === 'pointer') pointerNews(m);
+    if (m.type === 'lock') lockSays(m.locked === true);
     if (m.type === 'audio') heard(m.data);
     if (m.type === 'pong') answered(m);
     if (m.type !== 'clipboard') return;
@@ -872,6 +945,8 @@ try { $('display').setAttribute('aria-checked', String(localStorage.getItem(FIT)
 let changing = 0;
 function fitNews(state) {
   clearTimeout(changing);
+  // A moment for the lock screen to be drawn anew.
+  if (unlock.pass && !unlock.asked && ['shown', 'failed'].includes(state)) { clearTimeout(unlock.timer); unlock.timer = setTimeout(askLocked, 700); }
   const busy = state === 'changing';
   $('busy').hidden = !busy;
   $('screen').classList.toggle('changing', busy);

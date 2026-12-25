@@ -31,6 +31,15 @@ licenses put on top. It must stay a module: noVNC awaits at its top level.
   checks its origin (`ws_same_origin`).
 - The VNC server then asks for its own user name and password. hxo passes the
   exchange on and stores nothing.
+- A locked Mac has a second lock, its lock screen. With "Also unlock it with this
+  password" ticked (off by default, only the tick is kept in the browser) the page types the
+  same password there, once, and forgets it. It asks first (`desktop_unlock.xo`): the helper
+  says yes only when the screen of the user it runs as is locked and the name signed in with
+  is that user's, and the daemon asks it only after the sign-in. Without a yes, or in View
+  only, nothing is typed: the password could go into any window. It travels as keys, as
+  when it is typed by hand, so a hub could read it, as it could then; the sign-in itself is
+  encrypted from the page to the VNC server. If the Mac is still locked 3 s later the page
+  says so and does not try again.
 - What is dialled is always `127.0.0.1` and the configured port: a request
   cannot name another address.
 - An open connection ends when the setting is turned off in the running
@@ -182,6 +191,12 @@ pointer and the keys.
   line's delay, and skips what changed in between before encoding. When frames
   take 120 ms longer than the quickest, it lowers the bit rate (12 Mbit/s, at
   least 2) and raises it again later.
+- **A film gets less.** After 3 s of changes that follow each other the limit is 5 Mbit/s
+  instead of 12: 0.61 MB/s instead of 1.0 for a film at 3386x1744, with as many pictures.
+  Two connections double it. In use at 2.0 to 2.5 MB/s in all, the line stalled 6.6 times
+  a minute and the round trip rose from 56 to 72 ms, while tests ran on that Mac. With one
+  connection right after, so half the data and no tests, it was worse: 15 a minute, 88 ms,
+  the slowest 5% 457 ms. So the second connection is not what fills the line.
 - **Sharp at rest.** After the last change it sends the same picture again every
   25 ms (first after 150 ms where the last six changes came within 0.6 s: a video has 24
   to 30 pictures a second, and a copy went between every two, 36 a second instead of 28,
@@ -390,7 +405,9 @@ held 41 ms. What is left is the Mac's own: 24 pictures a second on a 60 Hz displ
 the refusals (off, foreign origin, no token), turning it off, and through a hub
 with a signed passkey: wrong challenges, and tickets that are missing, made up,
 old, used, or for another computer; the same for the key to a second connection.
-`desktop_lanes_test.xo`: the numbering. By
+`desktop_lanes_test.xo`: the numbering. By hand in Chrome with a stand-in Mac, the lock
+screen: typed once when ticked and locked; not when open, not ticked, another user's or View
+only. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen
 Sharing on the same Mac: sign-in, the picture, the pointer, modifier

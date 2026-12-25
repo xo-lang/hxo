@@ -162,7 +162,7 @@ const TILE_H: Int = 128
 /// Whose bytes a reader reads.
 enum RfbFrom {
   /// The page's; its text messages set the picture on the way.
-  Page(conn: PageConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool], pings: Chan[(Int, Int)], clock: Clock)
+  Page(conn: PageConn, picture: Mutex[Picture], vnc: Conn, wants: Chan[PictureMsg], displays: Chan[DisplayMsg], clipboard: Clipboard, audio: Chan[Bool], pings: Chan[(Int, Int)], locks: Chan[Str], clock: Clock)
   Server(vnc: Conn)
 }
 
@@ -175,7 +175,7 @@ struct RfbReader {
 /// The next bytes, None when the side is gone.
 fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
   match r.from {
-    RfbFrom.Page(conn, p, vnc, wants, displays, clipboard, audio, pings, clock) => {
+    RfbFrom.Page(conn, p, vnc, wants, displays, clipboard, audio, pings, locks, clock) => {
       while true {
         let m = conn.read() ?? _ => return None
         if m.kind == websocket.Kind.Binary { return Some(m.data) }
@@ -192,7 +192,10 @@ fn (r: RfbReader) more() -> Bytes? uses (net.dial, proc, sync, clock) {
                 Some(on) => { let _ = audio.try_send(on) }
                 None => match ping_for(m, "computer") {
                   Some(n) => { let _ = pings.try_send((n, clock.now().unix_millis())) }
-                  None => {}
+                  None => match lock_msg(m.data) {
+                    Some(user) => { let _ = locks.try_send(user) }
+                    None => {}
+                  }
                 }
               }
             }

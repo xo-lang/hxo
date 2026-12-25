@@ -1,0 +1,43 @@
+// One password for the two locks of a Mac: the page signs in to its screen sharing,
+// and types the same password on its lock screen when the person ticked that. It has
+// to know that the lock screen is there, and theirs: else the password would go
+// into whatever has the focus. Only the helper's word counts. The password itself
+// goes as keys, as when it is typed by hand; there is no message with it.
+use std/json
+use std/websocket
+
+struct LockAsk {
+  kind as "type": Str = ""
+  user: Str = ""
+} derive Json
+
+struct LockSays {
+  kind as "type": Str = "lock"
+  locked: Bool = false
+} derive Json
+
+/// The user name in a page's question, if it is one.
+pub fn lock_msg(data: Bytes) -> Str? {
+  match json.decode[LockAsk](data) {
+    Ok(m) => if m.kind == "lock" && m.user != "" && m.user.len() <= 255 { Some(m.user) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Answers each question until `asks` is closed; "no" before the sign-in, and
+/// whenever the helper does not say "yes".
+pub fn answer_locks(h: ScreenHelper, asks: Chan[Str], sign_in: Mutex[SignIn], page: Chan[()], conn: PageConn) uses (clock, net.dial, proc, sync) {
+  while true {
+    let user = asks.recv() ?? break
+    var locked = false
+    if sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) {
+      locked = match h.proc.cmd(h.path, ["locked", user]).output() {
+        Ok(o) => o.code == 0 && o.stdout.to_str_lossy().trim() == "yes"
+        Err(_) => false
+      }
+    }
+    page.send(())
+    let _ = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(LockSays{locked: locked})}).ignore_err("the read finds it")
+    let _ = page.recv()
+  }
+}
