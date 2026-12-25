@@ -311,7 +311,7 @@ function show(connected) {
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
   if (!('AudioDecoder' in window)) $('audio').hidden = true;
-  $('twice').hidden = !connected || !canPair;
+  $('twice').hidden = $('even').hidden = !connected || !canPair;
   fitNews('');
   if (connected && !$('display').hidden && isOn('display')) fitDisplay(); else $('zoom').hidden = true;
 }
@@ -406,15 +406,99 @@ const socketTo = (more) => {
   return ws;
 };
 
+// An even pace for what plays there. Pictures come unevenly over the internet, and
+// drawn as they come a video jumps. While pictures follow each other and nobody uses
+// the keyboard, a button or the wheel, each is held until the same time after it was
+// made (desktop_video.xo writes that), as long as nearly all of them take.
+const EVEN = 'hxo-desktop-even';
+try { $('even').setAttribute('aria-checked', String(localStorage.getItem(EVEN) !== '0')); } catch { /* no storage */ }
+const HOLD_MOST = 80;
+class Pace {
+  constructor(show) {
+    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [] });
+  }
+
+  /// When a video picture was made, by the Mac's clock (24 bits of ms), or -1.
+  made(data) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength < 24) return -1;
+    const v = new DataView(data);
+    const at = v.getInt32(12) === -223 ? 16 : 4;
+    if (v.getUint32(0) > 2 || data.byteLength < at + 20 || v.getInt32(at + 8) !== 50) return -1;
+    const flags = v.getUint32(at + 16);
+    return flags & 4 ? flags >>> 8 : -1;
+  }
+
+  /// A key, a button or the wheel: at once from here on.
+  used() {
+    this.usedAt = performance.now();
+    this.hold = 0;
+    this.run(true);
+  }
+
+  take(data) {
+    const now = performance.now();
+    const made = this.made(data);
+    let due = now;
+    if (made >= 0) {
+      // The clocks differ by some fixed time: the quickest one lately is the measure.
+      if (this.base === undefined) this.base = now - made;
+      let trip = now - made - this.base;
+      trip -= Math.round(trip / 0x1000000) * 0x1000000;
+      this.trips.push([now, trip]);
+      while (this.trips.length > 600 || this.trips[0][0] < now - 10000) this.trips.shift();
+      this.times.push(now);
+      while (this.times[0] < now - 1000) this.times.shift();
+      const sorted = this.trips.map((x) => x[1]).sort((a, b) => a - b);
+      const late = trip - sorted[0];
+      const plays = isOn('even') && !document.hidden && this.times.length >= 15 && now - this.usedAt > 1000;
+      const want = plays ? Math.min(HOLD_MOST, sorted[Math.floor(sorted.length * 0.98)] - sorted[0] + 2) : 0;
+      // A step at a time, or the change itself would be a jump.
+      this.hold += Math.max(-1, Math.min(3, want - this.hold));
+      due = now + Math.max(0, this.hold - late);
+    }
+    this.queue.push({ data, due, made, now });
+    this.run(document.hidden);
+  }
+
+  run(all) {
+    clearTimeout(this.timer);
+    while (this.queue.length) {
+      const x = this.queue[0];
+      const wait = x.due - performance.now();
+      if (!all && wait > 0.5) {
+        this.timer = setTimeout(() => this.run(false), wait);
+        return;
+      }
+      this.queue.shift();
+      if (x.made >= 0) this.note(x);
+      this.show(x.data);
+    }
+  }
+
+  /// How much the time between two pictures differs from that at the Mac, as they
+  /// came and as they are shown.
+  note(x) {
+    const at = performance.now();
+    const l = this.last;
+    this.last = { made: x.made, now: x.now, at };
+    const gap = l ? x.made - l.made : 0;
+    if (gap <= 0 || gap > 200) return;
+    keep(this.came, Math.abs(x.now - l.now - gap));
+    keep(this.shown, Math.abs(at - l.at - gap));
+  }
+}
+
 class Lanes extends EventTarget {
   constructor(first) {
     super();
     Object.assign(this, { first, second: null, key: '', on: isOn('twice'), wait: 1000, retry: 0, paused: false, sent: 0, there: 0, early: new Map(), won: [0, 0], binaryType: 'arraybuffer', protocol: '', onopen: null, onmessage: null, onerror: null, onclose: null });
+    this.pace = new Pace((data) => this.say(data));
     first.addEventListener('open', () => this.tell(new Event('open')));
     first.addEventListener('error', () => this.tell(new Event('error')));
     first.addEventListener('message', (ev) => this.heard(ev.data, 0));
     first.addEventListener('close', (ev) => {
       this.pair(false);
+      this.pace.run(true);
       this.tell(new CloseEvent('close', { code: ev.code, reason: ev.reason, wasClean: ev.wasClean }));
     });
   }
@@ -442,7 +526,8 @@ class Lanes extends EventTarget {
       this.there += 1;
       const next = this.early.get(this.there);
       this.early.delete(this.there);
-      this.say(next);
+      // Text is no part of the picture: the times of the line are told in it.
+      if (typeof next === 'string') this.say(next); else this.pace.take(next);
     }
   }
 
@@ -458,6 +543,8 @@ class Lanes extends EventTarget {
   send(data) {
     const text = typeof data === 'string';
     const b = text ? new TextEncoder().encode(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+    // VNC's key message, and the pointer's with a button (the wheel is four of them).
+    if (!text && (b[0] === 4 || (b[0] === 5 && b[1]))) this.pace.used();
     const all = new Uint8Array(9 + b.length);
     const v = new DataView(all.buffer);
     v.setUint8(0, text ? 1 : 0);
@@ -836,6 +923,10 @@ toggle('detail', (on) => {
   sendPicture();
 });
 $('detail').setAttribute('aria-checked', String(picture.full));
+toggle('even', (on) => {
+  try { localStorage.setItem(EVEN, on ? '1' : '0'); } catch { /* no storage */ }
+  Object.assign(timing.ws.pace, { came: [], shown: [] });
+});
 toggle('twice', (on) => {
   try { localStorage.setItem(TWICE, on ? '1' : '0'); } catch { /* no storage */ }
   timing.ws.pair(on);
@@ -993,6 +1084,11 @@ function showTimes() {
   if (t.hub.length) rows.push(['You to hub', ms(middle(t.hub))], ['Hub to Mac', ms(Math.max(0, middle(t.all) - middle(t.hub)))]);
   rows.push(['Slowest 5%', ms(middle(t.all, 0.95))]);
   if (t.draws.length) rows.push(['Drawing', ms(middle(t.draws))]);
+  const p = t.ws.pace;
+  if (p?.shown.length > 20) {
+    rows.push(['Pictures', `${p.times.filter((x) => x > performance.now() - 1000).length}/s`]);
+    rows.push(['\u00a0\u00a0came uneven by', ms(middle(p.came, 0.95))], ['\u00a0\u00a0shown uneven by', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
+  }
   if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
   if (t.ws.paused) rows.push(['Second one', 'paused, line full']);
   const minutes = Math.max(1, Math.round((Date.now() - t.began) / 60000));
@@ -1017,7 +1113,7 @@ $('time').addEventListener('click', () => {
 $('copy-times').addEventListener('click', () => {
   const t = timing;
   const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
-  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, two_connections: t.ws.second?.readyState === 1, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), two_connections: t.ws.second?.readyState === 1, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
   navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
   setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
 });

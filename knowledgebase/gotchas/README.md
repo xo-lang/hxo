@@ -21,4 +21,5 @@ cause, the fix, and `Observed: YYYY-MM-DD` (it happened) or `Anticipated`
 - [web-desktop-black-after-a-reload.md](web-desktop-black-after-a-reload.md): a page that vanished held the display for a minute.
 - [web-desktop-video-check-fails-on-a-mac.md](web-desktop-video-check-fails-on-a-mac.md): noVNC's 32x34 H.264 test picture is too small for a Mac's decoder, so Chrome silently got JPEG; the page now asks about a real size itself.
 - [web-desktop-video-stays-grainy.md](web-desktop-video-stays-grainy.md): after a big change the encoder's budget is spent; small frames do not mean a sharp picture
+- [web-headless-browser-timers-late.md](web-headless-browser-timers-late.md): macOS holds back a test browser's timers; run it as an Interactive launchd job.
 - [mac-login-agent-runs-late.md](mac-login-agent-runs-late.md): an agent without `ProcessType` gets a low priority and late timers.

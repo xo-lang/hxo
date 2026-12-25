@@ -344,6 +344,28 @@ each, 4 on the first of both.
 In use, a laptop on Wi-Fi to the same Mac, by the panel: 82 stalls in 14 minutes with one
 (5.9 a minute, 455 ms at most), 11 in 5 with two (2.2 a minute, 191 ms at most).
 
+## An even pace for video
+
+`Pace` in `web/desktop.js`, through a hub only; "Even video" in the panel, on by default.
+A picture used to be drawn the moment it came, so a video jumped with every uneven trip,
+far below the 100 ms that count as a stall. Now:
+
+- The daemon writes when it got each picture from the helper into the spare bits of the
+  rectangle's flags (bit 2 says so, bits 8 to 31 are ms). noVNC reads the two lowest bits,
+  so an older page does not mind.
+- The page keeps the trips of the last 10 s. The quickest is the measure, as the clocks
+  differ. Each picture is held until the same time after it was made, as long as 98% of
+  them take, 80 ms at most, and that changes by 3 ms a picture at most.
+- Only while 15 or more pictures a second come, and not within a second of a key, a button
+  or the wheel: control is as quick as before. Moving the pointer alone does not count.
+- Text messages (pings, pointer, clipboard, sound) are not held.
+- The panel's "came uneven by" and "shown uneven by" are how much the time between two
+  pictures differs from that at the Mac, for the worst 5%.
+
+In Chrome with a hub, a daemon and a film of 24 pictures a second, over a line that wobbles by
+25 ms each way: shown uneven by 2 ms instead of 7 (median) and 6 instead of 23 (worst 5%),
+held 41 ms. What is left is the Mac's own: 24 pictures a second on a 60 Hz display.
+
 ## Next
 
 1. From a second device: clicks, typing and shortcuts on a real screen.

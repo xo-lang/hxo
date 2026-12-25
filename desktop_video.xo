@@ -340,8 +340,10 @@ fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], 
     if resized { out.write(rect_head(0, 0, want.width, want.height, -223)) }
     out.write(rect_head(0, 0, want.width, want.height, 50))
     out.write_be(n, 4)
-    // A key frame starts a new decoder.
-    out.write_be(if buf[4] == 1 { 2 } else { 0 }, 4)
+    // A key frame starts a new decoder. With when it was made, for an even pace at
+    // the page (web/desktop.js, `Pace`): noVNC reads the two lowest bits only.
+    let made = clock.now().unix_millis()
+    out.write_be((if buf[4] == 1 { 2 } else { 0 }) | 4 | ((made & 0xffffff) << 8), 4)
     out.write(buf[5..5 + n])
     buf = buf[5 + n..buf.len()]
     let data = out.freeze()

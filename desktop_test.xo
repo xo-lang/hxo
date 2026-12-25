@@ -499,6 +499,16 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
   expect(rc) == 0
 }
 
+/// A picture whose flags, at `at`, say when it was made, without that.
+fn without_time(b: Bytes, at: Int) -> Bytes {
+  expect(b[at + 3] & 4) == 4
+  var out = BytesBuilder.with_capacity(b.len())
+  out.write(b[0..at])
+  out.write_be(Int(b[at + 3]) & 3, 4)
+  out.write(b[at + 4..b.len()])
+  out.freeze()
+}
+
 test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_video_test_${o.clock.now().unix_millis()}"
@@ -584,13 +594,13 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
           continue
         }
         // The first frame, with the page's new size before it.
-        expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 4, 2, -223), rect_head(0, 0, 4, 2, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
+        expect(without_time(page(4 + 12 + 12 + 8 + 3), 32) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 4, 2, -223), rect_head(0, 0, 4, 2, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
         expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\n"
         // Drawn; it pauses, and the server is asked for a whole picture.
         tell(drawn)
         expect(sent(10) == whole) == true
         tell(drawn)
-        expect(page(4 + 12 + 8 + 2) == Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 4, 2, 50), b"\x00\x00\x00\x02\x00\x00\x00\x00", "de".bytes()], b"")) == true
+        expect(without_time(page(4 + 12 + 8 + 2), 20) == Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 4, 2, 50), b"\x00\x00\x00\x02\x00\x00\x00\x00", "de".bytes()], b"")) == true
         // Drawn; it ends: the server again.
         tell(drawn)
         expect(sent(10) == whole) == true
@@ -611,7 +621,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         text("{\"type\":\"display\",\"on\":true,\"width\":1512,\"height\":800}")
         // A video of the new size, before the server tells it, and again as the
         // screens changed under the first.
-        expect(page(4 + 12 + 12 + 8 + 3) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
+        expect(without_time(page(4 + 12 + 12 + 8 + 3), 32) == Bytes.join([b"\x00\x00\x00\x02", rect_head(0, 0, 16, 6, -223), rect_head(0, 0, 16, 6, 50), b"\x00\x00\x00\x03\x00\x00\x00\x02", "abc".bytes()], b"")) == true
         expect(told("shown")) == "waiting changing shown"
         expect(holds()) == true
         expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4\ndisplay 1512 800\n16 6 16 6\n16 6 16 6\n"
