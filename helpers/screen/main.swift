@@ -1,11 +1,13 @@
 // hxo-screen: this Mac's screen as H.264, for the remote desktop (desktop_video.xo).
 //
-//   hxo-screen WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT [MBIT_FOR_A_FILM]]
+//   hxo-screen WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT [MBIT_FOR_A_FILM]] [timed]
 //
 // Captures with ScreenCaptureKit, encodes on the video hardware, and writes each
 // frame to stdout: 4 bytes of length (big endian), 1 byte (1: a key frame), then
 // the frame (Annex B). A length of 0: no frames for now, as the Mac is locked and
-// macOS gives none; the next one is a key frame. It reads single bytes: "a", a frame has been drawn; the
+// macOS gives none; the next one is a key frame. With "timed" the byte has 2 added and
+// the frame begins with 3 bytes, counted in the length: when the picture was on the
+// screen, in ms of a clock that only runs. It reads single bytes: "a", a frame has been drawn; the
 // end of its input ends it. The picture is WIDTH by HEIGHT; the screen must be
 // the only one and have SCREEN_WIDTH by SCREEN_HEIGHT pixels, so that it is the
 // one the VNC server shows.
@@ -483,6 +485,7 @@ let numbers = CommandLine.arguments.dropFirst().compactMap { Int($0) }
 guard numbers.count >= 4, numbers[0] >= 16, numbers[1] >= 16, numbers[0] <= 4096, numbers[1] <= 4096 else { stop(2, "wants WIDTH HEIGHT SCREEN_WIDTH SCREEN_HEIGHT [MBIT [MBIT_FOR_A_FILM]]") }
 let (width, height, screenWidth, screenHeight) = (numbers[0], numbers[1], numbers[2], numbers[3])
 let startBits = (numbers.count > 4 ? min(max(numbers[4], 1), 50) : 12) * 1_000_000
+let timed = CommandLine.arguments.last == "timed"
 let playBits = (numbers.count > 5 ? min(max(numbers[5], 1), 50) : 5) * 1_000_000
 signal(SIGPIPE, SIG_IGN)
 answerForItself()
@@ -497,6 +500,9 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   var encoder: VTCompressionSession!
   /// The newest picture, and whether it has been encoded.
   var latest: CVPixelBuffer?
+  /// When that was on the screen, in seconds of the host's clock. macOS hands pictures
+  /// over late and in bunches when the Mac is busy, so our own time is no measure.
+  var latestAt = 0.0
   var fresh = false
   var first = true
   /// When each frame not drawn yet was encoded.
@@ -568,6 +574,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     guard type == .screen, !locked, let a = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
       let raw = a[.status] as? Int, raw == SCFrameStatus.complete.rawValue, let px = CMSampleBufferGetImageBuffer(b) else { return }
     latest = px
+    latestAt = (a[.displayTime] as? UInt64).map { CMClockMakeHostTimeFromSystemUnits($0).seconds } ?? CMClockGetTime(CMClockGetHostTimeClock()).seconds
     fresh = true
     let now = seconds()
     changes.append(now)
@@ -657,6 +664,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var t = CMClockGetTime(CMClockGetHostTimeClock())
     if t <= lastTime { t = CMTimeAdd(lastTime, CMTime(value: 1, timescale: 1_000_000)) }
     lastTime = t
+    // The same picture again is of now.
+    let at = Int((still ? t.seconds : latestAt) * 1000)
     let props = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
     let rc = VTCompressionSessionEncodeFrame(encoder, imageBuffer: px, presentationTimeStamp: t, duration: .invalid, frameProperties: props, infoFlagsOut: nil) { rc, _, sample in
       guard rc == 0, let sample, let frame = annexB(sample) else {
@@ -665,7 +674,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         return
       }
       self.q.async { if still, mine == self.turn { self.small = frame.1.count < 12_000 ? self.small + 1 : 0 } }
-      self.out.async { put(frame) }
+      self.out.async { put(frame, at) }
     }
     if rc != 0 { stop(6, "the encoder failed (\(rc))") }
     // After the last change, the same picture some more: each time sharper. Right
@@ -714,9 +723,11 @@ func annexB(_ s: CMSampleBuffer) -> (Bool, Data)? {
   return (key, d)
 }
 
-func put(_ frame: (Bool, Data)) {
-  let n = UInt32(frame.1.count)
-  var d = Data([UInt8(n >> 24), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255), frame.0 ? 1 : 0])
+func put(_ frame: (Bool, Data), _ at: Int? = nil) {
+  let time = timed ? at.map { [UInt8($0 >> 16 & 255), UInt8($0 >> 8 & 255), UInt8($0 & 255)] } : nil
+  let n = UInt32(frame.1.count + (time?.count ?? 0))
+  var d = Data([UInt8(n >> 24), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255), (frame.0 ? 1 : 0) + (time == nil ? 0 : 2)])
+  if let time { d.append(contentsOf: time) }
   d.append(frame.1)
   writeAll(d)
 }

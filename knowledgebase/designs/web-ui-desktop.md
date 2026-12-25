@@ -39,7 +39,10 @@ licenses put on top. It must stay a module: noVNC awaits at its top level.
   only, nothing is typed: the password could go into any window. It travels as keys, as
   when it is typed by hand, so a hub could read it, as it could then; the sign-in itself is
   encrypted from the page to the VNC server. If the Mac is still locked 3 s later the page
-  says so and does not try again.
+  says so and does not try again. The first key only brings the lock screen up; what came
+  right behind it seems to be lost (in one go, macOS logged no attempt at all). So a
+  Command+A goes first, 1.5 s later the question is asked again, and then the keys go one by
+  one, 40 ms apart. A key pressed by the person meanwhile ends it.
 - What is dialled is always `127.0.0.1` and the configured port: a request
   cannot name another address.
 - An open connection ends when the setting is turned off in the running
@@ -365,8 +368,11 @@ In use, a laptop on Wi-Fi to the same Mac, by the panel: 82 stalls in 14 minutes
 A picture used to be drawn the moment it came, so a video jumped with every uneven trip,
 far below the 100 ms that count as a stall. Now:
 
-- The daemon writes when it got each picture from the helper into the spare bits of the
-  rectangle's flags (bit 2 says so, bits 8 to 31 are ms). noVNC reads the two lowest bits,
+- The helper says when each picture was on the Mac's screen (ScreenCaptureKit's display
+  time). At first the daemon took the time it got a picture, which kept what the capture
+  adds: macOS hands pictures over late and in bunches when the Mac is busy (half of them 1 ms
+  off in an Interactive job with a quiet screen, 22 ms with a video in an ordinary process).
+  The daemon writes it into the spare bits of the rectangle's flags (bit 2 says so, bits 8 to 31 are ms). noVNC reads the two lowest bits,
   so an older page does not mind.
 - The page keeps the trips of the last 10 s. The quickest is the measure, as the clocks
   differ. Each picture is held until the same time after it was made, as long as 98% of

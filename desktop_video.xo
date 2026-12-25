@@ -264,7 +264,7 @@ fn display_line(line: Str, own: Mutex[(Int, Int)?], p: Mutex[Picture], wants: Ch
 /// then the VNC server's pictures again, if the page still wants this one.
 /// True when it ended as the screens changed: then another one is wanted.
 fn play(h: ScreenHelper, clock: Clock, want: VideoWant, p: Mutex[Picture], page: Chan[()], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
-  let args = [want.width, want.height, want.screen_width, want.screen_height].map(fn(n: Int) -> Str { "${n}" })
+  let args = ["${want.width}", "${want.height}", "${want.screen_width}", "${want.screen_height}", "timed"]
   let child = h.proc.cmd(h.path, args).stderr_file("/dev/null", true).spawn() ?? _ => return false
   let ours = p.with(fn(var s: Picture) -> Bool {
     if s.turn == want.turn { s.video = Some(child) }
@@ -339,12 +339,14 @@ fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], 
     out.write_be(if resized { 2 } else { 1 }, 4)
     if resized { out.write(rect_head(0, 0, want.width, want.height, -223)) }
     out.write(rect_head(0, 0, want.width, want.height, 50))
-    out.write_be(n, 4)
-    // A key frame starts a new decoder. With when it was made, for an even pace at
-    // the page (web/desktop.js, `Pace`): noVNC reads the two lowest bits only.
-    let made = clock.now().unix_millis()
-    out.write_be((if buf[4] == 1 { 2 } else { 0 }) | 4 | ((made & 0xffffff) << 8), 4)
-    out.write(buf[5..5 + n])
+    let skip = if (buf[4] & 2) == 2 && n > 3 { 3 } else { 0 }
+    out.write_be(n - skip, 4)
+    // A key frame starts a new decoder. With when it was on the screen, for an even pace
+    // at the page (web/desktop.js, `Pace`): noVNC reads the two lowest bits only. A helper
+    // that does not say it is an older one.
+    let made = if skip == 3 { be(buf, 5, 3) } else { clock.now().unix_millis() }
+    out.write_be((if (buf[4] & 1) == 1 { 2 } else { 0 }) | 4 | ((made & 0xffffff) << 8), 4)
+    out.write(buf[5 + skip..5 + n])
     buf = buf[5 + n..buf.len()]
     let data = out.freeze()
     let began = clock.now().unix_millis()

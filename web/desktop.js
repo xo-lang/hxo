@@ -662,12 +662,12 @@ $('signin').addEventListener('submit', (ev) => {
 // is up, and only after a yes it is typed, once. Then, or after 15 s, it is forgotten.
 // Only the tick is kept in the browser.
 const UNLOCK = 'hxo-desktop-unlock';
-const unlock = { user: '', pass: '', timer: 0, asked: false, typed: false };
+const unlock = { user: '', pass: '', timer: 0, asked: false, woken: false, typed: false };
 try { $('unlock').checked = localStorage.getItem(UNLOCK) === '1'; } catch { /* no storage */ }
 
 function forget() {
   clearTimeout(unlock.timer);
-  Object.assign(unlock, { user: '', pass: '', asked: false, typed: false });
+  Object.assign(unlock, { user: '', pass: '', asked: false, woken: false, typed: false });
 }
 
 function startUnlock() {
@@ -685,41 +685,66 @@ function askLocked() {
   unlock.timer = setTimeout(forget, 9000);
 }
 
+function askAgain(ms) {
+  unlock.timer = setTimeout(() => {
+    picture.sock?._websocket.send(JSON.stringify({ type: 'lock', user: unlock.user }));
+    unlock.timer = setTimeout(forget, 5000);
+  }, ms);
+}
+
 function lockSays(locked) {
+  if (!unlock.user) return;
+  clearTimeout(unlock.timer);
   if (unlock.typed) {
     // Asked again after the typing.
     if (locked) say('Connected. That password did not unlock it.', true);
     forget();
     return;
   }
+  if (!locked || !unlock.pass || !rfb || rfb.viewOnly) { forget(); return; }
+  if (!unlock.woken) {
+    // The first key only brings the lock screen up, which drops what comes with it.
+    unlock.woken = true;
+    selectAll();
+    askAgain(1500);
+    return;
+  }
   const pass = unlock.pass;
   unlock.pass = '';
-  clearTimeout(unlock.timer);
-  if (!locked || !pass || !rfb || rfb.viewOnly) { forget(); return; }
   unlock.typed = true;
-  typeThere(pass);
-  unlock.timer = setTimeout(() => {
-    picture.sock?._websocket.send(JSON.stringify({ type: 'lock', user: unlock.user }));
-    unlock.timer = setTimeout(forget, 5000);
-  }, 3000);
+  selectAll();
+  // Not in one go, and none after `forget`.
+  const left = [...pass];
+  const step = () => {
+    if (!rfb || rfb.viewOnly) { forget(); return; }
+    if (left.length) {
+      typeOne(left.shift());
+      unlock.timer = setTimeout(step, 40);
+    } else {
+      rfb.sendKey(0xff0d, 'Enter');
+      askAgain(3000);
+    }
+  };
+  unlock.timer = setTimeout(step, 100);
 }
+// Who types there now does it themselves: the two must not mix.
+window.addEventListener('keydown', (ev) => { if (ev.isTrusted && unlock.asked) forget(); }, true);
 
-// As from a keyboard: Shift is held for what needs it on a US one. Command+A first, so
-// that nothing typed there before stays in front.
-function typeThere(text) {
-  const [shift, enter] = [0xffe1, 0xff0d];
+// So that nothing typed there before stays in front.
+function selectAll() {
   rfb.sendKey(COMMAND, 'MetaLeft', true);
   rfb.sendKey(97, 'KeyA');
   rfb.sendKey(COMMAND, 'MetaLeft', false);
-  for (const c of text) {
-    const point = c.codePointAt(0);
-    const sym = point < 0x100 ? point : 0x1000000 + point;
-    const up = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(c);
-    if (up) rfb.sendKey(shift, 'ShiftLeft', true);
-    rfb.sendKey(sym, null);
-    if (up) rfb.sendKey(shift, 'ShiftLeft', false);
-  }
-  rfb.sendKey(enter, 'Enter');
+}
+
+// As from a keyboard: Shift is held for what needs it on a US one.
+function typeOne(c) {
+  const shift = 0xffe1;
+  const point = c.codePointAt(0);
+  const up = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(c);
+  if (up) rfb.sendKey(shift, 'ShiftLeft', true);
+  rfb.sendKey(point < 0x100 ? point : 0x1000000 + point, null);
+  if (up) rfb.sendKey(shift, 'ShiftLeft', false);
 }
 
 // One clipboard, as text (desktop_clipboard.xo): copied there, it is put in this
