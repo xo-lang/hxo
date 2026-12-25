@@ -679,3 +679,24 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
   }, os)
   expect(rc) == 0
 }
+
+test "desktop: of the lock screen's pictures only what is new goes to the page" {
+  var s = Picture{width: 8, height: 8, poll: true}
+  let part = fn(y: Int, h: Int, hash: Bytes) -> Band { Band{x: 0, y: y, w: 8, h: h, hash: hash} }
+  expect(is_new(s, part(0, 4, b"a"))) == true
+  expect(is_new(s, part(4, 4, b"b"))) == true
+  // The same picture again, then a dot in the password field.
+  expect(is_new(s, part(0, 4, b"a"))) == false
+  expect(is_new(s, part(4, 4, b"c"))) == true
+  expect(is_new(s, part(4, 4, b"c"))) == false
+  // Another cut across both: neither is there any more.
+  expect(is_new(s, part(2, 4, b"d"))) == true
+  expect(is_new(s, part(0, 4, b"a"))) == true
+  expect(is_new(s, part(4, 4, b"c"))) == true
+  // The page begins anew.
+  want_whole(s)
+  expect(is_new(s, part(0, 4, b"a"))) == true
+  // Not polled: all of it goes.
+  s.poll = false
+  expect(is_new(s, part(0, 4, b"a"))) == true
+}

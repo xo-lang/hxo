@@ -155,13 +155,12 @@ pointer and the keys.
   `{"type":"display","state":"waiting|changing|shown|failed"}` and shows that the
   resolution is changing until a picture of the new size is there.
   macOS puts the old state back when that process is gone, killed or not.
-  - **Not while the Mac is locked**: macOS's VNC server tells no changes of a
-    virtual display's lock screen
-    ([gotcha](../gotchas/mac-vnc-server-size-changes.md)). The helper waits for the
-    unlocking, and when the Mac is locked later it starts again in place, which puts
-    the display back.
-    A trial: with `?fitlocked` in the page's address it does not wait, and the daemon
-    asks for whole pictures of the lock screen over and over (`poll_locked`).
+  - **While the Mac is locked**: macOS's VNC server tells no changes of a virtual
+    display's lock screen ([gotcha](../gotchas/mac-vnc-server-size-changes.md)), but
+    sends a fresh whole picture when asked for one. So the daemon asks four times a
+    second, every 2 s once nothing happens, and passes on only the parts that are new
+    (`poll_locked`, `is_new`). With `?fitlocked=0` in the page's address the helper
+    waits for the unlocking instead.
   - After each new size the VNC server is asked for a whole picture until all of its
     pixels have come (`lacks`, `whole_or_again`).
   - A video whose display changed under it gets no more frames, also when the pixels
@@ -252,11 +251,12 @@ the arrow, `CGSGetGlobalCursorData`) also when the display has two pixels to one
 
 **Scrolling.** noVNC sends one click of a wheel for each event, however far that went,
 and a Mac scrolls a line for each click. The page sends a click for every 10 pixels
-instead (`_handleWheel`, replaced on the class, as each connection binds it when made).
+instead, times the panel's scroll speed (`_handleWheel`, replaced on the class, as each connection binds it when made).
 
 **Shortcuts.** In a window a browser keeps Cmd+Q, W, T and N, and no page gets them. On
 the full screen Chrome and Edge give all to a page that asks (`navigator.keyboard.lock`);
-holding Esc leaves. Elsewhere the panel's buttons send some.
+holding Esc leaves. Chrome keeps Cmd+Q even then; its source reserves nothing in a page
+installed as an app (`IsReservedCommandOrKey`). Elsewhere the panel's buttons send some.
 
 The keys go to the picture whenever nothing else on the page takes them (`elsewhere`).
 The mouse works without the focus and the keys do not, so after a sign-in nobody could

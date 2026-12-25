@@ -51,6 +51,10 @@
   @keyframes turn { to { transform: rotate(1turn); } }
   #screen canvas { transition: opacity .15s; }
   #screen.changing canvas { opacity: .45; }
+  #scroll { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; }
+  #scroll label { flex: none; font-size: inherit; color: inherit; }
+  #speed { flex: 1; min-width: 0; accent-color: var(--accent); }
+  #times { width: 36px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
   #keys { display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px; }
   #keys span { flex: 1; }
   #keys button { height: 24px; padding: 0 6px; border: 0; border-radius: 6px; background: var(--surface); font-size: 12px; }
@@ -96,6 +100,11 @@
     <button id="audio" class="switch" type="button" role="switch" aria-checked="true" title="What that computer plays, here. It goes on playing there too" hidden>Audio</button>
     <button id="detail" class="switch" type="button" role="switch" aria-checked="false" title="Every pixel of a big screen: sharper, slower, and several times the data" hidden>Full detail</button>
     <button id="view" class="switch" type="button" role="switch" aria-checked="false" title="Your mouse and keyboard do nothing there" hidden>View only</button>
+    <div id="scroll" hidden>
+      <label for="speed">Scroll speed</label>
+      <input id="speed" type="range" min="0.5" max="4" step="0.25" title="How far that computer scrolls for your fingers">
+      <output id="times" for="speed"></output>
+    </div>
     <button id="whole" class="switch" type="button" role="switch" aria-checked="false" title="In Chrome and Edge the computer there also gets the shortcuts this browser keeps for itself in a window" hidden>Full screen</button>
     <div id="whole-note" role="status" hidden></div>
     <div id="keys" role="group" aria-label="Send a shortcut there" hidden>

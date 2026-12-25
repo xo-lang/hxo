@@ -138,7 +138,19 @@ function toldPointer() {
 // way, with what is left kept for the next, all in one message. Turned back, or
 // after a rest, it begins anew.
 const LINE = 10;
-const CLICKS = 30;
+const CLICKS = 60;
+const SPEED = 'hxo-desktop-scroll';
+let speed = 1.5;
+try { speed = Math.min(4, Math.max(0.5, Number(localStorage.getItem(SPEED)) || speed)); } catch { /* no storage */ }
+$('speed').value = String(speed);
+const showSpeed = () => { $('times').textContent = `${speed}x`; };
+showSpeed();
+$('speed').addEventListener('input', () => {
+  speed = Number($('speed').value);
+  showSpeed();
+  try { localStorage.setItem(SPEED, String(speed)); } catch { /* no storage */ }
+});
+$('speed').addEventListener('change', () => rfb?.focus());
 {
   let [x, y, last] = [0, 0, 0];
   // On the class: each connection binds it as it is made.
@@ -153,7 +165,7 @@ const CLICKS = 30;
     last = ev.timeStamp;
     x += dx;
     y += dy;
-    const line = LINE * (isOn('display') ? zoom / 100 : 1);
+    const line = LINE * (isOn('display') ? zoom / 100 : 1) / speed;
     const [across, down] = [Math.trunc(x / line), Math.trunc(y / line)];
     x -= across * line;
     y -= down * line;
@@ -294,7 +306,7 @@ function say(text, on = false) {
 const isOn = (id) => $(id).getAttribute('aria-checked') === 'true';
 
 function show(connected) {
-  for (const id of ['display', 'clip', 'audio', 'detail', 'view', 'whole', 'keys', 'end']) $(id).hidden = !connected;
+  for (const id of ['display', 'clip', 'audio', 'detail', 'view', 'scroll', 'whole', 'keys', 'end']) $(id).hidden = !connected;
   $('again').hidden = connected;
   // Only the helper that makes video can change the display.
   if (!picture.h264) $('display').hidden = true;
@@ -603,7 +615,8 @@ function toggle(id, apply) {
 toggle('view', (on) => { rfb.viewOnly = on; });
 // In a window a browser keeps some shortcuts (Cmd+Q, W, T, N), and no page gets
 // them. On the full screen Chrome and Edge give them to a page that asks; holding
-// Esc leaves. Elsewhere, and in a window, a button sends each.
+// Esc leaves. Chrome keeps Cmd+Q even there, but not from a page installed as an
+// app (its IsReservedCommandOrKey). Elsewhere, and in a window, a button sends each.
 $('whole').addEventListener('click', async () => {
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
@@ -617,7 +630,7 @@ document.addEventListener('fullscreenchange', async () => {
   if (on) { try { await navigator.keyboard.lock(); all = true; } catch { /* a browser without it */ } }
   else navigator.keyboard?.unlock?.();
   $('whole').setAttribute('aria-checked', String(on));
-  $('whole-note').textContent = !on ? '' : all ? 'Shortcuts go to that computer. Hold Esc to leave.' : 'This browser keeps shortcuts such as \u2318Q for itself: use the buttons below.';
+  $('whole-note').textContent = !on ? '' : all ? 'Shortcuts go to that computer, except \u2318Q, which the browser keeps: use the button below, or install this page as an app. Hold Esc to leave.' : 'This browser keeps shortcuts such as \u2318Q for itself: use the buttons below.';
   $('whole-note').hidden = !on;
   rfb?.focus();
 });
@@ -644,8 +657,8 @@ try { if (ZOOMS.includes(Number(localStorage.getItem(ZOOM)))) zoom = Number(loca
 const FIT = 'hxo-desktop-fit';
 try { $('display').setAttribute('aria-checked', String(localStorage.getItem(FIT) !== '0')); } catch { /* no storage */ }
 
-// What the daemon says of it (desktop_video.xo): macOS takes a second or two,
-// and a locked computer keeps its own resolution, so that its lock screen is seen.
+// What the daemon says of it (desktop_video.xo): macOS takes a second or two.
+// With ?fitlocked=0 a locked computer keeps its own resolution.
 let changing = 0;
 function fitNews(state) {
   clearTimeout(changing);
@@ -661,7 +674,7 @@ function fitDisplay() {
   showZoom();
   const box = $('screen').getBoundingClientRect();
   const [width, height] = [box.width, box.height].map((n) => Math.round(n * 100 / zoom));
-  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width, height, locked: new URLSearchParams(location.search).has('fitlocked') }));
+  picture.sock?._websocket.send(JSON.stringify({ type: 'display', on: isOn('display'), width, height, locked: new URLSearchParams(location.search).get('fitlocked') !== '0' }));
 }
 function showZoom() {
   rfb?._refreshCursor();

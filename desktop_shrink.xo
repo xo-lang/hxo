@@ -7,6 +7,7 @@
 // The page starts it with a text message, {"type":"picture","by":2,"quality":70,
 // "width":W,"height":H}, before it first asks for a picture, so the bytes
 // before it (the sign-in) are passed on unread.
+use std/crypto
 use std/image
 use std/jpeg
 use std/json
@@ -36,7 +37,7 @@ struct DisplayMsg {
   on: Bool = false
   width: Int = 0
   height: Int = 0
-  /// Also while the computer is locked (a trial, `poll_locked`).
+  /// Also while the computer is locked (`poll_locked`).
   locked: Bool = false
 } derive Json
 
@@ -84,6 +85,31 @@ struct Picture {
   tries: Int = 0
   /// A lock screen on a virtual display, whose changes the server does not tell.
   poll: Bool = false
+  /// Quarters of a second since a polled picture had something new, or the
+  /// page's person did something.
+  still: Int = 0
+  /// What the page has of the polled pictures.
+  bands: List[Band] = []
+}
+
+/// A part of the server's screen that the page has, and its pixels' hash.
+struct Band {
+  x: Int
+  y: Int
+  w: Int
+  h: Int
+  hash: Bytes
+}
+
+/// Whether the page lacks this part, which it is then sent. What it had where
+/// this one lies is no more.
+fn is_new(var s: Picture, b: Band) -> Bool {
+  if !s.poll { return true }
+  for o in s.bands { if o.x == b.x && o.y == b.y && o.w == b.w && o.h == b.h && o.hash == b.hash { return false } }
+  s.bands = s.bands.filter(fn(o: Band) -> Bool { o.x + o.w <= b.x || b.x + b.w <= o.x || o.y + o.h <= b.y || b.y + b.h <= o.y })
+  s.bands.push(b)
+  s.still = 0
+  true
 }
 
 /// Seconds without a part of a whole picture until it is asked for again, and
@@ -92,6 +118,7 @@ const WHOLE_WAIT: Int = 2
 const WHOLE_TRIES: Int = 8
 
 fn want_whole(var s: Picture) {
+  s.bands = []
   s.lacks = s.width * s.height
   s.whole_next = false
   s.waited = 0
@@ -314,12 +341,17 @@ fn ask_next(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
 }
 
 /// Asks for a whole picture of the lock screen on a virtual display, over and
-/// over, while the page keeps up: macOS's server tells no changes there.
+/// over, while the page keeps up: macOS's server tells no changes there. Only
+/// what is new goes on to the page (`is_new`). Called four times a second; when
+/// nothing has happened for 10 s it asks every 2 s.
 pub fn poll_locked(p: Mutex[Picture], vnc: Conn) uses (net.dial, sync) {
   p.with(fn(var s: Picture) uses net.dial {
-    if !s.poll || s.playing || s.lacks > 0 || s.width == 0 || s.ahead >= PICTURES_AHEAD { return }
+    s.still = s.still + 1
+    if !s.poll || s.playing || s.lacks > 0 || s.width == 0 || s.ahead >= PICTURES_AHEAD || (s.still > 40 && s.still % 8 != 0) { return }
     s.asked = true
+    let had = s.bands
     want_whole(s)
+    s.bands = had
     vnc.write(ask_for(false, s.width, s.height)).ignore_err("the read finds it")
   })
 }
@@ -417,6 +449,7 @@ fn page_message(var r: RfbReader, p: Mutex[Picture], vnc: Conn) -> Bool uses (ne
     }
     return true
   }
+  p.with(fn(var s: Picture) { s.still = 0 })
   var out = BytesBuilder.with_capacity(size + 1)
   out.write(head)
   if kind == 5 {
@@ -499,7 +532,11 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
         let next = (at / by + TILE_H) * by
         let end = if next < y + h { next } else { y + h }
         let src = r.take(w * (end - at) * 4) ?? return false
-        if !late { for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } } }
+        let fresh = !late && (!p.with(fn(s: Picture) -> Bool { s.poll }) || {
+          let band = Band{x: x, y: at, w: w, h: end - at, hash: crypto.sha256(src)}
+          p.with(fn(var s: Picture) -> Bool { is_new(s, band) })
+        })
+        if fresh { for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } } }
         p.with(fn(var s: Picture) {
           s.lacks = s.lacks - w * (end - at)
           s.waited = 0

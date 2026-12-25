@@ -221,7 +221,7 @@ func holdDisplay(_ w: Double, _ h: Double) -> Never {
   }
 }
 
-/// "locked" after the size: also while the Mac is locked (a trial).
+/// "locked" after the size: also while the Mac is locked.
 let alsoLocked = CommandLine.arguments.last == "locked"
 
 /// This program from its start, in place: macOS puts the display back as when it

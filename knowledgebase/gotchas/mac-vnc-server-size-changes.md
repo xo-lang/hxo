@@ -6,8 +6,8 @@ Observed 2026-12-24, macOS 27.2, Screen Sharing (`screensharingd`), VNC client h
 main one (Fit display) and the Mac locked, the password field stays empty. The keys
 arrive: what was typed shows as soon as the display is changed back. Cause: the
 server sends no changes of the lock screen on that display. It looks as if the keys
-were lost, and was taken for that twice. Fix: no virtual display while the Mac is
-locked (`isLocked` in `helpers/screen/main.swift`).
+were lost, and was taken for that twice. Fix: ask for whole pictures over and
+over while it is locked (`poll_locked` in `desktop_shrink.xo`): those are fresh.
 
 **The old picture in a corner, with new pieces beside it.** Symptom: after a change
 of the display the page has the new size, the old picture at the top left, and only
