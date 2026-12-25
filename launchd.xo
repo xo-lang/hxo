@@ -249,7 +249,10 @@ fn xml_esc(s: Str) -> Str {
 }
 
 /// The agent: `exe daemon ARGS...` at login, kept running, logging to `log`,
-/// with this shell's PATH (launchd's own finds no git, xo, or node).
+/// with this shell's PATH (launchd's own finds no git, xo, or node). Interactive:
+/// people wait for its terminals and its remote desktop, and macOS runs other
+/// agents behind all programs with a window
+/// (knowledgebase/gotchas/mac-login-agent-runs-late.md).
 pub fn launchd_plist(exe: Str, args: List[Str], workdir: Str, log: Str, path_env: Str) -> Str {
   var argv = "    <string>${xml_esc(exe)}</string>\n    <string>daemon</string>\n"
   for a in args { argv = argv + "    <string>${xml_esc(a)}</string>\n" }
@@ -260,6 +263,7 @@ pub fn launchd_plist(exe: Str, args: List[Str], workdir: Str, log: Str, path_env
   "  <key>ProgramArguments</key>\n  <array>\n${argv}  </array>\n" +
   "  <key>RunAtLoad</key>\n  <true/>\n" +
   "  <key>KeepAlive</key>\n  <true/>\n" +
+  "  <key>ProcessType</key>\n  <string>Interactive</string>\n" +
   "  <key>ThrottleInterval</key>\n  <integer>5</integer>\n" +
   "  <key>WorkingDirectory</key>\n  <string>${xml_esc(workdir)}</string>\n" +
   "  <key>StandardOutPath</key>\n  <string>${xml_esc(log)}</string>\n" +

@@ -247,6 +247,7 @@ test "the LaunchAgent runs hxo daemon at login, kept alive, with this PATH, unde
   expect(p.contains("<string>/Users/me/xo/bin/hxo</string>\n    <string>daemon</string>\n    <string>--workspace</string>\n    <string>/Users/me/code</string>\n    <string>--hub</string>\n    <string>https://a&amp;b.fly.dev</string>")) == true
   expect(p.contains("<key>KeepAlive</key>\n  <true/>")) == true
   expect(p.contains("<key>HXO_LAUNCHD</key>")) == true
+  expect(p.contains("<key>ProcessType</key>\n  <string>Interactive</string>")) == true
   expect(p.contains("/opt/homebrew/bin:/usr/bin")) == true
   expect(launchd_plist_path("/Users/me")) == "/Users/me/Library/LaunchAgents/dev.xolang.hxo.daemon.plist"
   // A valid property list, as launchd reads it.

@@ -20,3 +20,4 @@ cause, the fix, and `Observed: YYYY-MM-DD` (it happened) or `Anticipated`
 - [mac-vnc-server-size-changes.md](mac-vnc-server-size-changes.md): macOS's VNC server tells no changes of a virtual display's lock screen (typing seems lost), and sends no whole picture after a new size.
 - [web-desktop-video-check-fails-on-a-mac.md](web-desktop-video-check-fails-on-a-mac.md): noVNC's 32x34 H.264 test picture is too small for a Mac's decoder, so Chrome silently got JPEG; the page now asks about a real size itself.
 - [web-desktop-video-stays-grainy.md](web-desktop-video-stays-grainy.md): after a big change the encoder's budget is spent; small frames do not mean a sharp picture
+- [mac-login-agent-runs-late.md](mac-login-agent-runs-late.md): an agent without `ProcessType` gets a low priority and late timers.
