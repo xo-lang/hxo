@@ -478,22 +478,50 @@ fn page_message(var r: RfbReader, clock: Clock, p: Mutex[Picture], vnc: Conn) ->
 }
 
 /// One message of the server's, for the page; false when it is over.
-fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], page: Chan[()], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
-  page.send(())
-  let on = pass_message(r, p, wants, conn, vnc)
-  let _ = page.recv()
+fn server_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], page: Gate, conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
+  // Beside a video hardly any of it is for the page, and the server can take its time: the
+  // video does not wait for that.
+  var out = ToPage{conn: conn, page: page, direct: false}
+  if !p.with(fn(s: Picture) -> Bool { s.playing }) { let _ = out.now() }
+  let on = pass_message(r, p, wants, out, vnc) && out.now()
+  if out.direct { page.leave() }
   if on && p.with(fn(var s: Picture) -> Bool { !s.playing && is_due(s) }) { tell_display(page, conn, "shown") }
   on
 }
 
-fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], conn: PageConn, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
+/// A server's message on its way to the page: kept until the server has sent all of it, or
+/// written as it comes, with the page to itself.
+struct ToPage {
+  conn: PageConn
+  page: Gate
+  direct: Bool
+  kept: List[Bytes] = []
+}
+
+fn (var o: ToPage) put(b: Bytes) -> Bool uses (net.dial, sync, clock) {
+  if o.direct { return to_page(o.conn, b) }
+  o.kept.push(b)
+  true
+}
+
+/// From here on as it comes, after what was kept.
+fn (var o: ToPage) now() -> Bool uses (net.dial, sync, clock) {
+  if o.direct { return true }
+  o.page.enter("screen server")
+  o.direct = true
+  let had = o.kept
+  o.kept = []
+  had.is_empty() || to_page(o.conn, Bytes.join(had, b""))
+}
+
+fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], var out: ToPage, vnc: Conn) -> Bool uses (net.dial, proc, sync, clock) {
   let head = r.take(1) ?? return false
   let kind = Int(head[0])
-  if kind == 2 { return to_page(conn, head) }
+  if kind == 2 { return out.put(head) }
   if kind == 3 {
     let h = r.take(7) ?? return false
     let text = r.take(be(h, 3, 4)) ?? return false
-    return to_page(conn, Bytes.join([head, h, text], b""))
+    return out.put(Bytes.join([head, h, text], b""))
   }
   if kind != 0 { return false }
   let counted = r.take(3) ?? return false
@@ -511,9 +539,11 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
     (s.by, s.quality, was, s.width, s.height, s.playing)
   })
   var by = by0
+  // The video is over: this is the page's picture again.
+  if !late && !out.now() { return false }
   // As many rectangles as it takes: a last one ends it.
-  if !to_page(conn, b"\x00\x00\xff\xff") { return false }
-  if resized && !to_page(conn, rect_head(0, 0, (w0 + by - 1) / by, (h0 + by - 1) / by, -223)) { return false }
+  if !out.put(b"\x00\x00\xff\xff") { return false }
+  if resized && !out.put(rect_head(0, 0, (w0 + by - 1) / by, (h0 + by - 1) / by, -223)) { return false }
   for _ in 0..count {
     let rh = r.take(12) ?? return false
     let (x, y, w, h) = (be(rh, 0, 2), be(rh, 2, 2), be(rh, 4, 2), be(rh, 6, 2))
@@ -530,11 +560,12 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
       })
       by = now
       // A video of it may have begun: the page has that one's size.
-      if !video && !to_page(conn, rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
+      if !video && !out.now() { return false }
+      if !video && !out.put(rect_head(0, 0, (w + by - 1) / by, (h + by - 1) / by, -223)) { return false }
     } else if enc == -239 {
       let data = r.take(w * h * 4 + (w + 7) / 8 * h) ?? return false
       // As it is: macOS sends it in points, however many pixels those have.
-      if !to_page(conn, rect_head(x, y, w, h, -239)) || !to_page(conn, data) { return false }
+      if !out.put(rect_head(x, y, w, h, -239)) || !out.put(data) { return false }
     } else if enc == 0 {
       // A band at a time, cut where the page's rows begin.
       var at = y
@@ -546,7 +577,7 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
           let band = Band{x: x, y: at, w: w, h: end - at, hash: crypto.sha256(src)}
           p.with(fn(var s: Picture) -> Bool { is_new(s, band) })
         })
-        if fresh { for t in tiles(src, x, at, w, end - at, by, quality) { if !to_page(conn, t) { return false } } }
+        if fresh { for t in tiles(src, x, at, w, end - at, by, quality) { if !out.put(t) { return false } } }
         p.with(fn(var s: Picture) {
           s.lacks = s.lacks - w * (end - at)
           s.waited = 0
@@ -557,7 +588,7 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], co
       return false
     }
   }
-  if !to_page(conn, rect_head(0, 0, 0, 0, -224)) { return false }
+  if !out.put(rect_head(0, 0, 0, 0, -224)) { return false }
   ask_next(p, vnc)
   true
 }

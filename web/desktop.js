@@ -1432,7 +1432,8 @@ function answered(m) {
   if (late < LATE_BY) { t.stall = null; return; }
   // The hub answers over TCP: over UDP that does not tell which half was late.
   const where = froze > late / 2 ? 'page' : a.hub && a.hub - middle(t.hub) > late / 2 ? 'near' : Math.max(m.waited, m.busy) > late / 2 ? 'there' : a.hub && !t.ws.air ? 'far' : 'way';
-  stalled(late, where);
+  // What the Mac was at: not running, or one message that kept the others waiting.
+  stalled(late, where, where !== 'there' ? '' : m.busy > m.waited ? 'busy' : m.held > late / 2 ? m.by : '');
 }
 
 // Twice the data can be more than a line carries: then everything takes longer,
@@ -1459,17 +1460,17 @@ function tooMuch(t) {
   t.ws.pause(Math.min(32, 2 ** (t.pauses - 1)) * 20000);
 }
 
-function stalled(late, where) {
+function stalled(late, where, by = '') {
   const t = timing;
   const ms = Math.round(late);
   if (t.stall) {
     t.stall.ms = Math.max(t.stall.ms, ms);
     // "far" and "way" are what is left when nothing else was seen: the hub may have
     // answered just before the way to it stood still.
-    if (['far', 'way'].includes(t.stall.where)) t.stall.where = where;
+    if (['far', 'way'].includes(t.stall.where)) Object.assign(t.stall, { where, by });
     return;
   }
-  t.stall = { at: Date.now(), ms, where };
+  t.stall = { at: Date.now(), ms, where, by };
   t.stalls.push(t.stall);
   if (t.stalls.length > 500) t.stalls.shift();
 }
@@ -1489,7 +1490,7 @@ function showTimes() {
   const p = t.ws.pace;
   if (p?.shown.length > 20) {
     rows.push(['Pictures', `${p.times.filter((x) => x > performance.now() - 1000).length}/s`]);
-    rows.push(['\u00a0\u00a0came uneven by', ms(middle(p.came, 0.95))], ['\u00a0\u00a0seen uneven by', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
+    rows.push(['\u00a0\u00a0came uneven', ms(middle(p.came, 0.95))], ['\u00a0\u00a0seen uneven', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
     if (p.film.share > 0.5) rows.push(['\u00a0\u00a0evened to', `${(1000 / p.film.step).toFixed(1)}/s`]);
     const worst = (l) => `${l.length}, max ${ms(Math.max(...l.map((x) => x.ms)))}`;
     const [way, here] = [p.pauses.filter((x) => x.way), p.pauses.filter((x) => !x.way)];
@@ -1501,14 +1502,17 @@ function showTimes() {
   if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
   if (t.ws.air) {
     rows.push(['First by UDP', `${Math.round(100 * t.ws.won[2] / Math.max(1, t.ws.won[0] + t.ws.won[1] + t.ws.won[2]))}%`]);
-    if (t.ws.mend.mended) rows.push(['\u00a0\u00a0packets mended', String(t.ws.mend.mended)]);
+    if (t.ws.mend.mended) rows.push(['\u00a0\u00a0mended', String(t.ws.mend.mended)]);
   }
   if (t.ws.paused) rows.push(['Second one', 'paused, line full']);
   const minutes = Math.max(1, Math.round((Date.now() - t.began) / 60000));
   rows.push([`Stalls in ${minutes} min`, String(t.stalls.length)]);
   for (const [k, name] of Object.entries(PLACES)) {
-    const s = t.stalls.filter((x) => x.where === k);
-    if (s.length) rows.push([`\u00a0\u00a0${name}`, `${s.length}, max ${ms(Math.max(...s.map((x) => x.ms)))}`]);
+    const all = t.stalls.filter((x) => x.where === k);
+    for (const by of new Set(all.map((x) => x.by))) {
+      const s = all.filter((x) => x.by === by);
+      rows.push([`\u00a0\u00a0${name}${by ? `, ${by}` : ''}`, `${s.length}, max ${ms(Math.max(...s.map((x) => x.ms)))}`]);
+    }
   }
   $('times-note').querySelector('dl').replaceChildren(...rows.flatMap(([k, v]) => [['dt', k], ['dd', v]].map(([tag, text]) => {
     const e = document.createElement(tag);

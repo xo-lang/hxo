@@ -71,7 +71,7 @@ fn (c: Clipboard) take(m: ClipboardMsg) uses (proc, sync, clock) {
 }
 
 /// Shares it while the page wants to, after a sign-in only, until `asks` is closed.
-pub fn share_clipboard(h: ScreenHelper, c: Clipboard, sign_in: Mutex[SignIn], page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
+pub fn share_clipboard(h: ScreenHelper, c: Clipboard, sign_in: Mutex[SignIn], page: Gate, conn: PageConn) uses (net.dial, proc, sync, clock) {
   scope sc {
     while true {
       let ask = c.asks.recv()
@@ -95,7 +95,7 @@ pub fn share_clipboard(h: ScreenHelper, c: Clipboard, sign_in: Mutex[SignIn], pa
 }
 
 /// Passes on what the helper says until it ends.
-fn clipboard_news(child: Child, done: Chan[()], page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
+fn clipboard_news(child: Child, done: Chan[()], page: Gate, conn: PageConn) uses (net.dial, proc, sync, clock) {
   var buf = b""
   while true {
     while buf.len() < 4 { buf = Bytes.join([buf, child_more(child) ?? return], b"") }
@@ -112,9 +112,9 @@ fn clipboard_news(child: Child, done: Chan[()], page: Chan[()], conn: PageConn) 
       news.text = buf[0..n].to_str_lossy()
       buf = buf[n..buf.len()]
     }
-    page.send(())
+    page.enter("clipboard")
     let sent = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(news)}).is_ok()
-    let _ = page.recv()
+    page.leave()
     if !sent { return }
   }
 }

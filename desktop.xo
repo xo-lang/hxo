@@ -81,8 +81,9 @@ const NO_PASSKEY: Str = "A computer's screen opens through a hub only with a pas
 
 /// Joins a viewer's WebSocket and the VNC server's connection until either
 /// ends or `stop` says so.
-/// `screen`: what makes video of this computer's screen, if there is one.
-pub fn serve_desktop_ws(clock: Clock[clock], conn: PageConn, vnc: Conn, screen: ScreenHelper?, stop: fn() -> Bool uses sync) uses (clock, net.dial, proc, sync) {
+/// `screen`: what makes video of this computer's screen, if there is one. `note`: writes
+/// a line in the log, of what held the page up; nothing of what is on the screen.
+pub fn serve_desktop_ws(clock: Clock[clock], conn: PageConn, vnc: Conn, screen: ScreenHelper?, stop: fn() -> Bool uses sync, note: fn(Str) uses stdio) uses (clock, net.dial, proc, stdio, sync) {
   keep_ws_alive(clock, conn.first)
   let over: Chan[()] = Chan.new(2)
   let picture = Mutex.new(Picture{})
@@ -94,8 +95,7 @@ pub fn serve_desktop_ws(clock: Clock[clock], conn: PageConn, vnc: Conn, screen: 
   let pings: Chan[(Int, Int)] = Chan.new(16)
   let locks: Chan[Str] = Chan.new(2)
   let pointer_over: Chan[()] = Chan.new(1)
-  // Full while a message to the page is being written: two tasks write them.
-  let page: Chan[()] = Chan.new(1)
+  let page = new_gate(clock)
   scope sc {
     match screen {
       Some(h) => {
@@ -144,21 +144,33 @@ pub fn serve_desktop_ws(clock: Clock[clock], conn: PageConn, vnc: Conn, screen: 
     })
     var last_ping = clock.now()
     var turn = 0
+    var slept = clock.now().unix_millis()
+    var work = 0
+    var notes = 0
     while !stop() {
       select {
         _ = over.recv() => break
         after 250ms => {}
       }
       let turned = clock.now().unix_millis()
+      let (held, by) = page.longest(true)
+      let line = held_note(turned, turned - slept - TURN_MS, work, held, by)
+      if line != "" && notes < NOTES_MAX {
+        notes = notes + 1
+        note(line)
+      }
       picture.with(fn(var s: Picture) { s.timing.turn(turned, true) })
       poll_locked(picture, vnc)
       turn = turn + 1
-      if turn % 4 != 0 { continue }
-      whole_or_again(picture, vnc)
-      if clock.now() - last_ping >= TERM_PING {
-        last_ping = clock.now()
-        if conn.ping().is_err() { break }
+      if turn % 4 == 0 {
+        whole_or_again(picture, vnc)
+        if clock.now() - last_ping >= TERM_PING {
+          last_ping = clock.now()
+          if conn.ping().is_err() { break }
+        }
       }
+      slept = clock.now().unix_millis()
+      work = slept - turned
     }
     // Ends the video, then both readers.
     picture.with(fn(var s: Picture) {
@@ -195,7 +207,7 @@ pub fn mount_desktop_routes(os: Os, var r: http.Router, hub: DesktopHub?, cur: f
   }
 }
 
-fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, env, fs, net.dial, proc, sync) {
+fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, env, fs, net.dial, proc, stdio, sync) {
   /// Why it cannot be served, "" when it can.
   let refused = fn(req: http.Request) -> (Int, Str) uses sync {
     if (req.query("machine") ?? "").trim() != "" { return (501, "Only a hub shows another computer's screen.") }
@@ -225,7 +237,7 @@ fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses syn
     if code != 0 { return Ok(json_err(code, why)) }
     let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return Ok(json_err(503, "No VNC server answers on this computer."))
     Ok(websocket.upgrade(req, fn(conn) {
-      serve_desktop_ws(os.clock, page_conn(os.clock, conn, false), vnc, find_screen_helper(os, display), fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
+      serve_desktop_ws(os.clock, page_conn(os.clock, conn, false), vnc, find_screen_helper(os, display), fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop }, fn(line: Str) uses stdio { os.stdio.println(line) })
     }))
   })
 }

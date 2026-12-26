@@ -28,7 +28,7 @@ fn pointer_news(line: Str) -> PointerNews? {
 }
 
 /// Tells the page of it from the sign-in on, until `over` is closed.
-pub fn share_pointer(h: ScreenHelper, over: Chan[()], clock: Clock, sign_in: Mutex[SignIn], page: Chan[()], conn: PageConn) uses (net.dial, proc, sync, clock) {
+pub fn share_pointer(h: ScreenHelper, over: Chan[()], clock: Clock, sign_in: Mutex[SignIn], page: Gate, conn: PageConn) uses (net.dial, proc, sync, clock) {
   while !sign_in.with(fn(s: SignIn) -> Bool { signed_in(s) }) {
     select {
       _ = over.recv() => return
@@ -44,9 +44,9 @@ pub fn share_pointer(h: ScreenHelper, over: Chan[()], clock: Clock, sign_in: Mut
           _ => return
         }
         let news = pointer_news(line) ?? continue
-        page.send(())
+        page.enter("pointer")
         let sent = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(news)}).is_ok()
-        let _ = page.recv()
+        page.leave()
         if !sent { return }
       }
     })

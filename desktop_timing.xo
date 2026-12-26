@@ -5,13 +5,13 @@
 //   the page   {"type":"ping","to":"hub","n":7}        the hub answers this one
 //              {"type":"ping","to":"computer","n":7}   and the computer this one
 //   the hub    {"type":"pong","to":"hub","n":7}
-//   computer   {"type":"pong","to":"computer","n":7,"waited":W,"busy":B,"frames":F,"write":S,"trip":T}
+//   computer   {"type":"pong","to":"computer","n":7,"waited":W,"busy":B,"frames":F,"write":S,"trip":T,"held":H,"by":"video"}
 //
 // Of the computer's, in ms: how long the answer waited for its turn to be
 // written, then since the last answer: the longest that this program did not get
 // to run when it should have (a busy or sleeping computer), the video's frames, the longest that
 // writing one was held up, and the longest from sending one until the page had
-// drawn it. A daemon or hub that does not know the question says nothing.
+// drawn it; and the longest that one thing kept all others from the page, and which. A daemon or hub that does not know the question says nothing.
 use std/json
 use std/websocket
 
@@ -30,6 +30,8 @@ struct Pong {
   frames: Int = 0
   write: Int = 0
   trip: Int = 0
+  held: Int = 0
+  by: Str = ""
 } derive Json
 
 /// A ping for `to`, if this is one.
@@ -79,10 +81,10 @@ fn (var t: Timing) drew(now_ms: Int) {
 
 /// Answers the page's pings. A task of its own: an answer that waits must not
 /// hold up the keys that come after its question.
-pub fn answer_pings(clock: Clock, pings: Chan[(Int, Int)], p: Mutex[Picture], page: Chan[()], conn: PageConn) uses (clock, net.dial, sync) {
+pub fn answer_pings(clock: Clock, pings: Chan[(Int, Int)], p: Mutex[Picture], page: Gate, conn: PageConn) uses (clock, net.dial, sync) {
   while true {
     let (n, came) = pings.recv() ?? break
-    page.send(())
+    page.enter("answer")
     let now = clock.now().unix_millis()
     let t = p.with(fn(var s: Picture) -> Timing {
       s.timing.turn(now, false)
@@ -90,11 +92,77 @@ pub fn answer_pings(clock: Clock, pings: Chan[(Int, Int)], p: Mutex[Picture], pa
       s.timing = Timing{sent: t.sent, turned: t.turned}
       t
     })
-    let pong = Pong{to: "computer", n: n, waited: now - came, busy: t.busy, frames: t.frames, write: t.write, trip: t.trip}
+    let (held, by) = page.longest(false)
+    let pong = Pong{to: "computer", n: n, waited: now - came, busy: t.busy, frames: t.frames, write: t.write, trip: t.trip, held: held, by: by}
     let on = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(pong)}).is_ok()
-    let _ = page.recv()
+    page.leave()
     if !on { break }
   }
+}
+
+/// Several tasks write to the page, one at a time. Knows which of them had it longest.
+pub struct Gate {
+  /// Full while a message is being written.
+  way: Chan[()]
+  clock: Clock[clock]
+  seen: Mutex[Held]
+}
+
+struct Held {
+  by: Str = ""
+  since: Int = 0
+  /// The longest since the page was told, and since the log was.
+  told: (Int, Str) = (0, "")
+  noted: (Int, Str) = (0, "")
+}
+
+pub fn new_gate(clock: Clock[clock]) -> Gate { Gate{way: Chan.new(1), clock: clock, seen: Mutex.new(Held{})} }
+
+pub fn (g: Gate) enter(by: Str) uses (clock, sync) {
+  g.way.send(())
+  let now = g.clock.now().unix_millis()
+  g.seen.with(fn(var h: Held) {
+    h.by = by
+    h.since = now
+  })
+}
+
+pub fn (g: Gate) leave() uses (clock, sync) {
+  let now = g.clock.now().unix_millis()
+  g.seen.with(fn(var h: Held) {
+    let took = now - h.since
+    if took > h.told.0 { h.told = (took, h.by) }
+    if took > h.noted.0 { h.noted = (took, h.by) }
+  })
+  let _ = g.way.recv()
+}
+
+/// The longest since this was last asked, for the log or for the page.
+pub fn (g: Gate) longest(log: Bool) -> (Int, Str) uses sync {
+  g.seen.with(fn(var h: Held) -> (Int, Str) {
+    let was = if log { h.noted } else { h.told }
+    if log { h.noted = (0, "") } else { h.told = (0, "") }
+    was
+  })
+}
+
+/// From here on it is worth a line in the log.
+const NOTE_MS: Int = 100
+
+/// And so many lines for one connection: a line too slow for its video has one each time.
+pub const NOTES_MAX: Int = 200
+
+/// What the log says of one turn of the connection's loop, with the time (UTC), "" for nothing. `late`: the
+/// program did not run; `work`: the loop's own work took that long.
+pub fn held_note(now_ms: Int, late: Int, work: Int, held: Int, by: Str) -> Str {
+  var parts: List[Str] = []
+  if late >= NOTE_MS { parts.push("hxo ran ${late} ms late") }
+  if work >= NOTE_MS { parts.push("its loop took ${work} ms") }
+  if held >= NOTE_MS { parts.push("${by} kept the rest waiting ${held} ms") }
+  if parts.is_empty() { return "" }
+  let s = now_ms / 1000 % 86400
+  let two = fn(n: Int) -> Str { if n < 10 { "0${n}" } else { "${n}" } }
+  "desktop: held up at ${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)} UTC: ${parts.join(", ")}"
 }
 
 /// The hub's own answers, on the page's connection.

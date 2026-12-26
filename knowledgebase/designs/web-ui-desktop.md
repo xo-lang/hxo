@@ -306,10 +306,18 @@ last two minutes) is a stall; late ones in a row are one. Whose it is, in this o
 1. **this browser**: the page's own 50 ms timer stood still meanwhile;
 2. **you to hub**: the hub's answer was late too;
 3. **the Mac**: the answer waited for its turn to be written, or the daemon's own
-   loop came late (a busy Mac);
+   loop came late (a busy Mac). With what it was: "busy", or whose message kept the others
+   waiting ("video", "screen server", "sound"), as one is written at a time (`Gate`);
 4. **hub to Mac**: what is left. Another cause seen in the same stall wins, as
    the hub may have answered just before its line stood still. Over UDP this is **on the
    way**: the hub itself still answers over TCP, which does not tell the two halves apart.
+
+The daemon writes what took 100 ms or more in its log, 200 lines a connection at most, with
+UTC: "desktop: held up at 05:32:06 UTC: hxo ran 156 ms late". Nothing of the screen is in it.
+
+A message of the VNC server's that comes beside a video is kept until all of it is here, and
+only then takes its turn: before, the video and the answers waited while that server was slow.
+One that began before the video still goes first, as RFB messages cannot be mixed.
 
 "Copy the numbers" gives them as text with the time of each stall. Nothing is sent
 anywhere or kept. With an older hub or daemon there are no answers, and the panel says

@@ -312,7 +312,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, None, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, None, fn() -> Bool uses sync { false }, fn(_l: Str) uses stdio {})
       }))
     })
     scope sc {
@@ -446,7 +446,7 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)}), fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)}), fn() -> Bool uses sync { false }, fn(_l: Str) uses stdio {})
       }))
     })
     scope sc {
@@ -529,7 +529,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false }, fn(_l: Str) uses stdio {})
       }))
     })
     scope sc {
@@ -626,8 +626,18 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         expect(told("shown")) == "waiting changing shown"
         expect(holds()) == true
         expect(o.fs.read_text("${tmp}/started")?) == "4 2 8 4 timed\ndisplay 1512 800\n16 6 16 6 timed\n16 6 16 6 timed\n"
-        // The server tells it: the page has it from the video.
-        serve(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 16, 6, -223)], b""))
+        // The server tells it, and stops within that message: the page's question does not
+        // wait for the rest. The page has the size from the video.
+        serve(b"\x00\x00")
+        o.clock.sleep(100ms)
+        conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"ping\",\"to\":\"computer\",\"n\":5}".bytes()}) ?? e => fault("${e}")
+        while !news.with(fn(l: List[Str]) -> Bool { l.any(fn(x: Str) -> Bool { x.contains("\"pong\"") }) }) {
+          let m = conn.read() ?? e => fault("page: ${e}")
+          expect(m.kind == websocket.Kind.Text) == true
+          if m.data.to_str_lossy().contains("\"pointer\"") { shapes.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) } else { news.with(fn(var l: List[Str]) { l.push(m.data.to_str_lossy()) }) }
+        }
+        news.with(fn(var l: List[Str]) { l = [] })
+        serve(Bytes.join([b"\x00\x01", rect_head(0, 0, 16, 6, -223)], b""))
         expect(page(4 + 12) == Bytes.join([b"\x00\x00\xff\xff", rect_head(0, 0, 0, 0, -224)], b"")) == true
         // The pointer of the programs there, which begins a moment after the sign-in.
         while shapes.with(fn(l: List[Str]) -> Int { l.len() }) < 2 {
@@ -695,7 +705,7 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false }, fn(_l: Str) uses stdio {})
       }))
     })
     scope sc {
@@ -799,4 +809,6 @@ test "desktop: what the frames took, and whose ping it is" {
   t.turn(1900, false)
   expect(t.busy) == 390
   expect(t.turned) == 1260
+  expect(held_note(0, 20, 3, 99, "video")) == ""
+  expect(held_note(1798263126000, 156, 3, 223, "video")) == "desktop: held up at 05:32:06 UTC: hxo ran 156 ms late, video kept the rest waiting 223 ms"
 }

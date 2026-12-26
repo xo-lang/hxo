@@ -26,7 +26,7 @@ pub fn lock_msg(data: Bytes) -> Str? {
 
 /// Answers each question until `asks` is closed; "no" before the sign-in, and
 /// whenever the helper does not say "yes".
-pub fn answer_locks(h: ScreenHelper, asks: Chan[Str], sign_in: Mutex[SignIn], page: Chan[()], conn: PageConn) uses (clock, net.dial, proc, sync) {
+pub fn answer_locks(h: ScreenHelper, asks: Chan[Str], sign_in: Mutex[SignIn], page: Gate, conn: PageConn) uses (clock, net.dial, proc, sync) {
   while true {
     let user = asks.recv() ?? break
     var locked = false
@@ -36,8 +36,8 @@ pub fn answer_locks(h: ScreenHelper, asks: Chan[Str], sign_in: Mutex[SignIn], pa
         Err(_) => false
       }
     }
-    page.send(())
+    page.enter("lock check")
     let _ = conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(LockSays{locked: locked})}).ignore_err("the read finds it")
-    let _ = page.recv()
+    page.leave()
   }
 }

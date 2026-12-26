@@ -629,7 +629,7 @@ fn tunnel_terminal(os: Os, hub: Str, tid: Str, mgr: TerminalManager, v: json.Val
 
 /// Serves this computer's screen to the hub's viewer, while its own setting
 /// allows it: the hub's word is not enough.
-fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool], pairs: Mutex[Map[Str, PageConn]], display: Mutex[(Int, Child)?]) uses (clock, env, fs, net.dial, proc, rand, sync, net, net.listen) {
+fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, v: json.Value, alive: Atomic[Bool], live: Atomic[Bool], pairs: Mutex[Map[Str, PageConn]], display: Mutex[(Int, Child)?]) uses (clock, env, fs, net.dial, proc, rand, stdio, sync, net, net.listen) {
   if !cur().allow_remote_desktop { return }
   let second = ambient.get_str(v, "second")
   if second != "" {
@@ -651,7 +651,7 @@ fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, 
       Some(w) => { sc.spawn(fn() { guard_udp(os, page, w) }) }
       None => {}
     }
-    serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os, display), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop })
+    serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os, display), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop }, fn(line: Str) uses stdio { os.stdio.println(line) })
     // It ends the lines over UDP as well.
     page.close(1000, "")
   }
@@ -855,7 +855,7 @@ pub fn run_tunnel_client(os: Os, hub_of: fn() -> Str uses (clock, env, fs, net.d
 }
 
 /// One connection to the hub, until it drops; true when it was made.
-fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None, term_mgr: TerminalManager? = None, desktop: (fn() -> HxoConfig uses sync)? = None) -> Bool uses (clock, env, fs, net.dial, proc, rand, sync, net, net.listen) {
+fn tunnel_session(os: Os, hub: Str, local_url: Str, name: Str, alive: Atomic[Bool], connected: Mutex[(Str, Str)], hub_rel: Mutex[HubRelease]? = None, push: PushHub? = None, mcp_catalog: Chan[Str]? = None, user_profile_ch: Chan[Str]? = None, term_mgr: TerminalManager? = None, desktop: (fn() -> HxoConfig uses sync)? = None) -> Bool uses (clock, env, fs, net.dial, proc, rand, stdio, sync, net, net.listen) {
   let c = hxo_client(os.net, Duration.from_secs_int(86400 * 30), hub)
   // One client for every reply of this connection: its pool keeps the TLS
   // connections to the hub open between replies (a new one per reply costs
