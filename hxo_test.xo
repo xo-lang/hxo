@@ -3971,16 +3971,17 @@ test "verify_nudge ignores messaging/read-only MCP tools and clears on verify MC
   let _ = rt.mount(verify_nudge_plugin())?
   let sid = "s-verify-mcp"
 
-  let call_at = fn(tool: Str) -> () {
+  let call_with = fn(tool: Str, args: json.Value) -> () {
     let inp = ambient.jobj([
       ("session_id", ambient.jstr(sid)),
       ("tool", ambient.jstr(tool)),
-      ("input", ambient.jobj([])),
+      ("input", args),
       ("output", ambient.jstr("ok")),
       ("is_error", ambient.jbool(false)),
     ])
     let _ = rt.run_pipeline("after_tool", inp) ?? _ => inp
   }
+  let call_at = fn(tool: Str) -> () { call_with(tool, ambient.jobj([])) }
   let call_bf = fn() -> json.Value {
     let inp = ambient.jobj([
       ("session_id", ambient.jstr(sid)),
@@ -4006,11 +4007,22 @@ test "verify_nudge ignores messaging/read-only MCP tools and clears on verify MC
   let bf2 = call_bf()
   expect(ambient.get_bool(bf2, "allow_finish", false)) == true
 
-  // Write followed by Bash clears dirty.
-  call_at("Write")
-  call_at("Bash")
-  let bf3 = call_bf()
-  expect(ambient.get_bool(bf3, "allow_finish", false)) == true
+  // Write followed by a build or test in Bash clears dirty; a look around does not.
+  let finishes_after = fn(cmd: Str) -> Bool {
+    call_at("Write")
+    call_with("Bash", ambient.jobj([("command", ambient.jstr(cmd))]))
+    ambient.get_bool(call_bf(), "allow_finish", false)
+  }
+  for cmd in [
+    "cargo test", "make", "./scripts/check.sh", "bash scripts/check.sh", "python3 -m pytest -q", "node app.js",
+    "cd web && npm test 2>&1 | tail -20", "git status; go vet ./...", "CI=1 timeout 60 xo test .", "bash -c 'cd x && make test'",
+    "find . -name '*.py' -exec python3 -m py_compile {} +", "if true; then make check; fi", "ls | xargs shellcheck", "test -f go.mod && go build ./...",
+  ] { expect((cmd, finishes_after(cmd))) == (cmd, true) }
+  for cmd in [
+    "", "ls", "ls -la src", "cd src && pwd", "cat app.xo | head -5", "git diff --stat", "git add -A && git commit -m 'cargo test passes'", "/bin/ls",
+    "grep -rn 'make test' . | wc -l", "rg todo || echo none", "sed -n 1,20p a.py", "find . -name '*.go' -exec cat {} +", "bash -c 'ls; pwd'",
+    "sudo env A=1 cat x", "for f in *.xo; do echo $f; done", "echo verified", "sleep 5", "# make test", "cargo --version", "[ -f a ] && echo yes",
+  ] { expect((cmd, finishes_after(cmd))) == (cmd, false) }
 }
 
 test "loop_guard canonicalizes JSON keys, excludes TodoWrite, resets on TaskOutput and new turn" {

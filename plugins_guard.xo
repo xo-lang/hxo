@@ -1182,8 +1182,10 @@ fn is_verify_mcp_tool(tool: Str) -> Bool {
 }
 
 /// Language-agnostic verification nudge plugin (`after_tool` + `before_finish`):
-/// reminds the agent once before finishing if files were modified since the last Bash or
-/// build/test MCP check (ignoring read-only / messaging MCP calls like `mcp__xw__inbox`).
+/// reminds the agent once before finishing if files were modified since the last command
+/// that can show they work (`is_check_command`: not `ls` or `git status`) or build/test MCP
+/// check (ignoring read-only / messaging MCP calls like `mcp__xw__inbox`). A check that was
+/// started in the background counts as it starts.
 pub fn verify_nudge_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "verify_nudge",
@@ -1201,7 +1203,7 @@ pub fn verify_nudge_plugin() -> ambient.PluginSpec[sync] {
               st.nudged.put(sid, false)
               0
             })
-          } else if tool == "Bash" || is_verify_mcp_tool(tool) {
+          } else if (tool == "Bash" && is_check_command(ambient.get_str(v.get("input") ?? ambient.jobj([]), "command"))) || is_verify_mcp_tool(tool) {
             let _ = state.with(fn(var st: VerifyState) -> Int {
               st.dirty.put(sid, false)
               0
@@ -1229,7 +1231,7 @@ pub fn verify_nudge_plugin() -> ambient.PluginSpec[sync] {
           return Ok(ambient.jobj([
             ("session_id", ambient.jstr(sid)),
             ("allow_finish", ambient.jbool(false)),
-            ("nudge", ambient.jstr("[VERIFY NUDGE: You modified files since your last Bash/test check. Run the project's build/test command via Bash to confirm everything compiles and passes before giving your final summary.]")),
+            ("nudge", ambient.jstr("[VERIFY NUDGE: You modified files since your last build or test (looking around with ls, cat or git does not count). Run the project's build/test command via Bash to confirm everything compiles and passes before giving your final summary.]")),
           ]))
         }
         Ok(v)

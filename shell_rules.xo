@@ -411,6 +411,38 @@ fn shell_commands_in(cmd: Str, depth: Int) -> List[Str] {
   out
 }
 
+/// Commands that look around, move files or wait, and shell words that are no
+/// command: none of them builds or tests anything.
+const LOOK_COMMANDS: List[Str] = [
+  "ls", "cat", "head", "tail", "less", "more", "bat", "wc", "sort", "uniq", "cut", "tr", "nl", "tac", "rev", "column", "paste", "tee", "xxd", "od", "hexdump", "strings",
+  "grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "fd", "tree", "sed", "awk", "gawk", "jq", "yq", "diff", "cmp", "comm", "file", "stat", "du", "df",
+  "cd", "pwd", "pushd", "popd", "dirs", "basename", "dirname", "realpath", "readlink", "which", "whereis", "type", "man", "help", "history",
+  "echo", "printf", "true", "false", ":", "test", "[", "[[", "((", "seq", "yes", "read", "sleep", "wait", "date", "cal", "clear",
+  "export", "unset", "set", "shopt", "alias", "source", ".", "local", "declare", "typeset", "return", "exit", "break", "continue", "shift", "trap", "umask", "ulimit",
+  "for", "case", "select", "function", "done", "fi", "esac", "}", "in",
+  "cp", "mv", "rm", "ln", "mkdir", "rmdir", "touch", "chmod", "chown", "mktemp", "tar", "zip", "unzip", "gzip", "gunzip", "rsync", "scp",
+  "ps", "top", "htop", "kill", "pkill", "killall", "pgrep", "lsof", "whoami", "id", "groups", "hostname", "uname", "uptime", "env", "printenv", "sw_vers", "free",
+  "git", "gh", "hg", "svn", "ssh", "ping", "open", "pbcopy", "pbpaste", "brew", "apt", "apt-get", "dnf", "yum", "apk", "code", "vim", "vi", "nano",
+  "dir", "get-childitem", "get-content", "get-location", "set-location", "select-string", "write-host", "write-output", "test-path",
+]
+
+/// Whether cmd runs something that can show that code works: a build, a test,
+/// a linter, a script or the program itself, anywhere in the line. Projects
+/// name these as they like, so it is any command but one of LOOK_COMMANDS or a
+/// question for a version or for help.
+pub fn is_check_command(cmd: Str) -> Bool {
+  for text in all_shell_commands(cmd) {
+    let ws = unwrap_shell_words(split_shell_words(text))
+    if ws.is_empty() || ws[0].starts_with("#") { continue }
+    // What `bash -c` and `eval` run is in the list by itself.
+    if ws[0] == "eval" || (is_shell_name(ws[0]) && (ws.len() == 1 || !inner_shell_scripts(ws).is_empty())) { continue }
+    if LOOK_COMMANDS.contains(shell_base_name(ws[0]).to_lower()) { continue }
+    if ws.len() == 2 && ["--version", "-V", "-v", "version", "--help", "-h", "help"].contains(ws[1]) { continue }
+    return true
+  }
+  false
+}
+
 /// Whether a deny or ask pattern names any command in cmd.
 pub fn shell_rule_hits(pat: Str, cmd: Str) -> Bool {
   if glob_match_rule(pat, cmd) || glob_match_rule(pat, cmd.trim()) { return true }
