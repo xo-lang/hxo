@@ -402,6 +402,14 @@ far below the 100 ms that count as a stall. Now:
   30 s: the one in a hundred that came later was a pause every 20 s or so. In Chrome, 75 s of
   30 pictures a second with Wi-Fi rests of 30 to 90 ms: 3.2 pauses a minute (over 25 ms)
   before, 0.8 after; held 61 ms before, 165 after. The panel counts them ("Pauses seen").
+- A shorter hold was tried for UDP with both connections (2026-12-26) and dropped: arrivals
+  recorded in Chrome on six simulated lines, 150 s each, replayed through `Pace` with 18
+  rules. With a burst of 5 to 65 ms every 2 to 12 s, a film of 30: as it is 0 pauses a minute,
+  held 174 ms; 10 ms less 0.4; the last 20 s, not 60, 0.7 (153 ms); the second slowest 1.0
+  (146 ms); the third 2.4 (133 ms); a limit of 120 0.6 (144 ms), but 16.5 on rougher Wi-Fi
+  with 60 pictures. Half the pictures come within 11 ms of the quickest and 99% within 30,
+  so the hold is all for the few that take 100 to 160: a shorter one needs those to come
+  sooner. It costs no control and no lip sync (below).
 - The hold grows by 3 ms a picture at most and shrinks by 0.1. Before that it was
   10 s, 98%, 80 ms and 1 ms: on a rough line the hold went up and down all the time, and each
   change is an uneven step. A higher limit alone changed nothing (simulated, 30 pictures a

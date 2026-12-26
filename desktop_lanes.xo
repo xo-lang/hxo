@@ -39,6 +39,8 @@ const LANE_SPARE_MOST: Int = 3600000
 const LANE_CALM_MS: Int = 5000
 /// So much longer than the shortest is a queue.
 const LANE_QUEUE_MS: Int = 40
+/// For so many half seconds in a row: the first whole picture makes a short one on any line.
+const LANE_QUEUED: Int = 3
 /// Not more is timed than this many at once.
 const LANE_OPEN: Int = 1024
 
@@ -87,6 +89,8 @@ struct LaneState {
   minute: Int = 0
   minute_from: Int = 0
   best: Int = 0
+  /// Half seconds in a row in a queue.
+  queued: Int = 0
   /// The last half second's.
   lately: Int = 0
 }
@@ -157,7 +161,8 @@ fn (var s: LaneState) confirmed(now_ms: Int) {
     s.minute_from = now_ms
   }
   if now_ms - s.low_from < 500 { return }
-  if s.low > s.best + LANE_QUEUE_MS { s.filled(now_ms) }
+  s.queued = if s.low > s.best + LANE_QUEUE_MS { s.queued + 1 } else { 0 }
+  if s.queued >= LANE_QUEUED { s.filled(now_ms) }
   s.lately = s.low
   s.low = 0
   s.low_from = now_ms

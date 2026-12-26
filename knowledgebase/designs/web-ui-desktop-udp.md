@@ -28,7 +28,7 @@ depends on UDP getting through.
   (6 pauses in 2 minutes, not 1; the slowest 5% 132 ms, not 75). The hub is half as far as
   the computer, so TCP makes up for a loss sooner than UDP.
 - That is three times the data, which can fill a line. When what the page confirms takes 40 ms
-  longer than at best for half a second, even at its quickest, the copies stop for 2 minutes,
+  longer than at best for a second and a half, even at its quickest, the copies stop for 2 minutes,
   then 4, up to an hour. In that queue all takes over 100 ms: to send everything again then
   kept it there for good, so the first connection waits twice as long as things take, and
   the second one is quiet even when UDP seems dead.
@@ -37,6 +37,12 @@ depends on UDP getting through.
   144 to 259, now 102 to 137. Shared 10 Mbit/s: a film 566, now 167 to 173. Shared 20 Mbit/s
   and 60 pictures: 165 to 434, now 183 to 252: no better, as the copies stop there. (The
   simulation makes two connections alone worse than they were at that table.)
+- It was half a second at first: the whole first picture makes such a queue on any line, and
+  in 3 of 9 simulated sessions the copies stopped right after connecting. Now in 0 of 8, and
+  shared lines of 10 and 20 Mbit/s are as before.
+- Tried without gain (2026-12-26): the second connection's copy 40 or 70 ms after the others,
+  to miss a burst that takes all three. On the same four series of bursts, of 7500 pictures
+  each, 142 came over 80 ms late at once and 143 with 40 ms; over 120 ms, 63 and 58.
 - A lost packet of the internet's is no full line. SCTP slows down (by 15%, not half, and
   never under 64 KB in flight) only when the shortest round trip of half a second grew by
   60 ms, or 5% is lost. A packet counts as lost when one sent a third of a round trip

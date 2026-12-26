@@ -120,10 +120,10 @@ test "desktop lanes: a connection that takes nothing is given up" {
 test "desktop lanes: a queue on the way is told from a late packet" {
   var s = LaneState{at: [1, 0, 1], well: true}
   // One a tick of 50 ms, confirmed after 50 ms; then every other one is late, which is no
-  // queue; then all are.
-  for i in 1..230 {
+  // queue; then all are. A short queue does not count, a lasting one does.
+  for i in 1..250 {
     let took = if i < 100 { 50 } else if i < 200 { 50 + i % 2 * 150 } else { 120 }
-    if i == 200 { expect(s.spare_at) == 0 }
+    if i == 200 || i == 215 { expect(s.spare_at) == 0 }
     s.put(lane_msg("a"), i * 50)
     s.there = s.next - 1
     s.confirmed(i * 50 + took)
