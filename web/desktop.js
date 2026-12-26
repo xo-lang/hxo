@@ -414,7 +414,7 @@ const socketTo = (more) => {
 // made (desktop_video.xo writes that), as long as nearly all of them take.
 const EVEN = 'hxo-desktop-even';
 try { $('even').setAttribute('aria-checked', String(localStorage.getItem(EVEN) !== '0')); } catch { /* no storage */ }
-const HOLD_MOST = 80;
+const HOLD_MOST = 160;
 // How far a picture may be from its time, in refreshes, before the beat is found anew.
 const SLACK = 0.75;
 
@@ -532,7 +532,7 @@ class Pace {
       let trip = now - made - this.base;
       trip -= Math.round(trip / 0x1000000) * 0x1000000;
       this.trips.push([now, trip]);
-      while (this.trips.length > 600 || this.trips[0][0] < now - 10000) this.trips.shift();
+      while (this.trips.length > 1800 || this.trips[0][0] < now - 30000) this.trips.shift();
       this.times.push(now);
       while (this.times[0] < now - 1000) this.times.shift();
       const sorted = this.trips.map((x) => x[1]).sort((a, b) => a - b);
@@ -540,9 +540,10 @@ class Pace {
       const plays = isOn('even') && !document.hidden && this.times.length >= 15 && now - this.usedAt > 1000;
       // Out of here before its time: for the decoder, and as `Beat.want` can be earlier.
       const early = this.lead + SLACK * this.beat.period;
-      const want = plays ? Math.min(HOLD_MOST, sorted[Math.floor(sorted.length * 0.98)] - sorted[0] + 2) + early : 0;
-      // A step at a time, or the change itself would be a jump.
-      this.hold += Math.max(-1, Math.min(3, want - this.hold));
+      const want = plays ? Math.min(HOLD_MOST, sorted[Math.floor(sorted.length * 0.99)] - sorted[0] + 2) + early : 0;
+      // A step at a time, or the change itself would be a jump; and hardly back, as each
+      // change moves pictures to another refresh and the next rough moment comes.
+      this.hold += Math.max(-0.1, Math.min(3, want - this.hold));
       const at = now + this.hold - late;
       due = Math.max(now, at - early);
       plan = { due: this.hold ? at : -1, made, now, ready: 0 };
@@ -913,8 +914,8 @@ function askClipboard() {
 // what would be heard too late is left out, so that it stays beside the picture.
 const LISTEN = 'hxo-desktop-audio';
 const AHEAD = 0.12;
-const LATE = 0.3;
-const sound = { ctx: null, decoder: null, until: 0, at: 0 };
+const LATE = 0.18;
+const sound = { ctx: null, decoder: null, until: 0, at: 0, ahead: 0 };
 try { $('audio').setAttribute('aria-checked', String(localStorage.getItem(LISTEN) !== '0')); } catch { /* no storage */ }
 
 function askAudio() {
@@ -948,15 +949,22 @@ function heard(data) {
 function play(d) {
   const { ctx } = sound;
   const now = ctx?.currentTime;
-  if (ctx && sound.until < now) sound.until = now + AHEAD;
-  if (ctx && sound.until < now + LATE) {
+  // As late as the pictures, which are held (`Pace`), and never less than it needs itself.
+  const want = Math.max(AHEAD, (timing?.ws.pace?.hold || 0) / 1000 + 0.03);
+  if (ctx && sound.until < now) sound.ahead = (sound.until = now + want) - now;
+  if (ctx && sound.until < now + want + LATE) {
+    // There by playing 2% slower or faster: a gap would be heard.
+    sound.ahead += (sound.until - now - sound.ahead) * 0.05;
+    const off = want - sound.ahead;
+    const rate = Math.abs(off) < 0.02 ? 1 : off > 0 ? 0.98 : 1.02;
     const b = ctx.createBuffer(d.numberOfChannels, d.numberOfFrames, d.sampleRate);
     for (let i = 0; i < d.numberOfChannels; i++) d.copyTo(b.getChannelData(i), { planeIndex: i, format: 'f32-planar' });
     const s = ctx.createBufferSource();
     s.buffer = b;
+    s.playbackRate.value = rate;
     s.connect(ctx.destination);
     s.start(sound.until);
-    sound.until += b.duration;
+    sound.until += b.duration / rate;
   }
   d.close();
 }

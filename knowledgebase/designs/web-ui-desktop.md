@@ -384,9 +384,13 @@ far below the 100 ms that count as a stall. Now:
   off in an Interactive job with a quiet screen, 22 ms with a video in an ordinary process).
   The daemon writes it into the spare bits of the rectangle's flags (bit 2 says so, bits 8 to 31 are ms). noVNC reads the two lowest bits,
   so an older page does not mind.
-- The page keeps the trips of the last 10 s. The quickest is the measure, as the clocks
-  differ. Each picture is held until the same time after it was made, as long as 98% of
-  them take, 80 ms at most, and that changes by 3 ms a picture at most.
+- The page keeps the trips of the last 30 s. The quickest is the measure, as the clocks
+  differ. Each picture is held until the same time after it was made, as long as 99% of
+  them take, 160 ms at most. That grows by 3 ms a picture at most and shrinks by 0.1. It was
+  10 s, 98%, 80 ms and 1 ms: on a rough line the hold went up and down all the time, and each
+  change is an uneven step. A higher limit alone changed nothing (simulated, 30 pictures a
+  second: 5.5% of the steps off with 80 ms, 5.8% with 160, 1.9% with all of it).
+- Sound waits as long as the pictures (`play`), and gets there by playing 2% slower or faster.
 - Only while 15 or more pictures a second come, and not within a second of a key, a button
   or the wheel: control is as quick as before. Moving the pointer alone does not count.
 - Text messages (pings, pointer, clipboard, sound) are not held.
