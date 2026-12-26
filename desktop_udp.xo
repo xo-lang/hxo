@@ -6,10 +6,12 @@
 //
 //   the hub    {"type":"pair","key":...,"udp":true}   it has a relay
 //   the page   {"type":"offer","sdp":"..."}
-//   daemon     {"type":"answer","sdp":"..."}          "" when there is no way
+//   the hub    {"type":"answer","sdp":"..."}          "" when there is no way
 //
-// The line is between the page and this computer: DTLS with a certificate that each was
-// told of over the connection that proved the person. The hub passes packets on unread.
+// There are two lines, so that what is lost is sent again from the near end. The page's ends
+// at the hub: DTLS with a certificate that each was told of over the connection that proved
+// the person. The computer has its own to the hub (rtc/pipe.xo), with a key from the hub. With
+// an older hub, the page's line goes to the computer, and the hub passes packets on unread.
 //
 // A hub has a relay when HXO_UDP names where it listens and what its address is from
 // outside: "LISTEN,IP:PORT". On Fly that is "fly-global-services:3478,A.B.C.D:3478".
@@ -52,12 +54,14 @@ pub fn run_udp_relay(os: Os, r: rtc.Relay, sock: udp.UdpConn) uses (clock, net, 
 }
 
 /// What the hub tells the computer, as fields of its message.
-fn relay_fields(w: rtc.RelayWay) -> List[(Str, json.Value)] {
-  [("udp", ambient.jstr(w.addr)), ("udp_id", ambient.jstr(w.id.to_hex())), ("udp_key", ambient.jstr(w.key.to_hex()))]
+/// `name`: "udp" for a line of the computer's to the page, as an older hub has it, "own" for
+/// one to the hub.
+fn relay_fields(w: rtc.RelayWay, name: Str) -> List[(Str, json.Value)] {
+  [(name, ambient.jstr(w.addr)), ("${name}_id", ambient.jstr(w.id.to_hex())), ("${name}_key", ambient.jstr(w.key.to_hex()))]
 }
 
-fn relay_way(v: json.Value) -> rtc.RelayWay? {
-  let w = rtc.RelayWay{addr: ambient.get_str(v, "udp"), id: Bytes.from_hex(ambient.get_str(v, "udp_id"))?, key: Bytes.from_hex(ambient.get_str(v, "udp_key"))?}
+fn relay_way(v: json.Value, name: Str) -> rtc.RelayWay? {
+  let w = rtc.RelayWay{addr: ambient.get_str(v, name), id: Bytes.from_hex(ambient.get_str(v, "${name}_id"))?, key: Bytes.from_hex(ambient.get_str(v, "${name}_key"))?}
   if w.addr == "" || w.id.len() != 8 || w.key.len() != 32 { None } else { Some(w) }
 }
 
@@ -97,7 +101,7 @@ fn serve_udp(os: Os, page: PageConn, way: rtc.RelayWay) uses (clock, net, net.di
             l.run(os.clock, os.rand)
             l.opened.close()
           })
-          sc.spawn(fn() { if l.opened.recv().is_some() { page.fly(os.clock, l) } })
+          sc.spawn(fn() { if l.opened.recv().is_some() { page.fly(os.clock, l.air()) } })
         }
         None => {}
       }
@@ -107,4 +111,120 @@ fn serve_udp(os: Os, page: PageConn, way: rtc.RelayWay) uses (clock, net, net.di
       None => {}
     }
   }
+}
+
+/// The hub's own end of the page's line, beside the connections of a crossing: what is lost
+/// between them is sent again from here, half as far as from the computer.
+pub fn serve_cross_udp(os: Os, c: Crossing, near: websocket.WsConn, r: rtc.Relay, way: rtc.RelayWay, own: Chan[(Bytes, Str)]) uses (clock, net, net.dial, net.listen, rand, sync) {
+  scope sc {
+    var now: rtc.Line? = None
+    while true {
+      let sdp = c.offers.recv() ?? break
+      match now {
+        Some(l) => l.close()
+        None => {}
+      }
+      let line = match rtc.new_line(os.net, os.clock, os.rand, sdp, Some(way), Some((r, own))) {
+        Ok(l) => Some(l)
+        Err(_) => None
+      }
+      now = line
+      let answer = match line {
+        Some(l) => l.answer
+        None => ""
+      }
+      let _ = near.write_text(json.encode(SdpMsg{kind: "answer", sdp: answer}).to_str_lossy()).ignore_err("the read finds it")
+      match line {
+        Some(l) => {
+          sc.spawn(fn() {
+            l.run(os.clock, os.rand)
+            l.opened.close()
+          })
+          sc.spawn(fn() { if l.opened.recv().is_some() { c.fly(os.clock, l.air(), true) } })
+        }
+        None => {}
+      }
+    }
+    match now {
+      Some(l) => l.close()
+      None => {}
+    }
+  }
+}
+
+/// `serve_cross_udp`; a fault in it costs UDP, not the desktop.
+pub fn guard_cross_udp(os: Os, c: Crossing, near: websocket.WsConn, r: rtc.Relay, way: rtc.RelayWay, own: Chan[(Bytes, Str)]) uses (clock, net, net.dial, net.listen, rand, stdio, sync) {
+  let end = task.isolate(fn() -> () ! Str uses (clock, net, net.dial, net.listen, rand, sync) {
+    serve_cross_udp(os, c, near, r, way, own)
+    Ok(())
+  })
+  if end.is_err() { os.stdio.eprintln("hub: a desktop goes on without UDP") }
+}
+
+/// The computer's lines to the hub, one after the other, until the desktop is over.
+fn serve_own_udp(os: Os, page: PageConn, way: rtc.RelayWay) uses (clock, net, net.dial, net.listen, sync) {
+  let over = fn() -> Bool uses sync { page.state.with(fn(s: LaneState) -> Bool { s.over }) }
+  var wait = 5000
+  var epoch = 0
+  scope sc {
+    while !over() {
+      let began = os.clock.now().unix_millis()
+      epoch = if began > epoch { began } else { epoch + 1 }
+      let _ = rtc.call_hub(os.net, os.clock, way, epoch, fn(p: rtc.Pipe) uses (clock, net, net.dial, net.listen, sync) {
+        sc.spawn(fn() { if p.opened.recv().is_some() { page.fly(os.clock, p.air()) } })
+        sc.spawn(fn() {
+          while !over() { os.clock.sleep(100ms) }
+          p.close()
+        })
+      }).ignore_err("the connections go on")
+      if os.clock.now().unix_millis() - began > 60000 { wait = 5000 }
+      let until = os.clock.now().unix_millis() + wait
+      wait = if wait < 60000 { wait * 2 } else { 120000 }
+      while !over() && os.clock.now().unix_millis() < until { os.clock.sleep(100ms) }
+    }
+  }
+}
+
+/// `serve_own_udp`; a fault in it costs UDP, not the daemon.
+fn guard_own_udp(os: Os, page: PageConn, way: rtc.RelayWay) uses (clock, net, net.dial, net.listen, sync) {
+  let end = task.isolate(fn() -> () ! Str uses (clock, net, net.dial, net.listen, sync) {
+    serve_own_udp(os, page, way)
+    Ok(())
+  })
+  if end.is_err() { page.grounded() }
+}
+
+/// The hub's end of them, until the relay's session ends.
+pub fn guard_far_udp(os: Os, c: Crossing, r: rtc.Relay, w: rtc.RelayWay, own: Chan[(Bytes, Str)]) uses (clock, net, net.dial, net.listen, stdio, sync) {
+  let end = task.isolate(fn() -> () ! Str uses (clock, net, net.dial, net.listen, sync) {
+    scope sc {
+      var now: rtc.Pipe? = None
+      var epoch = 0
+      while true {
+        let (b, _) = own.recv() ?? break
+        match now {
+          Some(p) => if p.take(os.clock, b) { continue }
+          None => {}
+        }
+        let e = rtc.pipe_epoch(b) ?? continue
+        if e <= epoch { continue }
+        let p = rtc.new_pipe(w.key, e, true, fn(x: Bytes) uses (net, sync) { r.post(w.id, x) }) ?? continue
+        if !p.take(os.clock, b) { continue }
+        match now {
+          Some(x) => x.close()
+          None => {}
+        }
+        now = Some(p)
+        epoch = e
+        sc.spawn(fn() { p.run(os.clock) })
+        sc.spawn(fn() { if p.opened.recv().is_some() { c.fly(os.clock, p.air(), false) } })
+      }
+      match now {
+        Some(p) => p.close()
+        None => {}
+      }
+    }
+    Ok(())
+  })
+  if end.is_err() { os.stdio.eprintln("hub: a desktop goes on without UDP to its computer") }
 }

@@ -355,7 +355,7 @@ test "hxo mcp serve: another harness reaches the daemon's server over stdio, wit
   expect(rc) == 0
 }
 
-fn test_broker_router(o: Os, tmp: Str, dmgr: McpManager) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+fn test_broker_router(o: Os, tmp: Str, dmgr: McpManager) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync, net, net.listen) {
   let cfg = HxoConfig{workspace: tmp}
   let jobs: Chan[WorkJob] = Chan.new(8)
   build_daemon_router(o, ambient.new_ambient({"mode": "edit"}), new_session_store(""), cfg, jobs, None, Some(Mutex.new(cfg)), None, None, None, None, "tok", None, false, None, None, None, None, false, Some(dmgr))

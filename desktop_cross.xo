@@ -3,12 +3,15 @@
 // other side: a stall then takes a loss on both in the same half of the way, not one
 // in each half. The messages go on as they came, so neither end knows.
 use std/websocket
+use github.com/xo-lang/hxo/rtc
 
 struct Passed {
   /// The place in which it came here, and its sender's number.
   at: Int
   n: Int
   data: Bytes
+  /// When, in ms.
+  ms: Int = 0
 }
 
 /// One direction.
@@ -23,10 +26,17 @@ struct CrossWay {
   there: Int = 0
   /// The next place each open connection sends.
   lanes: Map[Int, Int] = {}
+  /// The one over UDP and the first one, 0 when there is none; whether UDP does well, and how
+  /// long the first one leaves it to that when the line has no room for all, in ms.
+  air: Int = 0
+  first: Int = 0
+  well: Bool = false
+  patience: Int = LANE_PATIENCE
+  room: Copies = Copies{}
 }
 
 /// Takes a message; false for another copy.
-fn (var w: CrossWay) came(n: Int, data: Bytes) -> Bool {
+fn (var w: CrossWay) came(n: Int, data: Bytes, now_ms: Int = 0) -> Bool {
   if n < w.want || w.early.contains(n) { return false }
   w.early.put(n, true)
   while w.early.contains(w.want) {
@@ -34,30 +44,44 @@ fn (var w: CrossWay) came(n: Int, data: Bytes) -> Bool {
     w.want = w.want + 1
   }
   w.bytes = w.bytes + data.len()
-  w.log.push(Passed{at: w.next, n: n, data: data})
+  w.log.push(Passed{at: w.next, n: n, data: data, ms: now_ms})
+  w.room.gave(n, data.len(), now_ms)
   w.next = w.next + 1
   true
 }
 
 /// The next one for a connection, without those the receiver has.
-fn (var w: CrossWay) take(lane: Int) -> Bytes? {
+fn (var w: CrossWay) take(lane: Int, now_ms: Int = 0) -> Bytes? {
   let from = w.lanes.get(lane)?
   var out: Bytes? = None
+  var held = false
   for x in w.log {
     if x.at < from || x.n <= w.there { continue }
+    if !w.goes(lane, x, now_ms) {
+      held = true
+      break
+    }
     out = Some(x.data)
     w.lanes.put(lane, x.at + 1)
     break
   }
-  if out.is_none() { w.lanes.put(lane, w.next) }
+  if out.is_none() && !held { w.lanes.put(lane, w.next) }
   w.trim()
   out
 }
 
+/// Whether it goes by this one now (`LaneState.take`): all by all while that is little.
+fn (w: CrossWay) goes(lane: Int, x: Passed, now_ms: Int) -> Bool {
+  if w.air == 0 || lane == w.air { return true }
+  if lane != w.first { return w.room.little(now_ms) || !w.well && now_ms >= w.room.spare_at }
+  !w.well || w.room.little(now_ms) || now_ms - x.ms >= w.patience && now_ms - x.ms >= 2 * w.room.lately
+}
+
 /// The receiver says that it has all up to this one. Some of them may never come here:
 /// they went over UDP (desktop_udp.xo).
-fn (var w: CrossWay) has(there: Int) {
+fn (var w: CrossWay) has(there: Int, now_ms: Int = 0) {
   w.there = there
+  w.room.confirmed(there, now_ms)
   if there >= w.want {
     w.want = there + 1
     var early: Map[Int, Bool] = {}
@@ -109,23 +133,40 @@ struct CrossState {
 /// All the connections of one desktop at the hub.
 pub struct Crossing {
   state: Mutex[CrossState]
+  /// The page's offers of a line over UDP, when that ends here (desktop_udp.xo).
+  pub offers: Chan[Str]
+  pub way: (rtc.Relay, rtc.RelayWay, Chan[(Bytes, Str)])?
+  /// The computer's own line to here (rtc/pipe.xo).
+  pub far: (rtc.Relay, rtc.RelayWay, Chan[(Bytes, Str)])?
 }
 
-pub fn new_crossing() -> Crossing uses sync { Crossing{state: Mutex.new(CrossState{})} }
+pub fn new_crossing(way: (rtc.Relay, rtc.RelayWay, Chan[(Bytes, Str)])? = None, far: (rtc.Relay, rtc.RelayWay, Chan[(Bytes, Str)])? = None) -> Crossing uses sync { Crossing{state: Mutex.new(CrossState{}), offers: Chan.new(2), way: way, far: far} }
 
 fn (c: Crossing) over() -> Bool uses sync { c.state.with(fn(s: CrossState) -> Bool { s.over }) }
 
 /// Takes a message from one side, and holds its reader while the other side is behind.
-fn (c: Crossing) pass(m: websocket.Message, from_page: Bool) uses sync, clock {
-  let b = m.data
-  if m.kind != websocket.Kind.Binary || b.len() < (if from_page { 9 } else { 5 }) { return }
+fn (c: Crossing) pass(clock: Clock, m: websocket.Message, from_page: Bool) uses sync, clock {
+  let now = clock.now().unix_millis()
+  var x = m.data
+  if m.kind != websocket.Kind.Binary || x.len() < (if from_page { 9 } else { 5 }) { return }
+  if from_page && c.way.is_some() && x[0] == 1 {
+    match offer_msg(x[9..x.len()]) {
+      Some(sdp) => {
+        // It is for the hub. The computer still waits for its number.
+        if c.state.with(fn(s: CrossState) -> Bool { be(x, 1, 4) >= s.to_computer.want && !s.to_computer.early.contains(be(x, 1, 4)) }) { let _ = c.offers.try_send(sdp) }
+        x = Bytes.join([x[0..9], b"{}"], b"")
+      }
+      None => {}
+    }
+  }
+  let b = x
   c.state.with(fn(var s: CrossState) uses sync {
     let n = be(b, 1, 4)
     if from_page {
       let there = be(b, 5, 4)
-      if there > s.to_page.there { s.to_page.has(there) }
-      if !s.to_computer.came(n, b) { return }
-    } else if !s.to_page.came(n, b) {
+      if there > s.to_page.there { s.to_page.has(there, now) }
+      if !s.to_computer.came(n, b, now) { return }
+    } else if !s.to_page.came(n, b, now) {
       return
     }
     if s.to_page.early.len() > LANE_EARLY || s.to_computer.early.len() > LANE_EARLY { s.over = true }
@@ -151,6 +192,10 @@ pub fn (c: Crossing) carry(clock: Clock, near: websocket.WsConn, far: websocket.
     // With what others still have to send.
     s.to_page.lanes.put(s.ids, 1)
     s.to_computer.lanes.put(s.ids, 1)
+    if first {
+      s.to_page.first = s.ids
+      s.to_computer.first = s.ids
+    }
     s.ids
   })
   let read = fn(from: websocket.WsConn, to: websocket.WsConn, page: Bool) uses net.dial, sync, clock {
@@ -158,7 +203,7 @@ pub fn (c: Crossing) carry(clock: Clock, near: websocket.WsConn, far: websocket.
       match from.read() {
         Ok(m) => match if page { ping_for(m, "hub") } else { None } {
           Some(n) => { let _ = pings.try_send(n) }
-          None => c.pass(m, page)
+          None => c.pass(clock, m, page)
         }
         Err(websocket.WsErr.Closed(code, reason)) => {
           to.close(if code == 1005 { 1000 } else { code }, reason).ignore_err("closed already")
@@ -171,13 +216,14 @@ pub fn (c: Crossing) carry(clock: Clock, near: websocket.WsConn, far: websocket.
   }
   let write = fn(to: websocket.WsConn, wake: Chan[()], page: Bool) uses net.dial, sync, clock {
     while on.get() {
+      let now = clock.now().unix_millis()
       // xo:allow XO0804 `id` is this connection's own and never changes
-      match c.state.with(fn(var s: CrossState) -> Bytes? { if page { s.to_page.take(id) } else { s.to_computer.take(id) } }) {
+      match c.state.with(fn(var s: CrossState) -> Bytes? { if page { s.to_page.take(id, now) } else { s.to_computer.take(id, now) } }) {
         Some(b) => if to.write(websocket.Message{kind: websocket.Kind.Binary, data: b}).is_err() { break }
         None => {
           select {
             _ = wake.recv() => {}
-            after 250ms => {}
+            after (if page && c.state.with(fn(s: CrossState) -> Bool { s.to_page.air != 0 }) { 10ms } else { 250ms }) => {}
           }
         }
       }
@@ -216,5 +262,69 @@ pub fn (c: Crossing) carry(clock: Clock, near: websocket.WsConn, far: websocket.
     to_far.close()
     near.close(1001, "").ignore_err("closed already")
     far.close(1001, "").ignore_err("closed already")
+  }
+}
+
+/// The way to one side.
+fn (var s: CrossState) side(page: Bool, f: fn(var CrossWay) -> ()) { if page { f(s.to_page) } else { f(s.to_computer) } }
+
+/// Carries a line to the page or to the computer until it ends, beside the connections.
+pub fn (c: Crossing) fly(clock: Clock, l: rtc.Air, page: Bool) uses (clock, net, net.listen, sync) {
+  let wake: Chan[()] = Chan.new(1)
+  let id = c.state.with(fn(var s: CrossState) -> Int {
+    s.ids = s.ids + 1
+    let none: Chan[()] = Chan.new(1)
+    s.wake.put(s.ids, if page { (wake, none) } else { (none, wake) })
+    // Not what the others have sent by now.
+    let id = s.ids
+    s.side(page, fn(var w: CrossWay) {
+      w.lanes.put(id, w.next)
+      w.air = id
+    })
+    s.ids
+  })
+  scope sc {
+    sc.spawn(fn() {
+      while true {
+        let m = l.came.recv() ?? break
+        if !m.text { c.pass(clock, websocket.Message{kind: websocket.Kind.Binary, data: m.data}, page) }
+      }
+    })
+    while !c.over() {
+      let now = clock.now().unix_millis()
+      let (over, room, well, round) = (l.state)(now)
+      if over { break }
+      // xo:allow XO0804 `id` is this line's own and never changes
+      match c.state.with(fn(var s: CrossState) -> Bytes? {
+        // xo:allow XO0804 `id` is this line's own and never changes
+        s.side(page, fn(var w: CrossWay) {
+          if w.air != id { return }
+          w.well = well
+          w.patience = if round * 2 > LANE_PATIENCE { round * 2 } else { LANE_PATIENCE }
+        })
+        if !room { None } else if page { s.to_page.take(id, now) } else { s.to_computer.take(id, now) }
+      }) {
+        Some(b) => if !(l.send)(now, rtc.mend_parts(be(b, 1, 4), b)) { break }
+        None => {
+          select {
+            _ = wake.recv() => {}
+            after (if room { 50ms } else { 2ms }) => {}
+          }
+        }
+      }
+    }
+    c.state.with(fn(var s: CrossState) {
+      // xo:allow XO0804 `id` is this line's own and never changes
+      s.wake.remove(id)
+      s.side(page, fn(var w: CrossWay) {
+        w.lanes.remove(id)
+        if w.air == id {
+          w.air = 0
+          w.well = false
+        }
+        w.trim()
+      })
+    })
+    (l.close)()
   }
 }

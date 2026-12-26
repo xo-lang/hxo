@@ -437,7 +437,7 @@ pub fn build_daemon_router(
   term_mgr: TerminalManager? = None,
   /// A hub's relay for screens over UDP (desktop_udp.xo).
   udp_relay: rtc.Relay? = None,
-) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+) -> http.Router uses (clock, env, fs, net, net.dial, net.listen, proc, rand, stdio, sync) {
   var r = http.router()
   let server_started_ms = os.clock.now().unix_millis()
   let web_msg_seq = Atomic.new(0)

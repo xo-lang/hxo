@@ -58,7 +58,7 @@ test "desktop lanes: the others leave to UDP what that does in time, when there 
   few.put(lane_msg("a"), 1000)
   expect((few.take(0, 1000) ?? fault("none")).n) == 1
   // It fills the line: not for a while, and longer the next time.
-  few.filled(1000)
+  few.room.filled(1000)
   few.put(lane_msg("b"), 1100)
   expect(few.take(0, 1100).is_none()) == true
   few.put(lane_msg("c"), 1000 + LANE_SPARE_MS)
@@ -68,8 +68,8 @@ test "desktop lanes: the others leave to UDP what that does in time, when there 
   expect(few.take(1, 1200).is_none()) == true
   few.at[1] = 0
   few.well = true
-  few.filled(200000)
-  expect(few.spare_at) == 200000 + 2 * LANE_SPARE_MS
+  few.room.filled(200000)
+  expect(few.room.spare_at) == 200000 + 2 * LANE_SPARE_MS
   // Much does not, in that second and the one after it.
   var s = LaneState{at: [1, 0, 1], well: true}
   s.put(lane_msg("x".repeat(LANE_LITTLE + 1)), 1000)
@@ -123,10 +123,10 @@ test "desktop lanes: a queue on the way is told from a late packet" {
   // queue; then all are. A short queue does not count, a lasting one does.
   for i in 1..250 {
     let took = if i < 100 { 50 } else if i < 200 { 50 + i % 2 * 150 } else { 120 }
-    if i == 200 || i == 215 { expect(s.spare_at) == 0 }
+    if i == 200 || i == 215 { expect(s.room.spare_at) == 0 }
     s.put(lane_msg("a"), i * 50)
     s.there = s.next - 1
-    s.confirmed(i * 50 + took)
+    s.room.confirmed(s.there, i * 50 + took)
   }
-  expect(s.spare_at > 10000) == true
+  expect(s.room.spare_at > 10000) == true
 }

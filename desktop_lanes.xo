@@ -44,6 +44,30 @@ const LANE_QUEUED: Int = 3
 /// Not more is timed than this many at once.
 const LANE_OPEN: Int = 1024
 
+/// Whether a line has room for the same by several ways at once.
+struct Copies {
+  /// Bytes given to them since `since`, a second at most; and until when it was much.
+  since: Int = 0
+  given: Int = 0
+  calm_at: Int = 0
+  /// The line was full: until then not all goes by all, and how long the next time.
+  spare_at: Int = 0
+  spare_ms: Int = LANE_SPARE_MS
+  /// When each message was given that the page has not confirmed.
+  open: List[(Int, Int)] = []
+  /// The shortest time until it did, in this half second and in this minute; and the
+  /// one before that, to compare with.
+  low: Int = 0
+  low_from: Int = 0
+  minute: Int = 0
+  minute_from: Int = 0
+  best: Int = 0
+  /// Half seconds in a row in a queue.
+  queued: Int = 0
+  /// The last half second's.
+  lately: Int = 0
+}
+
 struct Numbered {
   n: Int
   /// When it was given to all of them, in ms.
@@ -73,26 +97,8 @@ struct LaneState {
   /// All in the log.
   bytes: Int = 0
   over: Bool = false
-  /// Bytes given to them since `since`, a second at most; and until when it was much.
-  since: Int = 0
-  given: Int = 0
-  calm_at: Int = 0
-  /// The line was full: until then not all goes by all, and how long the next time.
-  spare_at: Int = 0
-  spare_ms: Int = LANE_SPARE_MS
-  /// When each message was given that the page has not confirmed.
-  open: List[(Int, Int)] = []
-  /// The shortest time until it did, in this half second and in this minute; and the
-  /// one before that, to compare with.
-  low: Int = 0
-  low_from: Int = 0
-  minute: Int = 0
-  minute_from: Int = 0
-  best: Int = 0
-  /// Half seconds in a row in a queue.
-  queued: Int = 0
-  /// The last half second's.
-  lately: Int = 0
+  /// Whether the line has room for all of them.
+  room: Copies = Copies{}
 }
 
 /// The page, over one plain connection or two numbered ones.
@@ -126,26 +132,31 @@ fn (s: LaneState) waiting(k: Int) -> Int {
 
 fn (var s: LaneState) put(m: websocket.Message, now_ms: Int) {
   s.bytes = s.bytes + m.data.len()
-  if now_ms - s.since >= 1000 {
-    s.since = now_ms
-    s.given = 0
-  }
-  s.given = s.given + m.data.len()
-  if s.given > LANE_LITTLE { s.calm_at = now_ms + LANE_CALM_MS }
-  if s.open.len() < LANE_OPEN { s.open.push((s.next, now_ms)) }
+  s.room.gave(s.next, m.data.len(), now_ms)
   s.log.push(Numbered{n: s.next, at: now_ms, m: m})
   s.next = s.next + 1
 }
 
+/// Message n was given to them.
+fn (var s: Copies) gave(n: Int, bytes: Int, now_ms: Int) {
+  if now_ms - s.since >= 1000 {
+    s.since = now_ms
+    s.given = 0
+  }
+  s.given = s.given + bytes
+  if s.given > LANE_LITTLE { s.calm_at = now_ms + LANE_CALM_MS }
+  if s.open.len() < LANE_OPEN { s.open.push((n, now_ms)) }
+}
+
 /// Whether all of it goes by UDP and by the connections at once.
-fn (s: LaneState) little(now_ms: Int) -> Bool { now_ms >= s.calm_at && now_ms >= s.spare_at }
+fn (s: Copies) little(now_ms: Int) -> Bool { now_ms >= s.calm_at && now_ms >= s.spare_at }
 
 /// The page has all up to `there`: how long that took, by whichever way it was quickest. When
 /// even the shortest of half a second is longer, it waits in a queue on the way.
-fn (var s: LaneState) confirmed(now_ms: Int) {
+fn (var s: Copies) confirmed(there: Int, now_ms: Int) {
   var gone = 0
   var took = 0
-  while gone < s.open.len() && s.open[gone].0 <= s.there {
+  while gone < s.open.len() && s.open[gone].0 <= there {
     took = now_ms - s.open[gone].1
     gone = gone + 1
   }
@@ -169,7 +180,7 @@ fn (var s: LaneState) confirmed(now_ms: Int) {
 }
 
 /// Packets wait on the way, while all went by all.
-fn (var s: LaneState) filled(now_ms: Int) {
+fn (var s: Copies) filled(now_ms: Int) {
   if !s.little(now_ms) { return }
   s.spare_at = now_ms + s.spare_ms
   s.spare_ms = if s.spare_ms * 2 < LANE_SPARE_MOST { s.spare_ms * 2 } else { LANE_SPARE_MOST }
@@ -183,9 +194,9 @@ fn (var s: LaneState) take(k: Int, now_ms: Int) -> Numbered? {
   for x in s.log {
     if x.n >= s.at[k] {
       // Nor in a full line, where UDP can be silent for a while: that is not a dead one.
-      if k == 1 && s.at[2] != 0 && now_ms < s.spare_at { break }
+      if k == 1 && s.at[2] != 0 && now_ms < s.room.spare_at { break }
       // In a queue all takes longer: to send it again then would keep the queue there.
-      if k != 2 && s.well && !s.little(now_ms) && (k == 1 || now_ms - x.at < s.patience || now_ms - x.at < 2 * s.lately) { break }
+      if k != 2 && s.well && !s.room.little(now_ms) && (k == 1 || now_ms - x.at < s.patience || now_ms - x.at < 2 * s.room.lately) { break }
       out = Some(x)
       s.at[k] = x.n + 1
       break
@@ -224,7 +235,7 @@ fn (var s: LaneState) receive(b: Bytes, now_ms: Int) -> List[websocket.Message] 
   // Not more than was sent, or nothing would be sent any more.
   if there > s.there && there < s.next {
     s.there = there
-    s.confirmed(now_ms)
+    s.room.confirmed(there, now_ms)
     s.trim()
   }
   if n < s.want || s.early.contains(n) { return [] }
@@ -436,7 +447,7 @@ fn offer_msg(data: Bytes) -> Str? {
 }
 
 /// Carries a line until it ends, beside the connections.
-fn (c: PageConn) fly(clock: Clock, l: rtc.Line) uses (clock, net, net.dial, sync) {
+fn (c: PageConn) fly(clock: Clock, l: rtc.Air) uses (clock, net, net.dial, sync) {
   let id = c.state.with(fn(var s: LaneState) -> Int {
     s.flown = s.flown + 1
     s.at[2] = s.there + 1
@@ -451,7 +462,7 @@ fn (c: PageConn) fly(clock: Clock, l: rtc.Line) uses (clock, net, net.dial, sync
     })
     while true {
       let now = clock.now().unix_millis()
-      let (over, room, well, round) = l.state(now)
+      let (over, room, well, round) = (l.state)(now)
       if over { break }
       let (ended, x) = c.state.with(fn(var s: LaneState) -> (Bool, Numbered?) {
         // xo:allow XO0804 `id` is this line's own and never changes
@@ -464,7 +475,7 @@ fn (c: PageConn) fly(clock: Clock, l: rtc.Line) uses (clock, net, net.dial, sync
       if ended { break }
       match x {
         Some(x) => {
-          if !l.send_loose(clock, rtc.mend_parts(x.n, x.framed())) { break }
+          if !(l.send)(now, rtc.mend_parts(x.n, x.framed())) { break }
           let _ = c.room.try_send(())
         }
         None => {
@@ -483,6 +494,6 @@ fn (c: PageConn) fly(clock: Clock, l: rtc.Line) uses (clock, net, net.dial, sync
       s.trim()
     })
     let _ = c.wake[0].try_send(())
-    l.close()
+    (l.close)()
   }
 }

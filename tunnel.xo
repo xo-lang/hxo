@@ -488,7 +488,7 @@ pub fn tunnel_forward(h: TunnelHub, t: Tunnel, req: http.Request) -> http.Respon
 /// so it still takes no connection; the two are then joined. The browser is
 /// answered once the computer's is here, so a refusal means "use the event
 /// stream" (a computer too old for this, or one that cannot open it).
-pub fn relay_terminal(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, tid: Str, stopping: fn() -> Bool uses sync) -> http.Response uses (clock, net.dial, rand, sync) {
+pub fn relay_terminal(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, tid: Str, stopping: fn() -> Bool uses sync) -> http.Response uses (clock, net.dial, rand, sync, net, net.listen, stdio) {
   if !websocket.is_upgrade(req) { return json_err(426, "a WebSocket is needed here") }
   if !ws_same_origin(req) { return json_err(403, "hxo: cross-site request refused") }
   if !t.term_ws { return json_err(501, "That computer's hxo does not serve terminals over a WebSocket.") }
@@ -499,7 +499,7 @@ pub fn relay_terminal(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, tid: S
 /// Asks the computer behind `t`, with the event `kind` and its `fields`, to open
 /// a WebSocket to this hub, and joins it to the browser's. The caller has
 /// checked that the browser may have it.
-pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, fields: List[(Str, json.Value)], stopping: fn() -> Bool uses sync, failed: Str, hello: Str = "", over: (fn() -> () uses sync)? = None, cross: Crossing? = None) -> http.Response uses (clock, net.dial, rand, sync) {
+pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, fields: List[(Str, json.Value)], stopping: fn() -> Bool uses sync, failed: Str, hello: Str = "", over: (fn() -> () uses sync)? = None, cross: Crossing? = None) -> http.Response uses (clock, net.dial, rand, sync, net, net.listen, stdio) {
   let rid = os.rand.bytes(16).to_hex()
   let relay = TermRelay{key: t.key, arrived: Chan.new(1), running: Atomic.new(false), done: Chan.new(1)}
   h.relays.with(fn(var m: Map[Str, TermRelay]) { m.put(rid, relay) })
@@ -536,7 +536,25 @@ pub fn relay_ws(os: Os, h: TunnelHub, t: Tunnel, req: http.Request, kind: Str, f
     if hello != "" { let _ = near.write_text(hello).ignore_err("the read finds it") }
     let ends = fn() -> Bool uses sync { stopping() || !t.alive.get() }
     match cross {
-      Some(c) => c.carry(os.clock, near, far, hello != "", ends)
+      Some(c) => scope sc {
+        match c.way {
+          Some((r, w, own)) => if hello != "" { sc.spawn(fn() { guard_cross_udp(os, c, near, r, w, own) }) }
+          None => {}
+        }
+        match c.far {
+          Some((r, w, own)) => if hello != "" { sc.spawn(fn() { guard_far_udp(os, c, r, w, own) }) }
+          None => {}
+        }
+        c.carry(os.clock, near, far, hello != "", ends)
+        if hello != "" {
+          c.offers.close()
+          match c.far {
+            // Its session ends, and so does the line.
+            Some((r, w, _)) => r.end(w.id)
+            None => {}
+          }
+        }
+      }
       None => join_ws(os.clock, near, far, kind == "desktop_ws", ends)
     }
   })
@@ -647,7 +665,11 @@ fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, 
   let page = page_conn(os.clock, conn, key != "")
   if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { m.put(key, page) }) }
   scope sc {
-    match relay_way(v) {
+    match relay_way(v, "own") {
+      Some(w) => { sc.spawn(fn() { guard_own_udp(os, page, w) }) }
+      None => {}
+    }
+    match relay_way(v, "udp") {
       Some(w) => { sc.spawn(fn() { guard_udp(os, page, w) }) }
       None => {}
     }

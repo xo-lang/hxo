@@ -22,6 +22,8 @@ pub struct Line {
   side: Mutex[Side]
   /// Through a hub's relay, not to the page itself.
   way: RelayWay?
+  /// This is the hub: its relay, and what that has for this line.
+  hub: (Relay, Chan[(Bytes, Str)])?
 }
 
 fn sdp_value(sdp: List[Str], name: Str) -> Str {
@@ -35,7 +37,7 @@ const PIECE: Int = 200000
 const QUEUE_MAX: Int = 262144
 
 /// A line for this offer, on this computer's address in its network.
-pub fn new_line(net: Net, clock: Clock, rand: Rand, offer: Str, way: RelayWay? = None) -> Line ! Str uses (net.dial, net.listen, clock, rand, sync) {
+pub fn new_line(net: Net, clock: Clock, rand: Rand, offer: Str, way: RelayWay? = None, hub: (Relay, Chan[(Bytes, Str)])? = None) -> Line ! Str uses (net.dial, net.listen, clock, rand, sync) {
   let sdp = offer.split("\n").map(fn(l: Str) -> Str { l.trim() })
   let (ufrag, pwd, print) = (sdp_value(sdp, "ice-ufrag"), sdp_value(sdp, "ice-pwd"), sdp_value(sdp, "fingerprint"))
   let (alg, theirs) = print.cut(" ") ?? ("", "")
@@ -97,17 +99,33 @@ pub fn new_line(net: Net, clock: Clock, rand: Rand, offer: Str, way: RelayWay? =
     sock: sock,
     side: Mutex.new(Side{agent: agent, dtls: Dtls{cert: der, key: key, peer: peer}, sctp: sctp}),
     way: way,
+    hub: hub,
   })
 }
 
-fn (l: Line) write_to(data: Bytes, to: Str) uses net {
+fn (l: Line) write_to(data: Bytes, to: Str) uses (net, sync) {
+  match (l.hub, l.way) {
+    (Some((r, _)), Some(w)) => return r.post_page(w.id, data, to)
+    _ => {}
+  }
   match l.way {
     Some(w) => { let _ = l.sock.write_to(relayed(to, data) ?? return, w.addr).ignore_err("it is sent again") }
     None => { let _ = l.sock.write_to(data, to).ignore_err("it is sent again") }
   }
 }
 
-fn (l: Line) read_from() -> (Bytes, Str)? uses net {
+fn (l: Line) read_from() -> (Bytes, Str)? uses (clock, net, sync) {
+  match l.hub {
+    Some((_, c)) => {
+      while true {
+        select {
+          m = c.recv() => return m
+          after 100ms => if l.side.with(fn(s: Side) -> Bool { s.sctp.over }) { return None }
+        }
+      }
+    }
+    None => {}
+  }
   while true {
     let (b, from) = l.sock.read_from(2048) ?? _ => return None
     match l.way {
@@ -147,7 +165,7 @@ pub fn (l: Line) run(clock: Clock, rand: Rand) uses (net.listen, clock, rand, sy
         let now = clock.now().unix_millis()
         match l.way {
           // Often until the page is there, then as often as a router forgets.
-          Some(w) => if now - told_ms >= (if now - began < 5000 { 200 } else { 5000 }) {
+          Some(w) => if l.hub.is_none() && now - told_ms >= (if now - began < 5000 { 200 } else { 5000 }) {
             told_ms = now
             let _ = l.sock.write_to(here(w, now), w.addr).ignore_err("it is told again")
           }
@@ -160,7 +178,10 @@ pub fn (l: Line) run(clock: Clock, rand: Rand) uses (net.listen, clock, rand, sy
           if s.dtls.done() { for p in ready(s, s.sctp.due(now)) { out.push(p) } }
           (s.agent.due(id, now), out, false)
         })
-        if over { break }
+        if over {
+          l.side.with(fn(var s: Side) { s.sctp.over = true })
+          break
+        }
         match check {
           Some(o) => l.write_to(o.data, o.to)
           None => {}
@@ -240,8 +261,7 @@ pub fn (l: Line) close() uses (net.listen, sync, net) {
 }
 
 /// Sends short messages, each for itself, without waiting. False when the line is over.
-pub fn (l: Line) send_loose(clock: Clock, parts: List[Bytes]) -> Bool uses (clock, sync, net) {
-  let now = clock.now().unix_millis()
+pub fn (l: Line) send_loose(now: Int, parts: List[Bytes]) -> Bool uses (net.listen, sync, net) {
   let (over, out) = l.side.with(fn(var s: Side) -> (Bool, List[Bytes]) {
     if s.sctp.over { return (true, []) }
     for i in 0..parts.len() { s.sctp.say_loose(parts[i], i == parts.len() - 1) }

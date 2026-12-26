@@ -1,0 +1,73 @@
+fn sample(len: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(len)
+  for i in 0..len { b.write_byte(UInt8((i * 31 + i / 256) & 255)) }
+  b.freeze()
+}
+
+test "mending: a message is whole without one part of each group, and once" {
+  for len in [1, 40, 1089, 1090, 9000, 30000] {
+    let data = sample(len)
+    let parts = mend_parts(7, data)
+    let count = (len + MEND_PART - 1) / MEND_PART
+    let groups = parts.len() - count
+    for off in 0..(if count < 9 { count } else { 9 }) {
+      var m = Mending{}
+      var whole = 0
+      for i in 0..parts.len() {
+        // One of each group is lost.
+        if i < count && i / groups == off { continue }
+        match m.take(parts[i]) {
+          Some(w) => {
+            expect(w == data) == true
+            whole = whole + 1
+          }
+          None => {}
+        }
+      }
+      expect(whole) == 1
+      for p in parts { expect(m.take(p).is_none()) == true }
+    }
+  }
+}
+
+test "mending: what is no part, or too long, is left out" {
+  var m = Mending{}
+  expect(m.take(b"").is_none()) == true
+  expect(m.take(b"\x02\x00\x00\x00\x01\x00\x00\xff\xff\xff\xffx").is_none()) == true
+  expect(m.take(b"\x02\x00\x00\x00\x01\x00\x09\x00\x00\x00\x01x").is_none()) == true
+  for n in 1..600 { let _ = m.take(mend_parts(n, sample(2000))[0]) }
+  expect(m.list.len()) == MENDING_MAX
+}
+
+test "pipe: only the other end's packets count, each once" {
+  let key = b"k".repeat(32)
+  let out: Mutex[List[Bytes]] = Mutex.new([])
+  let post = fn(b: Bytes) uses (net, sync) { out.with(fn(var l: List[Bytes]) { l.push(b) }) }
+  let a = new_pipe(key, 5000, false, post) ?? fault("a")
+  let b = new_pipe(key, 5000, true, post) ?? fault("b")
+  let p = a.side.with(fn(var s: PipeSide) -> Bytes { a.seal(s, b"hello") })
+  expect(pipe_epoch(p)) == Some(5000)
+  let open = fn(q: Pipe, x: Bytes) -> Bool { q.key_in.open(Bytes.join([b"\x00\x00\x00\x00", x[9..17]], b""), x[OWN_HEAD..x.len()], x[0..OWN_HEAD]).is_ok() }
+  expect(open(b, p)) == true
+  // Not its own, not another epoch's, not another key's, not a changed one.
+  expect(open(a, p)) == false
+  expect(open(new_pipe(key, 5001, true, post) ?? fault("c"), p)) == false
+  expect(open(new_pipe(b"j".repeat(32), 5000, true, post) ?? fault("d"), p)) == false
+  expect(open(b, Bytes.join([p[0..16], b"\x09", p[17..p.len()]], b""))) == false
+  expect(pipe_epoch(b"\xfa\x01").is_none()) == true
+  expect(pipe_epoch(Bytes.join([b"\xfa", b"\xff".repeat(40)], b"")).is_none()) == true
+  var s = PipeSide{sctp: new_sctp(b"\x00\x00\x00\x01", b"")}
+  var new: List[Bool] = []
+  for n in [1, 3, 2, 3, 2, 1, 70, 9, 10, 10, 71, 70] { new.push(s.fresh(n)) }
+  expect(new) == [true, true, true, false, false, false, true, false, true, false, true, false]
+}
+
+test "pipe: numbers go on for long, with gaps of any size" {
+  var s = PipeSide{sctp: new_sctp(b"\x00\x00\x00\x01", b"")}
+  var n = 0
+  for i in 0..3000 {
+    n = n + 1 + (if i % 7 == 0 { i % 64 } else { 0 })
+    expect(s.fresh(n)) == true
+    expect(s.fresh(n)) == false
+  }
+}

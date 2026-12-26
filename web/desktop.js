@@ -734,7 +734,7 @@ class Lanes extends EventTarget {
       // The hub's own words, not numbered: the key, and its answers to pings.
       let m = {};
       try { m = JSON.parse(data); } catch { /* not ours */ }
-      if (m.type === 'pair') { this.key = m.key; this.udp = m.udp === true && 'RTCPeerConnection' in window; this.pair(this.on); this.fly(); } else this.say(data);
+      if (m.type === 'pair') { this.key = m.key; this.udp = m.udp === true && 'RTCPeerConnection' in window; this.pair(this.on); this.fly(); } else if (m.type === 'answer') this.answered(m.sdp); else this.say(data);
       return;
     }
     const v = new DataView(data);

@@ -170,3 +170,22 @@ test "sctp: what was taken for lost is not counted twice" {
   expect(a.flying.is_empty()) == true
   expect(a.in_flight) == 0
 }
+
+test "relay: a line that ends at the hub gets its page's packets, and the page's name is still needed" {
+  let w = way()
+  var s = state_with(w)
+  let own: Chan[(Bytes, Str)] = Chan.new(1)
+  s.sessions.put(w.id.to_hex(), RelaySession{key: w.key, own: Some(own)})
+  // Not from one that has not named the session.
+  expect(s.receive(b"\x16abc", "203.0.113.5:4000").is_none()) == true
+  let ask = check_for("${w.id.to_hex()}:them")
+  let o = s.receive(ask, "203.0.113.5:4000") ?? fault("for the hub")
+  expect(o.to) == ""
+  expect(o.data == ask) == true
+  expect((s.receive(b"\x16abc", "203.0.113.5:4000") ?? fault("on")).to) == ""
+  expect(s.receive(b"\x16abc", "203.0.113.7:1").is_none()) == true
+  // The computer's own packets are no page's.
+  s.receive(here(w, 1), "192.0.2.9:5000")
+  expect(s.receive(b"\xfaabc", "192.0.2.9:5000").is_none()) == true
+  expect(s.own_of("0000000000000000").is_none()) == true
+}

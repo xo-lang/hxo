@@ -196,7 +196,7 @@ pub fn serve_desktop_ws(clock: Clock[clock], conn: PageConn, vnc: Conn, screen: 
 /// for the computer `?machine=` names, with `POST /desktop/passkey/options` and
 /// `/desktop/passkey` before it.
 /// `cur`: the settings now; turning the desktop off ends open connections.
-pub fn mount_desktop_routes(os: Os, var r: http.Router, hub: DesktopHub?, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
+pub fn mount_desktop_routes(os: Os, var r: http.Router, hub: DesktopHub?, cur: fn() -> HxoConfig uses sync, stopping: fn() -> Bool uses sync) uses (clock, env, fs, net.dial, proc, rand, stdio, sync, net, net.listen) {
   r.handle("GET /desktop", fn(_req: http.Request) -> http.Response ! Str {
     Ok(http.text(200, WEB_DESKTOP_HTML).with_header("Content-Type", "text/html; charset=utf-8").with_header("Cache-Control", "no-cache"))
   })
@@ -242,7 +242,7 @@ fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses syn
   })
 }
 
-fn mount_desktop_hub(os: Os, var r: http.Router, d: DesktopHub, stopping: fn() -> Bool uses sync) uses (clock, fs, net.dial, rand, stdio, sync) {
+fn mount_desktop_hub(os: Os, var r: http.Router, d: DesktopHub, stopping: fn() -> Bool uses sync) uses (clock, fs, net.dial, rand, stdio, sync, net, net.listen) {
   r.handle("GET /desktop/status", fn(req: http.Request) -> http.Response ! Str {
     let t = d.computer(req) ?? e => return Ok(e)
     if load_passkeys(os.fs, d.passkeys.file).is_empty() { return Ok(json_err(403, NO_PASSKEY)) }
@@ -294,23 +294,29 @@ fn mount_desktop_hub(os: Os, var r: http.Router, d: DesktopHub, stopping: fn() -
     os.stdio.println("hub: screen of ${t.name} opened from ${tunnel_client_ip(req)}")
     if req.query("pair") != Some("1") || !t.desktop_pair { return Ok(relay_ws(os, h, t, req, "desktop_ws", [], stopping, "that computer did not open its screen")) }
     let key = os.rand.bytes(32).to_hex()
-    let cross = new_crossing()
-    d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { m.put(key, (t.id, cross)) })
-    let way = match d.relay {
-      Some(r) => if t.desktop_udp { r.open(os.rand) } else { None }
-      None => None
+    // The page's line over UDP ends here, and so does the computer's (desktop_udp.xo).
+    let line = fn(wanted: Bool) -> (rtc.Relay, rtc.RelayWay, Chan[(Bytes, Str)])? uses (rand, sync) {
+      if !wanted { return None }
+      let r = d.relay?
+      let (w, own) = r.open_own(os.rand)?
+      Some((r, w, own))
     }
+    let (way, far) = (line(true), line(t.desktop_udp))
+    let cross = new_crossing(way, far)
+    d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { m.put(key, (t.id, cross)) })
     let hello = ambient.jobj([("type", ambient.jstr("pair")), ("key", ambient.jstr(key)), ("udp", json.Value.Bool(way.is_some()))]).encode()
     let forget = fn() uses sync {
       d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { let _ = m.remove(key) })
-      match (d.relay, way) {
-        (Some(r), Some(w)) => r.end(w.id)
-        _ => {}
+      for x in [way, far] {
+        match x {
+          Some((r, w, _)) => r.end(w.id)
+          None => {}
+        }
       }
     }
     var fields = [("pair", ambient.jstr(key))]
-    match way {
-      Some(w) => { for f in relay_fields(w) { fields.push(f) } }
+    match far {
+      Some((_, w, _)) => { for f in relay_fields(w, "own") { fields.push(f) } }
       None => {}
     }
     let resp = relay_ws(os, h, t, req, "desktop_ws", fields, stopping, "that computer did not open its screen", hello, forget, Some(cross))

@@ -54,6 +54,31 @@ depends on UDP getting through.
   then more seldom. The panel's switch
   "UDP" (there when the hub has it) turns it off; "Two connections" is then as before.
 
+**Two lines, one on each half** (2026-12-26). The page's line ends at the hub
+(`serve_cross_udp`, `Crossing.fly`), and the computer has one of its own to the hub
+(`rtc/pipe.xo`, `serve_own_udp`): what is lost is sent again from the near end, after 26 ms
+and not 52. The hub passes each message on by all ways when the first copy is there.
+
+- The computer's line: SCTP as to a page, without its beginning, each packet sealed with
+  AES-128-GCM. The hub gives the key (32 bytes) with the request for the screen, over TLS;
+  each start and each way has a key of its own from that (HMAC), and an older start or a
+  number seen before is dropped.
+- The hub reads what it passes on over UDP too now, as it always did on the connections.
+- Both the hub and the computer stop the copies when the line is full (`Copies`).
+- An older computer has only its connections to the hub; an older hub still gets the
+  computer's line to the page, as described above.
+- Simulated, bursts of 5 to 65 ms on both halves, a video of 60 pictures, four pairs of 50 s at
+  the same time, 12600 pictures each: over 80 ms late 360 before and 46 now, over 120 ms 192
+  and 3, stalls 16 and 0; the hold 177 to 191 ms before, 141 to 160 now. Shared 10 Mbit/s,
+  slowest 5% of the round trips, five pairs: 233 to 288 before, 160 to 231 now.
+- With the page's half alone changed, losses on the computer's half made the worst longer
+  (187 ms before, 296 then): TCP was alone there.
+- The hub works more: with 60 pictures a second 14% of a core of an M series Mac, 9% before.
+  At first it was 22 to 27%, as each packet went through the relay's socket once more. A
+  shared-cpu-1x of Fly's has 6.25% of a core for good and saves up 500 s for more
+  (docs.fly.io/machines/cpu-performance): `fly_instance_cpu_throttle` tells when that is gone.
+  Not measured there yet.
+
 **The hub's setting.** `HXO_UDP=LISTEN,IP:PORT`; without it there is no UDP. On Fly it is
 `fly-global-services:PORT,A.B.C.D:PORT`, with a `[[services]]` entry for UDP and the same
 port inside and outside; it works only over an IPv4 address of the app's own.

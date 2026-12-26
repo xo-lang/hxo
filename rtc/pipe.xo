@@ -1,0 +1,297 @@
+// A line over UDP between a hub and a computer that share a key (RelayWay), which the hub gave
+// it over their TLS connection. SCTP as to a page, without its beginning, each packet sealed:
+//
+//   0xfa, epoch (8 bytes, ms), number (8), AES-128-GCM of an SCTP packet, or of nothing: "I am here"
+//
+// The computer begins, with an epoch later than any before: the hub takes no older one, so a
+// copy of an old packet does nothing. Each epoch and way has a key of its own (HMAC), so no
+// number is used twice with one.
+use std/crypto
+use std/udp
+
+const R_OWN: Int = 0xfa
+const OWN_HEAD: Int = 17
+/// Silent for so long, it is over.
+const PIPE_SILENT_MS: Int = 15000
+/// The longest message, and how many are put together at once.
+const MENDING_LONGEST: Int = 16777216
+const MENDING_MAX: Int = 256
+
+/// What the lanes need of a line, to a page or to the other end of this one.
+pub struct Air {
+  /// Over, room for more, whether it was answered lately, the round trip.
+  pub state: fn(Int) -> (Bool, Bool, Bool, Int) uses sync
+  /// Short messages, each for itself. False when it is over.
+  pub send: fn(Int, List[Bytes]) -> Bool uses (sync, net)
+  pub came: Chan[Message]
+  pub close: fn() -> () uses (net.listen, sync, net)
+}
+
+pub fn (l: Line) air() -> Air {
+  Air{
+    state: fn(now: Int) -> (Bool, Bool, Bool, Int) uses sync { l.state(now) },
+    send: fn(now: Int, parts: List[Bytes]) -> Bool uses (net.listen, sync, net) { l.send_loose(now, parts) },
+    came: l.came,
+    close: fn() uses (net.listen, sync, net) { l.close() },
+  }
+}
+
+struct PipeSide {
+  sctp: Sctp
+  /// Packets sent; the latest number heard, and which of the 60 before it.
+  sent: Int = 0
+  top: Int = 0
+  seen: Int = 0
+  heard_ms: Int = 0
+  mending: Mending = Mending{}
+}
+
+pub struct Pipe {
+  pub epoch: Int
+  pub came: Chan[Message]
+  /// Gets one when the other end was heard.
+  pub opened: Chan[()]
+  key_out: crypto.AeadKey
+  key_in: crypto.AeadKey
+  side: Mutex[PipeSide]
+  post: fn(Bytes) -> () uses (net, sync)
+}
+
+fn pipe_key(key: Bytes, epoch: Int, to_hub: Bool) -> crypto.AeadKey? {
+  let name = if to_hub { b"to the hub" } else { b"to the computer" }
+  match crypto.aead_key(crypto.Aead.AesGcm, crypto.hmac_sha256(key, Bytes.join([name, number(epoch, 8)], b""))[0..16]) {
+    Ok(k) => Some(k)
+    Err(_) => None
+  }
+}
+
+/// One end. `post` sends a packet to the other.
+pub fn new_pipe(key: Bytes, epoch: Int, hub: Bool, post: fn(Bytes) -> () uses (net, sync)) -> Pipe? uses sync {
+  let (up, down) = (pipe_key(key, epoch, true)?, pipe_key(key, epoch, false)?)
+  // Both know how the association begins, so nothing is said of it.
+  let sctp = Sctp{tag: 1, cookie: b"", peer_tag: 1, up: true, stream: Some(0), next_tsn: 1, last_in: 0, window: WINDOW, gentle: true, cwnd: GENTLE_LEAST}
+  Some(Pipe{epoch: epoch, came: Chan.new(256), opened: Chan.new(1), key_out: if hub { down } else { up }, key_in: if hub { up } else { down }, side: Mutex.new(PipeSide{sctp: sctp}), post: post})
+}
+
+/// The epoch a packet names, unproven; None when it is none of these.
+pub fn pipe_epoch(b: Bytes) -> Int? {
+  // The first byte of a time is 0; one that fits no Int would end the program.
+  if b.len() < OWN_HEAD + 16 || Int(b[0]) != R_OWN || b[1] != 0 || b[9] != 0 { None } else { Some(be(b, 1, 8)) }
+}
+
+fn (p: Pipe) seal(var s: PipeSide, data: Bytes) -> Bytes {
+  s.sent = s.sent + 1
+  let head = Bytes.join([number(R_OWN, 1), number(p.epoch, 8), number(s.sent, 8)], b"")
+  Bytes.join([head, p.key_out.seal(Bytes.join([b"\x00\x00\x00\x00", number(s.sent, 8)], b""), data, head)], b"")
+}
+
+/// Whether number n is new; it counts as seen from here on.
+fn (var s: PipeSide) fresh(n: Int) -> Bool {
+  if n > s.top {
+    let by = n - s.top
+    s.seen = if by > 60 { 0 } else { ((s.seen & ((1 << (60 - by)) - 1)) << by) | (if s.top > 0 { 1 << (by - 1) } else { 0 }) }
+    s.top = n
+    return true
+  }
+  let back = s.top - n
+  if back == 0 || back > 60 || s.seen & (1 << (back - 1)) != 0 { return false }
+  s.seen = s.seen | (1 << (back - 1))
+  true
+}
+
+/// Takes a packet of the other end's; false when it is not one of this epoch's.
+pub fn (p: Pipe) take(clock: Clock, b: Bytes) -> Bool uses (clock, net, sync) {
+  if pipe_epoch(b) != Some(p.epoch) { return false }
+  let data = p.key_in.open(Bytes.join([b"\x00\x00\x00\x00", b[9..17]], b""), b[OWN_HEAD..b.len()], b[0..OWN_HEAD]) ?? _ => return false
+  let now = clock.now().unix_millis()
+  let (out, got, first) = p.side.with(fn(var s: PipeSide) -> (List[Bytes], List[Bytes], Bool) {
+    if s.sctp.over || !s.fresh(be(b, 9, 8)) { return ([], [], false) }
+    let first = s.heard_ms == 0
+    s.heard_ms = now
+    var out: List[Bytes] = []
+    var got: List[Bytes] = []
+    if !data.is_empty() {
+      for x in s.sctp.receive(data, now) { out.push(p.seal(s, x)) }
+      let inbox = s.sctp.inbox
+      s.sctp.inbox = []
+      for m in inbox {
+        match s.mending.take(m.data) {
+          Some(w) => got.push(w)
+          None => {}
+        }
+      }
+    }
+    (out, got, first)
+  })
+  for x in out { (p.post)(x) }
+  if first { let _ = p.opened.try_send(()) }
+  for m in got { while !p.came.try_send(Message{text: false, data: m}) && !p.state(now).0 { select { after 1ms => {} } } }
+  true
+}
+
+/// Sends what is due until it is over.
+pub fn (p: Pipe) run(clock: Clock) uses (clock, net, sync) {
+  let began = clock.now().unix_millis()
+  var told = 0
+  while true {
+    let now = clock.now().unix_millis()
+    let last = told
+    let (over, out, tell) = p.side.with(fn(var s: PipeSide) -> (Bool, List[Bytes], Bool) {
+      if s.sctp.over || now - (if s.heard_ms > 0 { s.heard_ms } else { began }) > PIPE_SILENT_MS {
+        s.sctp.over = true
+        return (true, [], false)
+      }
+      var out: List[Bytes] = []
+      for x in s.sctp.due(now) { out.push(p.seal(s, x)) }
+      let tell = now - last >= (if s.heard_ms > 0 { 1000 } else { 200 })
+      if tell { out.push(p.seal(s, b"")) }
+      (false, out, tell)
+    })
+    if over { break }
+    if tell { told = now }
+    for x in out { (p.post)(x) }
+    clock.sleep(5ms)
+  }
+  p.opened.close()
+  p.came.close()
+}
+
+fn (p: Pipe) state(now_ms: Int) -> (Bool, Bool, Bool, Int) uses sync {
+  p.side.with(fn(s: PipeSide) -> (Bool, Bool, Bool, Int) { (s.sctp.over, s.sctp.queued < LOOSE_MAX, s.sctp.flying.is_empty() || now_ms - s.sctp.heard_ms < LOOSE_QUIET_MS, s.sctp.srtt) })
+}
+
+pub fn (p: Pipe) close() uses sync { p.side.with(fn(var s: PipeSide) { s.sctp.over = true }) }
+
+pub fn (p: Pipe) air() -> Air {
+  Air{
+    state: fn(now: Int) -> (Bool, Bool, Bool, Int) uses sync { p.state(now) },
+    send: fn(now: Int, parts: List[Bytes]) -> Bool uses (sync, net) {
+      let (over, out) = p.side.with(fn(var s: PipeSide) -> (Bool, List[Bytes]) {
+        if s.sctp.over { return (true, []) }
+        for i in 0..parts.len() { s.sctp.say_loose(parts[i], i == parts.len() - 1) }
+        var out: List[Bytes] = []
+        for x in s.sctp.due(now) { out.push(p.seal(s, x)) }
+        (false, out)
+      })
+      for x in out { (p.post)(x) }
+      !over
+    },
+    came: p.came,
+    close: fn() uses (net.listen, sync, net) { p.close() },
+  }
+}
+
+/// The computer's end, from a socket of its own; carries it until it is over.
+pub fn call_hub(net: Net, clock: Clock[clock], w: RelayWay, epoch: Int, begun: fn(Pipe) -> () uses (clock, net, net.dial, net.listen, sync)) -> () ! Str uses (clock, net, net.dial, net.listen, sync) {
+  let probe = udp.dial(net, "192.0.2.1:9") ?? e => return Err("${e}")
+  let ip = probe.local_addr().split(":")[0]
+  probe.close()
+  let sock = udp.listen(net, "${ip}:0") ?? e => return Err("${e}")
+  let p = new_pipe(w.key, epoch, false, fn(b: Bytes) uses (net, sync) { let _ = sock.write_to(b, w.addr).ignore_err("it is sent again") }) ?? return Err("no key")
+  begun(p)
+  let on = Atomic.new(true)
+  scope sc {
+    sc.spawn(fn() {
+      while on.get() {
+        let (b, from) = sock.read_from(2048) ?? _ => break
+        if from == w.addr { let _ = p.take(clock, b) }
+      }
+    })
+    sc.spawn(fn() {
+      var told = 0
+      let began = clock.now().unix_millis()
+      while on.get() {
+        let now = clock.now().unix_millis()
+        if now - told >= (if now - began < 5000 { 200 } else { 5000 }) {
+          told = now
+          let _ = sock.write_to(here(w, now), w.addr).ignore_err("it is told again")
+        }
+        clock.sleep(20ms)
+      }
+    })
+    p.run(clock)
+    on.set(false)
+    sock.close()
+  }
+  Ok(())
+}
+
+/// A message of `mend_parts` that is not whole yet, or was.
+struct Mended {
+  n: Int
+  len: Int
+  groups: Int
+  got: List[Bytes]
+  spare: List[Bytes]
+  missing: Int
+}
+
+/// The other end of `mend_parts`, as `Mend` in web/desktop.js.
+struct Mending {
+  list: List[Mended] = []
+  /// All up to this one were forgotten.
+  past: Int = 0
+}
+
+fn (var s: Mending) take(b: Bytes) -> Bytes? {
+  if b.len() <= MEND_HEAD { return None }
+  let (kind, n, i, len) = (Int(b[0]), be(b, 1, 4), be(b, 5, 2), be(b, 7, 4))
+  if n <= s.past || len == 0 || len > MENDING_LONGEST || kind != 2 && kind != 3 { return None }
+  var at = s.list.len() - 1
+  while at >= 0 && s.list[at].n != n { at = at - 1 }
+  if at < 0 {
+    let count = (len + MEND_PART - 1) / MEND_PART
+    let groups = (count + MEND_GROUP - 1) / MEND_GROUP
+    s.list.push(Mended{n: n, len: len, groups: groups, got: List.filled(count, b""), spare: List.filled(groups, b""), missing: count})
+    if s.list.len() > MENDING_MAX {
+      s.past = if s.list[0].n > s.past { s.list[0].n } else { s.past }
+      s.list = s.list[1..s.list.len()]
+    }
+    at = s.list.len() - 1
+  }
+  if s.list[at].missing == 0 || s.list[at].len != len { return None }
+  let body = b[MEND_HEAD..b.len()]
+  if kind == 2 {
+    if i >= s.list[at].got.len() || !s.list[at].got[i].is_empty() { return None }
+    s.list[at].got[i] = body
+    s.list[at].missing = s.list[at].missing - 1
+  } else {
+    if i >= s.list[at].groups { return None }
+    s.list[at].spare[i] = body
+  }
+  s.mend(at, i % s.list[at].groups)
+  if s.list[at].missing > 0 { return None }
+  let whole = Bytes.join(s.list[at].got, b"")
+  s.list[at].got = []
+  s.list[at].spare = []
+  if whole.len() == len { Some(whole) } else { None }
+}
+
+/// Makes the one part of group g that is missing.
+fn (var s: Mending) mend(at: Int, g: Int) {
+  let m = s.list[at]
+  if m.spare[g].is_empty() { return }
+  var gap = -1
+  var i = g
+  while i < m.got.len() {
+    if m.got[i].is_empty() {
+      if gap >= 0 { return }
+      gap = i
+    }
+    i = i + m.groups
+  }
+  if gap < 0 { return }
+  var x: List[UInt8] = []
+  for v in m.spare[g] { x.push(v) }
+  i = g
+  while i < m.got.len() {
+    if i != gap { for k in 0..m.got[i].len() { if k < x.len() { x[k] = x[k] ^ m.got[i][k] } } }
+    i = i + m.groups
+  }
+  let size = if gap == m.got.len() - 1 { m.len - gap * MEND_PART } else { MEND_PART }
+  if x.len() < size { return }
+  var made = BytesBuilder.with_capacity(size)
+  for k in 0..size { made.write_byte(x[k]) }
+  s.list[at].got[gap] = made.freeze()
+  s.list[at].missing = s.list[at].missing - 1
+}

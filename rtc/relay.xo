@@ -31,6 +31,8 @@ struct RelaySession {
   computer: Str = ""
   /// The newest "I am here": an older one is somebody's copy.
   last_ms: Int = 0
+  /// The line ends at the hub: what comes for it, and from where (rtc/pipe.xo, rtc/line.xo).
+  own: Chan[(Bytes, Str)]? = None
   pages: List[Str] = []
 }
 
@@ -47,9 +49,11 @@ pub struct Relay {
   /// Off for good: the hub stops, or something in here failed.
   pub off: Atomic[Bool]
   state: Mutex[RelayState]
+  /// The one it runs on.
+  sock: Mutex[udp.UdpConn?]
 }
 
-pub fn new_relay(addr: Str) -> Relay uses sync { Relay{addr: addr, off: Atomic.new(false), state: Mutex.new(RelayState{})} }
+pub fn new_relay(addr: Str) -> Relay uses sync { Relay{addr: addr, off: Atomic.new(false), state: Mutex.new(RelayState{}), sock: Mutex.new(None)} }
 
 fn address_bytes(addr: Str) -> Bytes? {
   let x = xor_address(addr)?
@@ -67,6 +71,8 @@ fn here(w: RelayWay, now_ms: Int) -> Bytes {
   let b = Bytes.join([number(R_HERE, 1), w.id, number(now_ms, 8)], b"")
   Bytes.join([b, crypto.hmac_sha256(w.key, b)[0..16]], b"")
 }
+
+fn (s: RelayState) own_of(id: Str) -> Chan[(Bytes, Str)]? { s.sessions.get(id)?.own }
 
 fn (var s: RelayState) end(id: Str) {
   let x = s.sessions.get(id) ?? return
@@ -119,6 +125,7 @@ fn (var s: RelayState) receive(b: Bytes, from: Str) -> Out? {
     }
   }
   let x = s.sessions.get(s.pages.get(from)?)?
+  if x.own.is_some() { return Some(Out{to: "", data: b}) }
   if x.computer == "" { return None }
   Some(Out{to: x.computer, data: relayed(from, b)?})
 }
@@ -131,16 +138,47 @@ pub fn (r: Relay) open(rand: Rand) -> RelayWay? uses (rand, sync) {
   Some(w)
 }
 
+/// A session with the hub itself, of a page's or a computer's, and what comes for that.
+pub fn (r: Relay) open_own(rand: Rand) -> (RelayWay, Chan[(Bytes, Str)])? uses (rand, sync) {
+  let w = r.open(rand)?
+  let own: Chan[(Bytes, Str)] = Chan.new(1024)
+  r.state.with(fn(var s: RelayState) { s.sessions.put(w.id.to_hex(), RelaySession{key: w.key, own: Some(own)}) })
+  Some((w, own))
+}
+
+/// Sends a packet to a page of this session's.
+pub fn (r: Relay) post_page(id: Bytes, data: Bytes, to: Str) uses (net, sync) {
+  if r.off.get() || r.state.with(fn(s: RelayState) -> Bool { s.pages.get(to) != Some(id.to_hex()) }) { return }
+  let sock = r.sock.with(fn(s: udp.UdpConn?) -> udp.UdpConn? { s }) ?? return
+  let _ = sock.write_to(data, to).ignore_err("it is sent again")
+}
+
+/// Sends a packet to a session's computer, once it was heard.
+pub fn (r: Relay) post(id: Bytes, data: Bytes) uses (net, sync) {
+  if r.off.get() { return }
+  let to = r.state.with(fn(s: RelayState) -> Str? { s.sessions.get(id.to_hex())?.computer }) ?? return
+  let sock = r.sock.with(fn(s: udp.UdpConn?) -> udp.UdpConn? { s }) ?? return
+  if to != "" { let _ = sock.write_to(data, to).ignore_err("it is sent again") }
+}
+
 /// No more sessions, and nothing of it is touched any more: after a fault its state is lost.
 pub fn (r: Relay) stop() uses sync { r.off.set(true) }
 
 pub fn (r: Relay) end(id: Bytes) uses sync {
   if r.off.get() { return }
-  r.state.with(fn(var s: RelayState) { s.end(id.to_hex()) })
+  match r.state.with(fn(var s: RelayState) -> Chan[(Bytes, Str)]? {
+    let own = s.own_of(id.to_hex())
+    s.end(id.to_hex())
+    own
+  }) {
+    Some(c) => c.close()
+    None => {}
+  }
 }
 
 /// Passes packets on until the socket is closed.
 pub fn (r: Relay) run(clock: Clock, sock: udp.UdpConn) uses (clock, net, sync) {
+  r.sock.with(fn(var s: udp.UdpConn?) { s = Some(sock) })
   var errors = 0
   while !r.off.get() && errors < 100 {
     let (b, from) = sock.read_from(2048) ?? _ => {
@@ -150,8 +188,21 @@ pub fn (r: Relay) run(clock: Clock, sock: udp.UdpConn) uses (clock, net, sync) {
       continue
     }
     errors = 0
+    if !b.is_empty() && Int(b[0]) == R_OWN {
+      match r.state.with(fn(s: RelayState) -> Chan[(Bytes, Str)]? { s.own_of(s.computers.get(from)?) }) {
+        // Full: it is lost, and sent again.
+        Some(c) => { let _ = c.try_send((b, from)) }
+        None => {}
+      }
+      continue
+    }
     match r.state.with(fn(var s: RelayState) -> Out? { s.receive(b, from) }) {
-      Some(o) => { let _ = sock.write_to(o.data, o.to).ignore_err("it is sent again") }
+      Some(o) => if o.to != "" { let _ = sock.write_to(o.data, o.to).ignore_err("it is sent again") } else {
+        match r.state.with(fn(s: RelayState) -> Chan[(Bytes, Str)]? { s.own_of(s.pages.get(from)?) }) {
+          Some(c) => { let _ = c.try_send((o.data, from)) }
+          None => {}
+        }
+      }
       None => {}
     }
   }
