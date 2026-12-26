@@ -388,9 +388,13 @@ far below the 100 ms that count as a stall. Now:
   off in an Interactive job with a quiet screen, 22 ms with a video in an ordinary process).
   The daemon writes it into the spare bits of the rectangle's flags (bit 2 says so, bits 8 to 31 are ms). noVNC reads the two lowest bits,
   so an older page does not mind.
-- The page keeps the trips of the last 30 s. The quickest is the measure, as the clocks
-  differ. Each picture is held until the same time after it was made, as long as 99% of
-  them take, 160 ms at most. That grows by 3 ms a picture at most and shrinks by 0.1. It was
+- The page keeps the trips of the last 60 s. The quickest is the measure, as the clocks
+  differ. Each picture is held until the same time after it was made, as long as the slowest
+  of them took, 70 ms at least and 160 at most (and a few for the decoder). It was 99% of
+  30 s: the one in a hundred that came later was a pause every 20 s or so. In Chrome, 75 s of
+  30 pictures a second with Wi-Fi rests of 30 to 90 ms: 3.2 pauses a minute (over 25 ms)
+  before, 0.8 after; held 61 ms before, 165 after. The panel counts them ("Pauses seen").
+- The hold grows by 3 ms a picture at most and shrinks by 0.1. Before that it was
   10 s, 98%, 80 ms and 1 ms: on a rough line the hold went up and down all the time, and each
   change is an uneven step. A higher limit alone changed nothing (simulated, 30 pictures a
   second: 5.5% of the steps off with 80 ms, 5.8% with 160, 1.9% with all of it).

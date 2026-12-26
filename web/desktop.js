@@ -414,10 +414,14 @@ const socketTo = (more) => {
 // An even pace for what plays there. Pictures come unevenly over the internet, and
 // drawn as they come a video jumps. While pictures follow each other and nobody uses
 // the keyboard, a button or the wheel, each is held until the same time after it was
-// made (desktop_video.xo writes that), as long as nearly all of them take.
+// made (desktop_video.xo writes that), as long as the latest of the last minute took:
+// one in a hundred that comes later is a pause to see every few seconds.
 const EVEN = 'hxo-desktop-even';
 try { $('even').setAttribute('aria-checked', String(localStorage.getItem(EVEN) !== '0')); } catch { /* no storage */ }
 const HOLD_MOST = 160;
+const HOLD_LEAST = 70;
+// A picture this much later than it should follow the one before is seen as a pause.
+const PAUSE = 25;
 // How far a picture may be from its time, in refreshes, before the beat is found anew.
 const SLACK = 0.75;
 
@@ -501,7 +505,7 @@ class Beat {
 
 class Pace {
   constructor(show) {
-    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [], out: null, takes: [], lead: 10 });
+    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [], out: null, takes: [], lead: 10, pauses: [] });
     this.beat = new Beat((plan, at) => this.drawn(plan, at));
   }
 
@@ -535,15 +539,16 @@ class Pace {
       let trip = now - made - this.base;
       trip -= Math.round(trip / 0x1000000) * 0x1000000;
       this.trips.push([now, trip]);
-      while (this.trips.length > 1800 || this.trips[0][0] < now - 30000) this.trips.shift();
+      while (this.trips[0][0] < now - 60000) this.trips.shift();
       this.times.push(now);
       while (this.times[0] < now - 1000) this.times.shift();
-      const sorted = this.trips.map((x) => x[1]).sort((a, b) => a - b);
-      const late = trip - sorted[0];
+      let [least, most] = [trip, trip];
+      for (const [, x] of this.trips) { if (x < least) least = x; if (x > most) most = x; }
+      const late = trip - least;
       const plays = isOn('even') && !document.hidden && this.times.length >= 15 && now - this.usedAt > 1000;
       // Out of here before its time: for the decoder, and as `Beat.want` can be earlier.
       const early = this.lead + SLACK * this.beat.period;
-      const want = plays ? Math.min(HOLD_MOST, sorted[Math.floor(sorted.length * 0.99)] - sorted[0] + 2) + early : 0;
+      const want = plays ? Math.min(HOLD_MOST, Math.max(HOLD_LEAST, most - least + 2)) + early : 0;
       // A step at a time, or the change itself would be a jump; and hardly back, as each
       // change moves pictures to another refresh and the next rough moment comes.
       this.hold += Math.max(-0.1, Math.min(3, want - this.hold));
@@ -593,6 +598,9 @@ class Pace {
     if (gap > 0 && gap <= 200) {
       keep(this.came, Math.abs(x.now - l.now - gap));
       keep(this.shown, Math.abs(at - l.at - gap));
+      const over = at - l.at - gap;
+      // Late on the way, or held up here.
+      if (over > PAUSE && x.due >= 0) this.pauses.push({ ms: Math.round(over), way: x.now - l.now - gap > over / 2 });
     }
     if (this.out !== x) return;
     this.out = null;
@@ -1255,12 +1263,13 @@ toggle('detail', (on) => {
 $('detail').setAttribute('aria-checked', String(picture.full));
 toggle('even', (on) => {
   try { localStorage.setItem(EVEN, on ? '1' : '0'); } catch { /* no storage */ }
-  Object.assign(timing.ws.pace, { came: [], shown: [] });
+  Object.assign(timing.ws.pace, { came: [], shown: [], pauses: [] });
 });
 // Counted anew, to compare with and without.
 function countAnew() {
   Object.assign(timing, { began: Date.now(), stalls: [], stall: null, all: [], hub: [], pauses: 0 });
   timing.ws.won = [0, 0, 0];
+  if (timing.ws.pace) timing.ws.pace.pauses = [];
 }
 toggle('twice', (on) => {
   try { localStorage.setItem(TWICE, on ? '1' : '0'); } catch { /* no storage */ }
@@ -1428,6 +1437,11 @@ function showTimes() {
   if (p?.shown.length > 20) {
     rows.push(['Pictures', `${p.times.filter((x) => x > performance.now() - 1000).length}/s`]);
     rows.push(['\u00a0\u00a0came uneven by', ms(middle(p.came, 0.95))], ['\u00a0\u00a0seen uneven by', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
+    const worst = (l) => `${l.length}, max ${ms(Math.max(...l.map((x) => x.ms)))}`;
+    const [way, here] = [p.pauses.filter((x) => x.way), p.pauses.filter((x) => !x.way)];
+    rows.push(['Pauses seen', p.pauses.length ? '' : '0']);
+    if (way.length) rows.push(['\u00a0\u00a0came late', worst(way)]);
+    if (here.length) rows.push(['\u00a0\u00a0this browser', worst(here)]);
     if (p.beat.steps.length > 10) rows.push(['This screen', `${Math.round(1000 / p.beat.period)} Hz`]);
   }
   if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
@@ -1458,7 +1472,7 @@ $('time').addEventListener('click', () => {
 $('copy-times').addEventListener('click', () => {
   const t = timing;
   const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
-  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, udp: !!t.ws.air, mended: t.ws.mend?.mended || 0, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), pauses_seen: t.ws.pace?.pauses || [], screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, udp: !!t.ws.air, mended: t.ws.mend?.mended || 0, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
   navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
   setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
 });
