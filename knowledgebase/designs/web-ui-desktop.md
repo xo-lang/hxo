@@ -33,16 +33,18 @@ licenses put on top. It must stay a module: noVNC awaits at its top level.
   exchange on and stores nothing.
 - A locked Mac has a second lock, its lock screen. With "Also unlock it with this
   password" ticked (off by default, only the tick is kept in the browser) the page types the
-  same password there, once, and forgets it. It asks first (`desktop_unlock.xo`): the helper
+  same password there and forgets it. It asks first (`desktop_unlock.xo`): the helper
   says yes only when the screen of the user it runs as is locked and the name signed in with
   is that user's, and the daemon asks it only after the sign-in. Without a yes, or in View
   only, nothing is typed: the password could go into any window. It travels as keys, as
   when it is typed by hand, so a hub could read it, as it could then; the sign-in itself is
   encrypted from the page to the VNC server. If the Mac is still locked 3 s later the page
-  says so and does not try again. The first key only brings the lock screen up; what came
-  right behind it seems to be lost (in one go, macOS logged no attempt at all). So a
-  Command+A goes first, 1.5 s later the question is asked again, and then the keys go one by
-  one, 40 ms apart. A key pressed by the person meanwhile ends it.
+  says so and does not try again. In one go, macOS
+  logged no attempt at all; key by key it works. It took 8 s from the sign-in, mostly our
+  own waiting, so the first try is quick (15 ms a key, right after the display has its size)
+  and only if the Mac is still locked there is a second, slow one: Command+A, 1.5 s, asked
+  again, 40 ms a key. Two at most: the password was taken a moment before by the same Mac. A
+  key pressed by the person meanwhile ends it.
 - What is dialled is always `127.0.0.1` and the configured port: a request
   cannot name another address.
 - An open connection ends when the setting is turned off in the running
@@ -362,6 +364,14 @@ each, 4 on the first of both.
 In use, a laptop on Wi-Fi to the same Mac, by the panel: 82 stalls in 14 minutes with one
 (5.9 a minute, 455 ms at most), 11 in 5 with two (2.2 a minute, 191 ms at most).
 
+## Keys
+
+A key goes as one message, down and up (`tapKeys` in `web/desktop.js`), and again with each
+repeat of the browser's. macOS repeats what is down for 225 ms by default, and with down and
+up in two messages a stall between them doubled letters. What it costs: a program there never
+sees a key held, so no menu of accents, and Space held to drag a canvas does not work.
+Shift, Control, Option and Command are held as before.
+
 ## An even pace for video
 
 `Pace` in `web/desktop.js`, through a hub only; "Even video" in the panel, on by default.
@@ -412,7 +422,7 @@ the refusals (off, foreign origin, no token), turning it off, and through a hub
 with a signed passkey: wrong challenges, and tickets that are missing, made up,
 old, used, or for another computer; the same for the key to a second connection.
 `desktop_lanes_test.xo`: the numbering. By hand in Chrome with a stand-in Mac, the lock
-screen: typed once when ticked and locked; not when open, not ticked, another user's or View
+screen: typed when ticked and locked, twice at most; not when open, not ticked, another user's or View
 only. By
 hand on 2026-12-24 in headless Chromium: picture, clicks, keys and View only
 against a stand-in server. In Chromium with a window, against macOS Screen

@@ -176,7 +176,36 @@ async function panelTests() {
   check('panels: asked no more than needed', asked.join(' '), '/ui/panels /ui/panels?machine=b /ui/panels?machine=b');
 }
 
-unsentTests().then(panelTests).then(() => {
+// The remote desktop: a key goes out once, as one message, also while a picture is held.
+async function desktopKeyTests() {
+  const desk = fs.readFileSync(path.join(__dirname, '..', 'web', 'desktop.js'), 'utf8');
+  const part = (from, to) => desk.slice(desk.indexOf(from), desk.indexOf(to, desk.indexOf(from)));
+  const b = { performance, queueMicrotask, setTimeout, clearTimeout, document: { hidden: false }, isOn: () => true, keep: () => {}, HOLD_MOST: 80 };
+  vm.createContext(b);
+  vm.runInContext(`${part('class Pace', 'class Lanes')}\n${part('function tapKeys', '\n}\n')}\n}\nthis.Pace = Pace; this.tapKeys = tapKeys;`, b);
+  const sent = [];
+  // As noVNC's: what is in the buffer goes with the next flush, and is dropped after the send.
+  class Sock {
+    constructor() { this.q = []; }
+    flush() { if (this.q.length) { send(this.q.join(' ')); this.q = []; } }
+  }
+  const sock = new Sock();
+  const pace = new b.Pace(() => { sock.q.push('next'); sock.flush(); });
+  const send = (m) => { if (m.includes('a')) pace.used(); sent.push(m); };
+  const rfb = { _sock: sock, sendKey(sym, code, down) { this._sock.q.push((down ? '+' : '-') + sym); this._sock.flush(); } };
+  b.tapKeys(rfb);
+  pace.queue.push({ data: 'picture', due: performance.now() + 1000, made: -1 });
+  rfb.sendKey('a', 'KeyA', true);
+  rfb.sendKey('a', 'KeyA', false);
+  await null;
+  check('desktop: a key once, then the held picture', sent.join(' | '), '+a -a | next');
+  sent.length = 0;
+  rfb.sendKey(0xffe1, 'ShiftLeft', true);
+  rfb.sendKey(0xffe1, 'ShiftLeft', false);
+  check('desktop: Shift is held', sent.length, 2);
+}
+
+unsentTests().then(panelTests).then(desktopKeyTests).then(() => {
   if (failed) { console.error(`web_test: ${failed} failed`); process.exit(1); }
   console.log('ok: web_test');
 });

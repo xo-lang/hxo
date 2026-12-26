@@ -434,7 +434,9 @@ class Pace {
   used() {
     this.usedAt = performance.now();
     this.hold = 0;
-    this.run(true);
+    // After this message is out: noVNC answers a picture at once, and would send what is
+    // still in its buffer, this key, a second time.
+    queueMicrotask(() => this.run(true));
   }
 
   take(data) {
@@ -610,6 +612,7 @@ function openScreen(ticket) {
   timeOver(ws);
   const mine = new RFB($('screen'), ws);
   alwaysAPointer(mine);
+  tapKeys(mine);
   rfb = mine;
   mine.scaleViewport = true;
   mine.viewOnly = isOn('view');
@@ -659,15 +662,15 @@ $('signin').addEventListener('submit', (ev) => {
 
 // The same password on the lock screen (desktop_unlock.xo), when the box is ticked:
 // once the picture has its size, the computer is asked whether this user's lock screen
-// is up, and only after a yes it is typed, once. Then, or after 15 s, it is forgotten.
+// is up, and only after a yes it is typed, twice at most. Then it is forgotten.
 // Only the tick is kept in the browser.
 const UNLOCK = 'hxo-desktop-unlock';
-const unlock = { user: '', pass: '', timer: 0, asked: false, woken: false, typed: false };
+const unlock = { user: '', pass: '', timer: 0, asked: false, woken: false, tries: 0 };
 try { $('unlock').checked = localStorage.getItem(UNLOCK) === '1'; } catch { /* no storage */ }
 
 function forget() {
   clearTimeout(unlock.timer);
-  Object.assign(unlock, { user: '', pass: '', asked: false, woken: false, typed: false });
+  Object.assign(unlock, { user: '', pass: '', asked: false, woken: false, tries: 0 });
 }
 
 function startUnlock() {
@@ -695,40 +698,52 @@ function askAgain(ms) {
 function lockSays(locked) {
   if (!unlock.user) return;
   clearTimeout(unlock.timer);
-  if (unlock.typed) {
-    // Asked again after the typing.
-    if (locked) say('Connected. That password did not unlock it.', true);
-    forget();
-    return;
-  }
-  if (!locked || !unlock.pass || !rfb || rfb.viewOnly) { forget(); return; }
-  if (!unlock.woken) {
-    // The first key only brings the lock screen up, which drops what comes with it.
+  if (unlock.tries === 2 && locked) say('Connected. That password did not unlock it.', true);
+  if (!locked || unlock.tries === 2 || !rfb || rfb.viewOnly) { forget(); return; }
+  // Quick at first. A lock screen that is only coming up drops what comes at once: then
+  // again, slowly. The computer has just taken this password, so it is not a wrong one.
+  if (unlock.tries === 1 && !unlock.woken) {
     unlock.woken = true;
     selectAll();
     askAgain(1500);
     return;
   }
-  const pass = unlock.pass;
-  unlock.pass = '';
-  unlock.typed = true;
+  const [begin, gap] = unlock.tries ? [100, 40] : [60, 15];
+  unlock.tries += 1;
   selectAll();
-  // Not in one go, and none after `forget`.
-  const left = [...pass];
+  // None after `forget`.
+  const left = [...unlock.pass];
+  if (unlock.tries === 2) unlock.pass = '';
   const step = () => {
     if (!rfb || rfb.viewOnly) { forget(); return; }
     if (left.length) {
       typeOne(left.shift());
-      unlock.timer = setTimeout(step, 40);
+      unlock.timer = setTimeout(step, gap);
     } else {
       rfb.sendKey(0xff0d, 'Enter');
-      askAgain(3000);
+      askAgain(unlock.tries === 2 ? 3000 : 1200);
     }
   };
-  unlock.timer = setTimeout(step, 100);
+  unlock.timer = setTimeout(step, begin);
 }
 // Who types there now does it themselves: the two must not mix.
 window.addEventListener('keydown', (ev) => { if (ev.isTrusted && unlock.asked) forget(); }, true);
+
+// A Mac repeats a key that is down for 225 ms, or 150 at its quickest. Down and up went
+// as two messages, so a stall between them doubled the letter. Now they go as one, at once;
+// a key that is held here goes again each time this browser repeats it. Shift, Control,
+// Option, Command and the like stay down as long as they are.
+function tapKeys(on) {
+  const send = on.sendKey.bind(on);
+  on.sendKey = (sym, code, down) => {
+    if ((sym >= 0xffe1 && sym <= 0xffee) || sym === 0xff7e || sym === 0xfe03) { send(sym, code, down); return; }
+    if (down === false) return;
+    const sock = on._sock;
+    sock.flush = () => {};
+    try { send(sym, code, true); } finally { delete sock.flush; }
+    send(sym, code, false);
+  };
+}
 
 // So that nothing typed there before stays in front.
 function selectAll() {
@@ -971,7 +986,7 @@ let changing = 0;
 function fitNews(state) {
   clearTimeout(changing);
   // A moment for the lock screen to be drawn anew.
-  if (unlock.pass && !unlock.asked && ['shown', 'failed'].includes(state)) { clearTimeout(unlock.timer); unlock.timer = setTimeout(askLocked, 700); }
+  if (unlock.pass && !unlock.asked && ['shown', 'failed'].includes(state)) { clearTimeout(unlock.timer); unlock.timer = setTimeout(askLocked, 150); }
   const busy = state === 'changing';
   $('busy').hidden = !busy;
   $('screen').classList.toggle('changing', busy);
