@@ -329,6 +329,9 @@ sound and keys together. Tried without gain: smaller pictures from the encoder (
 
 ## Two connections
 
+Where the hub has UDP, that takes the second one's place:
+[web-ui-desktop-udp.md](web-ui-desktop-udp.md).
+
 `desktop_lanes.xo` and `Lanes` in `web/desktop.js`, through a hub only; "Two connections" in
 the panel, on by default. Everything is numbered and sent over two WebSockets the whole way,
 and the first copy counts, in order. A browser opens a TCP connection for each: Fly's proxy

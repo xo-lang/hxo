@@ -312,6 +312,7 @@ function show(connected) {
   if (!picture.h264) $('display').hidden = true;
   if (!('AudioDecoder' in window)) $('audio').hidden = true;
   $('twice').hidden = $('even').hidden = !connected || !canPair;
+  $('udp').hidden = !connected || !timing.ws?.udp;
   fitNews('');
   if (connected && !$('display').hidden && isOn('display')) fitDisplay(); else $('zoom').hidden = true;
 }
@@ -402,6 +403,8 @@ async function connect() {
 const TWICE = 'hxo-desktop-two-connections';
 try { $('twice').setAttribute('aria-checked', String(localStorage.getItem(TWICE) !== '0')); } catch { /* no storage */ }
 let canPair = false;
+const UDP = 'hxo-desktop-udp';
+try { $('udp').setAttribute('aria-checked', String(localStorage.getItem(UDP) !== '0')); } catch { /* no storage */ }
 const socketTo = (more) => {
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/desktop/ws${where}${more}`);
   ws.binaryType = 'arraybuffer';
@@ -597,15 +600,62 @@ class Pace {
   }
 }
 
+// Messages out of packets of which some are lost (rtc/mend.xo): one missing part of
+// each group is made from the others and a spare one.
+class Mend {
+  constructor(done) {
+    Object.assign(this, { done, parts: new Map(), mended: 0 });
+  }
+
+  take(data, there) {
+    if (data.byteLength < 12) return;
+    const v = new DataView(data);
+    const [kind, n, i, len] = [v.getUint8(0), v.getUint32(1), v.getUint16(5), v.getUint32(7)];
+    if (n <= there) return;
+    let m = this.parts.get(n);
+    if (!m) {
+      for (const k of this.parts.keys()) if (k <= there) this.parts.delete(k);
+      const count = Math.ceil(len / 1089);
+      this.parts.set(n, m = { len, count, groups: Math.ceil(count / 8), got: new Map(), spare: new Map(), all: null });
+    }
+    if (m.all || len !== m.len) return;
+    const body = new Uint8Array(data, 11);
+    if (kind === 2 && i < m.count) m.got.set(i, body); else if (kind === 3 && i < m.groups) m.spare.set(i, body); else return;
+    this.mend(m, i % m.groups);
+    if (m.got.size < m.count) return;
+    m.all = new Uint8Array(m.len);
+    for (const [k, b] of m.got) m.all.set(b, k * 1089);
+    const { all } = m;
+    m.got = m.spare = m.all = new Map();
+    this.done(n, all.buffer);
+  }
+
+  mend(m, g) {
+    const spare = m.spare.get(g);
+    if (!spare) return;
+    let gone = -1;
+    for (let k = g; k < m.count; k += m.groups) if (!m.got.has(k)) { if (gone >= 0) return; gone = k; }
+    if (gone < 0) return;
+    const x = spare.slice(0, Math.min(1089, m.len - gone * 1089));
+    for (let k = g; k < m.count; k += m.groups) {
+      const b = m.got.get(k);
+      if (b) for (let j = Math.min(b.length, x.length) - 1; j >= 0; j -= 1) x[j] ^= b[j];
+    }
+    m.got.set(gone, x);
+    this.mended += 1;
+  }
+}
+
 class Lanes extends EventTarget {
   constructor(first) {
     super();
-    Object.assign(this, { first, second: null, key: '', on: isOn('twice'), wait: 1000, retry: 0, paused: false, sent: 0, there: 0, early: new Map(), won: [0, 0], binaryType: 'arraybuffer', protocol: '', onopen: null, onmessage: null, onerror: null, onclose: null });
+    Object.assign(this, { first, second: null, key: '', on: isOn('twice'), wait: 1000, retry: 0, paused: false, sent: 0, there: 0, early: new Map(), won: [0, 0, 0], udp: false, peer: null, air: null, airWait: 5000, airRetry: 0, mend: null, binaryType: 'arraybuffer', protocol: '', onopen: null, onmessage: null, onerror: null, onclose: null });
     this.pace = new Pace((data) => this.say(data));
     first.addEventListener('open', () => this.tell(new Event('open')));
     first.addEventListener('error', () => this.tell(new Event('error')));
     first.addEventListener('message', (ev) => this.heard(ev.data, 0));
     first.addEventListener('close', (ev) => {
+      this.land();
       this.pair(false);
       this.pace.run(true);
       this.tell(new CloseEvent('close', { code: ev.code, reason: ev.reason, wasClean: ev.wasClean }));
@@ -623,7 +673,7 @@ class Lanes extends EventTarget {
       // The hub's own words, not numbered: the key, and its answers to pings.
       let m = {};
       try { m = JSON.parse(data); } catch { /* not ours */ }
-      if (m.type === 'pair') { this.key = m.key; this.pair(this.on); } else this.say(data);
+      if (m.type === 'pair') { this.key = m.key; this.udp = m.udp === true && 'RTCPeerConnection' in window; this.pair(this.on); this.fly(); } else this.say(data);
       return;
     }
     const v = new DataView(data);
@@ -636,7 +686,7 @@ class Lanes extends EventTarget {
       const next = this.early.get(this.there);
       this.early.delete(this.there);
       // Text is no part of the picture: the times of the line are told in it.
-      if (typeof next === 'string') this.say(next); else this.pace.take(next);
+      if (typeof next !== 'string') this.pace.take(next); else if (next.startsWith('{"type":"answer"')) this.answered(JSON.parse(next).sdp); else this.say(next);
     }
   }
 
@@ -667,6 +717,59 @@ class Lanes extends EventTarget {
   both(data) {
     this.first.send(data);
     if (this.second?.readyState === 1) this.second.send(data);
+    // What is long is no key or pointer, and may wait.
+    if (typeof data !== 'string' && this.air && data.byteLength < 1000) try { this.air.send(data); } catch { /* it is going */ }
+  }
+
+  /// Offers the computer a line over UDP through the hub (desktop_udp.xo), beside the first
+  /// connection and in place of the second one while it is open.
+  async fly() {
+    if (this.peer || !this.udp || !isOn('udp') || this.first.readyState !== 1) return;
+    clearTimeout(this.airRetry);
+    const pc = this.peer = new RTCPeerConnection();
+    const line = pc.createDataChannel('desktop', { ordered: false });
+    line.binaryType = 'arraybuffer';
+    const mend = new Mend((n, data) => this.heard(data, 2));
+    const over = () => {
+      if (this.peer !== pc) return;
+      this.land();
+      this.airRetry = setTimeout(() => this.fly(), this.airWait);
+      this.airWait = Math.min(120000, this.airWait * 2);
+      this.pair(this.on);
+    };
+    const late = setTimeout(over, 10000);
+    line.onopen = () => {
+      clearTimeout(late);
+      if (this.peer !== pc) return;
+      Object.assign(this, { air: line, mend, airWait: 5000, paused: false });
+      this.unpair();
+      if (timing?.ws === this) timing.from = timing.n + 80;
+    };
+    line.onmessage = (ev) => mend.take(ev.data, this.there);
+    line.onclose = over;
+    pc.onconnectionstatechange = () => { if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) over(); };
+    try {
+      await pc.setLocalDescription();
+      if (this.peer === pc) this.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+    } catch { over(); }
+  }
+
+  answered(sdp) {
+    if (sdp && this.peer?.signalingState === 'have-local-offer') this.peer.setRemoteDescription({ type: 'answer', sdp }).catch(() => {});
+  }
+
+  land() {
+    clearTimeout(this.airRetry);
+    const pc = this.peer;
+    Object.assign(this, { peer: null, air: null, mend: null });
+    pc?.close();
+  }
+
+  unpair() {
+    clearTimeout(this.retry);
+    const ws = this.second;
+    this.second = null;
+    ws?.close();
   }
 
   /// Opens the second connection, and again when it is lost; or closes it.
@@ -675,12 +778,10 @@ class Lanes extends EventTarget {
     this.paused = false;
     clearTimeout(this.retry);
     if (!on) {
-      const ws = this.second;
-      this.second = null;
-      ws?.close();
+      this.unpair();
       return;
     }
-    if (this.second || !this.key || this.first.readyState !== 1) return;
+    if (this.second || this.air || !this.key || this.first.readyState !== 1) return;
     const ws = this.second = socketTo(`&second=${this.key}`);
     ws.addEventListener('open', () => {
       this.wait = 1000;
@@ -703,6 +804,7 @@ class Lanes extends EventTarget {
   }
 
   close(code, reason) {
+    this.land();
     this.pair(false);
     this.first.close(code, reason);
   }
@@ -1155,12 +1257,21 @@ toggle('even', (on) => {
   try { localStorage.setItem(EVEN, on ? '1' : '0'); } catch { /* no storage */ }
   Object.assign(timing.ws.pace, { came: [], shown: [] });
 });
+// Counted anew, to compare with and without.
+function countAnew() {
+  Object.assign(timing, { began: Date.now(), stalls: [], stall: null, all: [], hub: [], pauses: 0 });
+  timing.ws.won = [0, 0, 0];
+}
 toggle('twice', (on) => {
   try { localStorage.setItem(TWICE, on ? '1' : '0'); } catch { /* no storage */ }
   timing.ws.pair(on);
-  // Counted anew, to compare with and without.
-  Object.assign(timing, { began: Date.now(), stalls: [], stall: null, all: [], hub: [], pauses: 0 });
-  timing.ws.won = [0, 0];
+  countAnew();
+});
+toggle('udp', (on) => {
+  try { localStorage.setItem(UDP, on ? '1' : '0'); } catch { /* no storage */ }
+  timing.ws.airWait = 5000;
+  if (on) timing.ws.fly(); else { timing.ws.land(); timing.ws.pair(timing.ws.on); }
+  countAnew();
 });
 // How long the connection takes, and where it stands still (desktop_timing.xo).
 // Four times a second a question to the hub and one to the computer, on the
@@ -1319,6 +1430,10 @@ function showTimes() {
     if (p.beat.steps.length > 10) rows.push(['This screen', `${Math.round(1000 / p.beat.period)} Hz`]);
   }
   if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
+  if (t.ws.air) {
+    rows.push(['First by UDP', `${Math.round(100 * t.ws.won[2] / Math.max(1, t.ws.won[0] + t.ws.won[1] + t.ws.won[2]))}%`]);
+    if (t.ws.mend.mended) rows.push(['\u00a0\u00a0packets mended', String(t.ws.mend.mended)]);
+  }
   if (t.ws.paused) rows.push(['Second one', 'paused, line full']);
   const minutes = Math.max(1, Math.round((Date.now() - t.began) / 60000));
   rows.push([`Stalls in ${minutes} min`, String(t.stalls.length)]);
@@ -1342,7 +1457,7 @@ $('time').addEventListener('click', () => {
 $('copy-times').addEventListener('click', () => {
   const t = timing;
   const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
-  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, udp: !!t.ws.air, mended: t.ws.mend?.mended || 0, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
   navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
   setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
 });

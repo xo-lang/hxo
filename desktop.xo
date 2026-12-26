@@ -12,6 +12,7 @@ use github.com/xo-lang/ambient
 use std/http
 use std/json
 use std/websocket
+use github.com/xo-lang/hxo/rtc
 
 /// Always this computer: a browser cannot choose what is dialled.
 fn desktop_addr(port: Int) -> Str { "127.0.0.1:${port}" }
@@ -37,6 +38,8 @@ pub struct DesktopHub {
   /// The key to a second connection -> the computer's id and what the first one
   /// goes through, while that is open (desktop_lanes.xo, desktop_cross.xo).
   pairs: Mutex[Map[Str, (Str, Crossing)]]
+  /// For UDP beside them (desktop_udp.xo).
+  relay: rtc.Relay? = None
 }
 
 fn (d: DesktopHub) grant(rand: Rand, computer: Str, now_ms: Int) -> Str uses (rand, sync) {
@@ -105,7 +108,7 @@ pub fn serve_desktop_ws(clock: Clock[clock], conn: PageConn, vnc: Conn, screen: 
       }
       None => {}
     }
-    sc.spawn(fn() { conn.carry() })
+    sc.spawn(fn() { conn.carry(clock) })
     sc.spawn(fn() { answer_pings(clock, pings, picture, page, conn) })
     sc.spawn(fn() {
       var r = RfbReader{from: RfbFrom.Page(conn: conn, picture: picture, vnc: vnc, wants: wants, displays: displays, clipboard: clipboard, audio: audio, pings: pings, locks: locks, clock: clock)}
@@ -222,7 +225,7 @@ fn mount_desktop_own(os: Os, var r: http.Router, cur: fn() -> HxoConfig uses syn
     if code != 0 { return Ok(json_err(code, why)) }
     let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return Ok(json_err(503, "No VNC server answers on this computer."))
     Ok(websocket.upgrade(req, fn(conn) {
-      serve_desktop_ws(os.clock, page_conn(conn, false), vnc, find_screen_helper(os, display), fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
+      serve_desktop_ws(os.clock, page_conn(os.clock, conn, false), vnc, find_screen_helper(os, display), fn() -> Bool uses sync { stopping() || !cur().allow_remote_desktop })
     }))
   })
 }
@@ -281,9 +284,24 @@ fn mount_desktop_hub(os: Os, var r: http.Router, d: DesktopHub, stopping: fn() -
     let key = os.rand.bytes(32).to_hex()
     let cross = new_crossing()
     d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { m.put(key, (t.id, cross)) })
-    let hello = ambient.jobj([("type", ambient.jstr("pair")), ("key", ambient.jstr(key))]).encode()
-    let forget = fn() uses sync { d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { let _ = m.remove(key) }) }
-    let resp = relay_ws(os, h, t, req, "desktop_ws", [("pair", ambient.jstr(key))], stopping, "that computer did not open its screen", hello, forget, Some(cross))
+    let way = match d.relay {
+      Some(r) => if t.desktop_udp { r.open(os.rand) } else { None }
+      None => None
+    }
+    let hello = ambient.jobj([("type", ambient.jstr("pair")), ("key", ambient.jstr(key)), ("udp", json.Value.Bool(way.is_some()))]).encode()
+    let forget = fn() uses sync {
+      d.pairs.with(fn(var m: Map[Str, (Str, Crossing)]) { let _ = m.remove(key) })
+      match (d.relay, way) {
+        (Some(r), Some(w)) => r.end(w.id)
+        _ => {}
+      }
+    }
+    var fields = [("pair", ambient.jstr(key))]
+    match way {
+      Some(w) => { for f in relay_fields(w) { fields.push(f) } }
+      None => {}
+    }
+    let resp = relay_ws(os, h, t, req, "desktop_ws", fields, stopping, "that computer did not open its screen", hello, forget, Some(cross))
     if resp.status >= 400 { forget() }
     Ok(resp)
   })

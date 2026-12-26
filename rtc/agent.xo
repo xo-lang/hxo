@@ -1,0 +1,118 @@
+// One side of ICE (RFC 8445), the controlled one: it answers the browser's
+// checks, makes its own, and sends to the pair the browser chose. No sockets
+// or clock here: datagrams and the time go in, datagrams come out.
+
+struct Out {
+  to: Str
+  data: Bytes
+}
+
+struct Check {
+  id: Bytes
+  to: Str
+  sent_ms: Int
+}
+
+struct Peer {
+  addr: Str
+  /// A check of ours was answered.
+  answered: Bool = false
+  /// The browser chose it (USE-CANDIDATE).
+  chosen: Bool = false
+  tries: Int = 0
+  next_ms: Int = 0
+}
+
+struct Agent {
+  ufrag: Str
+  pwd: Str
+  peer_ufrag: Str
+  peer_pwd: Str
+  tie: Bytes
+  peers: List[Peer] = []
+  checks: List[Check] = []
+  selected: Str? = None
+  /// When the browser last answered: 30 s without is the end (RFC 7675).
+  heard_ms: Int = 0
+  /// The round trip of the latest check.
+  round_ms: Int = 50
+  /// Checks refused: a wrong name, password or fingerprint.
+  refused: Int = 0
+}
+
+/// More addresses than a real browser has; a stranger cannot add one, as
+/// only a check with the right password does.
+const PEERS_MAX: Int = 32
+
+fn (var a: Agent) know(addr: Str) {
+  if a.peers.len() < PEERS_MAX && !a.peers.any(fn(p: Peer) -> Bool { p.addr == addr }) { a.peers.push(Peer{addr: addr}) }
+}
+
+fn (var a: Agent) choose() {
+  for p in a.peers { if p.chosen && p.answered { a.selected = Some(p.addr) } }
+}
+
+/// What to send for a STUN datagram from `from`.
+fn (var a: Agent) receive(data: Bytes, from: Str, now_ms: Int) -> List[Out] {
+  let m = parse_stun(data) ?? return []
+  if m.kind == BINDING {
+    let name = (m.attr(A_USERNAME) ?? b"").to_str_lossy()
+    if name != "${a.ufrag}:${a.peer_ufrag}" || !m.from_holder_of(a.pwd) {
+      a.refused = a.refused + 1
+      return []
+    }
+    if m.attr(A_CONTROLLED).is_some() {
+      // Both controlled: the browser must take the other role.
+      return [Out{to: from, data: write_stun(BINDING_ERR, m.id, [Attr{kind: A_ERROR, value: b"\x00\x00\x04\x57Role Conflict"}], a.pwd)}]
+    }
+    let mapped = xor_address(from) ?? return []
+    a.know(from)
+    for i in 0..a.peers.len() {
+      if a.peers[i].addr == from {
+        if m.attr(A_USE).is_some() { a.peers[i].chosen = true }
+        // A check of our own at once, the other way (7.3.1.4).
+        if !a.peers[i].answered { a.peers[i].next_ms = 0 }
+      }
+    }
+    a.choose()
+    return [Out{to: from, data: write_stun(BINDING_OK, m.id, [Attr{kind: A_XOR_ADDR, value: mapped}], a.pwd)}]
+  }
+  if m.kind == BINDING_OK && m.from_holder_of(a.peer_pwd) {
+    for c in a.checks {
+      // The answer must come from where the question went (7.2.5.2.1).
+      if c.id == m.id && c.to == from {
+        for i in 0..a.peers.len() { if a.peers[i].addr == from {
+          a.peers[i].answered = true
+          a.peers[i].tries = 0
+        } }
+        a.heard_ms = now_ms
+        a.round_ms = now_ms - c.sent_ms
+        a.choose()
+      }
+    }
+    a.checks = a.checks.filter(fn(c: Check) -> Bool { c.id != m.id })
+  }
+  []
+}
+
+/// The check that is due, if any, with `id` (12 random bytes): one at a time,
+/// as they are to be spread out (every 50 ms, 14.2).
+fn (var a: Agent) due(id: Bytes, now_ms: Int) -> Out? {
+  for i in 0..a.peers.len() {
+    let p = a.peers[i]
+    if p.next_ms > now_ms || (!p.answered && p.tries >= 7) { continue }
+    if a.selected.is_some() && a.selected != Some(p.addr) { continue }
+    a.peers[i].tries = p.tries + 1
+    a.peers[i].next_ms = now_ms + (if p.answered { 4000 } else { 250 << p.tries })
+    a.checks.push(Check{id: id, to: p.addr, sent_ms: now_ms})
+    if a.checks.len() > 64 { a.checks = a.checks[1..a.checks.len()] }
+    // A peer reflexive priority: type 110, one address, component 1.
+    let priority = (110 << 24) | (65535 << 8) | 255
+    return Some(Out{to: p.addr, data: write_stun(BINDING, id, [
+      Attr{kind: A_USERNAME, value: "${a.peer_ufrag}:${a.ufrag}".bytes()},
+      Attr{kind: A_PRIORITY, value: number(priority, 4)},
+      Attr{kind: A_CONTROLLED, value: a.tie},
+    ], a.peer_pwd)})
+  }
+  None
+}

@@ -312,7 +312,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, None, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, None, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -446,7 +446,7 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)}), fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)}), fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -529,7 +529,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, helper, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {
@@ -695,7 +695,7 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
     r.handle("GET /ws", fn(req) {
       Ok(websocket.upgrade(req, fn(conn) {
         let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
-        serve_desktop_ws(o.clock, page_conn(conn, false), vnc, helper, fn() -> Bool uses sync { false })
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false })
       }))
     })
     scope sc {

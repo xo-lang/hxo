@@ -9,15 +9,28 @@
 // A connection that fell behind leaves out what the page has by the other one.
 // The first one carries the desktop from its start and ends it; the second comes
 // and goes. A page or hub that does not know this has one plain connection.
+// A third way is UDP (desktop_udp.xo). While that does well, the first connection sends
+// only what the page does not have after LANE_PATIENCE.
+use std/json
 use std/websocket
+use github.com/xo-lang/hxo/rtc
 
 /// What may wait for the quicker connection before a writer waits.
 const LANE_MAX: Int = 262144
 /// Messages kept that came before one that is missing.
 const LANE_EARLY: Int = 4096
+/// And their bytes, more than a page with a full clipboard has on the way.
+const LANE_EARLY_BYTES: Int = 8388608
+/// What is kept for the page in all: beyond it a connection that is behind is given up.
+const LANE_LOG_BYTES: Int = 16777216
+
+/// How long the first connection leaves a message to UDP, in ms, at least.
+const LANE_PATIENCE: Int = 100
 
 struct Numbered {
   n: Int
+  /// When it was given to all of them, in ms.
+  at: Int = 0
   m: websocket.Message
 }
 
@@ -28,17 +41,26 @@ struct LaneState {
   /// All up to this one are at the page.
   there: Int = 0
   /// The next number each connection sends; 0: not open.
-  at: List[Int] = [1, 0]
+  at: List[Int] = [1, 0, 0]
+  /// UDP is open and the page answers there; how long the first one leaves it to that, in ms.
+  well: Bool = false
+  patience: Int = LANE_PATIENCE
+  /// Which line over UDP it is: an earlier one takes no more.
+  flown: Int = 0
   /// Which second connection it is: an earlier one takes no more.
   joined: Int = 0
   /// The next number of the page's, and those that came before it.
   want: Int = 1
   early: Map[Int, websocket.Message] = {}
+  early_bytes: Int = 0
+  /// All in the log.
+  bytes: Int = 0
   over: Bool = false
 }
 
 /// The page, over one plain connection or two numbered ones.
 pub struct PageConn {
+  clock: Clock
   first: websocket.WsConn
   second: Mutex[websocket.WsConn?]
   numbered: Bool
@@ -50,10 +72,12 @@ pub struct PageConn {
   gone: Chan[()]
   /// Full while messages are handed on, so that they stay in order.
   turn: Chan[()]
+  /// The page's offers of a line over UDP.
+  offers: Chan[Str]
 }
 
-pub fn page_conn(conn: websocket.WsConn, numbered: Bool) -> PageConn uses sync {
-  PageConn{first: conn, second: Mutex.new(None), numbered: numbered, state: Mutex.new(LaneState{}), came: Chan.new(256), wake: [Chan.new(1), Chan.new(1)], room: Chan.new(1), gone: Chan.new(1), turn: Chan.new(1)}
+pub fn page_conn(clock: Clock[clock], conn: websocket.WsConn, numbered: Bool) -> PageConn uses (clock, sync) {
+  PageConn{clock: clock, first: conn, second: Mutex.new(None), numbered: numbered, state: Mutex.new(LaneState{}), came: Chan.new(256), wake: [Chan.new(1), Chan.new(1), Chan.new(1)], room: Chan.new(1), gone: Chan.new(1), turn: Chan.new(1), offers: Chan.new(2)}
 }
 
 /// What waits for connection k, in bytes.
@@ -63,18 +87,20 @@ fn (s: LaneState) waiting(k: Int) -> Int {
   n
 }
 
-fn (var s: LaneState) put(m: websocket.Message) {
-  s.log.push(Numbered{n: s.next, m: m})
+fn (var s: LaneState) put(m: websocket.Message, now_ms: Int) {
+  s.bytes = s.bytes + m.data.len()
+  s.log.push(Numbered{n: s.next, at: now_ms, m: m})
   s.next = s.next + 1
 }
 
 /// The next message for connection k, if there is one.
-fn (var s: LaneState) take(k: Int) -> Numbered? {
+fn (var s: LaneState) take(k: Int, now_ms: Int) -> Numbered? {
   if s.at[k] == 0 { return None }
   if s.at[k] <= s.there { s.at[k] = s.there + 1 }
   var out: Numbered? = None
   for x in s.log {
     if x.n >= s.at[k] {
+      if k == 0 && s.well && now_ms - x.at < s.patience { break }
       out = Some(x)
       s.at[k] = x.n + 1
       break
@@ -84,12 +110,23 @@ fn (var s: LaneState) take(k: Int) -> Numbered? {
   out
 }
 
+/// Whether there is no room for more, whatever the quicker connection does. One beside the
+/// first that is far behind is given up for it: its task sees that, and closes it.
+fn (var s: LaneState) crowded() -> Bool {
+  if s.bytes <= LANE_LOG_BYTES { return false }
+  for k in 1..3 { if s.at[k] != 0 && s.waiting(k) > LANE_LOG_BYTES / 2 { s.at[k] = 0 } }
+  if s.at[2] == 0 { s.well = false }
+  s.trim()
+  s.bytes > LANE_LOG_BYTES
+}
+
 /// Forgets what the page has, and what every open connection has sent.
 fn (var s: LaneState) trim() {
   var gone = 0
   while gone < s.log.len() {
     let n = s.log[gone].n
     if n > s.there && s.at.any(fn(a: Int) -> Bool { a != 0 && a <= n }) { break }
+    s.bytes = s.bytes - s.log[gone].m.data.len()
     gone = gone + 1
   }
   if gone > 0 { s.log = s.log[gone..s.log.len()] }
@@ -105,15 +142,17 @@ fn (var s: LaneState) receive(b: Bytes) -> List[websocket.Message] {
     s.trim()
   }
   if n < s.want || s.early.contains(n) { return [] }
-  if s.early.len() >= LANE_EARLY {
+  if s.early.len() >= LANE_EARLY || s.early_bytes + b.len() > LANE_EARLY_BYTES {
     s.over = true
     return []
   }
+  s.early_bytes = s.early_bytes + b.len() - 9
   s.early.put(n, websocket.Message{kind: if b[0] == 1 { websocket.Kind.Text } else { websocket.Kind.Binary }, data: b[9..b.len()]})
   var out: List[websocket.Message] = []
   while true {
     let m = s.early.get(s.want) ?? break
     s.early.remove(s.want)
+    s.early_bytes = s.early_bytes - m.data.len()
     s.want = s.want + 1
     out.push(m)
   }
@@ -143,16 +182,18 @@ pub fn (c: PageConn) read() -> websocket.Message ! websocket.WsErr uses (net.dia
 /// Sends a message on what there is; waits while the quicker one is behind.
 pub fn (c: PageConn) write(m: websocket.Message) -> () ! websocket.WsErr uses (clock, net.dial, sync) {
   if !c.numbered { return c.first.write(m) }
+  let now = c.clock.now().unix_millis()
   while true {
     let (over, put) = c.state.with(fn(var s: LaneState) -> (Bool, Bool) {
       if s.over { return (true, false) }
       var least = s.waiting(0)
-      if s.at[1] != 0 {
-        let other = s.waiting(1)
+      for k in 1..3 {
+        if s.at[k] == 0 { continue }
+        let other = s.waiting(k)
         if other < least { least = other }
       }
-      if least > LANE_MAX { return (false, false) }
-      s.put(m)
+      if least > LANE_MAX || s.crowded() { return (false, false) }
+      s.put(m, now)
       (false, true)
     })
     if over { return Err(websocket.WsErr.Closed(code: 1000, reason: "")) }
@@ -183,6 +224,7 @@ pub fn (c: PageConn) close(code: Int, reason: Str) uses (net.dial, sync) {
   })
   if !was {
     c.gone.close()
+    c.offers.close()
     for w in c.wake { w.close() }
   }
   match c.second.with(fn(s: websocket.WsConn?) -> websocket.WsConn? { s }) {
@@ -193,9 +235,9 @@ pub fn (c: PageConn) close(code: Int, reason: Str) uses (net.dial, sync) {
 }
 
 /// Carries the first connection until it ends, and with it all.
-pub fn (c: PageConn) carry() uses (clock, net.dial, sync) {
+pub fn (c: PageConn) carry(clock: Clock) uses (clock, net.dial, sync) {
   if !c.numbered { return }
-  c.lane(0, 0, c.first)
+  c.lane(clock, 0, 0, c.first)
   c.close(1000, "")
 }
 
@@ -217,26 +259,27 @@ pub fn (c: PageConn) join(clock: Clock, conn: websocket.WsConn) uses (clock, net
     s.at[1] = s.there + 1
     (s.over, s.joined)
   })
-  if !over { c.lane(1, id, conn) }
+  if !over { c.lane(clock, 1, id, conn) }
   conn.close(1000, "").ignore_err("closed already")
 }
 
 /// Reads and writes connection k until it ends.
-fn (c: PageConn) lane(k: Int, id: Int, conn: websocket.WsConn) uses (clock, net.dial, sync) {
+fn (c: PageConn) lane(clock: Clock, k: Int, id: Int, conn: websocket.WsConn) uses (clock, net.dial, sync) {
   let on = Atomic.new(true)
   scope sc {
     sc.spawn(fn() {
       while on.get() {
-        match c.state.with(fn(var s: LaneState) -> Numbered? { if k == 1 && s.joined != id { None } else { s.take(k) } }) {
+        let now = clock.now().unix_millis()
+        match c.state.with(fn(var s: LaneState) -> Numbered? { if k == 1 && s.joined != id { None } else { s.take(k, now) } }) {
           Some(x) => {
             if conn.write(websocket.Message{kind: websocket.Kind.Binary, data: x.framed()}).is_err() { break }
             let _ = c.room.try_send(())
           }
           None => {
-            if c.state.with(fn(s: LaneState) -> Bool { s.over }) { break }
+            if c.state.with(fn(s: LaneState) -> Bool { s.over || s.at[k] == 0 }) { break }
             select {
               _ = c.wake[k].recv() => {}
-              after 250ms => {}
+              after (if k == 0 && c.state.with(fn(s: LaneState) -> Bool { s.well }) { 10ms } else { 250ms }) => {}
             }
           }
         }
@@ -247,13 +290,7 @@ fn (c: PageConn) lane(k: Int, id: Int, conn: websocket.WsConn) uses (clock, net.
     while true {
       let m = conn.read() ?? _ => break
       if m.kind != websocket.Kind.Binary { continue }
-      c.turn.send(())
-      for x in c.state.with(fn(var s: LaneState) -> List[websocket.Message] { s.receive(m.data) }) {
-        while !c.came.try_send(x) && !c.state.with(fn(s: LaneState) -> Bool { s.over }) {
-          select { after 1ms => {} }
-        }
-      }
-      let _ = c.turn.recv()
+      c.took(m.data)
       if c.state.with(fn(s: LaneState) -> Bool { s.over }) { break }
     }
     on.set(false)
@@ -264,5 +301,101 @@ fn (c: PageConn) lane(k: Int, id: Int, conn: websocket.WsConn) uses (clock, net.
       s.trim()
     })
     let _ = c.wake[k].try_send(())
+  }
+}
+
+/// There is no line over UDP any more.
+fn (c: PageConn) grounded() uses sync {
+  c.state.with(fn(var s: LaneState) {
+    s.at[2] = 0
+    s.well = false
+    s.trim()
+  })
+  let _ = c.wake[0].try_send(())
+}
+
+/// Hands on what a message of the page's brings, in order.
+fn (c: PageConn) took(b: Bytes) uses (clock, sync) {
+  c.turn.send(())
+  for x in c.state.with(fn(var s: LaneState) -> List[websocket.Message] { s.receive(b) }) {
+    if x.kind == websocket.Kind.Text {
+      match offer_msg(x.data) {
+        Some(sdp) => {
+          let _ = c.offers.try_send(sdp)
+          continue
+        }
+        None => {}
+      }
+    }
+    while !c.came.try_send(x) && !c.state.with(fn(s: LaneState) -> Bool { s.over }) {
+      select { after 1ms => {} }
+    }
+  }
+  let _ = c.turn.recv()
+}
+
+struct SdpMsg {
+  kind as "type": Str = ""
+  sdp: Str = ""
+} derive Json
+
+fn offer_msg(data: Bytes) -> Str? {
+  // Others are looked at where they are read.
+  if data.len() < 20 { return None }
+  match json.decode[SdpMsg](data) {
+    Ok(m) => if m.kind == "offer" && m.sdp != "" { Some(m.sdp) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Carries a line until it ends, beside the connections.
+fn (c: PageConn) fly(clock: Clock, l: rtc.Line) uses (clock, net, net.dial, sync) {
+  let id = c.state.with(fn(var s: LaneState) -> Int {
+    s.flown = s.flown + 1
+    s.at[2] = s.there + 1
+    s.flown
+  })
+  scope sc {
+    sc.spawn(fn() {
+      while true {
+        let m = l.came.recv() ?? break
+        if !m.text { c.took(m.data) }
+      }
+    })
+    while true {
+      let now = clock.now().unix_millis()
+      let (over, room, well, round) = l.state(now)
+      if over { break }
+      let (ended, x) = c.state.with(fn(var s: LaneState) -> (Bool, Numbered?) {
+        // xo:allow XO0804 `id` is this line's own and never changes
+        if s.flown != id || s.at[2] == 0 { return (true, None) }
+        s.well = well
+        // The answer to a message takes a round trip, and one lost here is mended or sent again.
+        s.patience = if round * 2 > LANE_PATIENCE { round * 2 } else { LANE_PATIENCE }
+        (s.over, if room { s.take(2, now) } else { None })
+      })
+      if ended { break }
+      match x {
+        Some(x) => {
+          if !l.send_loose(clock, rtc.mend_parts(x.n, x.framed())) { break }
+          let _ = c.room.try_send(())
+        }
+        None => {
+          select {
+            _ = c.wake[2].recv() => {}
+            after (if room { 50ms } else { 2ms }) => {}
+          }
+        }
+      }
+    }
+    c.state.with(fn(var s: LaneState) {
+      // xo:allow XO0804 `id` is this line's own and never changes
+      if s.flown != id { return }
+      s.at[2] = 0
+      s.well = false
+      s.trim()
+    })
+    let _ = c.wake[0].try_send(())
+    l.close()
   }
 }

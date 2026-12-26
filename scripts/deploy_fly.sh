@@ -7,6 +7,9 @@
 # The first run for an app also sets it up: the app, a 1 GB volume for the
 # hub's state (/data), and its access token (the HXO_TOKEN secret, kept here
 # in ~/.hxo/fly-hub-token). Needs flyctl, logged in (flyctl auth login).
+#
+# An app with an IPv4 address of its own (flyctl ips allocate-v4, billed by Fly) also
+# gets UDP for remote desktops (knowledgebase/designs/web-ui-desktop-udp.md).
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -45,13 +48,26 @@ if ! flyctl secrets list --app "$APP" 2>/dev/null | grep -q HXO_TOKEN; then
 fi
 
 echo "Building hxo for linux/amd64 with $XO_BIN..."
-trap 'rm -f "$DIR/hxo"' EXIT
+trap 'rm -f "$DIR/hxo" "$DIR/.udp.toml"' EXIT
 HXO_VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
 XO_VER="$("$XO_BIN" version | head -1)"
 (cd "$ROOT" && "$XO_BIN" build --targets=linux/amd64 --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$(date -u +%Y%m%d%H%M%S)" -o "$DIR/hxo" .)
 
 echo "Deploying $APP..."
-(cd "$DIR" && flyctl deploy --app "$APP" --ha=false --remote-only)
+# UDP for remote desktops needs an IPv4 address of the app's own: with one it is on.
+CONFIG=fly.toml
+UDP_PORT=3478
+IP="$(flyctl ips list --app "$APP" --json | python3 -c 'import json, sys
+print(next((i["Address"] for i in json.load(sys.stdin) if i.get("Type") == "v4"), ""))' 2>/dev/null || true)"
+if [ -n "$IP" ]; then
+  CONFIG=.udp.toml
+  { sed "s/^\[env\]/&\\
+  HXO_UDP = \"fly-global-services:$UDP_PORT,$IP:$UDP_PORT\"/" "$DIR/fly.toml"
+    printf '\n[[services]]\n  internal_port = %s\n  protocol = "udp"\n\n  [[services.ports]]\n    port = %s\n' "$UDP_PORT" "$UDP_PORT"
+  } > "$DIR/$CONFIG"
+  echo "UDP for remote desktops: $IP:$UDP_PORT"
+fi
+(cd "$DIR" && flyctl deploy --app "$APP" --config "$CONFIG" --ha=false --remote-only)
 # One hub machine: a second would split computers and sessions between two
 # volumes (and the second refuses to start).
 flyctl scale count 1 --app "$APP" --yes >/dev/null

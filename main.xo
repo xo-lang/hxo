@@ -841,7 +841,7 @@ fn run_with_runtime(
   profile_layers: List[ambient.ProfileLayer],
   ext_plugins: List[ambient.StdioPluginConfig],
   ext_mcps: List[McpSpec],
-  body: fn(ambient.Ambient, SessionStore, ProfileController, Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync),
+  body: fn(ambient.Ambient, SessionStore, ProfileController, Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net),
   ext_hooks: List[HookRule] = [],
   wake_jobs: Chan[WorkJob]? = None,
   ext_os_bridge: OsBridge? = None,
@@ -850,7 +850,7 @@ fn run_with_runtime(
   /// A connected terminal with `mcp_servers: daemon`: the daemon's URL (with
   /// its token), whose copy of each matching stdio server it uses (mcp_broker.xo).
   mcp_broker_base: Str = "",
-) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   let rt = ambient.new_ambient({"mode": init_mode})
   let st = new_session_store(cfg.state_dir, cfg.bus_dir)
   st.set_host_tag("${os.proc.pid()}")
@@ -1167,7 +1167,7 @@ fn finish_session_worktree(os: Os, wt_opt: WorktreeHandle?) uses (proc, stdio) {
   }
 }
 
-fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   let cli = parse_cli(os.fs, args)
   if refuse_bad_flags(os, cli) { return 2 }
   if !start_gate(os, cli.cfg.workspace, cli.trust, false) { return 1 }
@@ -1197,7 +1197,7 @@ fn cmd_run(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.l
   let json_mode = cli.json_out
   let home_dir = env_home(os.env) ?? ""
   let ext_hooks = resolve_profile_hooks(os.fs, cfg.workspace, cli.profile_paths, home_dir)
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, _ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
     var run_cfg = read_cfg_box(cfg_box)
     let sid = if req_sid != "" {
       let resolved = resolve_resume_target(os.fs, cfg.state_dir, req_sid)
@@ -4077,7 +4077,7 @@ fn cli_default_palette() -> tui.CliPalette {
   }
 }
 
-fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   let cli = parse_cli(os.fs, args)
   if refuse_bad_flags(os, cli) { return 2 }
   if !start_gate(os, cli.cfg.workspace, cli.trust, true, !cli.no_tui) { return 1 }
@@ -4186,7 +4186,7 @@ fn cmd_chat(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.
   let chat_os_bridge = new_os_bridge()
   let embedded_token = new_server_token(os)
   let rc_connected: Mutex[(Str, Str)] = Mutex.new(("", ""))
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
     st.set_interactive_questions(true)
     st.set_ask_async(cfg.ask_user_mode == "async")
     let will_tui = tty_ok && tui_plugin_enabled(rt)
@@ -4841,7 +4841,7 @@ fn cmd_daemon_control(os: Os, sub: Str, args: List[Str]) -> Int uses (clock, env
 /// `hxo daemon` (this computer's server; may publish to one hub with --hub)
 /// and `hxo hub` (`is_hub`: computers connect to it, approved in a browser; it
 /// connects to no hub, so hubs never chain).
-fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   let role = if is_hub { "hub" } else { "daemon" }
   if is_hub && args.len() > 0 && (args[0] == "install" || args[0] == "uninstall") {
     os.stdio.eprintln("hxo hub: install is for this computer's daemon (hxo daemon install); run a hub on a server, such as deploy/fly")
@@ -4971,7 +4971,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   let daemon_bridge = new_os_bridge()
   let watch_flag = Atomic.new(cli.watch_inbox)
   let daemon_mcp = new_mcp_manager()
-  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+  run_with_runtime(os, cfg, mode, layers, ext_plugins, ext_mcps, fn(rt: ambient.Ambient, st: SessionStore, ctrl: ProfileController, cfg_box: Mutex[HxoConfig]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
     // Host files name this process a daemon (session_wake_waits).
     st.set_host_kind("daemon")
     // One daemon per folder: on 2026-12-19 a relaunch left a second daemon
@@ -5003,7 +5003,11 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
     }
     let local_cname = if cfg.computer_name.trim() != "" { cfg.computer_name.trim() } else { computer_name(os) }
     let term_mgr = new_terminal_manager(cfg.workspace, local_cname, path.join(hxo_dir, "daemon.log"), if is_hub || !term_host_wanted(os) { "" } else { canonicalize_path(os.fs, hxo_dir) })
-    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub, if is_hub { None } else { Some(daemon_mcp) }, mcp_cat_file, if is_hub { None } else { Some(mcp_link) }, if is_hub { None } else { Some(term_mgr) })
+    let udp_relay = if is_hub { start_udp_relay(os) } else { None }
+    let r = build_daemon_router(os, rt, st, cfg, jobs, Some(ctrl), Some(cfg_box), None, Some(waker_alive), Some(daemon_bridge), Some(watch_flag), token, Some(stopper), public, Some(thub), Some(rc_connected), if is_hub { None } else { Some(rc_target_box) }, Some(rc_kick), is_hub, if is_hub { None } else { Some(daemon_mcp) }, mcp_cat_file, if is_hub { None } else { Some(mcp_link) }, if is_hub { None } else { Some(term_mgr) }, match udp_relay {
+      Some((x, _)) => Some(x)
+      None => None
+    })
     // The usual port when it is free; else any, on this machine (a port
     // asked for with --addr must be the one).
     let ln = match os.net.listen(addr) {
@@ -5120,8 +5124,19 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
         Some(c) => { srv = srv.with_tls([c]) }
         None => {}
       }
+      match udp_relay {
+        Some((x, sock)) => { wsc.spawn(fn() { run_udp_relay(os, x, sock) }) }
+        None => {}
+      }
       let _ = srv.serve().ignore_err("hxo daemon stop")
       waker_alive.set(false)
+      match udp_relay {
+        Some((x, sock)) => {
+          x.stop()
+          sock.close()
+        }
+        None => {}
+      }
       tunnel_goodbye(os, rc_connected)
       jobs.close()
     }
@@ -5129,7 +5144,7 @@ fn cmd_daemon(os: Os, args: List[Str], is_hub: Bool = false) -> Int uses (clock,
   }, ext_hooks, Some(jobs), Some(daemon_bridge), Some(daemon_mcp))
 }
 
-fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+fn cmd_plugins(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   let cli = parse_cli(os.fs, args)
   if refuse_bad_flags(os, cli) { return 2 }
   let (cfg, mode, layers, ext_plugins, ext_mcps) = match resolve_cli_and_profiles(os, cli) {
@@ -5858,11 +5873,11 @@ fn cmd_plugin(os: Os, args: List[Str]) -> Int uses (clock, env, fs, proc, stdio)
   2
 }
 
-pub fn main(os: Os) -> ExitCode uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+pub fn main(os: Os) -> ExitCode uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   ExitCode(hxo_main(os))
 }
 
-fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync) {
+fn hxo_main(os: Os) -> Int uses (clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync, net) {
   let args = os.env.args()
   if args.is_empty() {
     return cmd_chat(os, [])

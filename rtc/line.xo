@@ -1,0 +1,261 @@
+// A line straight to a browser on this network: a WebRTC data channel, for a
+// caller that has the browser's offer (SDP) from a page it trusts and gives it
+// the answer. Only who has the offer's passwords and certificate gets through.
+use std/crypto
+use std/udp
+use std/x509
+
+struct Side {
+  agent: Agent
+  dtls: Dtls
+  sctp: Sctp
+}
+
+pub struct Line {
+  /// For the browser.
+  pub answer: Str
+  /// What the page sends; closed when the line is over.
+  pub came: Chan[Message]
+  /// Gets one when the page's channel is open.
+  pub opened: Chan[()]
+  sock: udp.UdpConn
+  side: Mutex[Side]
+  /// Through a hub's relay, not to the page itself.
+  way: RelayWay?
+}
+
+fn sdp_value(sdp: List[Str], name: Str) -> Str {
+  for l in sdp { if l.starts_with("a=${name}:") { return l[name.len() + 3..l.len()] } }
+  ""
+}
+
+/// The most of a message a browser takes (its a=max-message-size).
+const PIECE: Int = 200000
+/// `send` waits while this much is not on its way yet: what is newer is better.
+const QUEUE_MAX: Int = 262144
+
+/// A line for this offer, on this computer's address in its network.
+pub fn new_line(net: Net, clock: Clock, rand: Rand, offer: Str, way: RelayWay? = None) -> Line ! Str uses (net.dial, net.listen, clock, rand, sync) {
+  let sdp = offer.split("\n").map(fn(l: Str) -> Str { l.trim() })
+  let (ufrag, pwd, print) = (sdp_value(sdp, "ice-ufrag"), sdp_value(sdp, "ice-pwd"), sdp_value(sdp, "fingerprint"))
+  let (alg, theirs) = print.cut(" ") ?? ("", "")
+  let peer = Bytes.from_hex(theirs.replace(":", "")) ?? b""
+  if ufrag.len() < 4 || pwd.len() < 22 || alg.to_lower() != "sha-256" || peer.len() != 32 { return Err("an offer that cannot be read") }
+  // The address this computer uses to reach others; nothing is sent.
+  let probe = udp.dial(net, "192.0.2.1:9") ?? e => return Err("${e}")
+  let ip = probe.local_addr().split(":")[0]
+  probe.close()
+  let sock = udp.listen(net, "${ip}:0") ?? e => return Err("${e}")
+  let (seen_ip, port) = match way {
+    Some(w) => w.addr.cut(":") ?? return Err("a relay without a port")
+    None => (ip, sock.local_addr().split(":")[1])
+  }
+  let (cert, key_pem) = x509.self_signed(rand, ["hxo"], clock.now()) ?? _ => return Err("no certificate")
+  let certs = x509.parse_pem(cert) ?? _ => return Err("no certificate")
+  let der = certs[0].raw
+  let key = crypto.parse_private_key(crypto.pem_decode(key_pem.to_str_lossy())[0].bytes) ?? _ => return Err("no key")
+  let hex = crypto.sha256(der).to_hex().to_upper()
+  var pairs: List[Str] = []
+  for i in 0..32 { pairs.push(hex[i * 2..i * 2 + 2]) }
+  // The relay knows the session by our name.
+  let (our_ufrag, our_pwd) = (match way {
+    Some(w) => w.id.to_hex()
+    None => crypto.random_bytes(rand, 4).to_hex()
+  }, crypto.random_bytes(rand, 16).to_hex())
+  let mid = sdp_value(sdp, "mid")
+  let answer = [
+    "v=0",
+    "o=- 1 1 IN IP4 127.0.0.1",
+    "s=-",
+    "t=0 0",
+    "a=group:BUNDLE ${mid}",
+    "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+    "c=IN IP4 0.0.0.0",
+    "a=mid:${mid}",
+    "a=ice-ufrag:${our_ufrag}",
+    "a=ice-pwd:${our_pwd}",
+    "a=fingerprint:sha-256 ${pairs.join(":")}",
+    "a=setup:passive",
+    "a=sctp-port:5000",
+    "a=max-message-size:${MESSAGE_LONGEST}",
+    "a=candidate:1 1 udp 2130706431 ${seen_ip} ${port} typ host",
+    "a=end-of-candidates",
+    "",
+  ].join("\r\n")
+  var agent = Agent{ufrag: our_ufrag, pwd: our_pwd, peer_ufrag: ufrag, peer_pwd: pwd, tie: crypto.random_bytes(rand, 8)}
+  // The relay passes nothing to an address that it has not heard from.
+  if way.is_none() { for c in candidates(sdp) { agent.know(c) } }
+  var sctp = new_sctp(crypto.random_bytes(rand, 4), crypto.random_bytes(rand, 32))
+  if way.is_some() {
+    sctp.gentle = true
+    sctp.cwnd = GENTLE_LEAST
+  }
+  Ok(Line{
+    answer: answer,
+    came: Chan.new(256),
+    opened: Chan.new(1),
+    sock: sock,
+    side: Mutex.new(Side{agent: agent, dtls: Dtls{cert: der, key: key, peer: peer}, sctp: sctp}),
+    way: way,
+  })
+}
+
+fn (l: Line) write_to(data: Bytes, to: Str) uses net {
+  match l.way {
+    Some(w) => { let _ = l.sock.write_to(relayed(to, data) ?? return, w.addr).ignore_err("it is sent again") }
+    None => { let _ = l.sock.write_to(data, to).ignore_err("it is sent again") }
+  }
+}
+
+fn (l: Line) read_from() -> (Bytes, Str)? uses net {
+  while true {
+    let (b, from) = l.sock.read_from(2048) ?? _ => return None
+    match l.way {
+      Some(w) => if from == w.addr && b.len() > RELAY_HEAD && Int(b[0]) == R_PACKET { return Some((b[RELAY_HEAD..b.len()], address_of(b[1..RELAY_HEAD]))) }
+      None => if !b.is_empty() { return Some((b, from)) }
+    }
+  }
+  None
+}
+
+fn (l: Line) post(out: List[Bytes]) uses (net.listen, sync, net) {
+  if out.is_empty() { return }
+  let to = l.side.with(fn(s: Side) -> Str? { s.agent.selected }) ?? return
+  for b in out { l.write_to(b, to) }
+}
+
+/// What may go to the page now, encrypted.
+fn ready(var s: Side, packets: List[Bytes]) -> List[Bytes] {
+  var out: List[Bytes] = []
+  for p in packets { out.push(s.dtls.wrap(p)) }
+  out
+}
+
+fn is_over(s: Side, now_ms: Int, began: Int) -> Bool {
+  let silent = now_ms - (if s.agent.heard_ms > 0 { s.agent.heard_ms } else { began })
+  s.sctp.over || s.dtls.step == Step.Failed || s.dtls.step == Step.Closed || silent > 15000
+}
+
+/// Carries it until the page or `close` ends it, or the page is silent.
+pub fn (l: Line) run(clock: Clock, rand: Rand) uses (net.listen, clock, rand, sync, net) {
+  let began = clock.now().unix_millis()
+  scope sc {
+    sc.spawn(fn() {
+      var told_ms = 0
+      while true {
+        clock.sleep(5ms)
+        let now = clock.now().unix_millis()
+        match l.way {
+          // Often until the page is there, then as often as a router forgets.
+          Some(w) => if now - told_ms >= (if now - began < 5000 { 200 } else { 5000 }) {
+            told_ms = now
+            let _ = l.sock.write_to(here(w, now), w.addr).ignore_err("it is told again")
+          }
+          None => {}
+        }
+        let id = crypto.random_bytes(rand, 12)
+        let (check, out, over) = l.side.with(fn(var s: Side) -> (Out?, List[Bytes], Bool) {
+          if is_over(s, now, began) { return (None, [], true) }
+          var out = s.dtls.tick(now)
+          if s.dtls.done() { for p in ready(s, s.sctp.due(now)) { out.push(p) } }
+          (s.agent.due(id, now), out, false)
+        })
+        if over { break }
+        match check {
+          Some(o) => l.write_to(o.data, o.to)
+          None => {}
+        }
+        l.post(out)
+      }
+      l.sock.close()
+    })
+    var told = false
+    while true {
+      let (b, from) = l.read_from() ?? break
+      let now = clock.now().unix_millis()
+      let kind = Int(b[0])
+      // STUN and DTLS share the port: the first byte tells (RFC 7983).
+      if kind < 4 {
+        for o in l.side.with(fn(var s: Side) -> List[Out] { s.agent.receive(b, from, now) }) { l.write_to(o.data, o.to) }
+      } else if kind >= 20 && kind < 64 {
+        let (out, got, open) = l.side.with(fn(var s: Side) -> (List[Bytes], List[Message], Bool) uses rand {
+          // Only from where a check of ours was answered: it is there, and has the password.
+          if !s.agent.peers.any(fn(p: Peer) -> Bool { p.addr == from && p.answered }) { return ([], [], false) }
+          var out = s.dtls.receive(b, now, rand)
+          let heard = s.dtls.heard
+          s.dtls.heard = []
+          for h in heard { for p in ready(s, s.sctp.receive(h, now)) { out.push(p) } }
+          let got = s.sctp.inbox
+          s.sctp.inbox = []
+          (out, got, s.sctp.stream.is_some())
+        })
+        for m in out { l.write_to(m, from) }
+        if open && !told {
+          told = true
+          let _ = l.opened.try_send(())
+        }
+        // A full channel holds the page back, as nothing is read meanwhile.
+        for m in got { l.came.send(m) }
+      }
+    }
+    l.side.with(fn(var s: Side) { s.sctp.over = true })
+    l.came.close()
+  }
+}
+
+/// Sends one message, in pieces if it is long and not text; waits while much is
+/// waiting. False when the line is over.
+pub fn (l: Line) send(clock: Clock, m: Message) -> Bool uses (net.listen, clock, sync, net) {
+  var at = 0
+  while true {
+    let end = if m.text || at + PIECE >= m.data.len() { m.data.len() } else { at + PIECE }
+    while true {
+      let (over, full) = l.side.with(fn(s: Side) -> (Bool, Bool) { (s.sctp.over, s.sctp.queued >= QUEUE_MAX) })
+      if over { return false }
+      if !full { break }
+      clock.sleep(2ms)
+    }
+    let now = clock.now().unix_millis()
+    l.post(l.side.with(fn(var s: Side) -> List[Bytes] {
+      s.sctp.say(Message{text: m.text, data: m.data[at..end]})
+      ready(s, s.sctp.due(now))
+    }))
+    at = end
+    if at >= m.data.len() { return true }
+  }
+  false
+}
+
+/// Ends it, and tells the page.
+pub fn (l: Line) close() uses (net.listen, sync, net) {
+  l.post(l.side.with(fn(var s: Side) -> List[Bytes] {
+    if s.sctp.over { return [] }
+    if !s.dtls.done() {
+      s.sctp.over = true
+      return []
+    }
+    let last = s.sctp.end()
+    [s.dtls.wrap(last)]
+  }))
+}
+
+/// Sends short messages, each for itself, without waiting. False when the line is over.
+pub fn (l: Line) send_loose(clock: Clock, parts: List[Bytes]) -> Bool uses (clock, sync, net) {
+  let now = clock.now().unix_millis()
+  let (over, out) = l.side.with(fn(var s: Side) -> (Bool, List[Bytes]) {
+    if s.sctp.over { return (true, []) }
+    for i in 0..parts.len() { s.sctp.say_loose(parts[i], i == parts.len() - 1) }
+    (false, ready(s, s.sctp.due(now)))
+  })
+  l.post(out)
+  !over
+}
+
+/// How it is: over, room for more, whether the page has answered lately, the round trip.
+pub fn (l: Line) state(now_ms: Int) -> (Bool, Bool, Bool, Int) uses sync {
+  l.side.with(fn(s: Side) -> (Bool, Bool, Bool, Int) { (s.sctp.over, s.sctp.queued < LOOSE_MAX, s.sctp.flying.is_empty() || now_ms - s.sctp.heard_ms < LOOSE_QUIET_MS, s.sctp.srtt) })
+}
+
+/// What may wait here: what comes later is newer.
+const LOOSE_MAX: Int = 65536
+const LOOSE_QUIET_MS: Int = 300

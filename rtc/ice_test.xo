@@ -1,0 +1,77 @@
+// The RFC's own messages, then two agents' worth of rules.
+const PW: Str = "VOkJxbRl1RmTxUk/WvJxBt"
+const REQUEST: Str = "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf"
+const RESPONSE: Str = "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96"
+
+fn hex(s: Str) -> Bytes { Bytes.from_hex(s) ?? fault("hex") }
+
+test "stun: RFC 5769's request and answer" {
+  let q = parse_stun(hex(REQUEST)) ?? fault("request")
+  expect(q.kind) == BINDING
+  expect((q.attr(A_USERNAME) ?? b"").to_str_lossy()) == "evtj:h6vY"
+  expect(q.from_holder_of(PW)) == true
+  expect(q.from_holder_of("VOkJxbRl1RmTxUk/WvJxBu")) == false
+  let r = parse_stun(hex(RESPONSE)) ?? fault("answer")
+  expect(r.from_holder_of(PW)) == true
+  expect(read_xor_address(r.attr(A_XOR_ADDR) ?? b"")) == Some("192.0.2.1:32853")
+  expect(xor_address("192.0.2.1:32853")) == r.attr(A_XOR_ADDR)
+}
+
+test "stun: every byte changed or missing is refused" {
+  let good = hex(RESPONSE)
+  for i in 0..good.len() {
+    var b = good.into_builder()
+    b.put_be(i, Int(good[i]) ^ 1, 1)
+    let m = parse_stun(b.freeze())
+    expect(m.is_none() || !(m ?? fault("none")).from_holder_of(PW)) == true
+    expect(parse_stun(good[0..i]).is_none()) == true
+  }
+}
+
+fn agent() -> Agent { Agent{ufrag: "us", pwd: "our-password", peer_ufrag: "them", peer_pwd: "their-password", tie: b"12345678"} }
+
+fn ask(pwd: Str, extra: List[Attr], name: Str = "us:them") -> Bytes {
+  write_stun(BINDING, b"abcdefghijkl", List.concat([[Attr{kind: A_USERNAME, value: name.bytes()}], extra]), pwd)
+}
+
+test "ice: answered, checked back, chosen" {
+  var a = agent()
+  let from = "10.0.0.2:5000"
+  let out = a.receive(ask("our-password", [Attr{kind: A_USE, value: b""}]), from, 0)
+  let r = parse_stun(out[0].data) ?? fault("answer")
+  expect(r.kind) == BINDING_OK
+  expect(r.from_holder_of("our-password")) == true
+  expect(read_xor_address(r.attr(A_XOR_ADDR) ?? b"")) == Some(from)
+  // Chosen, but no answer to a check of our own yet.
+  expect(a.selected) == None
+  let c = a.due(b"mnopqrstuvwx", 0) ?? fault("a check")
+  expect(c.to) == from
+  let q = parse_stun(c.data) ?? fault("check")
+  expect(q.from_holder_of("their-password")) == true
+  let ok = write_stun(BINDING_OK, q.id, [Attr{kind: A_XOR_ADDR, value: xor_address("10.0.0.1:1") ?? b""}], "their-password")
+  // From elsewhere, or with another password, it does not count.
+  a.receive(ok, "10.0.0.3:5000", 1)
+  expect(a.selected) == None
+}
+
+test "ice: a right answer selects the pair, and it stays alive" {
+  var a = agent()
+  let from = "10.0.0.2:5000"
+  a.receive(ask("our-password", [Attr{kind: A_USE, value: b""}]), from, 0)
+  let _ = a.due(b"mnopqrstuvwx", 0)
+  a.receive(write_stun(BINDING_OK, b"mnopqrstuvwx", [], "their-password"), from, 7)
+  expect(a.selected) == Some(from)
+  expect(a.heard_ms) == 7
+  expect(a.due(b"aaaaaaaaaaaa", 8).is_none()) == true
+  expect(a.due(b"aaaaaaaaaaaa", 5000).is_some()) == true
+}
+
+test "ice: strangers get nothing, a role conflict gets 487" {
+  var a = agent()
+  expect(a.receive(ask("wrong", []), "10.0.0.9:1", 0).len()) == 0
+  expect(a.receive(ask("our-password", [], "us:other"), "10.0.0.9:1", 0).len()) == 0
+  expect(a.peers.len()) == 0
+  expect(a.refused) == 2
+  let out = a.receive(ask("our-password", [Attr{kind: A_CONTROLLED, value: b"87654321"}]), "10.0.0.2:1", 0)
+  expect((parse_stun(out[0].data) ?? fault("error")).kind) == BINDING_ERR
+}

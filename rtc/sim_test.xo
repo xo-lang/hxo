@@ -1,0 +1,33 @@
+// The sender on a way like the internet's: 26 ms each way, packets that overtake each
+// other by up to `jitter` twice over, 0.8% lost, and a video of 1.6 MB/s.
+
+test "sctp: gentle keeps up with a video through jitter and loss" {
+  for jitter in [0, 8, 20] {
+    var (a, b) = linked()
+    a.gentle = true
+    a.cwnd = GENTLE_LEAST
+    var (to_b, to_a): (List[(Int, Bytes)], List[(Int, Bytes)]) = ([], [])
+    var luck = 12345
+    let roll = fn(var l: Int, n: Int) -> Int {
+      l = (l * 1103515245 + 12345) & 0x7fffffff
+      (l >> 16) % n
+    }
+    var now = 0
+    while now < 4000 {
+      now = now + 1
+      if now % 17 == 0 { for i in 0..25 { a.say_loose(b"x".repeat(1100), i == 24) } }
+      var out: List[Bytes] = []
+      var keep: List[(Int, Bytes)] = []
+      for (t, p) in to_a { if t <= now { for q in a.receive(p, now) { out.push(q) } } else { keep.push((t, p)) } }
+      to_a = keep
+      if now % 5 == 0 || now % 17 == 0 { for q in a.due(now) { out.push(q) } }
+      for p in out { if roll(luck, 1000) >= 8 { to_b.push((now + 26 + roll(luck, 2 * jitter + 1), p)) } }
+      keep = []
+      for (t, p) in to_b { if t <= now { for q in b.receive(p, now) { to_a.push((now + 26 + roll(luck, 2 * jitter + 1), q)) } } else { keep.push((t, p)) } }
+      to_b = keep
+      b.inbox = []
+      // Nothing is left waiting, but for the first second.
+      if now > 1000 && now % 100 == 0 { expect(a.queued < 60000) == true }
+    }
+  }
+}

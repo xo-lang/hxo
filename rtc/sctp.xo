@@ -1,0 +1,508 @@
+// The computer's side of SCTP (RFC 9260) as WebRTC's data channels use it (RFC
+// 8831, 8832): inside DTLS, one association that the browser begins, and one
+// channel, whole and in order, or `loose`: short messages, each for itself. No sockets or clock: packets and the time go in,
+// packets come out. What is not needed for that is answered as the RFC says for
+// a side that does not know it.
+
+const C_DATA: Int = 0
+const C_INIT: Int = 1
+const C_INIT_ACK: Int = 2
+const C_SACK: Int = 3
+const C_HEARTBEAT: Int = 4
+const C_HEARTBEAT_ACK: Int = 5
+const C_ABORT: Int = 6
+const C_SHUTDOWN: Int = 7
+const C_COOKIE_ECHO: Int = 10
+const C_COOKIE_ACK: Int = 11
+/// RE-CONFIG (RFC 6525): the page closes its channel with it.
+const C_RESET: Int = 130
+/// The parameter that says we know it (RFC 5061, 4.2.7), or the page never sends it.
+const EXTENSIONS: Bytes = b"\x80\x08\x00\x05\x82\x00\x00\x00"
+
+/// What a message is (RFC 8831, 8).
+const P_CONTROL: Int = 50
+const P_TEXT: Int = 51
+const P_BINARY: Int = 53
+const P_TEXT_EMPTY: Int = 56
+const P_BINARY_EMPTY: Int = 57
+
+/// The most of a message in one packet: with all the headers under 1200 bytes,
+/// which every way here takes.
+const PART: Int = 1100
+/// What we take before the page's messages are read, and the longest of them.
+const WINDOW: Int = 1048576
+const MESSAGE_LONGEST: Int = 65536
+/// Parts kept that came before one that is missing.
+const EARLY_MAX: Int = 2048
+
+/// A part sent and not known to have arrived.
+struct Sent {
+  tsn: Int
+  flags: Int
+  seq: Int
+  ppid: Int
+  data: Bytes
+  /// When, how often, and in how many answers a later one was there without it.
+  at_ms: Int = 0
+  times: Int = 0
+  missed: Int = 0
+  /// It arrived, but one before it did not.
+  there: Bool = false
+}
+
+/// A part of the page's.
+struct Part {
+  flags: Int
+  stream: Int
+  ppid: Int
+  data: Bytes
+}
+
+/// A whole message.
+pub struct Message {
+  pub text: Bool
+  pub data: Bytes
+}
+
+struct Sctp {
+  /// Ours, which the page puts in each packet, and the page's.
+  tag: Int
+  cookie: Bytes
+  peer_tag: Int = 0
+  up: Bool = false
+  over: Bool = false
+  /// The channel's stream, once the page has opened it.
+  stream: Int? = None
+  // To the page.
+  next_tsn: Int
+  next_seq: Int = 0
+  queue: List[Sent] = []
+  queued: Int = 0
+  flying: List[Sent] = []
+  in_flight: Int = 0
+  window: Int = 0
+  cwnd: Int = 12000
+  /// A lost packet of the internet's is no full line: it slows down when the round trip
+  /// grows or much is lost, by less, and never below what a video needs.
+  gentle: Bool = false
+  /// The shortest round trip lately and when that was; the shortest of the last half
+  /// second, and of the one going on: single packets are late for other reasons.
+  best_ms: Int = 0
+  best_at: Int = 0
+  round_ms: Int = 0
+  low_ms: Int = 0
+  low_from: Int = 0
+  /// How much longer than a third of a round trip packets are overtaken by, as learned.
+  slack: Int = 0
+  /// Parts that came and that were lost, lately.
+  good: Int = 0
+  bad: Int = 0
+  /// When the page last told what it has, while something was on its way.
+  heard_ms: Int = 0
+  threshold: Int = 1 << 30
+  /// No second cut for losses of the same time.
+  cut_until: Int = -1
+  srtt: Int = 0
+  spread: Int = 0
+  wait_ms: Int = 300
+  // From the page.
+  last_in: Int = 0
+  early: Map[Int, Part] = {}
+  whole: BytesBuilder = BytesBuilder.with_capacity(0)
+  whole_len: Int = 0
+  tell: Bool = false
+  inbox: List[Message] = []
+}
+
+fn new_sctp(tag: Bytes, cookie: Bytes) -> Sctp {
+  let t = be(tag, 0, 4)
+  Sctp{tag: if t == 0 { 1 } else { t }, cookie: cookie, next_tsn: be(tag, 0, 4)}
+}
+
+/// Numbers of parts go round at 2^32: whether a comes after b.
+fn later(a: Int, b: Int) -> Bool {
+  let d = (a - b) & 0xffffffff
+  d != 0 && d < 1 << 31
+}
+
+/// The CRC-32C of a packet.
+const CASTAGNOLI: Int = 0x82f63b78
+
+fn crc_table() -> List[Int] {
+  var t: List[Int] = []
+  for i in 0..256 {
+    var c = i
+    for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ CASTAGNOLI } else { c >> 1 } }
+    t.push(c)
+  }
+  t
+}
+
+const CRC: List[Int] = crc_table()
+
+fn crc32c(b: Bytes) -> Int {
+  var c = 0xffffffff
+  for x in b { c = CRC[(c ^ Int(x)) & 255] ^ (c >> 8) }
+  c ^ 0xffffffff
+}
+
+fn chunk(kind: Int, flags: Int, body: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(body.len() + 8)
+  b.write_be(kind, 1)
+  b.write_be(flags, 1)
+  b.write_be(body.len() + 4, 2)
+  b.write(body)
+  for _ in 0..(4 - body.len() % 4) % 4 { b.write_be(0, 1) }
+  b.freeze()
+}
+
+fn packet(tag: Int, chunks: List[Bytes]) -> Bytes {
+  let body = Bytes.join(chunks, b"")
+  let head = Bytes.join([b"\x13\x88\x13\x88", number(tag, 4)], b"")
+  let c = crc32c(Bytes.join([head, b"\x00\x00\x00\x00", body], b""))
+  var out = BytesBuilder.with_capacity(body.len() + 12)
+  out.write(head)
+  out.write_le(c, 4)
+  out.write(body)
+  out.freeze()
+}
+
+/// What to send for a packet of the page's.
+fn (var s: Sctp) receive(b: Bytes, now_ms: Int) -> List[Bytes] {
+  if s.over || b.len() < 16 { return [] }
+  let sum = Int(b[8]) | (Int(b[9]) << 8) | (Int(b[10]) << 16) | (Int(b[11]) << 24)
+  if crc32c(Bytes.join([b[0..8], b"\x00\x00\x00\x00", b[12..b.len()]], b"")) != sum { return [] }
+  let tag = be(b, 4, 4)
+  var out: List[Bytes] = []
+  var at = 12
+  while at + 4 <= b.len() && !s.over {
+    let (kind, flags, n) = (Int(b[at]), Int(b[at + 1]), be(b, at + 2, 2))
+    if n < 4 || at + n > b.len() { break }
+    let body = b[at + 4..at + n]
+    at = at + (n + 3) / 4 * 4
+    // Only the first packet has no tag of ours.
+    if tag != (if kind == C_INIT { 0 } else { s.tag }) { return out }
+    if kind == C_INIT {
+      // Again while it is not up: our answer was lost.
+      if s.up || body.len() < 16 || be(body, 0, 4) == 0 { return out }
+      s.peer_tag = be(body, 0, 4)
+      s.window = be(body, 4, 4)
+      s.last_in = (be(body, 12, 4) - 1) & 0xffffffff
+      out.push(packet(s.peer_tag, [chunk(C_INIT_ACK, 0, Bytes.join([number(s.tag, 4), number(WINDOW, 4), b"\xff\xff\xff\xff", number(s.next_tsn, 4), EXTENSIONS, number(7, 2), number(s.cookie.len() + 4, 2), s.cookie], b""))]))
+    } else if kind == C_COOKIE_ECHO {
+      if s.peer_tag == 0 || body != s.cookie { return out }
+      s.up = true
+      out.push(packet(s.peer_tag, [chunk(C_COOKIE_ACK, 0, b"")]))
+    } else if !s.up {
+      return out
+    } else if kind == C_DATA {
+      if body.len() < 12 { return out }
+      s.part(be(body, 0, 4), Part{flags: flags, stream: be(body, 4, 2), ppid: be(body, 8, 4), data: body[12..body.len()]})
+    } else if kind == C_SACK {
+      s.arrived(body, now_ms)
+    } else if kind == C_HEARTBEAT {
+      out.push(packet(s.peer_tag, [chunk(C_HEARTBEAT_ACK, 0, body)]))
+    } else if kind == C_RESET {
+      // There is only the one channel, so all of it ends.
+      out.push(s.end())
+    } else if kind == C_ABORT || kind == C_SHUTDOWN {
+      s.over = true
+    } else if kind >= 64 && kind < 128 || kind < 64 && kind > 14 {
+      // Unknown, and the rest of the packet is not to be read.
+      return out
+    }
+  }
+  if s.tell {
+    s.tell = false
+    out.push(packet(s.peer_tag, [s.sack()]))
+  }
+  for p in s.due(now_ms) { out.push(p) }
+  out
+}
+
+/// What arrived of the page's.
+fn (s: Sctp) sack() -> Bytes {
+  var gaps: List[(Int, Int)] = []
+  if !s.early.is_empty() {
+    var at: List[Int] = []
+    for (k, _) in s.early { at.push((k - s.last_in) & 0xffffffff) }
+    at = at.sort()
+    for x in at {
+      if !gaps.is_empty() && gaps[gaps.len() - 1].1 + 1 == x { gaps[gaps.len() - 1] = (gaps[gaps.len() - 1].0, x) } else if gaps.len() < 200 && x < 65536 { gaps.push((x, x)) }
+    }
+  }
+  var b = BytesBuilder.with_capacity(12 + 4 * gaps.len())
+  b.write_be(s.last_in, 4)
+  b.write_be(WINDOW, 4)
+  b.write_be(gaps.len(), 2)
+  b.write_be(0, 2)
+  for (from, to) in gaps {
+    b.write_be(from, 2)
+    b.write_be(to, 2)
+  }
+  chunk(C_SACK, 0, b.freeze())
+}
+
+/// In place of a loose message that was handed on before its turn.
+const P_TAKEN: Int = -1
+
+fn (var s: Sctp) part(tsn: Int, q: Part) {
+  s.tell = true
+  if !later(tsn, s.last_in) || s.early.contains(tsn) { return }
+  var p = q
+  if p.flags & 7 == 7 && s.stream == Some(p.stream) && (tsn == (s.last_in + 1) & 0xffffffff || s.early.len() < EARLY_MAX) {
+    s.inbox.push(Message{text: p.ppid == P_TEXT, data: p.data})
+    p = Part{flags: 7, stream: p.stream, ppid: P_TAKEN, data: b""}
+  }
+  if tsn != (s.last_in + 1) & 0xffffffff {
+    if s.early.len() < EARLY_MAX { s.early.put(tsn, p) }
+    return
+  }
+  s.last_in = tsn
+  s.take(p)
+  while !s.over {
+    let next = (s.last_in + 1) & 0xffffffff
+    let q = s.early.get(next) ?? break
+    s.early.remove(next)
+    s.last_in = next
+    s.take(q)
+  }
+}
+
+/// The next part, in order. There is one channel, so the parts of a message
+/// follow each other.
+fn (var s: Sctp) take(p: Part) {
+  if p.ppid == P_TAKEN { return }
+  if p.flags & 2 != 0 {
+    s.whole = BytesBuilder.with_capacity(p.data.len())
+    s.whole_len = 0
+  }
+  s.whole_len = s.whole_len + p.data.len()
+  if s.whole_len > MESSAGE_LONGEST {
+    s.over = true
+    return
+  }
+  s.whole.write(p.data)
+  if p.flags & 1 == 0 { return }
+  let data = s.whole.freeze()
+  s.whole = BytesBuilder.with_capacity(0)
+  s.whole_len = 0
+  if p.ppid == P_CONTROL {
+    // The page opens the channel; a second one is not ours.
+    if data.len() >= 12 && data[0] == 3 && s.stream.is_none() {
+      s.stream = Some(p.stream)
+      s.put(P_CONTROL, b"\x02")
+    }
+  } else if s.stream == Some(p.stream) {
+    let text = p.ppid == P_TEXT || p.ppid == P_TEXT_EMPTY
+    let empty = p.ppid == P_TEXT_EMPTY || p.ppid == P_BINARY_EMPTY
+    s.inbox.push(Message{text: text, data: if empty { b"" } else { data }})
+  }
+}
+
+/// Takes a message for the page; `due` sends it.
+fn (var s: Sctp) say(m: Message) {
+  if m.data.is_empty() { return s.put(if m.text { P_TEXT_EMPTY } else { P_BINARY_EMPTY }, b"\x00") }
+  s.put(if m.text { P_TEXT } else { P_BINARY }, m.data)
+}
+
+/// Takes a short message that waits for no other.
+/// `tell`: the page is to answer at once (RFC 7053), not when it has more to say.
+fn (var s: Sctp) say_loose(data: Bytes, tell: Bool) {
+  s.queue.push(Sent{tsn: s.next_tsn, flags: if tell { 15 } else { 7 }, seq: 0, ppid: P_BINARY, data: data})
+  s.next_tsn = (s.next_tsn + 1) & 0xffffffff
+  s.queued = s.queued + data.len()
+}
+
+/// Longer than the shortest round trip by this: packets wait in a queue on the way.
+const GENTLE_QUEUE_MS: Int = 60
+
+/// Whether the line is full, as far as can be told; when not gentle, a loss says so.
+fn (s: Sctp) full() -> Bool {
+  !s.gentle || s.round_ms > s.best_ms + GENTLE_QUEUE_MS || s.bad * 20 > s.good + 60
+}
+
+/// The least it slows down to after a loss, and what is left after one.
+const GENTLE_LEAST: Int = 65536
+fn (s: Sctp) slower() -> Int {
+  if s.gentle { return if s.cwnd * 17 / 20 > GENTLE_LEAST { s.cwnd * 17 / 20 } else { GENTLE_LEAST } }
+  if s.cwnd / 2 > 4 * PART { s.cwnd / 2 } else { 4 * PART }
+}
+
+fn (var s: Sctp) put(ppid: Int, data: Bytes) {
+  var at = 0
+  while at < data.len() {
+    let end = if at + PART < data.len() { at + PART } else { data.len() }
+    s.queue.push(Sent{tsn: s.next_tsn, flags: (if at == 0 { 2 } else { 0 }) | (if end == data.len() { 1 } else { 0 }), seq: s.next_seq, ppid: ppid, data: data[at..end]})
+    s.next_tsn = (s.next_tsn + 1) & 0xffffffff
+    at = end
+  }
+  s.queued = s.queued + data.len()
+  s.next_seq = (s.next_seq + 1) & 0xffff
+}
+
+/// The page tells what it has.
+fn (var s: Sctp) arrived(b: Bytes, now_ms: Int) {
+  if b.len() < 12 { return }
+  let (upto, room, gaps) = (be(b, 0, 4), be(b, 4, 4), be(b, 8, 2))
+  if b.len() < 12 + 4 * gaps { return }
+  // An older answer than one heard, or of parts never sent.
+  if !s.flying.is_empty() && later((s.flying[0].tsn - 1) & 0xffffffff, upto) { return }
+  if later(upto, (s.next_tsn - 1) & 0xffffffff) { return }
+  s.heard_ms = now_ms
+  var (new, highest, round) = (0, -1, -1)
+  // When the newest of these was sent.
+  var sent_ms = 0
+  for i in 0..s.flying.len() {
+    let f = s.flying[i]
+    if f.there { continue }
+    let off = (f.tsn - upto) & 0xffffffff
+    var has = !later(f.tsn, upto)
+    if !has { for g in 0..gaps { if off >= be(b, 12 + 4 * g, 2) && off <= be(b, 14 + 4 * g, 2) { has = true } } }
+    if !has { continue }
+    s.flying[i].there = true
+    // One taken for lost is not counted any more.
+    if f.at_ms != 0 { s.in_flight = s.in_flight - f.data.len() }
+    new = new + f.data.len()
+    s.good = s.good + 1
+    highest = i
+    // Sent again, and there sooner than any answer can be: the first one was only late.
+    if s.gentle && f.times > 1 && f.at_ms > 0 && now_ms - f.at_ms < s.best_ms * 4 / 5 {
+      s.slack = if s.slack + 4 < s.srtt * 2 / 3 { s.slack + 4 } else { s.srtt * 2 / 3 }
+      if s.bad > 0 { s.bad = s.bad - 1 }
+    }
+    // One sent twice does not tell which of them came (Karn).
+    if f.times == 1 {
+      round = now_ms - f.at_ms
+      if f.at_ms > sent_ms { sent_ms = f.at_ms }
+    }
+  }
+  if round >= 0 {
+    s.measure(round)
+    if s.low_ms == 0 || round < s.low_ms { s.low_ms = round }
+    if now_ms - s.low_from > 500 {
+      s.round_ms = s.low_ms
+      s.low_ms = 0
+      s.low_from = now_ms
+    }
+    // Another way after a while: the old one's does not count for ever.
+    if s.best_at == 0 || round <= s.best_ms || now_ms - s.best_at > 30000 {
+      s.best_ms = round
+      s.best_at = now_ms
+    }
+  }
+  // Three answers with later parts and without this one: it is lost. When gentle, one that
+  // was sent a third of a round trip after it is enough, and nothing less: packets of the
+  // internet's overtake each other.
+  let need = if s.gentle { 1 } else { 3 }
+  var lost = false
+  for i in 0..s.flying.len() {
+    if i >= highest || s.flying[i].there || s.flying[i].at_ms == 0 { continue }
+    if s.gentle && s.flying[i].at_ms + s.srtt / 3 + s.slack >= sent_ms { continue }
+    s.flying[i].missed = s.flying[i].missed + 1
+    if s.flying[i].missed == need {
+      s.in_flight = s.in_flight - s.flying[i].data.len()
+      s.flying[i].at_ms = 0
+      s.flying[i].missed = 0
+      s.bad = s.bad + 1
+      if s.cut_until < 0 || later(s.flying[i].tsn, s.cut_until) { lost = true }
+    }
+  }
+  if s.good > 400 {
+    s.good = s.good / 2
+    s.bad = s.bad / 2
+  }
+  if lost && s.full() {
+    s.threshold = s.slower()
+    s.cwnd = s.threshold
+    s.cut_until = s.flying[s.flying.len() - 1].tsn
+  } else if new > 0 && !(s.gentle && s.full()) {
+    s.cwnd = s.cwnd + (if s.cwnd < s.threshold { new } else { PART * new / s.cwnd + 1 })
+    if s.cwnd > 4 * WINDOW { s.cwnd = 4 * WINDOW }
+  }
+  var gone = 0
+  while gone < s.flying.len() && !later(s.flying[gone].tsn, upto) { gone = gone + 1 }
+  if gone > 0 { s.flying = s.flying[gone..s.flying.len()] }
+  s.window = if room > s.in_flight { room - s.in_flight } else { 0 }
+}
+
+fn (var s: Sctp) measure(round: Int) {
+  if s.srtt == 0 {
+    s.srtt = if round < 1 { 1 } else { round }
+    s.spread = s.srtt / 2
+  } else {
+    let off = if round > s.srtt { round - s.srtt } else { s.srtt - round }
+    s.spread = (3 * s.spread + off) / 4
+    s.srtt = (7 * s.srtt + round + 4) / 8
+  }
+  let w = s.srtt + 4 * s.spread
+  s.wait_ms = if w < 100 { 100 } else if w > 3000 { 3000 } else { w }
+}
+
+fn (f: Sent) to_chunk(stream: Int) -> Bytes {
+  chunk(C_DATA, f.flags, Bytes.join([number(f.tsn, 4), number(stream, 2), number(f.seq, 2), number(f.ppid, 4), f.data], b""))
+}
+
+/// The packets that may go now: lost parts first, then new ones. Called after
+/// each packet of the page's, each message for it, and every few milliseconds.
+fn (var s: Sctp) due(now_ms: Int) -> List[Bytes] {
+  var out: List[Bytes] = []
+  let stream = s.stream ?? return out
+  if s.over || !s.up { return out }
+  // The oldest is late: all in flight is taken for lost, and slowly again.
+  for k in 0..s.flying.len() {
+    let f = s.flying[k]
+    if f.there || f.at_ms == 0 { continue }
+    if now_ms < f.at_ms + s.wait_ms { break }
+    if s.gentle && f.times <= 12 && now_ms - s.heard_ms < s.wait_ms {
+      // Others still come: only this one is lost, or lost again.
+      s.flying[k].at_ms = 0
+      s.in_flight = s.in_flight - f.data.len()
+      s.bad = s.bad + 1
+      continue
+    }
+    s.threshold = s.slower()
+    s.cwnd = if s.gentle { GENTLE_LEAST } else { 4 * PART }
+    s.wait_ms = if s.wait_ms > 1500 { 3000 } else { s.wait_ms * 2 }
+    s.in_flight = 0
+    for i in 0..s.flying.len() { s.flying[i].at_ms = 0 }
+    if f.times > 12 {
+      s.over = true
+      return out
+    }
+    break
+  }
+  for i in 0..s.flying.len() {
+    let f = s.flying[i]
+    if f.there || f.at_ms != 0 { continue }
+    if s.in_flight >= s.cwnd { return out }
+    s.flying[i].at_ms = now_ms
+    s.flying[i].times = f.times + 1
+    s.in_flight = s.in_flight + f.data.len()
+    out.push(packet(s.peer_tag, [f.to_chunk(stream)]))
+  }
+  var n = 0
+  while n < s.queue.len() {
+    var f = s.queue[n]
+    // With nothing in flight one part goes even into a full window, to hear
+    // when there is room.
+    if s.in_flight > 0 && (s.in_flight + f.data.len() > s.cwnd || f.data.len() > s.window) { break }
+    f.at_ms = now_ms
+    f.times = 1
+    s.in_flight = s.in_flight + f.data.len()
+    s.window = if s.window > f.data.len() { s.window - f.data.len() } else { 0 }
+    s.queued = s.queued - f.data.len()
+    out.push(packet(s.peer_tag, [f.to_chunk(stream)]))
+    if s.flying.is_empty() { s.heard_ms = now_ms }
+    s.flying.push(f)
+    n = n + 1
+  }
+  if n > 0 { s.queue = s.queue[n..s.queue.len()] }
+  out
+}
+
+/// The packet that ends it.
+fn (var s: Sctp) end() -> Bytes {
+  s.over = true
+  packet(s.peer_tag, [chunk(C_ABORT, 0, b"")])
+}

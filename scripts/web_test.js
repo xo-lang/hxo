@@ -205,6 +205,55 @@ async function desktopKeyTests() {
   check('desktop: Shift is held', sent.length, 2);
 }
 
+// The remote desktop over UDP: a message whose packets are lost, as rtc/mend.xo makes them.
+function desktopMendTests() {
+  const desk = fs.readFileSync(path.join(__dirname, '..', 'web', 'desktop.js'), 'utf8');
+  const b = {};
+  vm.createContext(b);
+  vm.runInContext(`${desk.slice(desk.indexOf('class Mend'), desk.indexOf('class Lanes'))}\nthis.Mend = Mend;`, b);
+  const packets = (n, data) => {
+    const count = Math.ceil(data.length / 1089);
+    const groups = Math.ceil(count / 8);
+    const one = (kind, i, body) => {
+      const p = Buffer.alloc(11 + body.length);
+      p.writeUInt8(kind, 0); p.writeUInt32BE(n, 1); p.writeUInt16BE(i, 5); p.writeUInt32BE(data.length, 7);
+      p.set(body, 11);
+      return new Uint8Array(p).buffer;
+    };
+    const out = [];
+    const spare = Array.from({ length: groups }, (_, g) => new Uint8Array(Math.min(1089, data.length - g * 1089)));
+    for (let i = 0; i < count; i += 1) {
+      const body = data.subarray(i * 1089, (i + 1) * 1089);
+      out.push(one(2, i, body));
+      body.forEach((x, k) => { spare[i % groups][k] ^= x; });
+    }
+    spare.forEach((x, g) => out.push(one(3, g, x)));
+    return { out, count, groups };
+  };
+  let bad = 0;
+  for (const size of [1, 1089, 1090, 20000]) {
+    const data = Uint8Array.from({ length: size }, (_, i) => (i * 7 + (i >> 8)) & 255);
+    const { out, count, groups } = packets(5, data);
+    for (let first = 0; first < count; first += 1) {
+      const got = [];
+      const m = new b.Mend((n, d) => got.push(Buffer.from(d)));
+      // As many in a row as there are groups.
+      out.forEach((p, i) => { if (i < first || i >= Math.min(count, first + groups)) m.take(p, 0); });
+      if (got.length !== 1 || !got[0].equals(Buffer.from(data))) bad += 1;
+      for (const p of out) m.take(p, 0);
+      if (got.length !== 1) bad += 1;
+    }
+  }
+  check('desktop: lost packets are mended, and a message comes once', bad, 0);
+  const none = [];
+  const m = new b.Mend((n) => none.push(n));
+  const { out } = packets(6, new Uint8Array(3000));
+  out.slice(2).forEach((p) => m.take(p, 0));
+  m.take(new ArrayBuffer(3), 0);
+  check('desktop: two lost of a group wait for the other way', none.length, 0);
+}
+
+desktopMendTests();
 unsentTests().then(panelTests).then(desktopKeyTests).then(() => {
   if (failed) { console.error(`web_test: ${failed} failed`); process.exit(1); }
   console.log('ok: web_test');

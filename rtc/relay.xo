@@ -1,0 +1,158 @@
+// The hub's part in a line between a page and a computer that cannot reach each other: it
+// passes their packets on. They stay encrypted between the two (DTLS), so it reads none,
+// and it sends only to the two ends of a session it has made itself.
+//
+//   computer to hub   0xf8, session (8 bytes), ms (8), HMAC-SHA256 of these (16)
+//                     "I am here", again and again: the way back stays open
+//   both ways         0xf9, the page's address (4), its port (2), the packet
+//   page and hub      the packets as they are
+//
+// The session is the first name in the page's STUN checks, which only its page was told.
+use std/crypto
+use std/udp
+
+const R_HERE: Int = 0xf8
+const R_PACKET: Int = 0xf9
+const RELAY_HEAD: Int = 7
+/// Addresses one page may come from: each network of its computer is one.
+const RELAY_PAGES: Int = 8
+
+/// What a computer needs for its end.
+pub struct RelayWay {
+  /// The hub's, "ip:port".
+  pub addr: Str
+  /// 8 bytes, and 32.
+  pub id: Bytes
+  pub key: Bytes
+}
+
+struct RelaySession {
+  key: Bytes
+  computer: Str = ""
+  /// The newest "I am here": an older one is somebody's copy.
+  last_ms: Int = 0
+  pages: List[Str] = []
+}
+
+struct RelayState {
+  sessions: Map[Str, RelaySession] = {}
+  /// address -> its session.
+  computers: Map[Str, Str] = {}
+  pages: Map[Str, Str] = {}
+}
+
+pub struct Relay {
+  /// What pages and computers are told, "ip:port".
+  pub addr: Str
+  /// Off for good: the hub stops, or something in here failed.
+  pub off: Atomic[Bool]
+  state: Mutex[RelayState]
+}
+
+pub fn new_relay(addr: Str) -> Relay uses sync { Relay{addr: addr, off: Atomic.new(false), state: Mutex.new(RelayState{})} }
+
+fn address_bytes(addr: Str) -> Bytes? {
+  let x = xor_address(addr)?
+  Some(Bytes.join([number(be(x, 4, 4) ^ COOKIE, 4), number(be(x, 2, 2) ^ (COOKIE >> 16), 2)], b""))
+}
+
+fn address_of(b: Bytes) -> Str { "${Int(b[0])}.${Int(b[1])}.${Int(b[2])}.${Int(b[3])}:${be(b, 4, 2)}" }
+
+fn relayed(page: Str, data: Bytes) -> Bytes? {
+  let a = address_bytes(page)?
+  Some(Bytes.join([number(R_PACKET, 1), a, data], b""))
+}
+
+fn here(w: RelayWay, now_ms: Int) -> Bytes {
+  let b = Bytes.join([number(R_HERE, 1), w.id, number(now_ms, 8)], b"")
+  Bytes.join([b, crypto.hmac_sha256(w.key, b)[0..16]], b"")
+}
+
+fn (var s: RelayState) end(id: Str) {
+  let x = s.sessions.get(id) ?? return
+  s.computers.remove(x.computer)
+  for p in x.pages { s.pages.remove(p) }
+  s.sessions.remove(id)
+}
+
+fn (var s: RelayState) receive(b: Bytes, from: Str) -> Out? {
+  if b.is_empty() { return None }
+  if Int(b[0]) == R_HERE {
+    // The first byte of a time is 0; one that fits no Int would end the program.
+    if b.len() != 33 || b[9] != 0 { return None }
+    let id = b[1..9].to_hex()
+    var x = s.sessions.get(id)?
+    if !crypto.equal(crypto.hmac_sha256(x.key, b[0..17])[0..16], b[17..33]) || be(b, 9, 8) <= x.last_ms { return None }
+    s.computers.remove(x.computer)
+    x.last_ms = be(b, 9, 8)
+    x.computer = from
+    s.sessions.put(id, x)
+    s.computers.put(from, id)
+    return None
+  }
+  match s.computers.get(from) {
+    Some(id) => {
+      if Int(b[0]) != R_PACKET || b.len() <= RELAY_HEAD { return None }
+      let to = address_of(b[1..RELAY_HEAD])
+      if s.pages.get(to) != Some(id) { return None }
+      return Some(Out{to: to, data: b[RELAY_HEAD..b.len()]})
+    }
+    None => {}
+  }
+  // A page: by the name in its checks at first, then by where it is.
+  if Int(b[0]) < 4 {
+    let m = parse_stun(b)?
+    if m.kind == BINDING {
+      let (id, _) = (m.attr(A_USERNAME) ?? b"").to_str_lossy().cut(":")?
+      var x = s.sessions.get(id)?
+      if s.pages.get(from) != Some(id) {
+        if s.pages.contains(from) { return None }
+        // The oldest goes: a page that tries again comes from another port.
+        if x.pages.len() >= RELAY_PAGES {
+          s.pages.remove(x.pages[0])
+          x.pages = x.pages[1..x.pages.len()]
+        }
+        x.pages.push(from)
+        s.sessions.put(id, x)
+        s.pages.put(from, id)
+      }
+    }
+  }
+  let x = s.sessions.get(s.pages.get(from)?)?
+  if x.computer == "" { return None }
+  Some(Out{to: x.computer, data: relayed(from, b)?})
+}
+
+/// A new session, for the computer that is told of it. `end` it. None when it is off.
+pub fn (r: Relay) open(rand: Rand) -> RelayWay? uses (rand, sync) {
+  if r.off.get() { return None }
+  let w = RelayWay{addr: r.addr, id: crypto.random_bytes(rand, 8), key: crypto.random_bytes(rand, 32)}
+  r.state.with(fn(var s: RelayState) { s.sessions.put(w.id.to_hex(), RelaySession{key: w.key}) })
+  Some(w)
+}
+
+/// No more sessions, and nothing of it is touched any more: after a fault its state is lost.
+pub fn (r: Relay) stop() uses sync { r.off.set(true) }
+
+pub fn (r: Relay) end(id: Bytes) uses sync {
+  if r.off.get() { return }
+  r.state.with(fn(var s: RelayState) { s.end(id.to_hex()) })
+}
+
+/// Passes packets on until the socket is closed.
+pub fn (r: Relay) run(clock: Clock, sock: udp.UdpConn) uses (clock, net, sync) {
+  var errors = 0
+  while !r.off.get() && errors < 100 {
+    let (b, from) = sock.read_from(2048) ?? _ => {
+      // One packet's trouble is not the socket's.
+      errors = errors + 1
+      clock.sleep(50ms)
+      continue
+    }
+    errors = 0
+    match r.state.with(fn(var s: RelayState) -> Out? { s.receive(b, from) }) {
+      Some(o) => { let _ = sock.write_to(o.data, o.to).ignore_err("it is sent again") }
+      None => {}
+    }
+  }
+}

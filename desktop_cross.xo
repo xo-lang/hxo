@@ -14,6 +14,7 @@ struct Passed {
 /// One direction.
 struct CrossWay {
   log: List[Passed] = []
+  bytes: Int = 0
   next: Int = 1
   /// All of the sender's up to before this one were here, and those after it.
   want: Int = 1
@@ -32,6 +33,7 @@ fn (var w: CrossWay) came(n: Int, data: Bytes) -> Bool {
     w.early.remove(w.want)
     w.want = w.want + 1
   }
+  w.bytes = w.bytes + data.len()
   w.log.push(Passed{at: w.next, n: n, data: data})
   w.next = w.next + 1
   true
@@ -52,6 +54,23 @@ fn (var w: CrossWay) take(lane: Int) -> Bytes? {
   out
 }
 
+/// The receiver says that it has all up to this one. Some of them may never come here:
+/// they went over UDP (desktop_udp.xo).
+fn (var w: CrossWay) has(there: Int) {
+  w.there = there
+  if there >= w.want {
+    w.want = there + 1
+    var early: Map[Int, Bool] = {}
+    for (n, _) in w.early { if n > there { early.put(n, true) } }
+    w.early = early
+    while w.early.contains(w.want) {
+      w.early.remove(w.want)
+      w.want = w.want + 1
+    }
+  }
+  w.trim()
+}
+
 fn (var w: CrossWay) trim() {
   var gone = 0
   while gone < w.log.len() {
@@ -59,6 +78,7 @@ fn (var w: CrossWay) trim() {
     var due = false
     if x.n > w.there { for (_, at) in w.lanes { if at <= x.at { due = true } } }
     if due { break }
+    w.bytes = w.bytes - x.data.len()
     gone = gone + 1
   }
   if gone > 0 { w.log = w.log[gone..w.log.len()] }
@@ -66,6 +86,8 @@ fn (var w: CrossWay) trim() {
 
 /// What waits for the connection that is furthest, in bytes.
 fn (w: CrossWay) waiting() -> Int {
+  // However quick the furthest is, one that takes nothing must not fill the memory.
+  if w.bytes > LANE_LOG_BYTES { return w.bytes }
   var least = -1
   for (_, at) in w.lanes {
     var n = 0
@@ -101,10 +123,7 @@ fn (c: Crossing) pass(m: websocket.Message, from_page: Bool) uses sync, clock {
     let n = be(b, 1, 4)
     if from_page {
       let there = be(b, 5, 4)
-      if there > s.to_page.there && there < s.to_page.want {
-        s.to_page.there = there
-        s.to_page.trim()
-      }
+      if there > s.to_page.there { s.to_page.has(there) }
       if !s.to_computer.came(n, b) { return }
     } else if !s.to_page.came(n, b) {
       return

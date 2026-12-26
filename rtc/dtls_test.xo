@@ -1,0 +1,210 @@
+// The computer's DTLS and what is before it, against a client made here: who gets in, who
+// does not, and packets damaged at random, of which none may end the program.
+use std/crypto
+use std/x509
+
+struct Cli {
+  key: crypto.PrivateKey
+  der: Bytes
+  t: Bytes
+  k: Bytes
+  master: Bytes
+  cr: Bytes
+  sr: Bytes
+}
+
+fn cert_of(rand: Rand, clock: Clock) -> (Bytes, crypto.PrivateKey) uses (rand, clock) {
+  let (cert, pem) = x509.self_signed(rand, ["x"], clock.now()).or_fault("ss")
+  let der = x509.parse_pem(cert).or_fault("pp")[0].raw
+  (der, crypto.parse_private_key(crypto.pem_decode(pem.to_str_lossy())[0].bytes).or_fault("pk"))
+}
+
+fn hs(kind: Int, seq: Int, body: Bytes) -> Bytes { Bytes.join([hs_head(kind, body.len(), seq), body], b"") }
+fn rec0(kind: Int, seq: Int, data: Bytes) -> Bytes { Bytes.join([record_head(kind, 0, seq, data.len()), data], b"") }
+
+fn hello_body(cr: Bytes, groups: Bytes) -> Bytes {
+  let e = Bytes.join([ext(23, b""), ext(10, Bytes.join([number(groups.len(), 2), groups], b"")), ext(13, b"\x00\x02\x04\x03")], b"")
+  Bytes.join([b"\xfe\xfd", cr, b"\x00\x00\x00\x02\xc0\x2b\x01\x00", number(e.len(), 2), e], b"")
+}
+
+fn seal1(k: Bytes, seq: Int, kind: Int, data: Bytes) -> Bytes {
+  let key = crypto.aead_key(crypto.Aead.AesGcm, k[0..16]).or_fault("k")
+  let head = record_head(kind, 1, seq, data.len() + 24)
+  let n = head[3..11]
+  Bytes.join([head, n, key.seal(Bytes.join([k[32..36], n], b""), data, record_aad(kind, n, data.len()))], b"")
+}
+
+/// how: 0 right, 1 other certificate than the SDP's, 2 no certificate message,
+/// 3 empty list, 4 signature of another key, 5 wrong finished, 6 finished in the clear,
+/// 7 no CertificateVerify, 8 application data early
+fn shake(rand: Rand, clock: Clock, how: Int, p256: Bool) -> (Dtls, Bytes) uses (rand, clock) {
+  let (sder, skey) = cert_of(rand, clock)
+  let (cder, ckey) = cert_of(rand, clock)
+  let (oder, okey) = cert_of(rand, clock)
+  var d = Dtls{cert: sder, key: skey, peer: crypto.sha256(cder)}
+  let cr = crypto.random_bytes(rand, 32)
+  let ch = hs(1, 0, hello_body(cr, if p256 { b"\x00\x17" } else { b"\x00\x1d" }))
+  let out = d.receive(rec0(22, 0, ch), 0, rand)
+  if out.is_empty() { fault("no flight: ${d.why}") }
+  let sr = d.server_random
+  // Its key, from the third message of the flight.
+  let ske = d.flight[2].data
+  let n = Int(ske[15])
+  let point = ske[16..16 + n]
+  let curve = if p256 { crypto.EcdhCurve.P256 } else { crypto.EcdhCurve.X25519 }
+  let mine = crypto.ecdh_generate_key(rand, curve)
+  var t = d.transcript
+  var seq = 1
+  var rn = 1
+  if how != 2 {
+    let c = if how == 1 { oder } else { cder }
+    let list = if how == 3 { b"" } else { Bytes.join([number(c.len(), 3), c], b"") }
+    let m = hs(11, seq, Bytes.join([number(list.len(), 3), list], b""))
+    t = Bytes.join([t, m], b"")
+    d.receive(rec0(22, rn, m), 1, rand)
+    seq = seq + 1
+    rn = rn + 1
+  }
+  let pub_ = mine.public_key().bytes()
+  let m2 = hs(16, seq, Bytes.join([number(pub_.len(), 1), pub_], b""))
+  t = Bytes.join([t, m2], b"")
+  d.receive(rec0(22, rn, m2), 2, rand)
+  seq = seq + 1
+  rn = rn + 1
+  let secret = mine.ecdh(crypto.ecdh_public_key(curve, point).or_fault("pt")).or_fault("dh")
+  let master = prf(secret, "extended master secret", crypto.sha256(t), 48)
+  let k = prf(master, "key expansion", Bytes.join([sr, cr], b""), 40)
+  if how == 8 { d.receive(seal1(k, 9, 23, b"early"), 2, rand) }
+  if how != 7 {
+    let sig = crypto.sign(rand, if how == 4 { okey } else { ckey }, crypto.Hash.Sha256, t).or_fault("sign")
+    let m3 = hs(15, seq, Bytes.join([b"\x04\x03", number(sig.len(), 2), sig], b""))
+    t = Bytes.join([t, m3], b"")
+    d.receive(rec0(22, rn, m3), 3, rand)
+    seq = seq + 1
+    rn = rn + 1
+  }
+  if how == 8 { d.receive(seal1(k, 10, 23, b"early"), 2, rand) }
+  let fin = hs(20, seq, prf(master, if how == 5 { "server finished" } else { "client finished" }, crypto.sha256(t), 12))
+  d.receive(if how == 6 { rec0(22, rn, fin) } else { seal1(k, 0, 22, fin) }, 4, rand)
+  (d, k)
+}
+
+test "dtls: right one gets in, both curves" uses (rand, clock) {
+  for c in [true, false] {
+    var (d, k) = shake(os.rand, os.clock, 0, c)
+    expect(d.why) == ""
+    expect(d.done()) == true
+    let r = seal1(k, 1, 23, b"hello")
+    d.receive(r, 5, os.rand)
+    d.receive(r, 5, os.rand)
+    expect(d.heard.len()) == 1
+    // In the clear, an alert in the clear, a new hello in either epoch.
+    d.receive(rec0(23, 50, b"x"), 6, os.rand)
+    d.receive(rec0(21, 51, b"\x02\x28"), 6, os.rand)
+    d.receive(rec0(22, 52, hs(1, 5, hello_body(b"z".repeat(32), b"\x00\x1d"))), 6, os.rand)
+    d.receive(seal1(k, 2, 22, hs(1, 5, hello_body(b"z".repeat(32), b"\x00\x1d"))), 6, os.rand)
+    expect(d.done()) == true
+    expect(d.heard.len()) == 1
+    // Window.
+    for q in [100, 90, 40, 38, 36, 100, 90] { d.receive(seal1(k, q, 23, b"a"), 7, os.rand) }
+    expect(d.heard.len()) == 5
+    var bad = List.filled(0, 0)
+    for x in seal1(k, 200, 23, b"abc") { bad.push(Int(x)) }
+    for i in 0..bad.len() {
+      var b = BytesBuilder.with_capacity(64)
+      for j in 0..bad.len() { b.write_byte(UInt8(if i == j { bad[j] ^ 1 } else { bad[j] })) }
+      d.receive(b.freeze(), 8, os.rand)
+    }
+    // Byte 2, the record's minor version, is all that is not authenticated.
+    expect(d.heard.len() <= 6) == true
+  }
+}
+
+test "dtls: nobody else" uses (rand, clock) {
+  for how in 1..8 {
+    let (d, _) = shake(os.rand, os.clock, how, false)
+    expect(d.done()) == false
+    expect(d.heard.len()) == 0
+  }
+  let (d, _) = shake(os.rand, os.clock, 8, false)
+  expect(d.done()) == true
+  expect(d.heard.len()) == 0
+}
+
+test "dtls: a stranger's packet in the clear does not end a handshake" uses (rand, clock) {
+  let (sder, skey) = cert_of(os.rand, os.clock)
+  let (cder, _) = cert_of(os.rand, os.clock)
+  var d = Dtls{cert: sder, key: skey, peer: crypto.sha256(cder)}
+  d.receive(rec0(22, 0, hs(1, 0, hello_body(b"r".repeat(32), b"\x00\x1d"))), 0, os.rand)
+  // Out of order, and a piece of the wrong size for the next one.
+  d.receive(rec0(22, 9, hs(20, 1, b"")), 0, os.rand)
+  d.receive(rec0(22, 10, Bytes.join([hs_head(11, 900, 1)[0..9], number(4, 3), b"abcd"], b"")), 0, os.rand)
+  expect(d.step == Step.Certificate) == true
+  let list = Bytes.join([number(cder.len(), 3), cder], b"")
+  d.receive(rec0(22, 1, hs(11, 1, Bytes.join([number(list.len(), 3), list], b""))), 1, os.rand)
+  expect(d.step == Step.KeyExchange) == true
+}
+
+struct Luck { x: Int }
+fn (var l: Luck) next(n: Int) -> Int { l.x = (l.x * 1103515245 + 12345) & 0x7fffffff; (l.x >> 8) % n }
+fn (var l: Luck) spoil(b: Bytes, times: Int) -> Bytes {
+  var o = BytesBuilder.with_capacity(b.len())
+  o.write(b)
+  if b.is_empty() { return b }
+  for _ in 0..times { o.put_be(l.next(b.len()), [0, 255, 1, 128, l.next(256)][l.next(5)], 1) }
+  let w = o.freeze()
+  if l.next(6) == 0 { w[0..l.next(w.len())] } else { w }
+}
+
+test "dtls fuzz" uses (rand, clock) {
+  let (sder, skey) = cert_of(os.rand, os.clock)
+  let (cder, _) = cert_of(os.rand, os.clock)
+  var l = Luck{x: 7}
+  let ch = rec0(22, 0, hs(1, 0, hello_body(b"r".repeat(32), b"\x00\x17")))
+  for i in 0..3000 {
+    // The peer's hash is right for what comes, so the parser is reached.
+    let der = l.spoil(cder, 1 + l.next(3))
+    var d = Dtls{cert: sder, key: skey, peer: crypto.sha256(der)}
+    d.receive(if i % 3 == 0 { l.spoil(ch, 2) } else { ch }, 0, os.rand)
+    if d.step != Step.Certificate { continue }
+    d.receive(rec0(22, 1, hs(11, 1, Bytes.join([number(der.len() + 3, 3), number(der.len(), 3), der], b""))), 1, os.rand)
+    if d.step != Step.KeyExchange { continue }
+    let m = Bytes.join([b"\x41\x04", crypto.random_bytes(os.rand, 64)], b"")
+    d.receive(l.spoil(rec0(22, 2, hs(16, 2, m)), l.next(3)), 1, os.rand)
+  }
+}
+
+test "sctp fuzz" {
+  var l = Luck{x: 99}
+  for _ in 0..100 {
+    var (a, _) = linked()
+    a.gentle = l.next(2) == 0
+    var now = 0
+    for _ in 0..150 {
+      now = now + l.next(400)
+      if l.next(3) == 0 { a.say_loose(b"z".repeat(l.next(1100)), true) }
+      if l.next(9) == 0 { a.say(Message{text: false, data: b"q".repeat(l.next(9000))}) }
+      let _ = a.due(now)
+      let tsn = (a.last_in + l.next(70) - 3) & 0xffffffff
+      let data = chunk(C_DATA, l.next(8), Bytes.join([number(tsn, 4), number(l.next(2), 2), number(0, 2), number(50 + l.next(8), 4), b"d".repeat(l.next(40))], b""))
+      let g = l.next(5)
+      var gs: List[Bytes] = []
+      for _ in 0..g { gs.push(number(l.next(65536), 2)); gs.push(number(l.next(65536), 2)) }
+      let sack = chunk(C_SACK, 0, Bytes.join([number((a.next_tsn - l.next(40)) & 0xffffffff, 4), number(l.next(2000000), 4), number(g, 2), number(0, 2), Bytes.join(gs, b"")], b""))
+      var c = if l.next(2) == 0 { data } else { sack }
+      if l.next(4) == 0 { c = l.spoil(c, 1) }
+      let _ = a.receive(packet(a.tag, [c]), now)
+    }
+  }
+}
+
+test "agent fuzz" uses rand {
+  var l = Luck{x: 5}
+  var a = Agent{ufrag: "aaaa", pwd: "p".repeat(32), peer_ufrag: "bbbb", peer_pwd: "q".repeat(32), tie: b"12345678"}
+  for i in 0..10000 {
+    let ask = write_stun([BINDING, BINDING_OK, BINDING_ERR][l.next(3)], b"abcdefghijkl", [Attr{kind: A_USERNAME, value: b"aaaa:bbbb"}, Attr{kind: A_USE, value: b""}], if i % 2 == 0 { a.pwd } else { a.peer_pwd })
+    let _ = a.receive(l.spoil(ask, l.next(3)), "1.2.3.${l.next(256)}:${l.next(70000)}", i * 7)
+    let _ = a.due(crypto.random_bytes(os.rand, 12), i * 7)
+  }
+  expect(a.peers.len() <= PEERS_MAX) == true
+}

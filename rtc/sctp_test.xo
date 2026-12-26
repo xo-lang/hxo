@@ -1,0 +1,87 @@
+// SCTP against the RFC's checksum, and a page that loses and mixes up packets.
+
+test "sctp: the checksum of RFC 9260" {
+  expect(crc32c("123456789".bytes())) == 0xe3069283
+  expect(crc32c(b"\x00".repeat(32))) == 0x8a9136aa
+}
+
+/// Both ends of our own, the second one made the browser's by hand.
+fn linked() -> (Sctp, Sctp) {
+  var a = new_sctp(b"\x01\x02\x03\x04", "cookie of a".bytes())
+  var b = new_sctp(b"\xff\xff\xff\xf0", "cookie of b".bytes())
+  let init = packet(0, [chunk(C_INIT, 0, Bytes.join([number(b.tag, 4), number(WINDOW, 4), b"\xff\xff\xff\xff", number(b.next_tsn, 4)], b""))])
+  let ack = a.receive(init, 1)
+  expect(ack.len()) == 1
+  b.peer_tag = a.tag
+  b.window = WINDOW
+  b.last_in = (a.next_tsn - 1) & 0xffffffff
+  b.up = true
+  b.stream = Some(0)
+  expect(a.receive(packet(a.tag, [chunk(C_COOKIE_ECHO, 0, "cookie of a".bytes())]), 1).len()) == 1
+  expect(a.up) == true
+  b.put(P_CONTROL, b"\x03\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00x")
+  for p in b.due(1) { for q in a.receive(p, 1) { let _ = b.receive(q, 1) } }
+  expect(a.stream) == Some(0)
+  (a, b)
+}
+
+test "sctp: all arrives in order over a way that loses, doubles and mixes up" {
+  var (a, b) = linked()
+  var want: List[Int] = []
+  for i in 0..60 {
+    let n = (i * 7919) % 40000
+    want.push(n)
+    a.say(Message{text: i % 3 == 0, data: number(i, 4).repeat(n / 4 + 1)[0..n]})
+    b.say(Message{text: false, data: number(i, 4)})
+  }
+  var (to_b, to_a, luck, now): (List[Bytes], List[Bytes], Int, Int) = ([], [], 12345, 0)
+  while now < 60000 && (a.queued > 0 || !a.flying.is_empty() || b.queued > 0 || !b.flying.is_empty()) {
+    now = now + 5
+    for p in a.due(now) { to_b.push(p) }
+    for p in b.due(now) { to_a.push(p) }
+    let (x, y) = (to_b, to_a)
+    to_b = []
+    to_a = []
+    // One in ten is lost, one in ten comes later, one in ten twice.
+    for p in x {
+      luck = (luck * 1103515245 + 12345) & 0x7fffffff
+      let k = (luck >> 16) % 10
+      if k == 1 { to_b.push(p) }
+      if k > 1 { for q in b.receive(p, now) { to_a.push(q) } }
+      if k == 2 { for q in b.receive(p, now) { to_a.push(q) } }
+    }
+    for p in y {
+      luck = (luck * 1103515245 + 12345) & 0x7fffffff
+      let k = (luck >> 16) % 10
+      if k == 1 { to_a.push(p) }
+      if k > 1 { for q in a.receive(p, now) { to_b.push(q) } }
+    }
+  }
+  expect(b.inbox.len()) == 60
+  expect(a.inbox.len()) == 60
+  for i in 0..60 {
+    expect(b.inbox[i].data == number(i, 4).repeat(want[i] / 4 + 1)[0..want[i]]) == true
+    expect(b.inbox[i].text) == (i % 3 == 0)
+    expect(a.inbox[i].data == number(i, 4)) == true
+  }
+  expect(a.over) == false
+  expect(a.in_flight) == 0
+}
+
+test "sctp: garbage, a wrong tag and a forged cookie do nothing" uses rand {
+  var a = new_sctp(b"\x01\x02\x03\x04", "the cookie".bytes())
+  for n in 0..200 { expect(a.receive(b"\x05".repeat(n), 0).len()) == 0 }
+  let _ = a.receive(packet(0, [chunk(C_INIT, 0, Bytes.join([number(9, 4), number(WINDOW, 4), b"\xff\xff\xff\xff", number(1, 4)], b""))]), 0)
+  expect(a.receive(packet(a.tag, [chunk(C_COOKIE_ECHO, 0, "a cookie".bytes())]), 0).len()) == 0
+  expect(a.up) == false
+  expect(a.receive(packet(a.tag + 1, [chunk(C_COOKIE_ECHO, 0, "the cookie".bytes())]), 0).len()) == 0
+  expect(a.up) == false
+  expect(a.receive(packet(a.tag, [chunk(C_COOKIE_ECHO, 0, "the cookie".bytes())]), 0).len()) == 1
+  // Every chunk kind with a body of any length, the checksum right.
+  for kind in 0..256 { if kind != C_ABORT && kind != C_SHUTDOWN && kind != C_RESET { for n in 0..40 { let _ = a.receive(packet(a.tag, [chunk(kind, 3, b"\x7f".repeat(n))]), 0) } } }
+  expect(a.over) == false
+  expect(a.early.len() <= EARLY_MAX) == true
+  // The page closes the channel: told so, and over.
+  expect(a.receive(packet(a.tag, [chunk(C_RESET, 0, b"\x00\x0d\x00\x10")]), 0).len()) == 1
+  expect(a.over) == true
+}

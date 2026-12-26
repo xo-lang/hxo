@@ -1,0 +1,110 @@
+// The remote desktop's third way, UDP through the hub (rtc/relay.xo), so that a lost
+// packet holds up nothing. A TCP connection gives nothing after a gap; here each packet
+// is for itself and spare ones make up for the lost (rtc/mend.xo). It carries the numbered
+// messages of desktop_lanes.xo beside the first connection, which stays: where UDP does not
+// get through, or stops, that one goes on by itself.
+//
+//   the hub    {"type":"pair","key":...,"udp":true}   it has a relay
+//   the page   {"type":"offer","sdp":"..."}
+//   daemon     {"type":"answer","sdp":"..."}          "" when there is no way
+//
+// The line is between the page and this computer: DTLS with a certificate that each was
+// told of over the connection that proved the person. The hub passes packets on unread.
+//
+// A hub has a relay when HXO_UDP names where it listens and what its address is from
+// outside: "LISTEN,IP:PORT". On Fly that is "fly-global-services:3478,A.B.C.D:3478".
+use github.com/xo-lang/ambient
+use std/json
+use std/task
+use std/udp
+use std/websocket
+use github.com/xo-lang/hxo/rtc
+
+/// The hub's relay, if it is set to have one.
+pub fn start_udp_relay(os: Os) -> (rtc.Relay, udp.UdpConn)? uses (env, net, stdio, sync) {
+  let set = (os.env.get("HXO_UDP") ?? "").trim()
+  if set == "" { return None }
+  let (listen, addr) = set.cut(",") ?? {
+    os.stdio.eprintln("hub: HXO_UDP is LISTEN,IP:PORT; no UDP")
+    return None
+  }
+  let sock = udp.listen(os.net, listen.trim()) ?? e => {
+    os.stdio.eprintln("hub: no UDP on ${listen}: ${e}")
+    return None
+  }
+  os.stdio.println("hub: UDP for remote desktops on ${listen}, as ${addr.trim()}")
+  Some((rtc.new_relay(addr.trim()), sock))
+}
+
+/// Passes packets on until the hub stops. A fault costs UDP, not the hub.
+pub fn run_udp_relay(os: Os, r: rtc.Relay, sock: udp.UdpConn) uses (clock, net, stdio, sync) {
+  let end = task.isolate(fn() -> () ! Str uses (clock, net, sync) {
+    r.run(os.clock, sock)
+    Ok(())
+  })
+  if r.off.get() { return }
+  r.stop()
+  sock.close()
+  match end {
+    Err(e) => os.stdio.eprintln("hub: UDP is off until a restart: ${e}")
+    Ok(_) => os.stdio.eprintln("hub: UDP is off until a restart: its socket failed")
+  }
+}
+
+/// What the hub tells the computer, as fields of its message.
+fn relay_fields(w: rtc.RelayWay) -> List[(Str, json.Value)] {
+  [("udp", ambient.jstr(w.addr)), ("udp_id", ambient.jstr(w.id.to_hex())), ("udp_key", ambient.jstr(w.key.to_hex()))]
+}
+
+fn relay_way(v: json.Value) -> rtc.RelayWay? {
+  let w = rtc.RelayWay{addr: ambient.get_str(v, "udp"), id: Bytes.from_hex(ambient.get_str(v, "udp_id"))?, key: Bytes.from_hex(ambient.get_str(v, "udp_key"))?}
+  if w.addr == "" || w.id.len() != 8 || w.key.len() != 32 { None } else { Some(w) }
+}
+
+/// `serve_udp`; a fault in it costs UDP, not the daemon.
+fn guard_udp(os: Os, page: PageConn, way: rtc.RelayWay) uses (clock, net, net.dial, net.listen, rand, sync) {
+  let end = task.isolate(fn() -> () ! Str uses (clock, net, net.dial, net.listen, rand, sync) {
+    serve_udp(os, page, way)
+    Ok(())
+  })
+  if end.is_err() { page.grounded() }
+}
+
+/// Answers the page's offers until the desktop is over. A later one is in place of an
+/// earlier, as after the page's network changed.
+fn serve_udp(os: Os, page: PageConn, way: rtc.RelayWay) uses (clock, net, net.dial, net.listen, rand, sync) {
+  scope sc {
+    var now: rtc.Line? = None
+    while true {
+      let sdp = page.offers.recv() ?? break
+      match now {
+        Some(l) => l.close()
+        None => {}
+      }
+      let line = match rtc.new_line(os.net, os.clock, os.rand, sdp, Some(way)) {
+        Ok(l) => Some(l)
+        Err(_) => None
+      }
+      now = line
+      let answer = match line {
+        Some(l) => l.answer
+        None => ""
+      }
+      let _ = page.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(SdpMsg{kind: "answer", sdp: answer})}).ignore_err("the read finds it")
+      match line {
+        Some(l) => {
+          sc.spawn(fn() {
+            l.run(os.clock, os.rand)
+            l.opened.close()
+          })
+          sc.spawn(fn() { if l.opened.recv().is_some() { page.fly(os.clock, l) } })
+        }
+        None => {}
+      }
+    }
+    match now {
+      Some(l) => l.close()
+      None => {}
+    }
+  }
+}

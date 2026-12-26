@@ -2,6 +2,7 @@
 // live reactive mode switching (`/plan` vs `/edit`), sessions, approvals,
 // and `/rewind` rollback.
 use github.com/xo-lang/ambient
+use github.com/xo-lang/hxo/rtc
 use github.com/xo-lang/hxo/tui
 use std/base64
 use std/http
@@ -434,6 +435,8 @@ pub fn build_daemon_router(
   mcp_catalog: McpCatalogLink? = None,
   /// Interactive PTY terminal manager (`terminal.xo`); None on hub-only routers.
   term_mgr: TerminalManager? = None,
+  /// A hub's relay for screens over UDP (desktop_udp.xo).
+  udp_relay: rtc.Relay? = None,
 ) -> http.Router uses (clock, env, fs, net.dial, proc, rand, stdio, sync) {
   var r = http.router()
   let server_started_ms = os.clock.now().unix_millis()
@@ -2257,7 +2260,7 @@ pub fn build_daemon_router(
   })
 
   // ---- This computer's screen (`desktop.xo`) ----
-  mount_desktop_routes(os, r, if is_hub { Some(DesktopHub{tunnels: tunnels, passkeys: new_passkey_state(passkey_file(env_home(os.env) ?? "")), secret: auth_token, tickets: Mutex.new({}), pairs: Mutex.new({})}) } else { None }, fn() -> HxoConfig {
+  mount_desktop_routes(os, r, if is_hub { Some(DesktopHub{tunnels: tunnels, passkeys: new_passkey_state(passkey_file(env_home(os.env) ?? "")), secret: auth_token, tickets: Mutex.new({}), pairs: Mutex.new({}), relay: udp_relay}) } else { None }, fn() -> HxoConfig {
     match cfg_box {
       Some(cb) => read_cfg_box(cb)
       None => cfg

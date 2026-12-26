@@ -1,0 +1,172 @@
+// The hub's relay, and parts that make up for lost ones.
+use std/crypto
+
+fn state_with(w: RelayWay) -> RelayState {
+  var s = RelayState{}
+  s.sessions.put(w.id.to_hex(), RelaySession{key: w.key})
+  s
+}
+
+fn way() -> RelayWay { RelayWay{addr: "198.51.100.1:3478", id: b"12345678", key: b"k".repeat(32)} }
+
+fn check_for(name: Str) -> Bytes { write_stun(BINDING, b"abcdefghijkl", [Attr{kind: A_USERNAME, value: name.bytes()}], "any") }
+
+test "relay: passes between the two ends of a session, and to nobody else" {
+  let w = way()
+  let (page, computer) = ("203.0.113.5:4000", "192.0.2.9:5000")
+  var s = state_with(w)
+  let ask = check_for("${w.id.to_hex()}:them")
+  // The computer is not there yet.
+  expect(s.receive(ask, page).is_none()) == true
+  expect(s.receive(here(w, 1000), computer).is_none()) == true
+  let o = s.receive(ask, page) ?? fault("to the computer")
+  expect(o.to) == computer
+  expect(address_of(o.data[1..RELAY_HEAD])) == page
+  expect(o.data[RELAY_HEAD..o.data.len()] == ask) == true
+  // Back, and what is not STUN too.
+  let back = s.receive(relayed(page, "hello".bytes()) ?? b"", computer) ?? fault("to the page")
+  expect(back.to) == page
+  expect(back.data == "hello".bytes()) == true
+  expect((s.receive(b"\x16abc", page) ?? fault("on")).to) == computer
+  // Not to an address of the computer's choice, nor from a stranger.
+  expect(s.receive(relayed("203.0.113.6:53", "x".bytes()) ?? b"", computer).is_none()) == true
+  expect(s.receive(b"\x16abc", "203.0.113.7:1").is_none()) == true
+  expect(s.receive(relayed(page, "x".bytes()) ?? b"", "203.0.113.7:1").is_none()) == true
+  expect(s.receive(check_for("0000000000000000:x"), "203.0.113.7:1").is_none()) == true
+  s.end(w.id.to_hex())
+  expect(s.receive(ask, page).is_none()) == true
+  expect(s.pages.is_empty() && s.computers.is_empty()) == true
+}
+
+test "relay: only the computer with the key is it, and an old word of its does not count" {
+  let w = way()
+  var s = state_with(w)
+  let first = here(w, 1000)
+  s.receive(here(RelayWay{addr: w.addr, id: w.id, key: b"z".repeat(32)}, 5000), "203.0.113.7:1")
+  expect(s.computers.is_empty()) == true
+  s.receive(first, "192.0.2.9:5000")
+  s.receive(first, "203.0.113.7:1")
+  expect(s.computers.get("192.0.2.9:5000").is_some()) == true
+  // It moved.
+  s.receive(here(w, 1001), "192.0.2.9:6000")
+  expect(s.computers.len()) == 1
+  expect(s.computers.get("192.0.2.9:6000").is_some()) == true
+}
+
+test "relay: a page has a few addresses at most, the latest" {
+  let w = way()
+  var s = state_with(w)
+  s.receive(here(w, 1), "192.0.2.9:5000")
+  var on = 0
+  for i in 0..20 { if s.receive(check_for("${w.id.to_hex()}:x"), "203.0.113.5:${4000 + i}").is_some() { on = on + 1 } }
+  expect(on) == 20
+  expect(s.pages.len()) == RELAY_PAGES
+  expect(s.pages.contains("203.0.113.5:4019")) == true
+  expect(s.pages.contains("203.0.113.5:4000")) == false
+}
+
+test "mend: any one part of a group comes back from the others" {
+  for len in [1, 500, MEND_PART, MEND_PART + 1, 9 * MEND_PART - 3, 40000] {
+    var d = BytesBuilder.with_capacity(len)
+    for i in 0..len { d.write_byte(UInt8((i * 7 + i / 251) & 255)) }
+    let data = d.freeze()
+    let parts = mend_parts(9, data)
+    let count = (len + MEND_PART - 1) / MEND_PART
+    let groups = parts.len() - count
+    expect(groups) == (count + MEND_GROUP - 1) / MEND_GROUP
+    for p in parts { expect(p.len() <= PART) == true }
+    for lost in 0..count {
+      let spare = parts[count + lost % groups]
+      let size = parts[lost].len() - MEND_HEAD
+      var x: List[Int] = []
+      for k in 0..size { x.push(Int(spare[MEND_HEAD + k])) }
+      for i in 0..count {
+        if i == lost || i % groups != lost % groups { continue }
+        for k in MEND_HEAD..parts[i].len() { if k - MEND_HEAD < size { x[k - MEND_HEAD] = x[k - MEND_HEAD] ^ Int(parts[i][k]) } }
+      }
+      var ok = true
+      for k in 0..size { if x[k] != Int(parts[lost][MEND_HEAD + k]) { ok = false } }
+      expect(ok) == true
+    }
+  }
+}
+
+test "sctp: loose messages wait for no other" {
+  var (a, b) = linked()
+  for i in 0..5 { a.say_loose(number(i, 4), i == 4) }
+  let out = a.due(10)
+  // The second one is lost.
+  for i in 0..out.len() { if i != out.len() - 4 { for q in b.receive(out[i], 10) { a.receive(q, 60) } } }
+  expect(b.inbox.map(fn(m: Message) -> Int { be(m.data, 0, 4) })) == [0, 2, 3, 4]
+  // It comes later, once.
+  for p in a.due(2000) { for q in b.receive(p, 2000) { a.receive(q, 2050) } }
+  expect(b.inbox.map(fn(m: Message) -> Int { be(m.data, 0, 4) })) == [0, 2, 3, 4, 1]
+  expect(a.flying.is_empty()) == true
+}
+
+test "sctp: what was overtaken is not taken for lost" {
+  var (a, b) = linked()
+  a.gentle = true
+  a.srtt = 60
+  a.window = WINDOW
+  let first = a.due(1)
+  for p in first { for q in b.receive(p, 0) { a.receive(q, 0) } }
+  a.srtt = 60
+  let cwnd = a.cwnd
+  a.say_loose(b"one", true)
+  let one = a.due(100)
+  a.say_loose(b"two", true)
+  // The second one is there first, sent 10 ms later.
+  for p in a.due(110) { for q in b.receive(p, 130) { expect(a.receive(q, 160).len()) == 0 } }
+  expect(a.cwnd >= cwnd) == true
+  // One sent 30 ms later shows that the first is lost: it goes again at once.
+  a.say_loose(b"three", true)
+  var again = 0
+  for p in a.due(130) { for q in b.receive(p, 150) { again = again + a.receive(q, 180).len() } }
+  expect(again) == 1
+  expect(one.len()) == 1
+}
+
+test "sctp: gentle slows down for a longer round trip or much loss, not for one lost packet" {
+  var s = new_sctp(b"\x01\x02\x03\x04", b"c")
+  expect(s.full()) == true
+  s.gentle = true
+  s.best_ms = 50
+  s.round_ms = 60
+  s.good = 200
+  s.bad = 2
+  expect(s.full()) == false
+  s.bad = 20
+  expect(s.full()) == true
+  s.bad = 2
+  s.round_ms = 120
+  expect(s.full()) == true
+  s.cwnd = 200000
+  expect(s.slower()) == 170000
+  s.cwnd = 1000
+  expect(s.slower()) == GENTLE_LEAST
+}
+
+test "relay: a time that is no time ends nothing" {
+  let w = way()
+  var s = state_with(w)
+  for t in [b"\xff".repeat(8), b"\x80" + b"\x00".repeat(7), b"\x01" + b"\xff".repeat(7)] {
+    let b = Bytes.join([number(R_HERE, 1), w.id, t], b"")
+    s.receive(Bytes.join([b, crypto.hmac_sha256(w.key, b)[0..16]], b""), "192.0.2.9:5000")
+  }
+  expect(s.computers.is_empty()) == true
+}
+
+test "sctp: what was taken for lost is not counted twice" {
+  var (a, b) = linked()
+  a.gentle = true
+  a.cwnd = 400000
+  a.window = 400000
+  for _ in 0..100 { a.say_loose(b"x".repeat(1100), true) }
+  let out = a.due(10)
+  // All late, then all there.
+  a.due(5000)
+  for p in out { for q in b.receive(p, 5001) { a.receive(q, 5001) } }
+  expect(a.flying.is_empty()) == true
+  expect(a.in_flight) == 0
+}

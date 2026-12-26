@@ -1,0 +1,450 @@
+// The server's side of DTLS 1.2 (RFC 6347) as WebRTC uses it (RFC 8827): one
+// cipher suite (ECDHE-ECDSA with AES-128-GCM), the extended master secret
+// (RFC 7627), both sides' certificates known by their fingerprints from the
+// SDP, and keys for SRTP (RFC 5764). No sockets or clock: datagrams and the
+// time go in, datagrams come out. Nothing else is agreed to: no older version,
+// no resumption, no renegotiation.
+use std/crypto
+use std/x509
+
+const CCS: Int = 20
+const ALERT: Int = 21
+const HANDSHAKE: Int = 22
+const APP_DATA: Int = 23
+
+const SUITE: Int = 0xc02b
+const ECDSA_SHA256: Int = 0x0403
+const X25519: Int = 29
+const P256: Int = 23
+const SRTP_GCM: Int = 7
+const SRTP_SHA1_80: Int = 1
+
+/// The longest handshake message taken, and the most pieces kept.
+const MESSAGE_MAX: Int = 16384
+const PIECES_MAX: Int = 64
+
+enum Step { Hello, Certificate, KeyExchange, Verify, Finished, Done, Closed, Failed }
+
+/// Reads fields; once one does not fit, `ok` is false and all are empty.
+struct Reader {
+  b: Bytes
+  at: Int = 0
+  ok: Bool = true
+}
+
+fn (var r: Reader) take(n: Int) -> Bytes {
+  if !r.ok || r.at + n > r.b.len() {
+    r.ok = false
+    return b""
+  }
+  r.at = r.at + n
+  r.b[r.at - n..r.at]
+}
+
+fn (var r: Reader) int(n: Int) -> Int {
+  let v = r.take(n)
+  if r.ok { be(v, 0, n) } else { 0 }
+}
+
+/// A list of bytes after its length of n bytes.
+fn (var r: Reader) vec(n: Int) -> Bytes {
+  let size = r.int(n)
+  r.take(size)
+}
+
+fn (r: Reader) left() -> Int { if r.ok { r.b.len() - r.at } else { 0 } }
+
+struct Piece {
+  seq: Int
+  kind: Int
+  epoch: Int
+  size: Int
+  at: Int
+  data: Bytes
+}
+
+/// A record to send, and to send again.
+struct Record {
+  epoch: Int
+  kind: Int
+  data: Bytes
+}
+
+struct Dtls {
+  cert: Bytes
+  key: crypto.PrivateKey
+  /// SHA-256 of the browser's certificate, from its SDP.
+  peer: Bytes
+  step: Step = Step.Hello
+  why: Str = ""
+  transcript: Bytes = b""
+  client_random: Bytes = b""
+  server_random: Bytes = b""
+  ecdh: crypto.EcdhPrivateKey? = None
+  peer_key: crypto.PublicKey? = None
+  master: Bytes = b""
+  read_key: crypto.AeadKey? = None
+  read_iv: Bytes = b""
+  write_key: crypto.AeadKey? = None
+  write_iv: Bytes = b""
+  srtp: Int = 0
+  /// The next handshake message of the browser's, and pieces of those to come.
+  next_in: Int = 0
+  pieces: List[Piece] = []
+  next_out: Int = 0
+  /// The next record's number, by epoch.
+  seq0: Int = 0
+  seq1: Int = 0
+  /// Encrypted records seen: the highest number, and the 64 up to it.
+  seen: Int = -1
+  seen_bits: Int = 0
+  flight: List[Record] = []
+  /// What the browser sent once the handshake was done, for `sctp.xo`.
+  heard: List[Bytes] = []
+  sent_ms: Int = 0
+  wait_ms: Int = 100
+  tries: Int = 0
+}
+
+fn (var d: Dtls) fail(why: Str) {
+  d.step = Step.Failed
+  d.why = why
+}
+
+fn (d: Dtls) done() -> Bool { d.step == Step.Done }
+
+/// TLS 1.2's PRF with SHA-256 (RFC 5246, 5).
+fn prf(secret: Bytes, label: Str, seed: Bytes, n: Int) -> Bytes {
+  let s = Bytes.join([label.bytes(), seed], b"")
+  var out = BytesBuilder.with_capacity(n + 32)
+  var a = s
+  while out.len() < n {
+    a = crypto.hmac_sha256(secret, a)
+    out.write(crypto.hmac_sha256(secret, Bytes.join([a, s], b"")))
+  }
+  out.freeze()[0..n]
+}
+
+fn (d: Dtls) hash() -> Bytes { crypto.sha256(d.transcript) }
+
+/// Keys for SRTP: the browser's key, ours, the browser's salt, ours.
+fn (d: Dtls) export_srtp(n: Int) -> Bytes { prf(d.master, "EXTRACTOR-dtls_srtp", Bytes.join([d.client_random, d.server_random], b""), n) }
+
+fn hs_head(kind: Int, size: Int, seq: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(12)
+  b.write_be(kind, 1)
+  b.write(number(size, 3))
+  b.write_be(seq, 2)
+  b.write(number(0, 3))
+  b.write(number(size, 3))
+  b.freeze()
+}
+
+/// Adds a handshake message to the transcript and the flight.
+fn (var d: Dtls) say(epoch: Int, kind: Int, body: Bytes) {
+  let m = Bytes.join([hs_head(kind, body.len(), d.next_out), body], b"")
+  d.next_out = d.next_out + 1
+  d.transcript = Bytes.join([d.transcript, m], b"")
+  d.flight.push(Record{epoch: epoch, kind: HANDSHAKE, data: m})
+}
+
+fn record_head(kind: Int, epoch: Int, seq: Int, size: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(13)
+  b.write_be(kind, 1)
+  b.write_be(0xfefd, 2)
+  b.write_be(epoch, 2)
+  b.write(number(seq, 6))
+  b.write_be(size, 2)
+  b.freeze()
+}
+
+/// What AES-GCM authenticates with a record (RFC 5246, 6.2.3.3).
+fn record_aad(kind: Int, number: Bytes, size: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(13)
+  b.write(number)
+  b.write_be(kind, 1)
+  b.write_be(0xfefd, 2)
+  b.write_be(size, 2)
+  b.freeze()
+}
+
+fn (var d: Dtls) seal(r: Record) -> Bytes {
+  if r.epoch == 0 {
+    d.seq0 = d.seq0 + 1
+    return Bytes.join([record_head(r.kind, 0, d.seq0 - 1, r.data.len()), r.data], b"")
+  }
+  let key = d.write_key ?? return b""
+  let head = record_head(r.kind, 1, d.seq1, r.data.len() + 24)
+  d.seq1 = d.seq1 + 1
+  let number = head[3..11]
+  Bytes.join([head, number, key.seal(Bytes.join([d.write_iv, number], b""), r.data, record_aad(r.kind, number, r.data.len()))], b"")
+}
+
+/// A datagram with `data` for the browser, once the handshake is done.
+fn (var d: Dtls) wrap(data: Bytes) -> Bytes { d.seal(Record{epoch: 1, kind: APP_DATA, data: data}) }
+
+/// The flight, in as few datagrams as fit.
+fn (var d: Dtls) send(now_ms: Int) -> List[Bytes] {
+  d.sent_ms = now_ms
+  var out: List[Bytes] = []
+  var cur = b""
+  for r in d.flight.clone() {
+    let x = d.seal(r)
+    if !cur.is_empty() && cur.len() + x.len() > 1200 {
+      out.push(cur)
+      cur = b""
+    }
+    cur = Bytes.join([cur, x], b"")
+  }
+  if !cur.is_empty() { out.push(cur) }
+  out
+}
+
+/// The flight again when its answer is late.
+fn (var d: Dtls) tick(now_ms: Int) -> List[Bytes] {
+  let waits = d.step != Step.Hello && d.step != Step.Done && d.step != Step.Closed && d.step != Step.Failed
+  if !waits || now_ms < d.sent_ms + d.wait_ms { return [] }
+  d.tries = d.tries + 1
+  if d.tries > 12 {
+    d.fail("no answer")
+    return []
+  }
+  d.wait_ms = if d.wait_ms >= 1600 { 3200 } else { d.wait_ms * 2 }
+  d.send(now_ms)
+}
+
+/// Whether an encrypted record is new; `mark` once it has proven genuine.
+fn (d: Dtls) fresh(seq: Int) -> Bool {
+  if seq > d.seen { return true }
+  let back = d.seen - seq
+  back < 63 && (d.seen_bits >> back) & 1 == 0
+}
+
+fn (var d: Dtls) mark(seq: Int) {
+  if seq > d.seen {
+    let by = seq - d.seen
+    d.seen_bits = if by >= 63 { 1 } else { (d.seen_bits.wrapping_shl(by) & 0x7fffffffffffffff) | 1 }
+    d.seen = seq
+  } else {
+    d.seen_bits = d.seen_bits | 1.wrapping_shl(d.seen - seq)
+  }
+}
+
+/// What to send for a DTLS datagram.
+fn (var d: Dtls) receive(b: Bytes, now_ms: Int, rand: Rand) -> List[Bytes] uses rand {
+  var again = false
+  var before = d.flight.len()
+  let step = d.step
+  var at = 0
+  while at + 13 <= b.len() && d.step != Step.Failed && d.step != Step.Closed {
+    let (kind, epoch, seq, n) = (Int(b[at]), be(b, at + 3, 2), be(b, at + 5, 6), be(b, at + 11, 2))
+    if b[at + 1] != 254 || at + 13 + n > b.len() { break }
+    let body = b[at + 13..at + 13 + n]
+    let number = b[at + 3..at + 11]
+    at = at + 13 + n
+    var data = body
+    if epoch == 1 {
+      // Before the keys are there it cannot be read: it is sent again.
+      let key = d.read_key ?? continue
+      if n < 24 || !d.fresh(seq) { continue }
+      data = key.open(Bytes.join([d.read_iv, body[0..8]], b""), body[8..n], record_aad(kind, number, n - 24)) ?? _ => continue
+      d.mark(seq)
+    } else if epoch != 0 {
+      continue
+    }
+    if kind == HANDSHAKE {
+      if d.pieces_of(data, epoch, rand) { again = true }
+    } else if kind == APP_DATA && epoch == 1 && d.step == Step.Done {
+      d.heard.push(data)
+    } else if kind == ALERT && epoch == 1 && data.len() == 2 {
+      // One in the clear proves nothing, so only these count.
+      if data[1] == 0 { d.step = Step.Closed } else if data[0] == 2 { d.fail("the browser's alert ${data[1]}") }
+    }
+  }
+  if d.step == Step.Failed || d.step == Step.Closed { return [] }
+  let moved = d.step != step && d.flight.len() != before
+  if d.step != step && (d.step == Step.Certificate || d.step == Step.Done) {
+    d.tries = 0
+    d.wait_ms = 100
+    return d.send(now_ms)
+  }
+  // It repeats itself: our flight was lost. Not more often than this, so that
+  // nobody can make us send much for little.
+  if again && !moved && now_ms >= d.sent_ms + 40 { return d.send(now_ms) }
+  []
+}
+
+/// Takes a record's handshake pieces, and each message that is whole and next.
+/// True: one of them has been handled before.
+fn (var d: Dtls) pieces_of(data: Bytes, epoch: Int, rand: Rand) -> Bool uses rand {
+  var again = false
+  var r = Reader{b: data}
+  while r.left() >= 12 {
+    let (kind, size, seq, at) = (r.int(1), r.int(3), r.int(2), r.int(3))
+    let part = r.vec(3)
+    if !r.ok || at + part.len() > size || size > MESSAGE_MAX { return again }
+    if seq < d.next_in {
+      again = true
+      continue
+    }
+    if seq > d.next_in + 8 || d.pieces.len() >= PIECES_MAX { continue }
+    // Of two that do not belong together one is a stranger's: the later one, sent again, stays.
+    d.pieces = d.pieces.filter(fn(p: Piece) -> Bool { p.seq != seq || (p.kind == kind && p.size == size && p.epoch == epoch) })
+    d.pieces.push(Piece{seq: seq, kind: kind, epoch: epoch, size: size, at: at, data: part})
+  }
+  while d.step != Step.Done && d.step != Step.Failed {
+    let (m, body) = d.whole() ?? break
+    d.pieces = d.pieces.filter(fn(p: Piece) -> Bool { p.seq != m.seq })
+    let was = d
+    d.next_in = d.next_in + 1
+    d.handle(m.kind, m.epoch, body, m.seq, rand)
+    // In the clear anybody may have sent it: the browser's own comes again.
+    if d.step == Step.Failed && m.epoch == 0 {
+      let why = d.why
+      d = was
+      d.why = why
+      break
+    }
+  }
+  again
+}
+
+/// The next message, when all its pieces are here.
+fn (d: Dtls) whole() -> (Piece, Bytes)? {
+  let mine = d.pieces.filter(fn(p: Piece) -> Bool { p.seq == d.next_in }).sort_by(fn(p: Piece) -> Int { p.at })
+  let first = mine.first()?
+  var b = BytesBuilder.with_capacity(first.size)
+  for p in mine {
+    if p.kind != first.kind || p.size != first.size || p.epoch != first.epoch { return None }
+    if p.at > b.len() { return None }
+    let from = b.len() - p.at
+    if from < p.data.len() { b.write(p.data[from..p.data.len()]) }
+  }
+  if b.len() != first.size { return None }
+  Some((first, b.freeze()))
+}
+
+fn (var d: Dtls) handle(kind: Int, epoch: Int, body: Bytes, seq: Int, rand: Rand) uses rand {
+  // Only the last message is encrypted, and it must be.
+  if epoch != (if d.step == Step.Finished { 1 } else { 0 }) { return d.fail("a message in the wrong epoch") }
+  let heard = Bytes.join([d.transcript, hs_head(kind, body.len(), seq), body], b"")
+  match (d.step, kind) {
+    (Step.Hello, 1) => {
+      d.transcript = heard
+      d.hello(body, rand)
+    }
+    (Step.Certificate, 11) => {
+      var r = Reader{b: body}
+      var all = Reader{b: r.vec(3)}
+      let der = all.vec(3)
+      if !r.ok || r.left() != 0 || !all.ok || !crypto.equal(crypto.sha256(der), d.peer) { return d.fail("not the certificate of the SDP") }
+      let c = x509.parse(der) ?? _ => return d.fail("a certificate that cannot be read")
+      let k = c.public_key ?? return d.fail("a key of an unknown kind")
+      if k.alg() != crypto.KeyAlg.EcdsaP256 { return d.fail("not a P-256 key") }
+      d.peer_key = Some(k)
+      d.transcript = heard
+      d.step = Step.KeyExchange
+    }
+    (Step.KeyExchange, 16) => {
+      var r = Reader{b: body}
+      let point = r.vec(1)
+      if !r.ok || r.left() != 0 { return d.fail("a bad key exchange") }
+      let mine = d.ecdh ?? return d.fail("no key")
+      let theirs = crypto.ecdh_public_key(mine.curve(), point) ?? _ => return d.fail("a bad key")
+      let secret = mine.ecdh(theirs) ?? _ => return d.fail("a bad key")
+      d.ecdh = None
+      d.transcript = heard
+      d.master = prf(secret, "extended master secret", d.hash(), 48)
+      let k = prf(d.master, "key expansion", Bytes.join([d.server_random, d.client_random], b""), 40)
+      d.read_key = crypto.aead_key(crypto.Aead.AesGcm, k[0..16]).ok()
+      d.write_key = crypto.aead_key(crypto.Aead.AesGcm, k[16..32]).ok()
+      d.read_iv = k[32..36]
+      d.write_iv = k[36..40]
+      d.step = Step.Verify
+    }
+    (Step.Verify, 15) => {
+      var r = Reader{b: body}
+      let alg = r.int(2)
+      let sig = r.vec(2)
+      let k = d.peer_key ?? return d.fail("no certificate")
+      if !r.ok || r.left() != 0 || alg != ECDSA_SHA256 || !crypto.verify(k, crypto.Hash.Sha256, d.transcript, sig) { return d.fail("the browser does not have its certificate's key") }
+      d.transcript = heard
+      d.step = Step.Finished
+    }
+    (Step.Finished, 20) => {
+      if !crypto.equal(body, prf(d.master, "client finished", d.hash(), 12)) { return d.fail("the two sides did not see the same messages") }
+      d.transcript = heard
+      d.flight = [Record{epoch: 0, kind: CCS, data: b"\x01"}]
+      d.say(1, 20, prf(d.master, "server finished", d.hash(), 12))
+      d.step = Step.Done
+    }
+    _ => d.fail("message ${kind} out of order")
+  }
+}
+
+fn has16(list: Bytes, want: Int) -> Bool {
+  var i = 0
+  while i + 2 <= list.len() {
+    if be(list, i, 2) == want { return true }
+    i = i + 2
+  }
+  false
+}
+
+fn ext(kind: Int, value: Bytes) -> Bytes { Bytes.join([number(kind, 2), number(value.len(), 2), value], b"") }
+
+/// Answers the browser's hello with all of our first flight.
+fn (var d: Dtls) hello(body: Bytes, rand: Rand) uses rand {
+  var r = Reader{b: body}
+  let version = r.int(2)
+  d.client_random = r.take(32)
+  let _ = r.vec(1)
+  let _ = r.vec(1)
+  let suites = r.vec(2)
+  let plain = r.vec(1)
+  var exts = Reader{b: r.vec(2)}
+  if !r.ok || r.left() != 0 { return d.fail("a hello that cannot be read") }
+  var found: List[(Int, Bytes)] = []
+  while exts.left() > 0 {
+    let kind = exts.int(2)
+    let value = exts.vec(2)
+    found.push((kind, value))
+  }
+  if !exts.ok { return d.fail("a hello that cannot be read") }
+  let get = fn(kind: Int) -> Bytes? {
+    for (k, v) in found { if k == kind { return Some(v) } }
+    None
+  }
+  // Each of these is a list after its length.
+  let list = fn(kind: Int, n: Int) -> Bytes {
+    var l = Reader{b: get(kind) ?? b""}
+    l.vec(n)
+  }
+  // Versions count down: 1.2 is 0xfefd, and 1.0 is 0xfeff.
+  if version != 0xfefd || (get(43).is_some() && !has16(list(43, 1), 0xfefd)) { return d.fail("no DTLS 1.2") }
+  if !has16(suites, SUITE) || !plain.contains(b"\x00") || !has16(list(13, 2), ECDSA_SHA256) || get(23).is_none() { return d.fail("no cipher suite in common") }
+  let groups = list(10, 2)
+  let (group, curve) = if has16(groups, X25519) { (X25519, crypto.EcdhCurve.X25519) } else { (P256, crypto.EcdhCurve.P256) }
+  if !has16(groups, group) { return d.fail("no curve in common") }
+  let profiles = list(14, 2)
+  d.srtp = if has16(profiles, SRTP_GCM) { SRTP_GCM } else if has16(profiles, SRTP_SHA1_80) { SRTP_SHA1_80 } else { 0 }
+  let mine = crypto.ecdh_generate_key(rand, curve)
+  d.ecdh = Some(mine)
+  d.server_random = crypto.random_bytes(rand, 32)
+
+  var ours = [ext(23, b"")]
+  if get(0xff01).is_some() || has16(suites, 0xff) { ours.push(ext(0xff01, b"\x00")) }
+  if get(11).is_some() { ours.push(ext(11, b"\x01\x00")) }
+  if d.srtp != 0 { ours.push(ext(14, Bytes.join([b"\x00\x02", number(d.srtp, 2), b"\x00"], b""))) }
+  let e = Bytes.join(ours, b"")
+  d.say(0, 2, Bytes.join([number(0xfefd, 2), d.server_random, b"\x00", number(SUITE, 2), b"\x00", number(e.len(), 2), e], b""))
+  d.say(0, 11, Bytes.join([number(d.cert.len() + 3, 3), number(d.cert.len(), 3), d.cert], b""))
+  let public = mine.public_key().bytes()
+  let params = Bytes.join([b"\x03", number(group, 2), number(public.len(), 1), public], b"")
+  let sig = crypto.sign(rand, d.key, crypto.Hash.Sha256, Bytes.join([d.client_random, d.server_random, params], b"")) ?? _ => return d.fail("signing failed")
+  d.say(0, 12, Bytes.join([params, number(ECDSA_SHA256, 2), number(sig.len(), 2), sig], b""))
+  // The browser's certificate too: an ECDSA one, from anybody.
+  d.say(0, 13, Bytes.join([b"\x01\x40\x00\x02", number(ECDSA_SHA256, 2), b"\x00\x00"], b""))
+  d.say(0, 14, b"")
+  d.step = Step.Certificate
+}

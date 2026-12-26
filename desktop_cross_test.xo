@@ -27,3 +27,15 @@ test "desktop cross: what the page has is left out, and a connection that is gon
   w.trim()
   expect(w.log.len()) == 0
 }
+
+test "desktop cross: what the page got by UDP is not waited for" {
+  var w = CrossWay{}
+  w.lanes.put(1, 1)
+  expect(w.came(1, b"a")) == true
+  expect(w.came(5, b"e")) == true
+  w.has(4)
+  expect(w.want) == 6
+  expect(w.early.is_empty()) == true
+  expect(w.came(3, b"c")) == false
+  expect(w.take(1) == Some(b"e")) == true
+}

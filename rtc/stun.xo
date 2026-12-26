@@ -1,0 +1,179 @@
+// STUN messages (RFC 8489), as ICE (RFC 8445) uses them.
+use std/crc32
+use std/crypto
+
+const COOKIE: Int = 0x2112a442
+const BINDING: Int = 0x0001
+const BINDING_OK: Int = 0x0101
+const BINDING_ERR: Int = 0x0111
+
+const A_USERNAME: Int = 0x0006
+const A_INTEGRITY: Int = 0x0008
+const A_ERROR: Int = 0x0009
+const A_UNKNOWN: Int = 0x000a
+const A_XOR_ADDR: Int = 0x0020
+const A_PRIORITY: Int = 0x0024
+const A_USE: Int = 0x0025
+const A_FINGERPRINT: Int = 0x8028
+const A_CONTROLLED: Int = 0x8029
+const A_CONTROLLING: Int = 0x802a
+
+struct Attr {
+  kind: Int
+  value: Bytes
+}
+
+struct Stun {
+  kind: Int
+  id: Bytes
+  attrs: List[Attr]
+  /// Where MESSAGE-INTEGRITY starts, or -1.
+  integrity_at: Int
+  raw: Bytes
+}
+
+fn be(b: Bytes, at: Int, n: Int) -> Int {
+  var v = 0
+  for i in at..at + n { v = (v << 8) | Int(b[i]) }
+  v
+}
+
+fn (m: Stun) attr(kind: Int) -> Bytes? {
+  for a in m.attrs { if a.kind == kind { return Some(a.value) } }
+  None
+}
+
+/// A whole, well formed message with a right FINGERPRINT, which ICE requires.
+/// What comes after MESSAGE-INTEGRITY is ignored, but for the fingerprint.
+fn parse_stun(b: Bytes) -> Stun? {
+  if b.len() < 20 || b[0] >= 64 || be(b, 4, 4) != COOKIE { return None }
+  let n = be(b, 2, 2)
+  if n % 4 != 0 || b.len() != n + 20 { return None }
+  var attrs: List[Attr] = []
+  var integrity = -1
+  var marked = false
+  var at = 20
+  while at < b.len() {
+    if at + 4 > b.len() { return None }
+    let (kind, size) = (be(b, at, 2), be(b, at + 2, 2))
+    if at + 4 + size > b.len() { return None }
+    let value = b[at + 4..at + 4 + size]
+    if kind == A_FINGERPRINT {
+      if size != 4 || at + 8 != b.len() || be(value, 0, 4) != crc32.checksum(b[0..at]) ^ 0x5354554e { return None }
+      marked = true
+    } else if integrity < 0 {
+      if kind == A_INTEGRITY {
+        if size != 20 { return None }
+        integrity = at
+      }
+      attrs.push(Attr{kind: kind, value: value})
+    }
+    at = at + 4 + (size + 3) / 4 * 4
+  }
+  if !marked { return None }
+  Some(Stun{kind: be(b, 0, 2), id: b[8..20], attrs: attrs, integrity_at: integrity, raw: b})
+}
+
+fn mac(head: Bytes, password: Str) -> Bytes {
+  // The length counts up to the end of MESSAGE-INTEGRITY.
+  var b = BytesBuilder.with_capacity(head.len())
+  b.write(head)
+  b.put_be(2, head.len() - 20 + 24, 2)
+  crypto.hmac(crypto.Hash.Sha1, password.bytes(), b.freeze())
+}
+
+fn (m: Stun) from_holder_of(password: Str) -> Bool {
+  if m.integrity_at < 0 { return false }
+  crypto.equal(mac(m.raw[0..m.integrity_at], password), m.attr(A_INTEGRITY) ?? b"")
+}
+
+fn write_attr(var b: BytesBuilder, kind: Int, value: Bytes) {
+  b.write_be(kind, 2)
+  b.write_be(value.len(), 2)
+  b.write(value)
+  for _ in 0..(4 - value.len() % 4) % 4 { b.write_byte(0) }
+}
+
+/// The message, with MESSAGE-INTEGRITY and FINGERPRINT.
+fn write_stun(kind: Int, id: Bytes, attrs: List[Attr], password: Str) -> Bytes {
+  var b = BytesBuilder.new()
+  b.write_be(kind, 2)
+  b.write_be(0, 2)
+  b.write_be(COOKIE, 4)
+  b.write(id)
+  for a in attrs { write_attr(b, a.kind, a.value) }
+  let head = b.freeze()
+  var c = BytesBuilder.with_capacity(head.len() + 32)
+  c.write(head)
+  write_attr(c, A_INTEGRITY, mac(head, password))
+  c.put_be(2, c.len() - 20 + 8, 2)
+  let whole = c.freeze()
+  var d = BytesBuilder.with_capacity(whole.len() + 8)
+  d.write(whole)
+  let crc = crc32.checksum(whole) ^ 0x5354554e
+  d.write_be(A_FINGERPRINT, 2)
+  d.write_be(4, 2)
+  d.write_be(crc, 4)
+  d.freeze()
+}
+
+fn number(v: Int, n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for i in 0..n { b.write_byte(UInt8((v >> (8 * (n - 1 - i))) & 255)) }
+  b.freeze()
+}
+
+/// XOR-MAPPED-ADDRESS for "a.b.c.d:port". IPv6 is still to come.
+fn xor_address(addr: Str) -> Bytes? {
+  let (ip, port) = addr.cut(":")?
+  let parts = ip.split(".")
+  if parts.len() != 4 { return None }
+  var v = 0
+  for p in parts {
+    let n = Int.parse(p) ?? -1
+    if n < 0 || n > 255 { return None }
+    v = (v << 8) | n
+  }
+  var b = BytesBuilder.new()
+  b.write_be(1, 2)
+  b.write_be((Int.parse(port) ?? 0) ^ (COOKIE >> 16), 2)
+  b.write_be(v ^ COOKIE, 4)
+  Some(b.freeze())
+}
+
+fn read_xor_address(b: Bytes) -> Str? {
+  if b.len() != 8 || b[1] != 1 { return None }
+  let v = be(b, 4, 4) ^ COOKIE
+  Some("${v >> 24}.${(v >> 16) & 255}.${(v >> 8) & 255}.${v & 255}:${be(b, 2, 2) ^ (COOKIE >> 16)}")
+}
+
+/// A question to a public STUN server: what is our address from outside?
+fn ask_outside(id: Bytes) -> Bytes { Bytes.join([number(BINDING, 2), number(0, 2), number(COOKIE, 4), id], b"") }
+
+/// Its answer to the question `id`. Such a server signs nothing, so only the
+/// id, 12 random bytes, shows that this is the answer.
+fn outside_address(b: Bytes, id: Bytes) -> Str? {
+  if b.len() < 20 || be(b, 0, 2) != BINDING_OK || be(b, 4, 4) != COOKIE || b[8..20] != id || b.len() != be(b, 2, 2) + 20 { return None }
+  var at = 20
+  while at + 4 <= b.len() {
+    let (kind, size) = (be(b, at, 2), be(b, at + 2, 2))
+    if at + 4 + size > b.len() { return None }
+    if kind == A_XOR_ADDR { return read_xor_address(b[at + 4..at + 4 + size]) }
+    at = at + 4 + (size + 3) / 4 * 4
+  }
+  None
+}
+
+/// The browser's IPv4 addresses in its SDP, for checks from our side: those
+/// open our router for the browser's. Names (mDNS) say nothing here.
+fn candidates(sdp: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  for l in sdp {
+    let f = l.split(" ")
+    if !l.starts_with("a=candidate:") || f.len() < 8 || f[2].to_lower() != "udp" || f[1] != "1" { continue }
+    let addr = "${f[4]}:${f[5]}"
+    let port = Int.parse(f[5]) ?? 0
+    if port > 0 && port < 65536 && xor_address(addr).is_some() && !out.contains(addr) && out.len() < 16 { out.push(addr) }
+  }
+  out
+}

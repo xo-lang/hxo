@@ -16,17 +16,17 @@ fn lane_texts(ms: List[websocket.Message]) -> Str { ms.map(fn(m: websocket.Messa
 
 test "desktop lanes: each connection sends all, and leaves out what the page has" {
   var s = LaneState{at: [1, 1]}
-  for t in ["a", "b", "c"] { s.put(lane_msg(t)) }
-  expect((s.take(0) ?? fault("none")).n) == 1
-  expect((s.take(0) ?? fault("none")).n) == 2
-  expect((s.take(1) ?? fault("none")).n) == 1
+  for t in ["a", "b", "c"] { s.put(lane_msg(t), 0) }
+  expect((s.take(0, 0) ?? fault("none")).n) == 1
+  expect((s.take(0, 0) ?? fault("none")).n) == 2
+  expect((s.take(1, 0) ?? fault("none")).n) == 1
   // The page has two by the first: the second one, behind, goes on with the third.
   expect(lane_texts(s.receive(from_page(1, 2, "x")))) == "x"
-  expect((s.take(1) ?? fault("none")).n) == 3
+  expect((s.take(1, 0) ?? fault("none")).n) == 3
   expect(s.log.len()) == 1
-  expect((s.take(0) ?? fault("none")).n) == 3
+  expect((s.take(0, 0) ?? fault("none")).n) == 3
   expect(s.log.len()) == 0
-  expect(s.take(0).is_none()) == true
+  expect(s.take(0, 0).is_none()) == true
 }
 
 test "desktop lanes: a message counts once, and in order" {
@@ -44,10 +44,53 @@ test "desktop lanes: a message counts once, and in order" {
 
 test "desktop lanes: a connection that is gone keeps nothing" {
   var s = LaneState{at: [1, 1]}
-  s.put(lane_msg("a"))
-  let _ = s.take(0)
+  s.put(lane_msg("a"), 0)
+  let _ = s.take(0, 0)
   expect(s.log.len()) == 1
   s.at[1] = 0
   s.trim()
   expect(s.log.len()) == 0
+}
+
+test "desktop lanes: the first connection leaves to UDP what that does in time" {
+  var s = LaneState{at: [1, 0, 1], well: true}
+  s.put(lane_msg("a"), 1000)
+  expect(s.take(0, 1050).is_none()) == true
+  expect((s.take(2, 1050) ?? fault("none")).n) == 1
+  // Not there in time: the first one sends it too.
+  expect((s.take(0, 1100) ?? fault("none")).n) == 1
+  s.put(lane_msg("b"), 1200)
+  s.receive(from_page(1, 2, "x"))
+  expect(s.take(0, 1400).is_none()) == true
+  // UDP does not answer: nothing waits for it.
+  s.put(lane_msg("c"), 1500)
+  s.well = false
+  expect((s.take(0, 1500) ?? fault("none")).n) == 3
+}
+
+test "desktop lanes: a page that leaves out a message fills no memory" {
+  var s = LaneState{}
+  for n in 2..200 { s.receive(from_page(n, 0, "x".repeat(100000))) }
+  expect(s.over) == true
+  expect(s.early_bytes <= LANE_EARLY_BYTES) == true
+}
+
+test "desktop lanes: a connection that takes nothing is given up" {
+  var s = LaneState{at: [1, 0, 1], well: true}
+  var n = 0
+  while n < 300 && !s.crowded() {
+    s.put(lane_msg("x".repeat(100000)), 0)
+    let _ = s.take(0, 1000)
+    n = n + 1
+  }
+  expect(n) == 300
+  expect(s.at[2]) == 0
+  expect(s.bytes < LANE_LOG_BYTES) == true
+  // The first one is never given up: there is no room, then.
+  while n < 600 && !s.crowded() {
+    s.put(lane_msg("x".repeat(100000)), 0)
+    n = n + 1
+  }
+  expect(n < 600) == true
+  expect(s.at[0] != 0) == true
 }

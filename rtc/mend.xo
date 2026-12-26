@@ -1,0 +1,53 @@
+// Messages in packets that can be lost: beside the parts of each message go some that
+// make up for one missing part each, so nothing waits to be sent again. The other end is
+// `Mend` in web/desktop.js.
+//
+//   kind (2 a part, 3 a spare one), the message's number (4 bytes), the part's or the
+//   group's (2), the message's length (4), the bytes
+//
+// Part i is in group i modulo the number of groups, so that losses in a row fall into
+// several. A spare part is all of its group XORed, a short last one filled with zeros.
+
+const MEND_HEAD: Int = 11
+const MEND_PART: Int = PART - MEND_HEAD
+/// The most parts of a group.
+const MEND_GROUP: Int = 8
+
+fn mend_head(kind: Int, n: Int, i: Int, len: Int) -> BytesBuilder {
+  var b = BytesBuilder.with_capacity(PART)
+  b.write_be(kind, 1)
+  b.write_be(n, 4)
+  b.write_be(i, 2)
+  b.write_be(len, 4)
+  b
+}
+
+/// The packets of message `n`, the spare ones last. None for one that is too long.
+pub fn mend_parts(n: Int, data: Bytes) -> List[Bytes] {
+  let count = (data.len() + MEND_PART - 1) / MEND_PART
+  if count == 0 || count > 65535 { return [] }
+  let groups = (count + MEND_GROUP - 1) / MEND_GROUP
+  var out: List[Bytes] = []
+  for i in 0..count {
+    let at = i * MEND_PART
+    var b = mend_head(2, n, i, data.len())
+    b.write(data[at..if at + MEND_PART < data.len() { at + MEND_PART } else { data.len() }])
+    out.push(b.freeze())
+  }
+  for g in 0..groups {
+    // As long as the group's first, which only the message's last part is not.
+    let size = if g * MEND_PART + MEND_PART < data.len() { MEND_PART } else { data.len() - g * MEND_PART }
+    var x = List.filled(size, 0)
+    var i = g
+    while i < count {
+      let at = i * MEND_PART
+      let end = if at + MEND_PART < data.len() { at + MEND_PART } else { data.len() }
+      for k in at..end { x[k - at] = x[k - at] ^ Int(data[k]) }
+      i = i + groups
+    }
+    var b = mend_head(3, n, g, data.len())
+    for v in x { b.write_byte(UInt8(v)) }
+    out.push(b.freeze())
+  }
+  out
+}
