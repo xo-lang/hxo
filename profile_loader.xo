@@ -707,9 +707,11 @@ pub fn apply_profile_doc_defaults(
   if doc.has_web_collapse { cfg.web_collapse = doc.web_collapse }
   if doc.has_file_links { cfg.file_links = doc.file_links }
   if doc.has_archive_closes_terminals { cfg.archive_closes_terminals = doc.archive_closes_terminals }
-  if doc.has_allow_remote_terminal { cfg.allow_remote_terminal = doc.allow_remote_terminal }
-  if doc.has_allow_remote_desktop { cfg.allow_remote_desktop = doc.allow_remote_desktop }
-  if doc.has_desktop_vnc_port { cfg.desktop_vnc_port = doc.desktop_vnc_port }
+  // Nor open this computer's terminals or screen to others, or name the port of the
+  // screen: a project file may only close them.
+  if doc.has_allow_remote_terminal && !(proj_doc && doc.allow_remote_terminal) { cfg.allow_remote_terminal = doc.allow_remote_terminal }
+  if doc.has_allow_remote_desktop && !(proj_doc && doc.allow_remote_desktop) { cfg.allow_remote_desktop = doc.allow_remote_desktop }
+  if doc.has_desktop_vnc_port && !proj_doc { cfg.desktop_vnc_port = doc.desktop_vnc_port }
   if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
   if doc.mcp_servers != "" { cfg.mcp_servers = doc.mcp_servers }
   if doc.mcp_update != "" { cfg.mcp_update = doc.mcp_update }

@@ -27,6 +27,7 @@ licenses put on top. It must stay a module: noVNC awaits at its top level.
 
 - Off by default. It is turned on in the computer's `~/.hxo/config.json`, and
   is not a Web UI setting: a stolen Web UI session cannot turn it on there.
+  A project's file can only turn it off, and does not name the port.
 - The routes need the server's sign-in like all others; the WebSocket also
   checks its origin (`ws_same_origin`).
 - The VNC server then asks for its own user name and password. hxo passes the
@@ -68,6 +69,8 @@ certificate does not.
   one connection, one computer. A hub with no passkey opens no screen.
 - **The computer decides too:** it checks its own `allow_remote_desktop` when
   asked and all through the connection. The hub's word is not enough.
+- A fault while a screen is served ends that screen, not the daemon
+  (`contain_desktop`).
 - The hub logs each opening with the computer and the address.
 
 What this does not stop:

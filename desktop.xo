@@ -11,6 +11,7 @@
 use github.com/xo-lang/ambient
 use std/http
 use std/json
+use std/task
 use std/websocket
 use github.com/xo-lang/hxo/rtc
 
@@ -78,6 +79,19 @@ fn (d: DesktopHub) computer(req: http.Request) -> Tunnel ! http.Response uses sy
 }
 
 const NO_PASSKEY: Str = "A computer's screen opens through a hub only with a passkey. Set one up in this hub's Settings first."
+
+/// Runs what serves one screen. A fault in it ends that screen, not the daemon with all
+/// its sessions.
+pub fn contain_desktop[fx: Effects](note: fn(Str) uses (stdio, sync), run: fn() uses fx) uses (fx, stdio, sync) {
+  let end = task.isolate(fn() -> () ! Str uses fx {
+    run()
+    Ok(())
+  })
+  match end {
+    Err(e) => note("remote desktop: one ended by a fault: ${e}")
+    Ok(_) => {}
+  }
+}
 
 /// Joins a viewer's WebSocket and the VNC server's connection until either
 /// ends or `stop` says so.

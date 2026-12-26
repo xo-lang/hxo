@@ -393,10 +393,11 @@ fn set_picture(p: Mutex[Picture], vnc: Conn, m: PictureMsg) uses (net.dial, sync
   })
 }
 
-/// The picture message in a page's text, if it is one.
+/// The picture message in a page's text, if it is one. A size that no screen has is
+/// refused: calculated with, it would overflow.
 fn picture_msg(data: Bytes) -> PictureMsg? {
   match json.decode[PictureMsg](data) {
-    Ok(m) => if m.kind == "picture" && m.width > 0 && m.height > 0 && m.width < 65536 && m.height < 65536 { Some(m) } else { None }
+    Ok(m) => if m.kind == "picture" && m.width > 0 && m.height > 0 && m.width < 65536 && m.height < 65536 && m.fit_width >= 0 && m.fit_height >= 0 && m.fit_width < 65536 && m.fit_height < 65536 { Some(m) } else { None }
     Err(_) => None
   }
 }
@@ -431,6 +432,17 @@ fn new_size(p: Mutex[Picture], wants: Chan[PictureMsg], w: Int, h: Int) uses (pr
     Some(m) => { let _ = wants.try_send(m) }
     None => {}
   }
+}
+
+/// The longest clipboard text taken from either side: room for all of it is made before
+/// it comes, so that a length alone could take gigabytes.
+const TEXT_MAX: Int = 16777216
+
+/// The bytes of a clipboard text by its length field, None when it is too long. One
+/// below zero is the extended clipboard's.
+fn text_size(field: Int) -> Int? {
+  let n = if field >= 1 << 31 { (1 << 32) - field } else { field }
+  if n > TEXT_MAX { None } else { Some(n) }
 }
 
 /// One message of the page's, for the server; false when it is over.
@@ -471,8 +483,7 @@ fn page_message(var r: RfbReader, clock: Clock, p: Mutex[Picture], vnc: Conn) ->
     out.write(rest)
   }
   if kind == 6 {
-    let n = be(rest, 3, 4)
-    out.write(r.take(if n >= 1 << 31 { (1 << 32) - n } else { n }) ?? return false)
+    out.write(r.take(text_size(be(rest, 3, 4)) ?? return false) ?? return false)
   }
   p.with(fn(_s: Picture) -> Bool uses net.dial { vnc.write(out.freeze()).is_ok() })
 }
@@ -520,7 +531,7 @@ fn pass_message(var r: RfbReader, p: Mutex[Picture], wants: Chan[PictureMsg], va
   if kind == 2 { return out.put(head) }
   if kind == 3 {
     let h = r.take(7) ?? return false
-    let text = r.take(be(h, 3, 4)) ?? return false
+    let text = r.take(text_size(be(h, 3, 4)) ?? return false) ?? return false
     return out.put(Bytes.join([head, h, text], b""))
   }
   if kind != 0 { return false }

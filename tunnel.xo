@@ -654,7 +654,7 @@ fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, 
     // Only beside a first one that is open here.
     let page = pairs.with(fn(m: Map[Str, PageConn]) -> PageConn? { m.get(second) }) ?? return
     let conn = tunnel_ws(os, hub, tid, v) ?? return
-    return page.join(os.clock, conn)
+    return contain_desktop(fn(line: Str) uses stdio { os.stdio.println(line) }, fn() { page.join(os.clock, conn) })
   }
   let vnc = dial_desktop(os.net, cur().desktop_vnc_port) ?? return
   let conn = tunnel_ws(os, hub, tid, v) ?? {
@@ -664,19 +664,25 @@ fn tunnel_desktop(os: Os, hub: Str, tid: Str, cur: fn() -> HxoConfig uses sync, 
   let key = ambient.get_str(v, "pair")
   let page = page_conn(os.clock, conn, key != "")
   if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { m.put(key, page) }) }
-  scope sc {
-    match relay_way(v, "own") {
-      Some(w) => { sc.spawn(fn() { guard_own_udp(os, page, w) }) }
-      None => {}
+  let note = fn(line: Str) uses stdio { os.stdio.println(line) }
+  contain_desktop(note, fn() {
+    scope sc {
+      match relay_way(v, "own") {
+        Some(w) => { sc.spawn(fn() { guard_own_udp(os, page, w) }) }
+        None => {}
+      }
+      match relay_way(v, "udp") {
+        Some(w) => { sc.spawn(fn() { guard_udp(os, page, w) }) }
+        None => {}
+      }
+      serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os, display), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop }, note)
+      // It ends the lines over UDP as well.
+      page.close(1000, "")
     }
-    match relay_way(v, "udp") {
-      Some(w) => { sc.spawn(fn() { guard_udp(os, page, w) }) }
-      None => {}
-    }
-    serve_desktop_ws(os.clock, page, vnc, find_screen_helper(os, display), fn() -> Bool uses sync { !alive.get() || !live.get() || !cur().allow_remote_desktop }, fn(line: Str) uses stdio { os.stdio.println(line) })
-    // It ends the lines over UDP as well.
-    page.close(1000, "")
-  }
+  })
+  // Closed already, but after a fault.
+  page.close(1011, "")
+  vnc.close()
   if key != "" { pairs.with(fn(var m: Map[Str, PageConn]) { let _ = m.remove(key) }) }
 }
 

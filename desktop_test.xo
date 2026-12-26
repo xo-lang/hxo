@@ -23,6 +23,58 @@ test "desktop: off by default, set in the config file, not from the Web UI" {
   expect(bad.has_desktop_vnc_port) == false
 }
 
+test "desktop: a project's file opens neither the screen nor a terminal, only the user's own does" {
+  let settings_after = fn(file: Str, text: Str, cfg0: HxoConfig) -> (Bool, Int, Bool) {
+    let doc = parse_hxo_profile(file, text, "/w/repo") ?? e => fault(e)
+    var cfg = cfg0
+    var mode = "edit"
+    var mcps: List[McpSpec] = []
+    var sp: List[ambient.StdioPluginConfig] = []
+    apply_profile_doc_defaults(doc, cfg, mode, mcps, sp)
+    (cfg.allow_remote_desktop, cfg.desktop_vnc_port, cfg.allow_remote_terminal)
+  }
+  let on = "{\"allow_remote_desktop\":true,\"desktop_vnc_port\":22,\"allow_remote_terminal\":true}"
+  let off = "{\"allow_remote_desktop\":false,\"allow_remote_terminal\":false}"
+  let shut = HxoConfig{workspace: "/w/repo", allow_remote_terminal: false}
+  let open = HxoConfig{workspace: "/w/repo", allow_remote_desktop: true}
+  for file in ["/w/repo/.hxo.json", "/w/repo/.hxo/config.json", "/w/repo/.hxo/config.local.json"] {
+    expect(settings_after(file, on, shut)) == (false, 5900, false)
+    // It may close them.
+    expect(settings_after(file, off, open)) == (false, 5900, false)
+  }
+  expect(settings_after("/home/me/.hxo/config.json", on, shut)) == (true, 22, true)
+}
+
+test "desktop: a clipboard text's length is not taken at its word" {
+  expect(text_size(0)) == Some(0)
+  expect(text_size(TEXT_MAX)) == Some(TEXT_MAX)
+  expect(text_size((1 << 32) - 5)) == Some(5)
+  for n in [TEXT_MAX + 1, (1 << 31) - 1, 1 << 31, (1 << 32) - TEXT_MAX - 1] { expect(text_size(n)) == None }
+}
+
+test "desktop: a fault while one screen is served ends no more than that" uses (stdio, sync) {
+  let notes: Mutex[List[Str]] = Mutex.new([])
+  let big = Atomic.new(9000000000000000000)
+  contain_desktop(fn(l: Str) uses (stdio, sync) { notes.with(fn(var n: List[Str]) { n.push(l) }) }, fn() {
+    scope sc { sc.spawn(fn() { if big.get() * 3000 == 1 { big.set(0) } }) }
+  })
+  let said = notes.with(fn(n: List[Str]) -> List[Str] { n })
+  expect(said.len()) == 1
+  expect(said[0].contains("overflow")) == true
+  contain_desktop(fn(_l: Str) uses stdio { fault("it ended well") }, fn() {})
+}
+
+test "desktop: a window of no size there is does not count" {
+  let msg = fn(w: Str, h: Str) -> PictureMsg? { picture_msg("{\"type\":\"picture\",\"width\":3000,\"height\":2000,\"fit_width\":${w},\"fit_height\":${h},\"h264\":true}".bytes()) }
+  for (w, h) in [("0", "0"), ("1", "65535"), ("65535", "65535")] {
+    let m = msg(w, h) ?? fault("refused ${w} ${h}")
+    expect(video_size(m.width, m.height, 1, m.fit_width, m.fit_height).0 > 0) == true
+  }
+  for (w, h) in [("9000000000000000000", "9000000000000000000"), ("800", "9000000000000000000"), ("65536", "600"), ("-1", "600"), ("800", "-9000000000000000000")] {
+    expect(msg(w, h).is_none()) == true
+  }
+}
+
 test "desktop: bytes both ways, refusals, and turning it off ends it" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_test_${o.clock.now().unix_millis()}"
