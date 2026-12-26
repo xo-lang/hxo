@@ -417,7 +417,9 @@ fn (var s: Sctp) arrived(b: Bytes, now_ms: Int) {
     s.cwnd = s.threshold
     s.cut_until = s.flying[s.flying.len() - 1].tsn
   } else if new > 0 && !(s.gentle && s.full()) {
-    s.cwnd = s.cwnd + (if s.cwnd < s.threshold { new } else { PART * new / s.cwnd + 1 })
+    // Gentle: an eighth more each round trip. By a packet each it took half a minute after a
+    // full line until a video fitted again, and the video waited here meanwhile.
+    s.cwnd = s.cwnd + (if s.cwnd < s.threshold { new } else if s.gentle { new / 8 + 1 } else { PART * new / s.cwnd + 1 })
     if s.cwnd > 4 * WINDOW { s.cwnd = 4 * WINDOW }
   }
   var gone = 0

@@ -31,3 +31,29 @@ test "sctp: gentle keeps up with a video through jitter and loss" {
     }
   }
 }
+
+test "sctp: gentle has room for a video again soon after the line was full" {
+  var (a, b) = linked()
+  a.gentle = true
+  a.cwnd = GENTLE_LEAST
+  a.threshold = GENTLE_LEAST
+  var (to_b, to_a): (List[(Int, Bytes)], List[(Int, Bytes)]) = ([], [])
+  // What waited meanwhile.
+  for i in 0..200 { a.say_loose(b"x".repeat(1100), i == 199) }
+  var now = 0
+  while now < 3000 {
+    now = now + 1
+    if now % 17 == 0 { for i in 0..25 { a.say_loose(b"x".repeat(1100), i == 24) } }
+    var out: List[Bytes] = []
+    var keep: List[(Int, Bytes)] = []
+    for (t, p) in to_a { if t <= now { for q in a.receive(p, now) { out.push(q) } } else { keep.push((t, p)) } }
+    to_a = keep
+    if now % 5 == 0 || now % 17 == 0 { for q in a.due(now) { out.push(q) } }
+    for p in out { to_b.push((now + 30, p)) }
+    keep = []
+    for (t, p) in to_b { if t <= now { for q in b.receive(p, now) { to_a.push((now + 30, q)) } } else { keep.push((t, p)) } }
+    to_b = keep
+    b.inbox = []
+  }
+  expect(a.queued < 60000) == true
+}

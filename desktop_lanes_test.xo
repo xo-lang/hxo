@@ -15,13 +15,13 @@ fn from_page(n: Int, there: Int, text: Str) -> Bytes {
 fn lane_texts(ms: List[websocket.Message]) -> Str { ms.map(fn(m: websocket.Message) -> Str { m.data.to_str_lossy() }).join(",") }
 
 test "desktop lanes: each connection sends all, and leaves out what the page has" {
-  var s = LaneState{at: [1, 1]}
+  var s = LaneState{at: [1, 1, 0]}
   for t in ["a", "b", "c"] { s.put(lane_msg(t), 0) }
   expect((s.take(0, 0) ?? fault("none")).n) == 1
   expect((s.take(0, 0) ?? fault("none")).n) == 2
   expect((s.take(1, 0) ?? fault("none")).n) == 1
   // The page has two by the first: the second one, behind, goes on with the third.
-  expect(lane_texts(s.receive(from_page(1, 2, "x")))) == "x"
+  expect(lane_texts(s.receive(from_page(1, 2, "x"), 0))) == "x"
   expect((s.take(1, 0) ?? fault("none")).n) == 3
   expect(s.log.len()) == 1
   expect((s.take(0, 0) ?? fault("none")).n) == 3
@@ -31,19 +31,19 @@ test "desktop lanes: each connection sends all, and leaves out what the page has
 
 test "desktop lanes: a message counts once, and in order" {
   var s = LaneState{}
-  expect(lane_texts(s.receive(from_page(2, 0, "b")))) == ""
-  expect(lane_texts(s.receive(from_page(2, 0, "b")))) == ""
-  expect(lane_texts(s.receive(from_page(1, 0, "a")))) == "a,b"
-  expect(lane_texts(s.receive(from_page(1, 0, "a")))) == ""
-  expect(lane_texts(s.receive(from_page(3, 0, "c")))) == "c"
+  expect(lane_texts(s.receive(from_page(2, 0, "b"), 0))) == ""
+  expect(lane_texts(s.receive(from_page(2, 0, "b"), 0))) == ""
+  expect(lane_texts(s.receive(from_page(1, 0, "a"), 0))) == "a,b"
+  expect(lane_texts(s.receive(from_page(1, 0, "a"), 0))) == ""
+  expect(lane_texts(s.receive(from_page(3, 0, "c"), 0))) == "c"
   // Too short, and a page that claims more than was sent.
-  expect(lane_texts(s.receive(b"\x00\x00"))) == ""
-  expect(lane_texts(s.receive(from_page(4, 99, "d")))) == "d"
+  expect(lane_texts(s.receive(b"\x00\x00", 0))) == ""
+  expect(lane_texts(s.receive(from_page(4, 99, "d"), 0))) == "d"
   expect(s.there) == 0
 }
 
 test "desktop lanes: a connection that is gone keeps nothing" {
-  var s = LaneState{at: [1, 1]}
+  var s = LaneState{at: [1, 1, 0]}
   s.put(lane_msg("a"), 0)
   let _ = s.take(0, 0)
   expect(s.log.len()) == 1
@@ -52,15 +52,37 @@ test "desktop lanes: a connection that is gone keeps nothing" {
   expect(s.log.len()) == 0
 }
 
-test "desktop lanes: the first connection leaves to UDP what that does in time" {
+test "desktop lanes: the others leave to UDP what that does in time, when there is much" {
+  // Little goes both ways at once.
+  var few = LaneState{at: [1, 0, 1], well: true}
+  few.put(lane_msg("a"), 1000)
+  expect((few.take(0, 1000) ?? fault("none")).n) == 1
+  // It fills the line: not for a while, and longer the next time.
+  few.filled(1000)
+  few.put(lane_msg("b"), 1100)
+  expect(few.take(0, 1100).is_none()) == true
+  few.put(lane_msg("c"), 1000 + LANE_SPARE_MS)
+  expect((few.take(0, 1000 + LANE_SPARE_MS) ?? fault("none")).n) == 2
+  few.at[1] = 1
+  few.well = false
+  expect(few.take(1, 1200).is_none()) == true
+  few.at[1] = 0
+  few.well = true
+  few.filled(200000)
+  expect(few.spare_at) == 200000 + 2 * LANE_SPARE_MS
+  // Much does not, in that second and the one after it.
   var s = LaneState{at: [1, 0, 1], well: true}
-  s.put(lane_msg("a"), 1000)
+  s.put(lane_msg("x".repeat(LANE_LITTLE + 1)), 1000)
   expect(s.take(0, 1050).is_none()) == true
   expect((s.take(2, 1050) ?? fault("none")).n) == 1
+  // The second one sends nothing meanwhile.
+  s.at[1] = 1
+  expect(s.take(1, 1200).is_none()) == true
+  s.at[1] = 0
   // Not there in time: the first one sends it too.
   expect((s.take(0, 1100) ?? fault("none")).n) == 1
   s.put(lane_msg("b"), 1200)
-  s.receive(from_page(1, 2, "x"))
+  s.receive(from_page(1, 2, "x"), 0)
   expect(s.take(0, 1400).is_none()) == true
   // UDP does not answer: nothing waits for it.
   s.put(lane_msg("c"), 1500)
@@ -70,7 +92,7 @@ test "desktop lanes: the first connection leaves to UDP what that does in time" 
 
 test "desktop lanes: a page that leaves out a message fills no memory" {
   var s = LaneState{}
-  for n in 2..200 { s.receive(from_page(n, 0, "x".repeat(100000))) }
+  for n in 2..200 { s.receive(from_page(n, 0, "x".repeat(100000)), 0) }
   expect(s.over) == true
   expect(s.early_bytes <= LANE_EARLY_BYTES) == true
 }
@@ -93,4 +115,18 @@ test "desktop lanes: a connection that takes nothing is given up" {
   }
   expect(n < 600) == true
   expect(s.at[0] != 0) == true
+}
+
+test "desktop lanes: a queue on the way is told from a late packet" {
+  var s = LaneState{at: [1, 0, 1], well: true}
+  // One a tick of 50 ms, confirmed after 50 ms; then every other one is late, which is no
+  // queue; then all are.
+  for i in 1..230 {
+    let took = if i < 100 { 50 } else if i < 200 { 50 + i % 2 * 150 } else { 120 }
+    if i == 200 { expect(s.spare_at) == 0 }
+    s.put(lane_msg("a"), i * 50)
+    s.there = s.next - 1
+    s.confirmed(i * 50 + took)
+  }
+  expect(s.spare_at > 10000) == true
 }

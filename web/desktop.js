@@ -783,7 +783,7 @@ class Lanes extends EventTarget {
   }
 
   /// Offers the computer a line over UDP through the hub (desktop_udp.xo), beside the first
-  /// connection and in place of the second one while it is open.
+  /// connections.
   async fly() {
     if (this.peer || !this.udp || !isOn('udp') || this.first.readyState !== 1) return;
     clearTimeout(this.airRetry);
@@ -802,8 +802,7 @@ class Lanes extends EventTarget {
     line.onopen = () => {
       clearTimeout(late);
       if (this.peer !== pc) return;
-      Object.assign(this, { air: line, mend, airWait: 5000, paused: false });
-      this.unpair();
+      Object.assign(this, { air: line, mend, airWait: 5000 });
       if (timing?.ws === this) timing.from = timing.n + 80;
     };
     line.onmessage = (ev) => mend.take(ev.data, this.there);
@@ -842,7 +841,7 @@ class Lanes extends EventTarget {
       this.unpair();
       return;
     }
-    if (this.second || this.air || !this.key || this.first.readyState !== 1) return;
+    if (this.second || !this.key || this.first.readyState !== 1) return;
     const ws = this.second = socketTo(`&second=${this.key}`);
     ws.addEventListener('open', () => {
       this.wait = 1000;
@@ -1499,7 +1498,7 @@ function showTimes() {
     if (here.length) rows.push(['\u00a0\u00a0this browser', worst(here)]);
     if (p.beat.steps.length > 10) rows.push(['This screen', `${Math.round(1000 / p.beat.period)} Hz`]);
   }
-  if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
+  if (t.ws.second?.readyState === 1) rows.push(['First by second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1] + t.ws.won[2]))}%`]);
   if (t.ws.air) {
     rows.push(['First by UDP', `${Math.round(100 * t.ws.won[2] / Math.max(1, t.ws.won[0] + t.ws.won[1] + t.ws.won[2]))}%`]);
     if (t.ws.mend.mended) rows.push(['\u00a0\u00a0mended', String(t.ws.mend.mended)]);

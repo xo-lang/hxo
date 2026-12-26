@@ -9,8 +9,9 @@
 // A connection that fell behind leaves out what the page has by the other one.
 // The first one carries the desktop from its start and ends it; the second comes
 // and goes. A page or hub that does not know this has one plain connection.
-// A third way is UDP (desktop_udp.xo). While that does well, the first connection sends
-// only what the page does not have after LANE_PATIENCE.
+// A third way is UDP (desktop_udp.xo). All three send all while that is little. When it is
+// much, or fills the line, and UDP does well, the first connection sends only what the page
+// does not have after LANE_PATIENCE, and the second one nothing.
 use std/json
 use std/websocket
 use github.com/xo-lang/hxo/rtc
@@ -24,8 +25,22 @@ const LANE_EARLY_BYTES: Int = 8388608
 /// What is kept for the page in all: beyond it a connection that is behind is given up.
 const LANE_LOG_BYTES: Int = 16777216
 
-/// How long the first connection leaves a message to UDP, in ms, at least.
+/// How long the connections leave a message to UDP when there is much, in ms, at least.
 const LANE_PATIENCE: Int = 100
+
+/// What is little enough for all of them at once, in bytes a second: a film is 0.6 MB, a video of 60
+/// pictures 1.1. Going to and fro at a limit was worse than either.
+const LANE_LITTLE: Int = 1500000
+
+/// How long it does not after that filled the line, in ms: at first, and at most as it doubles.
+const LANE_SPARE_MS: Int = 120000
+const LANE_SPARE_MOST: Int = 3600000
+/// And after there was more than a little.
+const LANE_CALM_MS: Int = 5000
+/// So much longer than the shortest is a queue.
+const LANE_QUEUE_MS: Int = 40
+/// Not more is timed than this many at once.
+const LANE_OPEN: Int = 1024
 
 struct Numbered {
   n: Int
@@ -42,7 +57,7 @@ struct LaneState {
   there: Int = 0
   /// The next number each connection sends; 0: not open.
   at: List[Int] = [1, 0, 0]
-  /// UDP is open and the page answers there; how long the first one leaves it to that, in ms.
+  /// UDP is open and the page answers there; how long the others leave it to that, in ms.
   well: Bool = false
   patience: Int = LANE_PATIENCE
   /// Which line over UDP it is: an earlier one takes no more.
@@ -56,6 +71,24 @@ struct LaneState {
   /// All in the log.
   bytes: Int = 0
   over: Bool = false
+  /// Bytes given to them since `since`, a second at most; and until when it was much.
+  since: Int = 0
+  given: Int = 0
+  calm_at: Int = 0
+  /// The line was full: until then not all goes by all, and how long the next time.
+  spare_at: Int = 0
+  spare_ms: Int = LANE_SPARE_MS
+  /// When each message was given that the page has not confirmed.
+  open: List[(Int, Int)] = []
+  /// The shortest time until it did, in this half second and in this minute; and the
+  /// one before that, to compare with.
+  low: Int = 0
+  low_from: Int = 0
+  minute: Int = 0
+  minute_from: Int = 0
+  best: Int = 0
+  /// The last half second's.
+  lately: Int = 0
 }
 
 /// The page, over one plain connection or two numbered ones.
@@ -89,8 +122,52 @@ fn (s: LaneState) waiting(k: Int) -> Int {
 
 fn (var s: LaneState) put(m: websocket.Message, now_ms: Int) {
   s.bytes = s.bytes + m.data.len()
+  if now_ms - s.since >= 1000 {
+    s.since = now_ms
+    s.given = 0
+  }
+  s.given = s.given + m.data.len()
+  if s.given > LANE_LITTLE { s.calm_at = now_ms + LANE_CALM_MS }
+  if s.open.len() < LANE_OPEN { s.open.push((s.next, now_ms)) }
   s.log.push(Numbered{n: s.next, at: now_ms, m: m})
   s.next = s.next + 1
+}
+
+/// Whether all of it goes by UDP and by the connections at once.
+fn (s: LaneState) little(now_ms: Int) -> Bool { now_ms >= s.calm_at && now_ms >= s.spare_at }
+
+/// The page has all up to `there`: how long that took, by whichever way it was quickest. When
+/// even the shortest of half a second is longer, it waits in a queue on the way.
+fn (var s: LaneState) confirmed(now_ms: Int) {
+  var gone = 0
+  var took = 0
+  while gone < s.open.len() && s.open[gone].0 <= s.there {
+    took = now_ms - s.open[gone].1
+    gone = gone + 1
+  }
+  if gone == 0 { return }
+  s.open = s.open[gone..s.open.len()]
+  if s.low == 0 || took < s.low { s.low = took }
+  if s.minute == 0 || took < s.minute { s.minute = took }
+  if s.best == 0 || took < s.best { s.best = took }
+  if now_ms - s.minute_from >= 60000 {
+    // Another network can have another one.
+    s.best = s.minute
+    s.minute = 0
+    s.minute_from = now_ms
+  }
+  if now_ms - s.low_from < 500 { return }
+  if s.low > s.best + LANE_QUEUE_MS { s.filled(now_ms) }
+  s.lately = s.low
+  s.low = 0
+  s.low_from = now_ms
+}
+
+/// Packets wait on the way, while all went by all.
+fn (var s: LaneState) filled(now_ms: Int) {
+  if !s.little(now_ms) { return }
+  s.spare_at = now_ms + s.spare_ms
+  s.spare_ms = if s.spare_ms * 2 < LANE_SPARE_MOST { s.spare_ms * 2 } else { LANE_SPARE_MOST }
 }
 
 /// The next message for connection k, if there is one.
@@ -100,7 +177,10 @@ fn (var s: LaneState) take(k: Int, now_ms: Int) -> Numbered? {
   var out: Numbered? = None
   for x in s.log {
     if x.n >= s.at[k] {
-      if k == 0 && s.well && now_ms - x.at < s.patience { break }
+      // Nor in a full line, where UDP can be silent for a while: that is not a dead one.
+      if k == 1 && s.at[2] != 0 && now_ms < s.spare_at { break }
+      // In a queue all takes longer: to send it again then would keep the queue there.
+      if k != 2 && s.well && !s.little(now_ms) && (k == 1 || now_ms - x.at < s.patience || now_ms - x.at < 2 * s.lately) { break }
       out = Some(x)
       s.at[k] = x.n + 1
       break
@@ -133,12 +213,13 @@ fn (var s: LaneState) trim() {
 }
 
 /// Takes a message of the page's; the ones that are next, in order.
-fn (var s: LaneState) receive(b: Bytes) -> List[websocket.Message] {
+fn (var s: LaneState) receive(b: Bytes, now_ms: Int) -> List[websocket.Message] {
   if b.len() < 9 || s.over { return [] }
   let (n, there) = (be(b, 1, 4), be(b, 5, 4))
   // Not more than was sent, or nothing would be sent any more.
   if there > s.there && there < s.next {
     s.there = there
+    s.confirmed(now_ms)
     s.trim()
   }
   if n < s.want || s.early.contains(n) { return [] }
@@ -279,7 +360,7 @@ fn (c: PageConn) lane(clock: Clock, k: Int, id: Int, conn: websocket.WsConn) use
             if c.state.with(fn(s: LaneState) -> Bool { s.over || s.at[k] == 0 }) { break }
             select {
               _ = c.wake[k].recv() => {}
-              after (if k == 0 && c.state.with(fn(s: LaneState) -> Bool { s.well }) { 10ms } else { 250ms }) => {}
+              after (if c.state.with(fn(s: LaneState) -> Bool { s.well }) { 10ms } else { 250ms }) => {}
             }
           }
         }
@@ -317,7 +398,8 @@ fn (c: PageConn) grounded() uses sync {
 /// Hands on what a message of the page's brings, in order.
 fn (c: PageConn) took(b: Bytes) uses (clock, sync) {
   c.turn.send(())
-  for x in c.state.with(fn(var s: LaneState) -> List[websocket.Message] { s.receive(b) }) {
+  let now = c.clock.now().unix_millis()
+  for x in c.state.with(fn(var s: LaneState) -> List[websocket.Message] { s.receive(b, now) }) {
     if x.kind == websocket.Kind.Text {
       match offer_msg(x.data) {
         Some(sdp) => {

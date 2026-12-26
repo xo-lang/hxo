@@ -20,14 +20,30 @@ depends on UDP getting through.
 - Each message goes in packets of 1100 bytes, with one spare packet (XOR) for every 8
   (`rtc/mend.xo`, `Mend` in `web/desktop.js`). Neighbours are in different groups. One lost
   packet a group is made up for at once; else SCTP sends it again.
-- While UDP does well the first connection sends the page only what it does not have
-  after two round trips (100 ms at least). So there is no second full copy.
+- Up to 1.5 MB a second (a film is 0.6, a video of 60 pictures 1.1) all goes over UDP and
+  over both TCP connections at once, and the first copy counts. When there is more and UDP
+  does well, the first connection sends the page only what it does not have after two round
+  trips (100 ms at least), and the second nothing. At first it was always so, and the second
+  was closed: at a table with rough Wi-Fi that was worse than two connections without UDP
+  (6 pauses in 2 minutes, not 1; the slowest 5% 132 ms, not 75). The hub is half as far as
+  the computer, so TCP makes up for a loss sooner than UDP.
+- That is three times the data, which can fill a line. When what the page confirms takes 40 ms
+  longer than at best for half a second, even at its quickest, the copies stop for 2 minutes,
+  then 4, up to an hour. In that queue all takes over 100 ms: to send everything again then
+  kept it there for good, so the first connection waits twice as long as things take, and
+  the second one is quiet even when UDP seems dead.
+- Simulated, slowest 5% of the round trips, UDP alone before and all three now. Bursts of 5 to
+  65 ms in which 70% is lost, on all alike: a film 116 to 148 ms, now 71 to 104; 60 pictures
+  144 to 259, now 102 to 137. Shared 10 Mbit/s: a film 566, now 167 to 173. Shared 20 Mbit/s
+  and 60 pictures: 165 to 434, now 183 to 252: no better, as the copies stop there. (The
+  simulation makes two connections alone worse than they were at that table.)
 - A lost packet of the internet's is no full line. SCTP slows down (by 15%, not half, and
   never under 64 KB in flight) only when the shortest round trip of half a second grew by
   60 ms, or 5% is lost. A packet counts as lost when one sent a third of a round trip
   later came; that grows when packets thought lost turn out late. Without these, a video
   of 60 pictures a second with 8 ms of jitter stood still more often than over two
-  connections (`rtc/sim_test.xo`).
+  connections (`rtc/sim_test.xo`). It speeds up by an eighth each round trip: by a packet
+  each, a video waited up to half a minute in the sender after the line had been full.
 - When UDP ends, the second connection comes back, and UDP is tried again after 5 s,
   then more seldom. The panel's switch
   "UDP" (there when the hub has it) turns it off; "Two connections" is then as before.
