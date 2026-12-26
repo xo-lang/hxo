@@ -415,9 +415,91 @@ const socketTo = (more) => {
 const EVEN = 'hxo-desktop-even';
 try { $('even').setAttribute('aria-checked', String(localStorage.getItem(EVEN) !== '0')); } catch { /* no storage */ }
 const HOLD_MOST = 80;
+// How far a picture may be from its time, in refreshes, before the beat is found anew.
+const SLACK = 0.75;
+
+// The last step of it: a picture goes on the canvas with a refresh of this screen, not
+// whenever it is decoded, or some stay a refresh longer than others. noVNC draws behind the
+// canvas and copies that over in `flip`, so only that waits.
+class Beat {
+  constructor(drawn) {
+    Object.assign(this, { drawn, plans: [], next: null, timer: 0, last: null, until: 0, runs: false, tickAt: 0, steps: [], period: 1000 / 60, skipped: 0 });
+  }
+
+  on(display) {
+    const flip = display.flip.bind(display);
+    const frame = display.videoFrame.bind(display);
+    let video = false;
+    display.videoFrame = (...a) => { video = true; frame(...a); };
+    display.flip = (queued) => {
+      if (!queued) {
+        const n = display._renderQ.length;
+        flip(false);
+        // It waits behind its picture there.
+        if (video && display._renderQ.length > n) display._renderQ[n].plan = this.plans.shift();
+        video = false;
+        return;
+      }
+      const plan = display._renderQ[0]?.plan;
+      if (this.next) { this.skipped += 1; this.put(performance.now()); }
+      this.next = { plan, flip: () => flip(true) };
+      if (!plan || plan.due < 0 || document.hidden) { this.put(performance.now()); return; }
+      plan.ready = performance.now();
+      // A window that nobody can see has no refreshes.
+      this.timer = setTimeout(() => this.put(performance.now()), 100);
+      this.start();
+    };
+  }
+
+  start() {
+    this.until = performance.now() + 1000;
+    if (this.runs) return;
+    this.runs = true;
+    this.tickAt = 0;
+    const tick = (ts) => {
+      if (this.tickAt) {
+        this.steps.push(ts - this.tickAt);
+        if (this.steps.length > 60) this.steps.shift();
+        if (this.steps.length > 10) this.period = Math.max(4, middle(this.steps, 0.5));
+      }
+      this.tickAt = ts;
+      if (this.next && ts >= this.want(this.next.plan.due) - this.period / 2) this.put(ts);
+      if (performance.now() < this.until) requestAnimationFrame(tick); else this.runs = false;
+    };
+    requestAnimationFrame(tick);
+  }
+
+  /// As long after the last one as they are apart at the Mac: times that fall just between
+  /// two refreshes would go to either. Unless that has drifted off.
+  want(due) {
+    const l = this.last;
+    if (!l || l.due < 0 || due - l.due > 250) return due;
+    const same = l.at + due - l.due;
+    return Math.abs(same - due) < SLACK * this.period ? same : due;
+  }
+
+  put(at) {
+    clearTimeout(this.timer);
+    const x = this.next;
+    this.next = null;
+    if (!x) return;
+    x.flip();
+    if (!x.plan) return;
+    this.last = { at, due: x.plan.due };
+    this.drawn(x.plan, at);
+  }
+
+  /// All at once from here on.
+  now() {
+    for (const p of this.plans) p.due = -1;
+    this.put(performance.now());
+  }
+}
+
 class Pace {
   constructor(show) {
-    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [] });
+    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [], out: null, takes: [], lead: 10 });
+    this.beat = new Beat((plan, at) => this.drawn(plan, at));
   }
 
   /// When a video picture was made, by the Mac's clock (24 bits of ms), or -1.
@@ -436,13 +518,14 @@ class Pace {
     this.hold = 0;
     // After this message is out: noVNC answers a picture at once, and would send what is
     // still in its buffer, this key, a second time.
-    queueMicrotask(() => this.run(true));
+    queueMicrotask(() => { this.beat.now(); this.run(true); });
   }
 
   take(data) {
     const now = performance.now();
     const made = this.made(data);
     let due = now;
+    let plan = null;
     if (made >= 0) {
       // The clocks differ by some fixed time: the quickest one lately is the measure.
       if (this.base === undefined) this.base = now - made;
@@ -455,12 +538,16 @@ class Pace {
       const sorted = this.trips.map((x) => x[1]).sort((a, b) => a - b);
       const late = trip - sorted[0];
       const plays = isOn('even') && !document.hidden && this.times.length >= 15 && now - this.usedAt > 1000;
-      const want = plays ? Math.min(HOLD_MOST, sorted[Math.floor(sorted.length * 0.98)] - sorted[0] + 2) : 0;
+      // Out of here before its time: for the decoder, and as `Beat.want` can be earlier.
+      const early = this.lead + SLACK * this.beat.period;
+      const want = plays ? Math.min(HOLD_MOST, sorted[Math.floor(sorted.length * 0.98)] - sorted[0] + 2) + early : 0;
       // A step at a time, or the change itself would be a jump.
       this.hold += Math.max(-1, Math.min(3, want - this.hold));
-      due = now + Math.max(0, this.hold - late);
+      const at = now + this.hold - late;
+      due = Math.max(now, at - early);
+      plan = { due: this.hold ? at : -1, made, now, ready: 0 };
     }
-    this.queue.push({ data, due, made, now });
+    this.queue.push({ data, due, plan });
     this.run(document.hidden);
   }
 
@@ -468,27 +555,44 @@ class Pace {
     clearTimeout(this.timer);
     while (this.queue.length) {
       const x = this.queue[0];
-      const wait = x.due - performance.now();
+      const at = performance.now();
+      // One at a time: the next would be drawn over one that waits for its refresh.
+      const wait = Math.max(x.due - at, this.out ? this.out.began + 100 - at : 0);
       if (!all && wait > 0.5) {
         this.timer = setTimeout(() => this.run(false), wait);
         return;
       }
       this.queue.shift();
-      if (x.made >= 0) this.note(x);
+      if (x.plan) {
+        if (all) x.plan.due = -1;
+        x.plan.began = at;
+        this.out = x.plan.due < 0 ? null : x.plan;
+        this.beat.plans.push(x.plan);
+        // None is left behind by a picture that came to nothing.
+        if (this.beat.plans.length > 30) this.beat.plans.shift();
+      }
       this.show(x.data);
     }
   }
 
-  /// How much the time between two pictures differs from that at the Mac, as they
-  /// came and as they are shown.
-  note(x) {
-    const at = performance.now();
+  /// It is on this screen. How much the time between two pictures differs from that at
+  /// the Mac, as they came and as they are seen.
+  drawn(x, at) {
+    if (x.ready) {
+      keep(this.takes, x.ready - x.began);
+      if (this.takes.length > 100) this.takes.shift();
+      if (this.takes.length > 20) this.lead = Math.min(20, Math.max(4, middle(this.takes, 0.95) + 2));
+    }
     const l = this.last;
     this.last = { made: x.made, now: x.now, at };
     const gap = l ? x.made - l.made : 0;
-    if (gap <= 0 || gap > 200) return;
-    keep(this.came, Math.abs(x.now - l.now - gap));
-    keep(this.shown, Math.abs(at - l.at - gap));
+    if (gap > 0 && gap <= 200) {
+      keep(this.came, Math.abs(x.now - l.now - gap));
+      keep(this.shown, Math.abs(at - l.at - gap));
+    }
+    if (this.out !== x) return;
+    this.out = null;
+    if (this.queue.length) this.run(false);
   }
 }
 
@@ -613,6 +717,7 @@ function openScreen(ticket) {
   const mine = new RFB($('screen'), ws);
   alwaysAPointer(mine);
   tapKeys(mine);
+  if (ws.pace) ws.pace.beat.on(mine._display);
   rfb = mine;
   mine.scaleViewport = true;
   mine.viewOnly = isOn('view');
@@ -1202,7 +1307,8 @@ function showTimes() {
   const p = t.ws.pace;
   if (p?.shown.length > 20) {
     rows.push(['Pictures', `${p.times.filter((x) => x > performance.now() - 1000).length}/s`]);
-    rows.push(['\u00a0\u00a0came uneven by', ms(middle(p.came, 0.95))], ['\u00a0\u00a0shown uneven by', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
+    rows.push(['\u00a0\u00a0came uneven by', ms(middle(p.came, 0.95))], ['\u00a0\u00a0seen uneven by', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
+    if (p.beat.steps.length > 10) rows.push(['This screen', `${Math.round(1000 / p.beat.period)} Hz`]);
   }
   if (t.ws.second?.readyState === 1) rows.push(['First by the second', `${Math.round(100 * t.ws.won[1] / Math.max(1, t.ws.won[0] + t.ws.won[1]))}%`]);
   if (t.ws.paused) rows.push(['Second one', 'paused, line full']);
@@ -1228,7 +1334,7 @@ $('time').addEventListener('click', () => {
 $('copy-times').addEventListener('click', () => {
   const t = timing;
   const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
-  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), two_connections: t.ws.second?.readyState === 1, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
   navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
   setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
 });

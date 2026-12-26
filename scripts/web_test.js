@@ -180,9 +180,9 @@ async function panelTests() {
 async function desktopKeyTests() {
   const desk = fs.readFileSync(path.join(__dirname, '..', 'web', 'desktop.js'), 'utf8');
   const part = (from, to) => desk.slice(desk.indexOf(from), desk.indexOf(to, desk.indexOf(from)));
-  const b = { performance, queueMicrotask, setTimeout, clearTimeout, document: { hidden: false }, isOn: () => true, keep: () => {}, HOLD_MOST: 80 };
+  const b = { performance, queueMicrotask, setTimeout, clearTimeout, document: { hidden: false }, isOn: () => true, keep: () => {}, HOLD_MOST: 80, SLACK: 0.75 };
   vm.createContext(b);
-  vm.runInContext(`${part('class Pace', 'class Lanes')}\n${part('function tapKeys', '\n}\n')}\n}\nthis.Pace = Pace; this.tapKeys = tapKeys;`, b);
+  vm.runInContext(`${part('class Beat', 'class Lanes')}\n${part('function tapKeys', '\n}\n')}\n}\nthis.Pace = Pace; this.tapKeys = tapKeys;`, b);
   const sent = [];
   // As noVNC's: what is in the buffer goes with the next flush, and is dropped after the send.
   class Sock {

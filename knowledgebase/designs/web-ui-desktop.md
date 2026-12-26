@@ -390,12 +390,23 @@ far below the 100 ms that count as a stall. Now:
 - Only while 15 or more pictures a second come, and not within a second of a key, a button
   or the wheel: control is as quick as before. Moving the pointer alone does not count.
 - Text messages (pings, pointer, clipboard, sound) are not held.
-- The panel's "came uneven by" and "shown uneven by" are how much the time between two
-  pictures differs from that at the Mac, for the worst 5%.
+- `Beat`: each picture goes on the canvas with a refresh of the viewer's screen, not
+  whenever it is decoded, or some stay a refresh longer than others. noVNC draws behind the
+  canvas and copies that over in `flip`; only `flip` waits, for `requestAnimationFrame`. The
+  refresh is as long after the last picture's as the two are apart at the Mac, and is found
+  anew when that is 3/4 of a refresh off. So a picture leaves for the decoder that much
+  earlier (too late, and 30 pictures a second took 1 and 3 refreshes in turn), one at a
+  time. This holds a film 10 to 16 ms longer.
+- The panel's "came uneven by" and "seen uneven by" are how much the time between two
+  pictures differs from that at the Mac, for the worst 5%; "This screen" is its refresh rate.
 
 In Chrome with a hub, a daemon and a film of 24 pictures a second, over a line that wobbles by
 25 ms each way: shown uneven by 2 ms instead of 7 (median) and 6 instead of 23 (worst 5%),
 held 41 ms. What is left is the Mac's own: 24 pictures a second on a 60 Hz display.
+
+With `Beat`, by the refresh each picture was seen on (Chrome, 60 Hz, 15 ms of wobble): 60 a
+second, 100% of the steps as on the Mac instead of 55%, and none drawn over another (it was
+189 of 840); 30 and 24 a second 100% instead of 98 and 99%. A made-up 120 Hz screen: 100%.
 
 ## Next
 
