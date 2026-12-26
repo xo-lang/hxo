@@ -503,9 +503,61 @@ class Beat {
   }
 }
 
+// A film has 24 or 25 pictures a second, and a screen of 60 Hz shows them for two and for
+// three refreshes in turn. That is how the Mac had them; here each gets the same time, if
+// this screen is a quicker one.
+const FILM = 48;
+class Film {
+  constructor() { this.clear(); }
+
+  clear() { Object.assign(this, { at: [], share: 0, step: 0 }); }
+
+  /// How much later than it was made (or earlier: less than 0) a picture is due.
+  shift(made, quick) {
+    const l = this.at;
+    let gap = l.length ? made - this.made : 0;
+    gap -= Math.round(gap / 0x1000000) * 0x1000000;
+    this.made = made;
+    if (gap < 0 || gap > 200) this.clear();
+    this.at.push(this.at.length ? this.at[this.at.length - 1] + gap : 0);
+    if (this.at.length > FILM) this.at.shift();
+    const n = this.at.length;
+    if (n < FILM / 2) return 0;
+    // The usual step. One that was left out makes a gap of two, and something else that
+    // changed on the screen a picture between two.
+    const gaps = this.at.slice(1).map((x, i) => x - this.at[i]);
+    const usual = gaps.filter((x) => x > 25 && x < 60);
+    const step = usual.reduce((a, x) => a + x, 0) / usual.length;
+    let off = 0;
+    let fits = quick && usual.length > n * 0.7 && step > 28 && step < 46;
+    if (fits) {
+      // The straight line through them all.
+      const k = [0];
+      // What is over goes to the next: a picture between two makes two parts of one step.
+      let over = 0;
+      for (const x of gaps) {
+        const part = x / step + over;
+        const whole = Math.round(part);
+        over = (part - whole) * 0.9;
+        k.push(k[k.length - 1] + whole);
+      }
+      const [mk, mt] = [k, this.at].map((v) => v.reduce((a, x) => a + x, 0) / n);
+      let [up, down] = [0, 0];
+      k.forEach((x, i) => { up += (x - mk) * (this.at[i] - mt); down += (x - mk) ** 2; });
+      this.step = up / down;
+      const line = k.map((x, i) => mt + (x - mk) * this.step - this.at[i]);
+      off = line[n - 1];
+      fits = line.filter((x) => Math.abs(x) < 13).length >= n * 0.9;
+    }
+    // Little by little: the change itself would be a jump.
+    this.share = Math.min(1, Math.max(0, this.share + (fits ? 0.05 : -0.1)));
+    return this.share * Math.min(13, Math.max(-13, off));
+  }
+}
+
 class Pace {
   constructor(show) {
-    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [], out: null, takes: [], lead: 10, pauses: [] });
+    Object.assign(this, { show, queue: [], timer: 0, hold: 0, trips: [], times: [], usedAt: -1e9, last: null, came: [], shown: [], out: null, takes: [], lead: 10, pauses: [], film: new Film() });
     this.beat = new Beat((plan, at) => this.drawn(plan, at));
   }
 
@@ -548,13 +600,14 @@ class Pace {
       const plays = isOn('even') && !document.hidden && this.times.length >= 15 && now - this.usedAt > 1000;
       // Out of here before its time: for the decoder, and as `Beat.want` can be earlier.
       const early = this.lead + SLACK * this.beat.period;
-      const want = plays ? Math.min(HOLD_MOST, Math.max(HOLD_LEAST, most - least + 2)) + early : 0;
+      const want = plays ? Math.min(HOLD_MOST, Math.max(HOLD_LEAST, most - least + 2)) + early + 9 * this.film.share : 0;
       // A step at a time, or the change itself would be a jump; and hardly back, as each
       // change moves pictures to another refresh and the next rough moment comes.
       this.hold += Math.max(-0.1, Math.min(3, want - this.hold));
-      const at = now + this.hold - late;
+      const shift = this.film.shift(made, this.beat.period < 12);
+      const at = now + this.hold - late + (plays ? shift : 0);
       due = Math.max(now, at - early);
-      plan = { due: this.hold ? at : -1, made, now, ready: 0 };
+      plan = { due: this.hold ? at : -1, made, now, ready: 0, even: made + (plays ? shift : 0) };
     }
     this.queue.push({ data, due, plan });
     this.run(document.hidden);
@@ -593,12 +646,12 @@ class Pace {
       if (this.takes.length > 20) this.lead = Math.min(20, Math.max(4, middle(this.takes, 0.95) + 2));
     }
     const l = this.last;
-    this.last = { made: x.made, now: x.now, at };
+    this.last = { made: x.made, even: x.even, now: x.now, at };
     const gap = l ? x.made - l.made : 0;
     if (gap > 0 && gap <= 200) {
       keep(this.came, Math.abs(x.now - l.now - gap));
-      keep(this.shown, Math.abs(at - l.at - gap));
-      const over = at - l.at - gap;
+      const over = at - l.at - (x.even - l.even);
+      keep(this.shown, Math.abs(over));
       // Late on the way, or held up here.
       if (over > PAUSE && x.due >= 0) this.pauses.push({ ms: Math.round(over), way: x.now - l.now - gap > over / 2 });
     }
@@ -1437,6 +1490,7 @@ function showTimes() {
   if (p?.shown.length > 20) {
     rows.push(['Pictures', `${p.times.filter((x) => x > performance.now() - 1000).length}/s`]);
     rows.push(['\u00a0\u00a0came uneven by', ms(middle(p.came, 0.95))], ['\u00a0\u00a0seen uneven by', ms(middle(p.shown, 0.95))], ['\u00a0\u00a0held', ms(p.hold)]);
+    if (p.film.share > 0.5) rows.push(['\u00a0\u00a0evened to', `${(1000 / p.film.step).toFixed(1)}/s`]);
     const worst = (l) => `${l.length}, max ${ms(Math.max(...l.map((x) => x.ms)))}`;
     const [way, here] = [p.pauses.filter((x) => x.way), p.pauses.filter((x) => !x.way)];
     rows.push(['Pauses seen', p.pauses.length ? '' : '0']);
@@ -1472,7 +1526,7 @@ $('time').addEventListener('click', () => {
 $('copy-times').addEventListener('click', () => {
   const t = timing;
   const sum = (l) => (l.length ? { median: Math.round(middle(l)), p95: Math.round(middle(l, 0.95)), worst: Math.round(Math.max(...l)) } : null);
-  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), pauses_seen: t.ws.pace?.pauses || [], screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, udp: !!t.ws.air, mended: t.ws.mend?.mended || 0, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
+  const text = JSON.stringify({ seconds: Math.round((Date.now() - t.began) / 1000), there_and_back: sum(t.all), to_the_hub: sum(t.hub), draw: sum(t.draws), frames: t.frames, longest_write: t.write, longest_frame_trip: t.trip, first_by: t.ws.won, came_uneven: sum(t.ws.pace?.came || []), shown_uneven: sum(t.ws.pace?.shown || []), held: Math.round(t.ws.pace?.hold || 0), pauses_seen: t.ws.pace?.pauses || [], evened_to: t.ws.pace?.film.share > 0.5 ? Math.round(10000 / t.ws.pace.film.step) / 10 : 0, screen_hz: Math.round(1000 / (t.ws.pace?.beat.period || 1000)), drawn_over: t.ws.pace?.beat.skipped || 0, two_connections: t.ws.second?.readyState === 1, udp: !!t.ws.air, mended: t.ws.mend?.mended || 0, pauses: t.pauses, paused: !!t.ws.paused, stalls: t.stalls.map((s) => ({ ...s, at: new Date(s.at).toISOString() })) });
   navigator.clipboard?.writeText(text).then(() => { clip.here = text; $('copy-times').textContent = 'Copied'; }, () => { $('copy-times').textContent = 'The browser refused'; });
   setTimeout(() => { $('copy-times').textContent = 'Copy the numbers'; }, 2000);
 });

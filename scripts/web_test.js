@@ -182,7 +182,7 @@ async function desktopKeyTests() {
   const part = (from, to) => desk.slice(desk.indexOf(from), desk.indexOf(to, desk.indexOf(from)));
   const b = { performance, queueMicrotask, setTimeout, clearTimeout, document: { hidden: false }, isOn: () => true, keep: () => {}, HOLD_MOST: 80, HOLD_LEAST: 10, PAUSE: 25, SLACK: 0.75 };
   vm.createContext(b);
-  vm.runInContext(`${part('class Beat', 'class Lanes')}\n${part('function tapKeys', '\n}\n')}\n}\nthis.Pace = Pace; this.tapKeys = tapKeys;`, b);
+  vm.runInContext(`${part('class Beat', 'class Lanes')}\n${part('function tapKeys', '\n}\n')}\n}\nthis.Pace = Pace; this.Film = Film; this.tapKeys = tapKeys;`, b);
   const sent = [];
   // As noVNC's: what is in the buffer goes with the next flush, and is dropped after the send.
   class Sock {
@@ -203,6 +203,22 @@ async function desktopKeyTests() {
   rfb.sendKey(0xffe1, 'ShiftLeft', true);
   rfb.sendKey(0xffe1, 'ShiftLeft', false);
   check('desktop: Shift is held', sent.length, 2);
+  // Pictures as a screen of 60 Hz has them, over the wrap of the Mac's clock: the steps from
+  // the 100th on, with that shift.
+  const steps = (rate, quick = true) => {
+    const film = new b.Film();
+    const due = [];
+    for (let i = 0; i < 200; i += 1) {
+      const made = Math.floor(0xffffff - 2000 + (Math.ceil(i * 60 / rate - 1e-6) * 1000) / 60);
+      due.push(made + film.shift(made & 0xffffff, quick));
+    }
+    const l = due.slice(100).map((x, i) => x - due[i + 99]);
+    return `${Math.round(Math.min(...l))} to ${Math.round(Math.max(...l))}`;
+  };
+  check('desktop: a film of 24 is even', steps(24), '41 to 42');
+  check('desktop: a film of 25 is even', steps(25), '39 to 41');
+  check('desktop: a slow screen has it as it was', steps(24, false), '33 to 50');
+  check('desktop: 60 a second stay as they were', steps(60), '16 to 17');
 }
 
 // The remote desktop over UDP: a message whose packets are lost, as rtc/mend.xo makes them.

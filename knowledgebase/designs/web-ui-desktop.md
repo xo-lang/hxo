@@ -398,6 +398,13 @@ far below the 100 ms that count as a stall. Now:
   10 s, 98%, 80 ms and 1 ms: on a rough line the hold went up and down all the time, and each
   change is an uneven step. A higher limit alone changed nothing (simulated, 30 pictures a
   second: 5.5% of the steps off with 80 ms, 5.8% with 160, 1.9% with all of it).
+- `Film`: at 60 Hz the Mac shows a film of 24 pictures a second for 2 and for 3 refreshes in
+  turn (33 and 50 ms; measured: 108 and 109 of 217), and the page kept to that faithfully:
+  "seen uneven by 1 ms", and it still judders. When 48 pictures in a row are near a straight
+  line of 28 to 46 ms a step, each is due on that line, up to 13 ms earlier or later than it
+  was made, and all are held 9 ms longer. Only on a viewing screen quicker than about 83 Hz:
+  one of 60 Hz can do no better. The panel says "evened to 24.0/s". Simulated at 120 Hz: 99% of the
+  pictures stay for 5 refreshes (before: half 4, half 6), 94% with strays in between.
 - Sound waits as long as the pictures (`play`), and gets there by playing 2% slower or faster.
 - Only while 15 or more pictures a second come, and not within a second of a key, a button
   or the wheel: control is as quick as before. Moving the pointer alone does not count.
