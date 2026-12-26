@@ -1368,7 +1368,8 @@ function answered(m) {
   keep(t.all, took);
   tooMuch(t);
   if (late < LATE_BY) { t.stall = null; return; }
-  const where = froze > late / 2 ? 'page' : a.hub && a.hub - middle(t.hub) > late / 2 ? 'near' : Math.max(m.waited, m.busy) > late / 2 ? 'there' : a.hub ? 'far' : 'way';
+  // The hub answers over TCP: over UDP that does not tell which half was late.
+  const where = froze > late / 2 ? 'page' : a.hub && a.hub - middle(t.hub) > late / 2 ? 'near' : Math.max(m.waited, m.busy) > late / 2 ? 'there' : a.hub && !t.ws.air ? 'far' : 'way';
   stalled(late, where);
 }
 
@@ -1401,9 +1402,9 @@ function stalled(late, where) {
   const ms = Math.round(late);
   if (t.stall) {
     t.stall.ms = Math.max(t.stall.ms, ms);
-    // "far" is what is left when nothing else was seen: the hub may have answered
-    // just before the way to it stood still.
-    if (t.stall.where === 'far') t.stall.where = where;
+    // "far" and "way" are what is left when nothing else was seen: the hub may have
+    // answered just before the way to it stood still.
+    if (['far', 'way'].includes(t.stall.where)) t.stall.where = where;
     return;
   }
   t.stall = { at: Date.now(), ms, where };

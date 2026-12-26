@@ -308,7 +308,8 @@ last two minutes) is a stall; late ones in a row are one. Whose it is, in this o
 3. **the Mac**: the answer waited for its turn to be written, or the daemon's own
    loop came late (a busy Mac);
 4. **hub to Mac**: what is left. Another cause seen in the same stall wins, as
-   the hub may have answered just before its line stood still.
+   the hub may have answered just before its line stood still. Over UDP this is **on the
+   way**: the hub itself still answers over TCP, which does not tell the two halves apart.
 
 "Copy the numbers" gives them as text with the time of each stall. Nothing is sent
 anywhere or kept. With an older hub or daemon there are no answers, and the panel says

@@ -1,7 +1,7 @@
 # The remote desktop over UDP, through the hub
 
-Status: Built, on a branch. Last verified: 2026-12-25 (locally, with simulated loss; not
-yet on Fly).
+Status: Built. Last verified: 2026-12-25 (with simulated loss, and through a hub on Fly to a
+laptop on Wi-Fi: 98 to 100% of the messages came by UDP first).
 
 **Why.** With two connections ([web-ui-desktop.md](web-ui-desktop.md)) and an even pace,
 what is left are stalls of 100 to 250 ms, longer than the page holds a picture: TCP gives
