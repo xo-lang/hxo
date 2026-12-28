@@ -585,6 +585,60 @@ fn without_time(b: Bytes, at: Int) -> Bytes {
   out.freeze()
 }
 
+test "desktop: the page is told when macOS allows no video, and when it does again" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let tmp = "/tmp/hxo_desktop_denied_test_${o.clock.now().unix_nanos()}"
+    o.fs.create_dir_all(tmp)?
+    defer { let _ = o.fs.remove_all(tmp).ignore_err("cleanup") }
+    let path = "${tmp}/helper"
+    o.fs.write(path, "#!/bin/sh\n[ -e ${tmp}/allowed ] || exit 3\nprintf '\\000\\000\\000\\003\\001abc'\nexec cat >/dev/null\n".bytes())?
+    o.fs.set_mode(path, 0o755)?
+    let helper = Some(ScreenHelper{proc: o.proc, path: path, display: Mutex.new(None)})
+    let vnc_ln = o.net.listen("127.0.0.1:0")?
+    let page_ln = o.net.listen("127.0.0.1:0")?
+    let stop = http.stopper()
+    var r = http.router()
+    r.handle("GET /ws", fn(req) {
+      Ok(websocket.upgrade(req, fn(conn) {
+        let vnc = o.net.dial(vnc_ln.addr()) ?? e => fault("${e}")
+        serve_desktop_ws(o.clock, page_conn(o.clock, conn, false), vnc, helper, fn() -> Bool uses sync { false }, fn(_l: Str) uses stdio {})
+      }))
+    })
+    scope sc {
+      sc.spawn(fn() { http.server(page_ln, r).with_stopper(stop).serve().ignore_err("stop") })
+      let conn = websocket.dial(o.net, "ws://${page_ln.addr()}/ws") ?? e => fault("dial: ${e}")
+      conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
+      let vnc = vnc_ln.accept()?
+      /// The next text the page gets, past the pictures.
+      let news = fn() -> Str uses net.dial {
+        while true {
+          let m = conn.read() ?? e => fault("page: ${e}")
+          if m.kind != websocket.Kind.Binary { return m.data.to_str_lossy() }
+        }
+        ""
+      }
+      let ask = fn() uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"picture\",\"by\":2,\"width\":8,\"height\":4,\"h264\":true}".bytes()}) ?? e => fault("${e}") }
+      vnc.write("RFB 003.889\n\x01\x01\x00\x00\x00\x00".bytes())?
+      conn.write(websocket.Message{kind: websocket.Kind.Binary, data: "RFB 003.008\n\x01".bytes()}) ?? e => fault("${e}")
+      // The sign-in is through once the page has all of the server's side.
+      var got = 0
+      while got < 18 { got = got + (conn.read() ?? e => fault("page: ${e}")).data.len() }
+      ask()
+      expect(news()) == "{\"type\":\"video\",\"state\":\"denied\"}"
+      ask()
+      expect(news()) == "{\"type\":\"video\",\"state\":\"denied\"}"
+      o.fs.write("${tmp}/allowed", b"")?
+      ask()
+      expect(news()) == "{\"type\":\"video\",\"state\":\"shown\"}"
+      conn.close().ignore_err("over")
+      vnc.close()
+      stop.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
 test "desktop: video after a sign-in, the server's pictures while it pauses and when it ends" uses clock, env, fs, net.dial, net.listen, proc, rand, stdio, sync {
   let rc = testing.run_main(fn(o: Os) -> () ! Error {
     let tmp = "/tmp/hxo_desktop_video_test_${o.clock.now().unix_millis()}"

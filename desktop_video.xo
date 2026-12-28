@@ -160,6 +160,19 @@ fn tell_display(page: Gate, conn: PageConn, state: Str) uses (net.dial, sync, cl
   page.leave()
 }
 
+/// What the page is told of the video: "denied" when macOS has not allowed the helper
+/// Screen Recording, and "shown" at the first video after that.
+struct VideoNews {
+  kind as "type": Str = "video"
+  state: Str = ""
+} derive Json
+
+fn tell_video(page: Gate, conn: PageConn, state: Str) uses (net.dial, sync, clock) {
+  page.enter("video news")
+  conn.write(websocket.Message{kind: websocket.Kind.Text, data: json.encode(VideoNews{state: state})}).ignore_err("the read finds it")
+  page.leave()
+}
+
 /// The display gets this size; true when it has it, and the page shows it.
 fn due(p: Mutex[Picture], w: Int, h: Int) -> Bool uses sync {
   p.with(fn(var s: Picture) -> Bool {
@@ -273,6 +286,10 @@ fn play(h: ScreenHelper, clock: Clock, want: VideoWant, p: Mutex[Picture], page:
   let ended = ours && video_frames(child, clock, want, p, page, conn, vnc)
   if !ended { child.kill() }
   let code = child.wait() ?? _ => 0
+  if ended && code == NOT_ALLOWED {
+    p.with(fn(var s: Picture) { s.denied = true })
+    tell_video(page, conn, "denied")
+  }
   p.with(fn(var s: Picture) -> Bool uses net.dial {
     if s.turn != want.turn { return false }
     s.video = None
@@ -284,6 +301,9 @@ fn play(h: ScreenHelper, clock: Clock, want: VideoWant, p: Mutex[Picture], page:
 
 /// How the helper ends when the screens changed under it.
 const SCREENS_CHANGED: Int = 4
+
+/// How it ends without the Screen Recording permission.
+const NOT_ALLOWED: Int = 3
 
 /// Back to the VNC server's pictures, from a whole one.
 fn whole_again(var s: Picture, vnc: Conn) uses net.dial {
@@ -322,14 +342,16 @@ fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], 
       continue
     }
     page.enter("video")
-    let (on, resized) = p.with(fn(var s: Picture) -> (Bool, Bool) {
-      if s.turn != want.turn { return (false, false) }
+    let (on, resized, allowed) = p.with(fn(var s: Picture) -> (Bool, Bool, Bool) {
+      if s.turn != want.turn { return (false, false, false) }
+      let again = s.denied
+      s.denied = false
       let was = s.resized || s.video_width != want.width || s.video_height != want.height
       s.resized = false
       s.playing = true
       s.video_width = want.width
       s.video_height = want.height
-      (true, was)
+      (true, was, again)
     })
     if !on {
       page.leave()
@@ -363,6 +385,7 @@ fn video_frames(child: Child, clock: Clock, want: VideoWant, p: Mutex[Picture], 
     if !sent { return false }
     let ended = clock.now().unix_millis()
     p.with(fn(var s: Picture) { s.timing.wrote(began, ended) })
+    if allowed { tell_video(page, conn, "shown") }
     if p.with(fn(var s: Picture) -> Bool { s.turn == want.turn && is_due(s) }) { tell_display(page, conn, "shown") }
   }
   false

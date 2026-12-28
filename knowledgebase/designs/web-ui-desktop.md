@@ -218,6 +218,10 @@ pointer and the keys.
   helper says so with an empty frame and the VNC server's pictures, which do show
   the lock screen, take over until it is unlocked. It wakes a sleeping screen when
   it starts and keeps it awake.
+- **Not allowed.** Without the Screen Recording permission the helper ends with 3 and the
+  daemon tells the page `{"type":"video","state":"denied"}`, then `"shown"` at the first
+  video after that. The page says on which Mac to turn it on, and Try again asks for the
+  video, and then the sound, without a new sign-in.
 - **From the releases.** A daemon installs the helper of its own release, by the signed
   manifest's SHA-256, only with `allow_remote_desktop` on in the user's own file. The
   signature keeps its identity, so macOS keeps the permission. `HXO_SCREEN_HELPER` turns
@@ -457,11 +461,10 @@ second, 100% of the steps as on the Mac instead of 55%, and none drawn over anot
 1. From a second device: clicks, typing and shortcuts on a real screen.
 2. The video's speed and delay in a browser with a GPU, then through a hub, and
    how sharp scrolling text is at 8, 12 and 20 Mbit/s.
-3. A word on the page when macOS has not allowed Screen Recording.
-4. If a hub's detour is what is left: WebRTC, straight to the computer.
-5. Touch, and a row for special keys. (macOS shows its own notice while someone
+3. If a hub's detour is what is left: WebRTC, straight to the computer.
+4. Touch, and a row for special keys. (macOS shows its own notice while someone
    controls the screen.)
-6. Adding a passkey when there is one already takes that one.
+5. Adding a passkey when there is one already takes that one.
 
 ## Turned down for now
 

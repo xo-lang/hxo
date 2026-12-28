@@ -314,6 +314,7 @@ function show(connected) {
   $('twice').hidden = $('even').hidden = !connected || !canPair;
   $('udp').hidden = !connected || !timing.ws?.udp;
   fitNews('');
+  if (!connected) { allow.closed = false; videoNews(''); }
   if (connected && !$('display').hidden && isOn('display')) fitDisplay(); else $('zoom').hidden = true;
 }
 
@@ -1056,6 +1057,7 @@ function shareOver(ws) {
     let m = {};
     try { m = JSON.parse(ev.data); } catch { /* not ours */ }
     if (m.type === 'display') fitNews(m.state);
+    if (m.type === 'video') videoNews(m.state);
     if (m.type === 'pointer') pointerNews(m);
     if (m.type === 'lock') lockSays(m.locked === true);
     if (m.type === 'audio') heard(m.data);
@@ -1270,6 +1272,22 @@ function fitNews(state) {
   $('fit-note').hidden = !$('fit-note').textContent;
   if (state === 'failed') { $('display').setAttribute('aria-checked', 'false'); showZoom(); }
 }
+
+// macOS gives no video and no sound of a screen until its owner has allowed the helper
+// there (desktop_video.xo): the page still has pictures, so it says why and how.
+const allow = { closed: false, asked: false };
+function videoNews(state) {
+  const denied = state === 'denied';
+  $('video-note').hidden = !denied;
+  $('allow').hidden = !denied || allow.closed;
+  $('allow-text').textContent = !denied ? '' : `${allow.asked ? 'Not allowed yet. ' : ''}No smooth video and no sound: that Mac does not allow Hxo Screen to record its screen. On that Mac, open System Settings, Privacy & Security, Screen Recording, and turn on Hxo Screen.`;
+  allow.asked = false;
+  // Its sound was refused with the video.
+  if (state === 'shown') askAudio();
+}
+$('allow-close').addEventListener('click', () => { allow.closed = true; $('allow').hidden = true; });
+$('allow-again').addEventListener('click', () => { allow.asked = true; $('allow-text').textContent = 'Asking that Mac...'; sendPicture(); });
+
 function fitDisplay() {
   showZoom();
   const box = $('screen').getBoundingClientRect();
