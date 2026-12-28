@@ -22,6 +22,7 @@ mkdir -p "$ROOT/bin" "$INSTALL_DIR"
 HXO_VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
 XO_VER="$("$XO_BIN" version | head -1)"
 (cd "$ROOT" && "$XO_BIN" build --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$(date -u +%Y%m%d%H%M%S)" -o "$ROOT/bin/hxo" .)
+[ "$(uname -s)" != Darwin ] || "$ROOT/scripts/sign_mac.sh" "$ROOT/bin/hxo"
 echo "Built $("$ROOT/bin/hxo" --version)"
 # Atomic unlink+copy so macOS arm64 code-signature vnode cache stays valid.
 rm -f "$INSTALL_DIR/hxo"

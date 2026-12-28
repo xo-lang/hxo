@@ -237,6 +237,36 @@ After an upgrade, the next `hxo` restarts an idle daemon of an older build. Only
 | Host checks | Non-local host names are refused unless the server listens publicly; cross-site writes are refused |
 | TLS | Public listeners use TLS by default, with a self-signed certificate verified by its pin |
 
+### A computer's screen
+
+See and control a computer from the browser, on its own daemon or through a
+hub. hxo shows the VNC server that is already on that computer. Off by default:
+
+1. Turn on the computer's VNC server. On a Mac: System Settings, General,
+   Sharing, Screen Sharing.
+2. Set `"allow_remote_desktop": true` in that computer's `~/.hxo/config.json`
+   and restart its daemon. Neither the Web UI nor a project's settings file can
+   turn it on. `desktop_vnc_port` names a port other than 5900.
+3. Open `/desktop` on the computer's own Web UI, or on a hub **Screen** on the
+   computer's page under Machines. Sign in with the computer's own user name and
+   password; hxo does not store them.
+
+Through a hub, each connection also takes a passkey, which you add on the hub
+in Settings, Access. Whoever runs the hub could read what passes through it, so use a
+hub you trust.
+
+**Macs: video, sound, clipboard, Fit display.** These need a helper app that is
+not part of the download. Build it from this repository (it needs Xcode's command
+line tools), then allow **Hxo Screen** under System Settings, Privacy & Security,
+Screen Recording:
+
+```sh
+scripts/build_screen.sh         # writes ~/Applications/Hxo Screen.app
+```
+
+Without it the page still works, with pictures in place of video. Video needs the
+page over https or on localhost.
+
 ### Deploying a hub to Fly.io
 
 ```sh

@@ -10,6 +10,8 @@
 # HEAD must be clean, on origin/main, and pass scripts/check.sh (run first). Needs gh (logged in), the xo
 # toolchain (XO_BIN or xo on PATH), and the release key (~/.hxo/release-key,
 # from hxo release keygen; its public half is in update.xo release_pubkeys).
+# The macOS builds are signed with a Developer ID certificate from the keychain
+# (scripts/sign_mac.sh; HXO_SIGN_ID names one, HXO_SIGN_ID=off skips it).
 #
 # With a Windows machine to test on, make ~/.hxo/release-windows-test an
 # executable that runs `$2` (scripts/term_host_windows_test.sh) on `$1` (the
@@ -69,6 +71,8 @@ for P in $PLATFORMS; do
   NAME="hxo-$OS-$ARCH"
   echo "Building $NAME ($HXO_VERSION, $BUILD_ID)..."
   "$XO_BIN" build --targets="$P" --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$BUILD_ID" -o "$OUT/$NAME" .
+  # Before the manifest is made: it names the signed file's SHA-256.
+  if [ "$OS" = "darwin" ]; then "$ROOT/scripts/sign_mac.sh" "$OUT/$NAME" release; fi
   # Windows: xo writes NAME.exe and its debug symbols (NAME.pdb, not shipped).
   if [ "$OS" = "windows" ]; then rm -f "$OUT/$NAME.pdb"; NAME="$NAME.exe"; fi
   SPECS="$SPECS $OS-$ARCH=$OUT/$NAME"
