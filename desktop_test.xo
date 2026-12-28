@@ -45,6 +45,30 @@ test "desktop: a project's file opens neither the screen nor a terminal, only th
   expect(settings_after("/home/me/.hxo/config.json", on, shut)) == (true, 22, true)
 }
 
+test "desktop: the user's own file counts also when the workspace is the home folder or above it" uses (clock, fs) {
+  let top = "/tmp/hxo_desktop_home_${os.clock.now().unix_nanos()}"
+  let home = "${top}/me"
+  let repo = "${home}/repo"
+  let on = "{\"allow_remote_desktop\":true,\"desktop_vnc_port\":5901,\"allow_remote_terminal\":true,\"remote_control\":\"on\"}"
+  let settings_in = fn(ws: Str) -> (Bool, Int, Bool, Str) ! Str uses fs.read {
+    var cfg = HxoConfig{workspace: ws, allow_remote_terminal: false}
+    var mode = "edit"
+    var mcps: List[McpSpec] = []
+    var sp: List[ambient.StdioPluginConfig] = []
+    for d in load_profile_docs(os.fs, ws, [], home)? { apply_profile_doc_defaults(d, cfg, mode, mcps, sp) }
+    Ok((cfg.allow_remote_desktop, cfg.desktop_vnc_port, cfg.allow_remote_terminal, cfg.remote_control))
+  }
+  os.fs.create_dir_all("${home}/.hxo")?
+  os.fs.create_dir_all("${repo}/.hxo")?
+  defer { os.fs.remove_all(top).ignore_err("cleanup") }
+  os.fs.write("${repo}/.hxo/config.json", on.bytes())?
+  let shut = settings_in(repo)?
+  expect((shut.0, shut.1, shut.2)) == (false, 5900, false)
+  expect(shut.3) == "off"
+  os.fs.write("${home}/.hxo/config.json", on.bytes())?
+  for ws in [repo, home, top] { expect((ws, settings_in(ws)?)) == (ws, (true, 5901, true, "local")) }
+}
+
 test "desktop: a clipboard text's length is not taken at its word" {
   expect(text_size(0)) == Some(0)
   expect(text_size(TEXT_MAX)) == Some(TEXT_MAX)

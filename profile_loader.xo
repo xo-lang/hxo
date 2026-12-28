@@ -15,6 +15,8 @@ pub struct PermissionRules {
 /// Parsed profile-level settings + plugin layer + external MCP/stdio specs.
 pub struct HxoProfileDoc {
   pub label: Str
+  /// The user's own `~/.hxo/config.json`, also when the workspace holds it (the home folder).
+  pub user_file: Bool = false
   pub has_provider: Bool = false
   pub provider: Str = ""
   pub has_llm_url: Bool = false
@@ -700,7 +702,8 @@ pub fn apply_profile_doc_defaults(
     if proj_doc { cfg.tool_perms_project.put(tk, tv) } else { cfg.tool_perms_global.put(tk, tv) }
   }
   // Remote Control is the user's choice for every terminal: a project file cannot turn it on.
-  if doc.remote_control != "" && !proj_doc { cfg.remote_control = doc.remote_control }
+  let from_project = proj_doc && !doc.user_file
+  if doc.remote_control != "" && !from_project { cfg.remote_control = doc.remote_control }
   if doc.ask_user_mode != "" { cfg.ask_user_mode = doc.ask_user_mode }
   if doc.bash_cwd != "" { cfg.bash_cwd = doc.bash_cwd }
   if doc.has_stream { cfg.stream = doc.stream }
@@ -709,9 +712,9 @@ pub fn apply_profile_doc_defaults(
   if doc.has_archive_closes_terminals { cfg.archive_closes_terminals = doc.archive_closes_terminals }
   // Nor open this computer's terminals or screen to others, or name the port of the
   // screen: a project file may only close them.
-  if doc.has_allow_remote_terminal && !(proj_doc && doc.allow_remote_terminal) { cfg.allow_remote_terminal = doc.allow_remote_terminal }
-  if doc.has_allow_remote_desktop && !(proj_doc && doc.allow_remote_desktop) { cfg.allow_remote_desktop = doc.allow_remote_desktop }
-  if doc.has_desktop_vnc_port && !proj_doc { cfg.desktop_vnc_port = doc.desktop_vnc_port }
+  if doc.has_allow_remote_terminal && !(from_project && doc.allow_remote_terminal) { cfg.allow_remote_terminal = doc.allow_remote_terminal }
+  if doc.has_allow_remote_desktop && !(from_project && doc.allow_remote_desktop) { cfg.allow_remote_desktop = doc.allow_remote_desktop }
+  if doc.has_desktop_vnc_port && !from_project { cfg.desktop_vnc_port = doc.desktop_vnc_port }
   if doc.web_palette != "" { cfg.web_palette = doc.web_palette }
   if doc.mcp_servers != "" { cfg.mcp_servers = doc.mcp_servers }
   if doc.mcp_update != "" { cfg.mcp_update = doc.mcp_update }
@@ -768,7 +771,7 @@ pub fn load_profile_docs(
   if home_dir.trim() != "" {
     let global_path = path.join(path.join(home_dir.trim(), ".hxo"), "config.json")
     match fs.read_text(global_path) {
-      Ok(raw) => docs.push(parse_hxo_profile(global_path, raw, workspace)?)
+      Ok(raw) => docs.push(parse_hxo_profile(global_path, raw, workspace)? with {user_file: true})
       Err(_) => {}
     }
     let user_mcp_path = path.join(path.join(home_dir.trim(), ".hxo"), "mcp.json")
