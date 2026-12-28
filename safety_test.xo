@@ -146,7 +146,11 @@ test "xollm.pid: only the process it was written for is stopped" uses (clock, en
     orphan.owner_pid = me
     orphan.owner_start_id = "Mon Jan  1 00:00:00 2024"
     write_xollm_pid_record(o.fs, file, orphan)
-    bridge_run()
+    scope sc {
+      // It is this test's child: until someone waits for it, it still counts as running.
+      sc.spawn(fn() { let _ = other.wait().ignore_err("stopped") })
+      bridge_run()
+    }
     expect(alive(other.pid())) == false
     Ok(())
   }, os)

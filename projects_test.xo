@@ -276,14 +276,15 @@ test "relay: a session of a folder with its own live server is that server's; ot
       expect(st_a.get_session(sid).is_none()) == true
       expect(o.fs.exists("${dir_a}/sessions/${sid}.json") ?? _ => true) == false
 
-      // The live event stream through a is b's stream: an event b records
+      // The live event stream through a is b's stream (a finds at a ping that its client
+      // has gone, so they come often): an event b records
       // arrives at a client of a.
       let ln_a = o.net.listen("127.0.0.1:0")?
       let stop_a = http.stopper()
       sc.spawn(fn() { let _ = http.server(ln_a, ra).with_stopper(stop_a).serve().ignore_err("server a stop") })
       st_b.push_event(o.clock, sid, "text", 1, "hello from b")
       let c = http.client(o.net, Duration.from_secs(10.0))
-      let rs = c.open(http.new_request("GET", "http://${ln_a.addr()}/sessions/${sid}/stream?after=0", {}, b""))?
+      let rs = c.open(http.new_request("GET", "http://${ln_a.addr()}/sessions/${sid}/stream?after=0&ping_ms=200", {}, b""))?
       var got = ""
       var reads = 0
       while reads < 20 && !got.contains("hello from b") {

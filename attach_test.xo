@@ -389,7 +389,7 @@ test "server reaps stale presence entries on its own" uses (clock, env, fs, sync
     let jobs: Chan[WorkJob] = Chan.new(4)
     let alive = Atomic.new(true)
     scope wsc {
-      wsc.spawn(fn() { run_daemon_inbox_waker(o, st, jobs, alive) })
+      wsc.spawn(fn() { run_daemon_inbox_waker(o, st, jobs, alive, reap_ticks: 2) })
       var tries = 0
       while tries < 60 && (o.fs.exists(adir + "/dead-otter-11.json") ?? _ => false) {
         o.clock.sleep(250ms)

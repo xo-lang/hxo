@@ -4575,6 +4575,8 @@ fn run_daemon_inbox_waker(
   /// another process (this one is no longer the daemon anyone reaches).
   daemon_info_dir: Str = "",
   daemon_pid: Int = 0,
+  /// How many turns of 250 ms are between two cleanups of the presence entries.
+  reap_ticks: Int = 40,
 ) uses (clock, fs, sync) {
   var tick = 0
   while alive.get() {
@@ -4585,7 +4587,7 @@ fn run_daemon_inbox_waker(
     // Every ~10 s: delete presence entries of sessions that stopped heartbeating
     // (crashed or force-closed), so ~/.hxo/active holds only live sessions even
     // when nobody lists agents.
-    if tick % 40 == 0 {
+    if tick % reap_ticks == 0 {
       let _ = list_active_presences(os.fs, os.clock, st.effective_bus_dir())
       refresh_session_hosts(os.fs, os.clock, st)
     }

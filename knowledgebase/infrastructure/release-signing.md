@@ -2,7 +2,7 @@
 
 Last verified: 2026-12-28 (trial releases on macOS 27.2)
 
-`scripts/release.sh`, in this order. The manifest comes last: it holds the SHA-256 of
+`scripts/release.sh` signs these. The manifest comes last: it holds the SHA-256 of
 each file as signed.
 
 | What | With | Without it |
@@ -21,6 +21,19 @@ know the accounts, this repository does not. A dry run signs no Windows build un
   cannot carry one: macOS asks Apple when it is first opened with a quarantine flag.
 - The app goes out as `hxo-screen-darwin.zip`, in the manifest under `darwin-screen`.
   An hxo that does not know that name passes over it.
+
+## What runs beside what
+
+The Mac builds with Apple's check, the Linux and Windows builds, and
+`scripts/check.sh` start together. In `check.sh` the unit tests, which mostly wait,
+run beside the build and the tests of the built program. When all of that has passed,
+the Windows builds are signed and tested on Windows, then the manifest is made and the
+release published. One failure ends it: nothing is signed for money or published.
+
+The log has a line for each part, `-- NAME: N s after the start`. On 2026-12-28 (30
+cores) a dry run took 140 s: the checks 110, the Mac builds 91, the others 88, the
+Windows test 26. One after another the same took about 5 minutes. A real release adds
+the Windows signatures and the upload (67 s for v0.10.2).
 
 ## To check a file
 

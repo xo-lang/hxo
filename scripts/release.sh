@@ -7,7 +7,7 @@
 #   scripts/release.sh dev             publish HEAD as the `dev` prerelease (it replaces the last one)
 #   RELEASE_DRY_RUN=1 scripts/release.sh ...   build and sign into a folder, publish nothing
 #
-# HEAD must be clean, on origin/main, and pass scripts/check.sh (run first). Needs gh (logged in), the xo
+# HEAD must be clean, on origin/main, and pass scripts/check.sh (the builds run beside it). Needs gh (logged in), the xo
 # toolchain (XO_BIN or xo on PATH), and the release key (~/.hxo/release-key,
 # from hxo release keygen; its public half is in update.xo release_pubkeys).
 # The macOS builds are signed with a Developer ID certificate from the keychain
@@ -59,30 +59,105 @@ case "$CHANNEL" in
   *) usage ;;
 esac
 
-# Nothing is released that fails its checks and tests.
-XO_BIN="$XO_BIN" "$ROOT/scripts/check.sh" || { echo "error: scripts/check.sh failed; nothing was released" >&2; exit 1; }
-
 BUILD_ID="$(date -u +%Y%m%d%H%M%S)"
 XO_VER="$("$XO_BIN" version | head -1)"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/hxo-release.XXXXXX")"
-[ -n "$DRY" ] || trap 'rm -rf "$OUT"' EXIT
+LOGS="$OUT/logs"; mkdir -p "$LOGS"
+JOBS=""
+# What runs in the background ends before its folder goes: it starts nothing new
+# once there is a `stop`.
+finish() {
+  touch "$LOGS/stop"
+  for J in $JOBS; do wait "$J" 2>/dev/null || true; done
+  if [ -z "$DRY" ]; then rm -rf "$OUT"; else rm -rf "$LOGS"; fi
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+began="$(date +%s)"
+took() { echo "-- $1: $(($(date +%s) - began)) s after the start"; }
 
 SPECS=""
 HOST_BIN=""
 HOST_OS="$(uname -s | tr 'A-Z' 'a-z')"
 HOST_ARCH="$(uname -m)"; [ "$HOST_ARCH" = "x86_64" ] && HOST_ARCH="amd64"; [ "$HOST_ARCH" = "aarch64" ] && HOST_ARCH="arm64"
+MACS=""
+OTHERS=""
 for P in $PLATFORMS; do
   OS="${P%/*}"; ARCH="${P#*/}"
   NAME="hxo-$OS-$ARCH"
-  echo "Building $NAME ($HXO_VERSION, $BUILD_ID)..."
-  "$XO_BIN" build --targets="$P" --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$BUILD_ID" -o "$OUT/$NAME" .
-  # Before the manifest is made: it names the signed file's SHA-256.
-  if [ "$OS" = "darwin" ]; then "$ROOT/scripts/sign_mac.sh" "$OUT/$NAME" release; fi
-  # Windows: xo writes NAME.exe and its debug symbols (NAME.pdb, not shipped).
-  if [ "$OS" = "windows" ]; then rm -f "$OUT/$NAME.pdb"; NAME="$NAME.exe"; fi
+  if [ "$OS" = "darwin" ]; then MACS="$MACS $P"; else OTHERS="$OTHERS $P"; fi
+  [ "$OS" = "windows" ] && NAME="$NAME.exe"
   SPECS="$SPECS $OS-$ARCH=$OUT/$NAME"
   [ "$OS" = "$HOST_OS" ] && [ "$ARCH" = "$HOST_ARCH" ] && HOST_BIN="$OUT/$NAME"
 done
+WITH_SCREEN=""
+if [ "$HOST_OS" = darwin ] && [ "${HXO_SIGN_ID:-}" != off ]; then
+  WITH_SCREEN=1
+  SPECS="$SPECS darwin-screen=$OUT/hxo-screen-darwin.zip"
+fi
+
+go_on() { [ ! -e "$LOGS/stop" ] || exit 1; }
+build() {
+  for P in "$@"; do
+    go_on
+    OS="${P%/*}"; ARCH="${P#*/}"
+    NAME="hxo-$OS-$ARCH"
+    echo "Building $NAME ($HXO_VERSION, $BUILD_ID)..."
+    "$XO_BIN" build --targets="$P" --stamp "VERSION=$HXO_VERSION" --stamp "XO_VERSION=$XO_VER" --stamp "BUILD_ID=$BUILD_ID" -o "$OUT/$NAME" .
+    # Before the manifest is made: it names the signed file's SHA-256.
+    if [ "$OS" = "darwin" ]; then "$ROOT/scripts/sign_mac.sh" "$OUT/$NAME" release; fi
+    # Windows: xo writes NAME.exe and its debug symbols (NAME.pdb, not shipped).
+    if [ "$OS" = "windows" ]; then rm -f "$OUT/$NAME.pdb"; fi
+  done
+}
+# The remote desktop's helper app for Macs (screen_install.xo), and Apple's check of
+# all that runs on a Mac. The app keeps its ticket; a plain program cannot carry one,
+# and macOS asks Apple for it.
+mac_app() {
+  [ -n "$WITH_SCREEN" ] || return 0
+  go_on
+  MAC="$OUT/mac"; mkdir -p "$MAC"
+  "$ROOT/scripts/build_screen.sh" "$MAC" release
+  for F in "$OUT"/hxo-darwin-*; do [ ! -f "$F" ] || cp "$F" "$MAC/"; done
+  NOTARIZE="${HXO_NOTARIZE:-$HOME/.hxo/release-notarize}"
+  if [ "$NOTARIZE" != off ] && [ -x "$NOTARIZE" ]; then
+    go_on
+    echo "Notarizing the macOS builds..."
+    ditto -c -k "$MAC" "$OUT/mac.zip"
+    "$NOTARIZE" "$OUT/mac.zip" || { echo "error: Apple did not accept the macOS builds; nothing was released (HXO_NOTARIZE=off skips it)" >&2; exit 1; }
+    xcrun stapler staple -q "$MAC/Hxo Screen.app"
+    rm -f "$OUT/mac.zip"
+  else
+    echo "note: the macOS builds are not notarized (no $NOTARIZE)" >&2
+  fi
+  ditto -c -k --keepParent "$MAC/Hxo Screen.app" "$OUT/hxo-screen-darwin.zip"
+  rm -rf "$MAC"
+}
+
+# The builds, and Apple's check, go on beside the tests. The Windows signatures, which
+# are billed, the test on Windows and publishing wait until all of that has passed.
+# shellcheck disable=SC2086
+( set -e; build $MACS; mac_app; took "the Mac builds are ready" ) > "$LOGS/mac" 2>&1 &
+MAC_JOB=$!
+# shellcheck disable=SC2086
+( set -e; build $OTHERS; took "the Linux and Windows builds are ready" ) > "$LOGS/others" 2>&1 &
+OTHERS_JOB=$!
+JOBS="$MAC_JOB $OTHERS_JOB"
+
+# Nothing is released that fails its checks and tests.
+XO_BIN="$XO_BIN" "$ROOT/scripts/check.sh" || { echo "error: scripts/check.sh failed; nothing was released" >&2; exit 1; }
+took "the checks passed"
+
+# Waits for one job and shows what it said.
+ended() {
+  RC=0
+  wait "$1" || RC=$?
+  cat "$LOGS/$2"
+  [ "$RC" = 0 ] || { echo "error: $3 failed; nothing was released" >&2; exit 1; }
+}
+ended "$OTHERS_JOB" others "the Linux and Windows builds"
+ended "$MAC_JOB" mac "the Mac builds"
+JOBS=""
 # The Windows builds' signature: each one is billed, so a dry run makes none unless told.
 SIGN_WIN="${HXO_SIGN_WINDOWS:-$HOME/.hxo/release-sign-windows}"
 if [ "$SIGN_WIN" = off ] || { [ -n "$DRY" ] && [ -z "${HXO_SIGN_WINDOWS:-}" ]; }; then
@@ -107,27 +182,7 @@ elif [ -n "${HXO_WINDOWS_TEST:-}" ]; then
 else
   echo "note: no $WIN_TEST: the Windows build was not tested on Windows" >&2
 fi
-# The remote desktop's helper app for Macs (screen_install.xo), and Apple's check of
-# all that runs on a Mac. The app keeps its ticket; a plain program cannot carry one,
-# and macOS asks Apple for it.
-if [ "$HOST_OS" = darwin ] && [ "${HXO_SIGN_ID:-}" != off ]; then
-  MAC="$OUT/mac"; mkdir -p "$MAC"
-  "$ROOT/scripts/build_screen.sh" "$MAC" release
-  for F in "$OUT"/hxo-darwin-*; do [ ! -f "$F" ] || cp "$F" "$MAC/"; done
-  NOTARIZE="${HXO_NOTARIZE:-$HOME/.hxo/release-notarize}"
-  if [ "$NOTARIZE" != off ] && [ -x "$NOTARIZE" ]; then
-    echo "Notarizing the macOS builds..."
-    ditto -c -k "$MAC" "$OUT/mac.zip"
-    "$NOTARIZE" "$OUT/mac.zip" || { echo "error: Apple did not accept the macOS builds; nothing was released (HXO_NOTARIZE=off skips it)" >&2; exit 1; }
-    xcrun stapler staple -q "$MAC/Hxo Screen.app"
-    rm -f "$OUT/mac.zip"
-  else
-    echo "note: the macOS builds are not notarized (no $NOTARIZE)" >&2
-  fi
-  ditto -c -k --keepParent "$MAC/Hxo Screen.app" "$OUT/hxo-screen-darwin.zip"
-  rm -rf "$MAC"
-  SPECS="$SPECS darwin-screen=$OUT/hxo-screen-darwin.zip"
-fi
+took "Windows is done"
 [ -n "$HOST_BIN" ] || { echo "error: no build for this machine ($HOST_OS/$HOST_ARCH) to sign with" >&2; exit 1; }
 
 # The installer rides along with each release (curl .../latest/download/install.sh | bash).
@@ -175,4 +230,5 @@ else
   gh release delete dev --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
   gh release create dev --repo "$REPO" --target "$(git rev-parse HEAD)" --prerelease --title "hxo dev ($HXO_VERSION)" --notes-file "$NOTES_FILE" "$OUT"/hxo-* "$OUT"/manifest-* "$OUT"/install.sh "$OUT"/install.ps1
 fi
+took "published"
 echo "Published hxo $HXO_VERSION ($CHANNEL): https://github.com/$REPO/releases/tag/$TAG"
