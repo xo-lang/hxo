@@ -130,17 +130,17 @@ pub fn decode_llm_preset_json(v: json.Value) -> LlmPreset {
 }
 
 /// Build an Ambient plugin providing an `llm:preset:<name>` service.
-pub fn llm_preset_plugin(plugin_name: Str, preset: LlmPreset, priority: Int = 10) -> ambient.PluginSpec {
+pub fn llm_preset_plugin(plugin_name: Str, preset: LlmPreset, priority: Int = 10) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: plugin_name,
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("${LLM_PRESET_PREFIX}${preset.name}", encode_llm_preset_json(preset), priority)
       Ok(())
     },
   }
 }
 
-pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
+pub fn subconscious_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.subconscious", LlmPreset{
     name: "subconscious",
     aliases: ["deepseek"],
@@ -164,7 +164,7 @@ pub fn subconscious_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
+pub fn anthropic_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.anthropic", LlmPreset{
     name: "anthropic",
     aliases: ["claude"],
@@ -188,7 +188,7 @@ pub fn anthropic_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn openai_preset_plugin() -> ambient.PluginSpec {
+pub fn openai_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.openai", LlmPreset{
     name: "openai",
     aliases: ["gpt"],
@@ -216,7 +216,7 @@ pub fn openai_preset_plugin() -> ambient.PluginSpec {
 /// `/login chatgpt` signs in in the browser. The account's own model list
 /// (discovered at sign-in) replaces this one, which is opencode's fallback
 /// list of models a ChatGPT sign-in may use (2026-12-19).
-pub fn chatgpt_preset_plugin() -> ambient.PluginSpec {
+pub fn chatgpt_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.chatgpt", LlmPreset{
     name: "chatgpt",
     aliases: ["chatgpt-plus", "chatgpt-pro", "codex"],
@@ -249,7 +249,7 @@ pub fn chatgpt_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn xollm_preset_plugin() -> ambient.PluginSpec {
+pub fn xollm_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.xollm", LlmPreset{
     name: "xollm",
     aliases: ["xollm-local"],
@@ -269,7 +269,7 @@ pub fn xollm_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn ollama_preset_plugin() -> ambient.PluginSpec {
+pub fn ollama_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.ollama", LlmPreset{
     name: "ollama",
     aliases: ["local"],
@@ -289,7 +289,7 @@ pub fn ollama_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn omlx_preset_plugin() -> ambient.PluginSpec {
+pub fn omlx_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.omlx", LlmPreset{
     name: "omlx",
     aliases: [],
@@ -309,7 +309,7 @@ pub fn omlx_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn mlx_preset_plugin() -> ambient.PluginSpec {
+pub fn mlx_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.mlx", LlmPreset{
     name: "mlx",
     aliases: ["mlx_lm", "mlx-lm"],
@@ -329,7 +329,7 @@ pub fn mlx_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn lmstudio_preset_plugin() -> ambient.PluginSpec {
+pub fn lmstudio_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.lmstudio", LlmPreset{
     name: "lmstudio",
     aliases: ["lm-studio"],
@@ -349,7 +349,7 @@ pub fn lmstudio_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn llamacpp_preset_plugin() -> ambient.PluginSpec {
+pub fn llamacpp_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.llamacpp", LlmPreset{
     name: "llamacpp",
     aliases: ["llama-server", "llama.cpp", "llama-cpp"],
@@ -369,7 +369,7 @@ pub fn llamacpp_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn vllm_preset_plugin() -> ambient.PluginSpec {
+pub fn vllm_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.vllm", LlmPreset{
     name: "vllm",
     aliases: [],
@@ -389,7 +389,7 @@ pub fn vllm_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn custom_preset_plugin() -> ambient.PluginSpec {
+pub fn custom_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.custom", LlmPreset{
     name: "custom",
     aliases: ["custom-local", "openai-compat"],
@@ -410,12 +410,12 @@ pub fn custom_preset_plugin() -> ambient.PluginSpec {
 }
 
 /// Backwards-compatible wrapper for callers referencing `local_preset_plugin()`.
-pub fn local_preset_plugin() -> ambient.PluginSpec {
+pub fn local_preset_plugin() -> ambient.PluginSpec[sync] {
   ollama_preset_plugin()
 }
 
 /// Mount all built-in vendor preset plugins into a runtime (used by `hxo init` and config resolution).
-pub fn claude_code_preset_plugin() -> ambient.PluginSpec {
+pub fn claude_code_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.claude-code", LlmPreset{
     name: "claude-code",
     aliases: ["claudecode", "claude-sub"],
@@ -439,7 +439,7 @@ pub fn claude_code_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn antigravity_preset_plugin() -> ambient.PluginSpec {
+pub fn antigravity_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.antigravity", LlmPreset{
     name: "antigravity",
     aliases: ["agy", "acp"],
@@ -459,7 +459,7 @@ pub fn antigravity_preset_plugin() -> ambient.PluginSpec {
   })
 }
 
-pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
+pub fn mount_builtin_llm_presets(rt: ambient.Ambient[sync]) uses sync {
   let _ = rt.mount(subconscious_preset_plugin()).ignore_err("mount subconscious preset")
   let _ = rt.mount(anthropic_preset_plugin()).ignore_err("mount anthropic preset")
   let _ = rt.mount(openai_preset_plugin()).ignore_err("mount openai preset")
@@ -480,7 +480,7 @@ pub fn mount_builtin_llm_presets(rt: ambient.Ambient) uses sync {
 
 /// Discover all mounted `llm:preset:*` plugins sorted by `(order, name)`.
 /// Works for both in-process `ctx.provide` presets and external stdio plugin services.
-pub fn list_llm_presets(rt: ambient.Ambient) -> List[LlmPreset] uses sync {
+pub fn list_llm_presets(rt: ambient.Ambient[sync]) -> List[LlmPreset] uses sync {
   var out: List[LlmPreset] = []
   for svc in rt.active_services() {
     if !svc.starts_with(LLM_PRESET_PREFIX) { continue }
@@ -526,7 +526,7 @@ pub fn is_xollm_provider(provider: Str, cfg: HxoConfig) -> Bool {
 /// Look up a mounted `llm:preset:*` plugin, resolving legacy `"local"` to
 /// `"xollm"` when `local_models` or `local_models_dir` is configured, or to
 /// `"ollama"` otherwise.
-pub fn find_llm_preset_for_cfg(rt: ambient.Ambient, query: Str, cfg: HxoConfig) -> LlmPreset? uses sync {
+pub fn find_llm_preset_for_cfg(rt: ambient.Ambient[sync], query: Str, cfg: HxoConfig) -> LlmPreset? uses sync {
   let q = query.trim().to_lower()
   if q == "local" && (!cfg.local_models.is_empty() || cfg.local_models_dir.trim() != "") {
     match find_llm_preset(rt, "xollm") {
@@ -538,7 +538,7 @@ pub fn find_llm_preset_for_cfg(rt: ambient.Ambient, query: Str, cfg: HxoConfig) 
 }
 
 /// Look up a mounted `llm:preset:*` plugin by name, alias, or 1-based list index.
-pub fn find_llm_preset(rt: ambient.Ambient, query: Str) -> LlmPreset? uses sync {
+pub fn find_llm_preset(rt: ambient.Ambient[sync], query: Str) -> LlmPreset? uses sync {
   let q = query.trim().to_lower()
   if q == "" { return None }
   let presets = list_llm_presets(rt)
@@ -563,7 +563,7 @@ fn norm_base_url(u: Str) -> Str {
 }
 
 /// Match a mounted `llm:preset:*` plugin by base URL (used only when neither `provider` nor `api_key_env` is set).
-pub fn find_llm_preset_by_url(rt: ambient.Ambient, llm_url: Str) -> LlmPreset? uses sync {
+pub fn find_llm_preset_by_url(rt: ambient.Ambient[sync], llm_url: Str) -> LlmPreset? uses sync {
   let target = norm_base_url(llm_url)
   if target == "" { return None }
   for p in list_llm_presets(rt) {
@@ -929,7 +929,7 @@ pub fn run_llm_bridge(os: Os, st: SessionStore, lb: LlmBridge) uses (clock, env,
 }
 
 /// Discover live models through the mounted `llm:models:<api_format>` Ambient service.
-pub fn discover_models_via_ambient(rt: ambient.Ambient, cfg: HxoConfig) -> List[Str] ! Str uses sync {
+pub fn discover_models_via_ambient(rt: ambient.Ambient[sync], cfg: HxoConfig) -> List[Str] ! Str uses sync {
   var ep = "/models"
   if cfg.provider.trim() != "" {
     match find_llm_preset(rt, cfg.provider) {
@@ -977,7 +977,7 @@ fn push_unique_str(var out: List[Str], s: Str) {
 }
 
 /// Ordered deduplicated list of selectable models: active model, configured/preset models, then live fetched models.
-pub fn merged_available_models(cfg: HxoConfig, rt: ambient.Ambient) -> List[Str] uses sync {
+pub fn merged_available_models(cfg: HxoConfig, rt: ambient.Ambient[sync]) -> List[Str] uses sync {
   var out: List[Str] = []
   push_unique_str(out, cfg.model)
   for m in cfg.models { push_unique_str(out, m) }
@@ -999,7 +999,7 @@ pub fn merged_available_models(cfg: HxoConfig, rt: ambient.Ambient) -> List[Str]
 }
 
 /// True when at least one `llm:provider:*` plugin is mounted in `rt`.
-pub fn has_any_llm_provider(rt: ambient.Ambient) -> Bool uses sync {
+pub fn has_any_llm_provider(rt: ambient.Ambient[sync]) -> Bool uses sync {
   for svc in rt.active_services() {
     if svc.starts_with(LLM_PROVIDER_PREFIX) {
       return true
@@ -1013,7 +1013,7 @@ pub fn has_any_llm_provider(rt: ambient.Ambient) -> Bool uses sync {
 /// falling back cleanly to direct `call_llm_cancellable` in minimal runtimes.
 pub fn call_llm_via_ambient(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   sid: Str,
   turn: Int,
@@ -1055,7 +1055,7 @@ pub fn call_llm_via_ambient(
 /// (for callers without network effects, such as slash commands); an error
 /// when no such provider is mounted.
 pub fn call_llm_service_only(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   sid: Str,
   turn: Int,
   cfg: HxoConfig,
@@ -1084,10 +1084,10 @@ pub fn call_llm_service_only(
 }
 
 /// Built-in Anthropic Messages API provider plugin (`llm.provider.anthropic`).
-pub fn anthropic_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn anthropic_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.anthropic",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}anthropic", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("anthropic", inp)
       }, 10)
@@ -1100,10 +1100,10 @@ pub fn anthropic_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
 }
 
 /// Built-in provider plugin for Anthropic's own Messages API (`llm.provider.claude`).
-pub fn claude_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn claude_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.claude",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}claude", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("claude", inp)
       }, 10)
@@ -1117,10 +1117,10 @@ pub fn claude_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
 
 /// Built-in provider plugin for Subconscious's DeepSeek models
 /// (`llm.provider.subconscious`): the Responses protocol at api.subconscious.dev.
-pub fn subconscious_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn subconscious_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.subconscious",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}subconscious", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("subconscious", inp)
       }, 10)
@@ -1134,10 +1134,10 @@ pub fn subconscious_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
 
 /// Built-in provider plugin for a ChatGPT subscription (`llm.provider.chatgpt`):
 /// OpenAI's Responses API with the sign-in's token (chatgpt_login.xo).
-pub fn chatgpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn chatgpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.chatgpt",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}chatgpt", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("chatgpt", inp)
       }, 10)
@@ -1150,10 +1150,10 @@ pub fn chatgpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
 }
 
 /// Built-in provider plugin for OpenAI's own Responses API (`llm.provider.gpt`).
-pub fn gpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn gpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.gpt",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}gpt", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("gpt", inp)
       }, 10)
@@ -1166,10 +1166,10 @@ pub fn gpt_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
 }
 
 /// Built-in OpenAI Chat Completions API provider plugin (`llm.provider.openai`).
-pub fn openai_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn openai_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.openai",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}openai", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("openai", inp)
       }, 10)
@@ -1182,10 +1182,10 @@ pub fn openai_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
 }
 
 /// Built-in Responses API provider plugin (`llm.provider.responses`).
-pub fn responses_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec {
+pub fn responses_provider_plugin(lb: LlmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "llm.provider.responses",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn("${LLM_PROVIDER_PREFIX}responses", fn(inp: json.Value) -> json.Value ! Str uses sync {
         lb.exec_provider("responses", inp)
       }, 10)

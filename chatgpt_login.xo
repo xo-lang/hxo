@@ -481,7 +481,7 @@ fn html_escape(s: Str) -> Str {
 /// sign-in waiting for it.
 pub fn chatgpt_login_command(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   cfg_box: Mutex[HxoConfig],
   logins: ChatgptLogins,
@@ -578,7 +578,7 @@ fn finish_pasted(os: Os, logins: ChatgptLogins, pasted: Str) -> (Bool, Str) uses
 /// provider chatgpt. Its message for the session ("" when canceled).
 fn finish_chatgpt_login(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   cfg_box: Mutex[HxoConfig],
   logins: ChatgptLogins,

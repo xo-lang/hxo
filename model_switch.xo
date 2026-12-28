@@ -26,7 +26,7 @@ pub struct ModelSwitchCheck {
 
 /// The provider and model `/model ARG` switches to, without switching; None
 /// for an argument that is not a switch (save, refresh, an unknown index).
-pub fn resolve_model_target(env: Env, rt: ambient.Ambient, cur: HxoConfig, arg: Str) -> (Str, Str)? uses (env, sync) {
+pub fn resolve_model_target(env: Env, rt: ambient.Ambient[sync], cur: HxoConfig, arg: Str) -> (Str, Str)? uses (env, sync) {
   let tr = arg.trim()
   let lo = tr.to_lower()
   if tr == "" || lo == "save" || lo == "refresh" || lo.starts_with("save ") { return None }
@@ -60,7 +60,7 @@ pub fn resolve_model_target(env: Env, rt: ambient.Ambient, cur: HxoConfig, arg: 
 /// The compaction limit (tokens) a session on provider prov and model m
 /// gets: the model's own context window for ChatGPT when known
 /// (with_model_context), else the preset's.
-pub fn target_compact_budget(rt: ambient.Ambient, st: SessionStore, cur: HxoConfig, prov: Str, m: Str) -> Int uses sync {
+pub fn target_compact_budget(rt: ambient.Ambient[sync], st: SessionStore, cur: HxoConfig, prov: Str, m: Str) -> Int uses sync {
   var c = cur.clone_config()
   if prov != "" && prov != cur.provider {
     match find_llm_preset(rt, prov) {
@@ -77,7 +77,7 @@ pub fn target_compact_budget(rt: ambient.Ambient, st: SessionStore, cur: HxoConf
 }
 
 /// The wire format provider prov speaks ("" when it is no preset).
-fn provider_format(rt: ambient.Ambient, cur: HxoConfig, prov: Str) -> Str uses sync {
+fn provider_format(rt: ambient.Ambient[sync], cur: HxoConfig, prov: Str) -> Str uses sync {
   if prov == cur.provider { return wire_format(cur) }
   match find_llm_preset(rt, prov) {
     Some(pr) => pr.api_format
@@ -97,7 +97,7 @@ fn same_family(a: Str, b: Str) -> Bool {
 /// What switching cur (a conversation of tokens tokens) to `/model arg`
 /// would do. ask is set when the conversation is at least the threshold
 /// and the switch changes the model.
-pub fn check_model_switch(env: Env, rt: ambient.Ambient, st: SessionStore, cur: HxoConfig, tokens: Int, arg: Str) -> ModelSwitchCheck uses (env, sync) {
+pub fn check_model_switch(env: Env, rt: ambient.Ambient[sync], st: SessionStore, cur: HxoConfig, tokens: Int, arg: Str) -> ModelSwitchCheck uses (env, sync) {
   var c = ModelSwitchCheck{tokens: tokens, from_provider: cur.provider, from_model: cur.model}
   let (prov, m) = match resolve_model_target(env, rt, cur, arg) {
     Some(t) => t

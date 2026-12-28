@@ -49,10 +49,10 @@ pub struct AcpLiveSession {
 }
 
 /// Ambient plugin (`harness.acp`) providing `harness:acp` through `HarnessBridge`.
-pub fn acp_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec {
+pub fn acp_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "harness.acp",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_harness_plugin(
         ctx,
         "acp",

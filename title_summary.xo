@@ -169,7 +169,7 @@ pub fn first_user_prompt_text(msgs: List[ChatMsg]) -> Str {
 /// Call the active LLM with a tiny, tool-free 1-shot prompt to generate a 3-6 word thread title.
 pub fn summarize_thread_title_via_llm(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   base_cfg: HxoConfig,
   user_prompt: Str,
@@ -273,7 +273,7 @@ pub fn (tb: TitleBridge) summarize_now(
 /// Background actor performing non-blocking LLM thread title summarization.
 pub fn run_title_bridge(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   tb: TitleBridge,
 ) uses (clock, fs, net.dial, sync) {
@@ -327,10 +327,10 @@ pub fn auto_title_plugin(
   st: SessionStore,
   cfg_box: Mutex[HxoConfig],
   tb: TitleBridge,
-) -> ambient.PluginSpec {
+) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "auto_title",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.on("turn_finished", fn(ev: json.Value) uses sync {
         let sid = ambient.get_str(ev, "session_id").trim()
         let sname = ambient.get_str(ev, "session_name").trim()

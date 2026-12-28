@@ -22,10 +22,10 @@ use std/json
 use std/path
 
 /// Ambient plugin (`harness.claude`) providing `harness:claude` through `HarnessBridge`.
-pub fn claude_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec {
+pub fn claude_harness_plugin(hb: HarnessBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "harness.claude",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_harness_plugin(
         ctx,
         "claude",

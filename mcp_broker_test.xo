@@ -79,7 +79,7 @@ test "the daemon's MCP broker: two terminals share its one copy of a stdio serve
     let jobs: Chan[WorkJob] = Chan.new(8)
     // Every session of both terminals runs with A=one.
     let env_of = fn(_sid: Str) -> Map[Str, Str] uses sync { {"A": "one", "PATH": "/usr/bin:/bin"} }
-    let call = fn(rt: ambient.Ambient) -> Result[json.Value, Str] uses sync {
+    let call = fn(rt: ambient.Ambient[sync]) -> Result[json.Value, Str] uses sync {
       rt.call_service("tool:mcp__demo__ping", ambient.jobj([("args", ambient.jobj([])), ("session_id", ambient.jstr("s1"))]))
     }
     scope sc {

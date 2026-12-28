@@ -97,7 +97,7 @@ test "a permission check that fails denies the call" uses sync {
   let _ = rt.mount(policy_plugin(ambient.jobj([("deny_rules", ambient.jlist([ambient.jstr("Bash(touch*)")]))]))) ?? e => fault("${e}")
   let _ = rt.mount(ambient.PluginSpec{
     name: "flaky",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.intercept("before_tool", 50, fn(v: json.Value) -> json.Value ! Str { if broken.get() { Err("timed out") } else { Ok(v) } })
       Ok(())
     },

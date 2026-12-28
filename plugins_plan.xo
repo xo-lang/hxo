@@ -100,10 +100,10 @@ fn switch_mode_sync(st: SessionStore, sid: Str, turn: Int, mode: Str) {
 }
 
 /// Ambient plugin (`plan`) providing `PlanReady` and `SuggestPlan`.
-pub fn plan_plugin(st: SessionStore, state_dir: Str) -> ambient.PluginSpec {
+pub fn plan_plugin(st: SessionStore, state_dir: Str) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "plan",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "PlanReady",
         description: "Present your finished plan to the user for approval. Use it in plan mode once you have explored enough to plan the change completely: the user approves (and the session switches to edit or ask mode so you can carry it out) or asks for changes. Write the plan in Markdown: the goal, the files and functions to change and how, the order of the steps, and how you will check the result. Do not use it to ask questions (use AskUserQuestion) or for a plan of research.",

@@ -63,7 +63,7 @@ fn cmd_err(output: Str) -> json.Value {
 
 /// Register both autocomplete metadata (`slash:<name>`) and handler (`cmd:<name>`) on Ambient.
 pub fn register_command(
-  ctx: ambient.Context,
+  ctx: ambient.Context[sync],
   name: Str,
   description: Str,
   needs_arg: Bool,
@@ -80,7 +80,7 @@ pub fn register_command(
 }
 
 /// True when `name` is currently provided on `rt` (via either `ctx.provide` or `ctx.provide_fn`).
-pub fn rt_has_service(rt: ambient.Ambient, name: Str) -> Bool uses sync {
+pub fn rt_has_service(rt: ambient.Ambient[sync], name: Str) -> Bool uses sync {
   for svc in rt.active_services() {
     if svc == name { return true }
   }
@@ -90,7 +90,7 @@ pub fn rt_has_service(rt: ambient.Ambient, name: Str) -> Bool uses sync {
 /// Dispatch a `/<name> [arg]` input string through Ambient's `cmd:*` service registry.
 /// Returns `(handled, result_json)`.
 pub fn dispatch_ambient_command(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   sid: Str,
   raw_input: Str,
   ansi: Bool = false,
@@ -159,7 +159,7 @@ fn project_command(fs: Fs, st: SessionStore, sid: Str, arg: Str) -> json.Value u
 /// and the other commands keep answering meanwhile.
 pub fn run_cmd_bridge(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   ctrl: ProfileController,
   cfg_box: Mutex[HxoConfig],
@@ -182,7 +182,7 @@ pub fn run_cmd_bridge(
 }
 
 /// Whether `/login ARG` names a provider that signs in with ChatGPT.
-pub fn login_arg_is_chatgpt(rt: ambient.Ambient, arg: Str) -> Bool uses sync {
+pub fn login_arg_is_chatgpt(rt: ambient.Ambient[sync], arg: Str) -> Bool uses sync {
   let tr = arg.trim()
   let tok = match tr.find(" ") {
     Some(sp) => tr[0..sp]
@@ -205,7 +205,7 @@ pub fn login_arg_rest(arg: Str) -> Str {
 }
 
 /// Runs `/compact` requests one at a time (compact_session_now).
-fn run_compact_worker(os: Os, rt: ambient.Ambient, st: SessionStore, cfg_box: Mutex[HxoConfig], ch: Chan[CmdOp]) uses (env, fs, sync) {
+fn run_compact_worker(os: Os, rt: ambient.Ambient[sync], st: SessionStore, cfg_box: Mutex[HxoConfig], ch: Chan[CmdOp]) uses (env, fs, sync) {
   while true {
     match ch.recv() {
       Some(CmdOp.Exec(name: _, sid: sid, arg: arg, ansi: _, reply: rch)) => {
@@ -223,7 +223,7 @@ fn run_compact_worker(os: Os, rt: ambient.Ambient, st: SessionStore, cfg_box: Mu
 
 fn run_cmd_bridge_loop(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   ctrl: ProfileController,
   cfg_box: Mutex[HxoConfig],
@@ -1256,10 +1256,10 @@ fn run_cmd_bridge_loop(
 }
 
 /// Core Ambient slash commands plugin (`commands.core`).
-pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
+pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "commands.core",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let entries = [
         ("ask", "Switch to ask mode (prompt before file edits and shell commands)", false),
         ("clear", "Start a new session with empty context (previous stays in /resume)", false),
@@ -1307,10 +1307,10 @@ pub fn core_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
 }
 
 /// Git workspace slash commands plugin (`commands.git`: `/diff`).
-pub fn git_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec {
+pub fn git_commands_plugin(cb: CmdBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "commands.git",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_command(ctx, "diff", "Show colored git status and diff for the current workspace", false, fn(inp: json.Value) -> json.Value ! Str uses sync {
         cb.exec_cmd("diff", inp)
       })

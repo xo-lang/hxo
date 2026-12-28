@@ -150,10 +150,10 @@ fn push_question_event_sync(st: SessionStore, sid: Str, turn: Int, payload: Str)
 }
 
 /// Ambient plugin (`ask_user`) providing the `AskUserQuestion` interactive tool.
-pub fn ask_user_plugin(st: SessionStore) -> ambient.PluginSpec {
+pub fn ask_user_plugin(st: SessionStore) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ask_user",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "AskUserQuestion",
         description: "Ask the user 1-4 concise multiple-choice questions when genuine ambiguity in requirements or design blocks progress. Put the recommended option first with '(Recommended)'. Do not include an 'Other' option (the UI adds one automatically). Do not use for trivial yes/no confirmations or narration.",

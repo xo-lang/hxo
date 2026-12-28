@@ -393,10 +393,10 @@ pub fn (xb: XollmBridge) stop() uses sync {
 }
 
 /// Ambient plugin (`xollm`) registering the `xollm:control` callable service.
-pub fn xollm_plugin(xb: XollmBridge) -> ambient.PluginSpec {
+pub fn xollm_plugin(xb: XollmBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "xollm",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn(XOLLM_SERVICE_NAME, fn(req: json.Value) -> json.Value ! Str uses sync {
         let act = ambient.get_str(req, "action").trim().to_lower()
         if act == "stop" {
@@ -791,7 +791,7 @@ pub fn run_xollm_bridge(
 
 /// Request `xollm:control` to start/reuse `xollm serve` for `spec`.
 pub fn ensure_xollm_model_via_ambient(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   cfg: HxoConfig,
   spec: LocalModelSpec,
   ready_timeout_ms: Int = XOLLM_DEFAULT_READY_TIMEOUT_MS,
@@ -812,7 +812,7 @@ pub fn ensure_xollm_model_via_ambient(
 }
 
 /// Request `xollm:control` to stop any hxo-managed `xollm serve` process.
-pub fn stop_xollm_via_ambient(rt: ambient.Ambient) -> Bool uses sync {
+pub fn stop_xollm_via_ambient(rt: ambient.Ambient[sync]) -> Bool uses sync {
   match rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([("action", ambient.jstr("stop"))])) {
     Ok(v) => ambient.get_bool(v, "stopped", false)
     Err(_) => false
@@ -820,7 +820,7 @@ pub fn stop_xollm_via_ambient(rt: ambient.Ambient) -> Bool uses sync {
 }
 
 /// Touch the `xollm:control` idle timer when a local turn runs.
-pub fn touch_xollm_via_ambient(rt: ambient.Ambient, idle_minutes: Int = XOLLM_DEFAULT_IDLE_MINUTES) uses sync {
+pub fn touch_xollm_via_ambient(rt: ambient.Ambient[sync], idle_minutes: Int = XOLLM_DEFAULT_IDLE_MINUTES) uses sync {
   let _ = rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([
     ("action", ambient.jstr("touch")),
     ("idle_minutes", ambient.jint(idle_minutes)),
@@ -830,7 +830,7 @@ pub fn touch_xollm_via_ambient(rt: ambient.Ambient, idle_minutes: Int = XOLLM_DE
 /// Fast in-memory check: true when the hxo-managed `xollm serve` is already
 /// running and serving `model` (so callers can skip emitting a "Loading..."
 /// phase indicator on warm Turn 2+).
-pub fn xollm_is_warm_for_model(rt: ambient.Ambient, model: Str) -> Bool uses sync {
+pub fn xollm_is_warm_for_model(rt: ambient.Ambient[sync], model: Str) -> Bool uses sync {
   let m = model.trim().to_lower()
   if m == "" { return false }
   match rt.call_service(XOLLM_SERVICE_NAME, ambient.jobj([("action", ambient.jstr("status"))])) {
@@ -845,7 +845,7 @@ pub fn xollm_is_warm_for_model(rt: ambient.Ambient, model: Str) -> Bool uses syn
 /// and updates `cfg.llm_url`. No-op if `xollm` plugin is not mounted or if the
 /// model is served by an external local server.
 pub fn ensure_xollm_before_turn(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   var cfg: HxoConfig,
   ready_timeout_ms: Int = XOLLM_DEFAULT_READY_TIMEOUT_MS,
 ) -> XollmEnsureResult? ! Str uses sync {

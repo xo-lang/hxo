@@ -82,10 +82,10 @@ fn clone_clean_parent_history(msgs: List[ChatMsg]) -> List[ChatMsg] {
 /// as they are now (a changed config applies at once). The subagent's own
 /// policy runs first and what it denies stays denied (a researcher is
 /// read-only); an allow rule of the parent answers what it would ask.
-pub fn parent_guard_plugin(prt: ambient.Ambient) -> ambient.PluginSpec {
+pub fn parent_guard_plugin(prt: ambient.Ambient[sync]) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "parent_guard",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.intercept("before_tool", 11, fn(v: json.Value) -> json.Value ! Str uses sync {
         let own = ambient.get_str(v, "decision")
         if own == "deny" { return Ok(v) }
@@ -104,7 +104,7 @@ pub fn parent_guard_plugin(prt: ambient.Ambient) -> ambient.PluginSpec {
 }
 
 /// A subagent's turn, canceled when its parent's turn is.
-fn run_child_turn(os: Os, parent_st: SessionStore, psid: Str, child_rt: ambient.Ambient, child_st: SessionStore, cid: Str, prompt: Str, cfg: HxoConfig) -> RunOutcome uses (clock, fs, net.dial, proc, sync, env) {
+fn run_child_turn(os: Os, parent_st: SessionStore, psid: Str, child_rt: ambient.Ambient[sync], child_st: SessionStore, cid: Str, prompt: Str, cfg: HxoConfig) -> RunOutcome uses (clock, fs, net.dial, proc, sync, env) {
   let stop = match parent_st.get_session(psid) {
     Some(ps) => ps.cancel_flag
     None => return run_hxo_turn(os, child_rt, child_st, cid, prompt, cfg)
@@ -132,7 +132,7 @@ fn execute_subagent_fork(
   ws: Str,
   args: json.Value,
   bus: AgentBus? = None,
-  parent_rt: ambient.Ambient? = None,
+  parent_rt: ambient.Ambient[sync]? = None,
 ) -> Str uses (clock, fs, net.dial, proc, sync, env) {
   let task = ambient.get_str(args, "task").trim()
   if task == "" {
@@ -262,7 +262,7 @@ fn execute_subagent_once(
   ws: Str,
   args: json.Value,
   bus: AgentBus? = None,
-  parent_rt: ambient.Ambient? = None,
+  parent_rt: ambient.Ambient[sync]? = None,
 ) -> Str uses (clock, fs, net.dial, proc, sync, env) {
   let task = ambient.get_str(args, "task").trim()
   if task == "" {
@@ -378,7 +378,7 @@ pub fn run_subagent_bridge(
   bus: AgentBus? = None,
   /// The runtime of the sessions that start subagents: its permission rules,
   /// hooks and guards decide a subagent's calls too.
-  parent_rt: ambient.Ambient? = None,
+  parent_rt: ambient.Ambient[sync]? = None,
 ) uses (clock, fs, net.dial, proc, sync, env) {
   scope sub_sc {
     while true {
@@ -402,10 +402,10 @@ pub fn run_subagent_bridge(
 }
 
 /// Ambient plugin providing the `Agent` subagent-delegation tool.
-pub fn subagent_plugin(sb: SubagentBridge) -> ambient.PluginSpec {
+pub fn subagent_plugin(sb: SubagentBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "subagent",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "Agent",
         description: "Delegate a focused subtask or codebase exploration to an isolated child subagent (role='researcher' read-only by default, or role='worker' for edits; set isolation='worktree' for an isolated temporary git worktree).",

@@ -359,7 +359,7 @@ fn add_seconds_time(base: Time, secs: Int) -> Time {
 /// into the target session via `deliver_peer_message`.
 pub fn run_schedule_bridge(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   wake_jobs: Chan[WorkJob]?,
   state_dir: Str,
@@ -549,10 +549,10 @@ pub fn format_schedule_countdown(next_fire_ms: Int, now_ms: Int) -> Str {
 }
 
 /// Ambient plugin (`schedule`) providing `ScheduleCreate`, `ScheduleList`, and `ScheduleCancel`.
-pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec {
+pub fn schedule_plugin(sb: ScheduleBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "schedule",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "ScheduleCreate",
         destructive: false,

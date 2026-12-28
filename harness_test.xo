@@ -61,7 +61,7 @@ test "harness: normalization, registry, and custom plugin dispatch via run_hxo_t
     let _ = rt.mount(claude_harness_plugin(hb))?
     let _ = rt.mount(ambient.PluginSpec{
       name: "harness.mock",
-      apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
         register_harness_plugin(
           ctx,
           "mock",

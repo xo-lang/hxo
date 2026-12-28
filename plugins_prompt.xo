@@ -12,7 +12,7 @@ use std/json
 pub const PROMPT_SECTION_PREFIX: Str = "prompt:section:"
 
 /// Collect and sort all active `prompt:section:*` contributions from Ambient.
-pub fn collect_prompt_sections(rt: ambient.Ambient, ctx_inp: json.Value = ambient.jobj([])) -> Str uses sync {
+pub fn collect_prompt_sections(rt: ambient.Ambient[sync], ctx_inp: json.Value = ambient.jobj([])) -> Str uses sync {
   var keys: List[Str] = []
   for svc in rt.active_services() {
     if svc.starts_with(PROMPT_SECTION_PREFIX) {
@@ -88,10 +88,10 @@ pub fn detect_git_context(os: Os, workspace: Str) -> Str uses (fs.read, proc) {
 
 /// Ambient plugin (`prompt.agents_md`) providing workspace `AGENTS.md` / `CLAUDE.md`
 /// instructions via `prompt:section:agents_md`.
-pub fn agents_md_prompt_plugin(instructions: Str) -> ambient.PluginSpec {
+pub fn agents_md_prompt_plugin(instructions: Str) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "prompt.agents_md",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let body = instructions.trim()
       if body != "" {
         let _ = ctx.provide("${PROMPT_SECTION_PREFIX}agents_md", ambient.jobj([
@@ -107,10 +107,10 @@ pub fn agents_md_prompt_plugin(instructions: Str) -> ambient.PluginSpec {
 
 /// Ambient plugin (`prompt.git_context`) providing live git branch/status summary
 /// via `prompt:section:git_context`. Disable with `/profile disable prompt.git_context`.
-pub fn git_context_prompt_plugin(summary: Str) -> ambient.PluginSpec {
+pub fn git_context_prompt_plugin(summary: Str) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "prompt.git_context",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let body = summary.trim()
       if body != "" {
         let _ = ctx.provide("${PROMPT_SECTION_PREFIX}git_context", ambient.jobj([

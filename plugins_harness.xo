@@ -44,7 +44,7 @@ pub fn resolve_session_harness(s: Session, cfg: HxoConfig) -> Str {
 /// Register a TurnDriver / Harness plugin on an Ambient `Context`.
 /// Higher `priority` shadows built-in harnesses cleanly.
 pub fn register_harness_plugin(
-  ctx: ambient.Context,
+  ctx: ambient.Context[sync],
   name: Str,
   description: Str,
   handler: fn(json.Value) -> json.Value ! Str uses sync,
@@ -59,7 +59,7 @@ pub fn register_harness_plugin(
 }
 
 /// List all currently mounted harness plugin names, sorted deterministically.
-pub fn active_harness_names(rt: ambient.Ambient) -> List[Str] uses sync {
+pub fn active_harness_names(rt: ambient.Ambient[sync]) -> List[Str] uses sync {
   var names: List[Str] = []
   for svc in rt.active_services() {
     if svc.starts_with(HARNESS_SERVICE_PREFIX) {
@@ -325,10 +325,10 @@ pub fn dispatch_harness_bridge_req(
 
 /// Built-in Ambient plugin for the default `native` harness (registers metadata
 /// and a descriptive service so `active_harness_names(rt)` includes `native`).
-pub fn native_harness_plugin() -> ambient.PluginSpec {
+pub fn native_harness_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "harness.native",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_harness_plugin(
         ctx,
         "native",
@@ -601,7 +601,7 @@ pub fn run_harness_bridge(
 
 /// Query a mounted harness plugin (`harness:<name>`) for its live available models.
 pub fn discover_harness_models(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   cfg: HxoConfig,
   harness_name: Str,
 ) -> List[Str] uses sync {
@@ -635,7 +635,7 @@ pub fn discover_harness_models(
 /// updates conversation history/telemetry, and saves the session JSON to disk.
 pub fn run_harness_turn(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   sid: Str,
   user_prompt: Str,

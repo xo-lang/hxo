@@ -138,7 +138,7 @@ pub fn clear_memory_dir(fs: Fs, state_dir: Str) -> Int uses fs {
 }
 
 /// Read an active `memory:dir` service from Ambient (empty string if `memory` plugin is disabled).
-pub fn active_memory_dir(rt: ambient.Ambient) -> Str uses sync {
+pub fn active_memory_dir(rt: ambient.Ambient[sync]) -> Str uses sync {
   match rt.get_service(MEMORY_DIR_SERVICE) {
     Some(json.Value.Str(s)) => s.trim()
     _ => ""
@@ -147,10 +147,10 @@ pub fn active_memory_dir(rt: ambient.Ambient) -> Str uses sync {
 
 /// Ambient plugin (`memory`) exposing file-based persistent memory for the workspace.
 /// Toggle live via `/profile disable memory` or `/profile enable memory`.
-pub fn memory_plugin(mem_dir: Str, initial_index: Str = "") -> ambient.PluginSpec {
+pub fn memory_plugin(mem_dir: Str, initial_index: Str = "") -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "memory",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let clean_dir = mem_dir.trim()
       if clean_dir != "" {
         let _ = ctx.provide(MEMORY_DIR_SERVICE, ambient.jstr(clean_dir), 10)

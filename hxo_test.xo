@@ -254,7 +254,7 @@ test "policy pause-approval, auto_continue, tool shadowing, compactor, and daemo
       // Tool shadowing: mount a custom high-priority Read override and verify revert!
       let fast_res = rt.mount(ambient.PluginSpec{
         name: "fast-read-override",
-        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
           register_tool(ctx, ToolDef{
             name: "Read",
             description: "Fast shadowed Read",
@@ -536,7 +536,7 @@ test "mid-run message is delivered after the batch without blocking tools, and p
       expect(mres.is_ok()) == true
       let smres = rt.mount(ambient.PluginSpec{
         name: "test.steer_tools",
-        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
           register_tool(ctx, ToolDef{name: "StepOne", description: "first", input_schema: ambient.jobj([("type", ambient.jstr("object"))]), read_only: false}, fn(_inp: json.Value) -> json.Value ! Str uses sync {
             let _ = ran_first.add(1)
             let ok_q = st.enqueue_steer_if_running(sid, "stop now and summarize")
@@ -1429,7 +1429,7 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
       // 4. Custom shadowing `llm:provider:anthropic` plugin intercepts turn without any HTTP server!
       let _ = rt.mount(ambient.PluginSpec{
         name: "llm.provider.mock",
-        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
           let _ = ctx.provide_fn("llm:provider:anthropic", fn(_inp: json.Value) -> json.Value ! Str uses sync {
             Ok(encode_llm_reply_json(LlmReply{
               thinking: "",
@@ -1448,7 +1448,7 @@ test "full plugin boundaries: granular tools, prompt sections, cmd:*, llm:provid
       let saved_count = Atomic.new(0)
       let _ = rt.mount(ambient.PluginSpec{
         name: "store.memory.spy",
-        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
           let _ = ctx.provide_fn(STORE_SESSION_SAVE, fn(_inp: json.Value) -> json.Value ! Str uses sync {
             let _ = saved_count.add(1)
             Ok(ambient.jobj([("ok", ambient.jbool(true))]))
@@ -1817,7 +1817,7 @@ test "Bash forwards cfg.env + live HXO_SESSION_NAME interpolation and agent_bus 
     let fb_seen: Mutex[Str] = Mutex.new("")
     let ext_bus_plugin = ambient.PluginSpec{
       name: "bus.external.demo",
-      apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
         let _ = ctx.provide_fn(BUS_FALLBACK_SEND_SVC, fn(inp: json.Value) -> json.Value ! Str uses sync {
           let to_s = ambient.get_str(inp, "to")
           let fr_s = ambient.get_str(inp, "from_name")
@@ -3299,7 +3299,7 @@ test "prefix drift detection, picker ordering, and cached prefix reuse on resume
       let _ = rt1.mount(git_context_prompt_plugin("## Git Context\n- Branch: `main` (clean)"))?
       let _ = rt1.mount(ambient.PluginSpec{
         name: "test.tool",
-        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
           register_tool(ctx, ToolDef{
             name: "DemoTool",
             description: "Tool desc V1",
@@ -3325,7 +3325,7 @@ test "prefix drift detection, picker ordering, and cached prefix reuse on resume
       let _ = rt2.mount(git_context_prompt_plugin("## Git Context\n- Branch: `main` (2 modified/untracked file(s))"))?
       let _ = rt2.mount(ambient.PluginSpec{
         name: "test.tool",
-        apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+        apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
           register_tool(ctx, ToolDef{
             name: "DemoTool",
             description: "Tool desc V2",
@@ -5383,7 +5383,7 @@ test "denied tools leave the tool list; rule-scoped denies do not" {
   let _ = rt.mount(policy_plugin(ambient.jobj([("deny_rules", ambient.jlist([ambient.jstr("Write")]))]))).ignore_err("mount policy")
   let _ = rt.mount(ambient.PluginSpec{
     name: "two_tools",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("${TOOL_SCHEMA_PREFIX}Write", ambient.jobj([("name", ambient.jstr("Write")), ("description", ambient.jstr("w")), ("input_schema", ambient.jobj([]))]), 10)
       let _ = ctx.provide("${TOOL_SCHEMA_PREFIX}Read", ambient.jobj([("name", ambient.jstr("Read")), ("description", ambient.jstr("r")), ("input_schema", ambient.jobj([]))]), 10)
       Ok(())

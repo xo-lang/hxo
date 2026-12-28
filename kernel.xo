@@ -16,7 +16,7 @@ pub const TOOL_EXEC_PREFIX: Str = "tool:"
 /// on an Ambient `Context`. Higher `priority` shadows built-in tools cleanly and
 /// automatically restores the previous provider when the owning scope unwinds!
 pub fn register_tool(
-  ctx: ambient.Context,
+  ctx: ambient.Context[sync],
   def: ToolDef,
   exec_fn: fn(json.Value) -> json.Value ! Str uses sync,
   priority: Int = 0,
@@ -27,7 +27,7 @@ pub fn register_tool(
 
 /// Discover all currently active tools from Ambient, sorted deterministically by
 /// name so prompt tool blocks remain 100% KV-cache-stable across turns.
-pub fn active_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
+pub fn active_tool_defs(rt: ambient.Ambient[sync]) -> List[ToolDef] uses sync {
   var names: List[Str] = []
   for svc in rt.active_services() {
     if svc.starts_with(TOOL_SCHEMA_PREFIX) {
@@ -217,7 +217,7 @@ pub fn load_workspace_instructions(
   sections.join("\n\n")
 }
 
-pub fn active_mcp_instructions(rt: ambient.Ambient) -> Str uses sync {
+pub fn active_mcp_instructions(rt: ambient.Ambient[sync]) -> Str uses sync {
   var keys: List[Str] = []
   for svc in rt.active_services() {
     if svc.starts_with("mcp_instructions:") {
@@ -328,7 +328,7 @@ pub fn merge_cached_and_live_tools(cached: List[ToolDef], live: List[ToolDef]) -
   out
 }
 
-fn read_prompt_section_body(rt: ambient.Ambient, key: Str) -> Str uses sync {
+fn read_prompt_section_body(rt: ambient.Ambient[sync], key: Str) -> Str uses sync {
   let full_key = "${PROMPT_SECTION_PREFIX}${key}"
   match rt.get_service(full_key) {
     Some(v) => match v {
@@ -341,7 +341,7 @@ fn read_prompt_section_body(rt: ambient.Ambient, key: Str) -> Str uses sync {
 
 fn build_live_proj_instructions(
   fs: Fs,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   cfg: HxoConfig,
   s: Session,
 ) -> (Str, Str, Str, Str) uses (fs.read, sync) {
@@ -389,7 +389,7 @@ fn build_live_proj_instructions(
 /// `model`) against the current runtime state to detect local cache-busting drift.
 pub fn inspect_prefix_drift(
   fs: Fs,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   cfg: HxoConfig,
   s: Session,
   now_ms: Int,
@@ -514,7 +514,7 @@ fn content_to_blocks(v: json.Value) -> List[json.Value] {
 /// alternation for Anthropic while emitting tool results + user message on OpenAI/Responses).
 fn append_steer_messages(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   sid: Str,
   turn: Int,
@@ -838,7 +838,7 @@ fn fallback_extractive_summary(msgs: List[ChatMsg], split_idx: Int) -> Str {
 }
 
 fn run_stage1_compactor(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   msgs: List[ChatMsg],
   budget_chars: Int,
   aggressive: Bool,
@@ -973,7 +973,7 @@ fn keep_compacted(st: SessionStore, sid: Str, s: Session, new_msgs: List[ChatMsg
 /// LLM route, with the conversation's system prompt and tools.
 fn compact_with_llm_checkpoint(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   sid: Str,
   turn: Int,
@@ -1026,7 +1026,7 @@ pub fn real_paths_json(os: Os, ws: Str, tool: Str, inp: json.Value) -> json.Valu
 /// The before_tool answer for a call. A plugin that fails (an extension that
 /// timed out, a hook bridge that closed) is a denial: the plugins after it did
 /// not run, so nothing says the call is allowed.
-pub fn check_tool_call(rt: ambient.Ambient, call: json.Value) -> json.Value uses sync {
+pub fn check_tool_call(rt: ambient.Ambient[sync], call: json.Value) -> json.Value uses sync {
   if (call.get("input") ?? ambient.jobj([])).get(BAD_ARGS_KEY).is_some() {
     return json_obj_set(json_obj_set(json_obj_set(call, "decision", ambient.jstr("deny")), "policy_class", ambient.jstr("bad_arguments")), "reason", ambient.jstr("the call's arguments were not a complete JSON object, so it did not run; send it again whole"))
   }
@@ -1046,10 +1046,10 @@ pub fn plan_mode_note() -> Str {
   ].join("\n")
 }
 
-/// nudges to the live `ambient.Ambient` runtime!
+/// nudges to the live `ambient.Ambient[sync]` runtime!
 pub fn run_hxo_turn(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   sid: Str,
   user_prompt: Str,
@@ -1081,7 +1081,7 @@ pub fn run_hxo_turn(
 
 fn run_hxo_turn_held(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   sid: Str,
   user_prompt: Str,

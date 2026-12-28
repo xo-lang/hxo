@@ -77,10 +77,10 @@ pub fn run_store_bridge(fs: Fs, state_dir: Str, sb: StoreBridge) uses (fs, sync)
 }
 
 /// Default JSON-file session storage Ambient plugin (`store.json`).
-pub fn json_store_plugin(sb: StoreBridge) -> ambient.PluginSpec {
+pub fn json_store_plugin(sb: StoreBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "store.json",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide_fn(STORE_SESSION_SAVE, fn(inp: json.Value) -> json.Value ! Str uses sync {
         let sid = ambient.get_str(inp, "id")
         let payload = match inp.get("payload") {
@@ -141,7 +141,7 @@ pub fn json_store_plugin(sb: StoreBridge) -> ambient.PluginSpec {
 /// Persist session `sid` via Ambient's `store:session:save` service when mounted,
 /// falling back cleanly to `st.persist_session_file(fs, sid)` in minimal runtimes.
 pub fn persist_session_via_ambient(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   fs: Fs,
   st: SessionStore,
   sid: Str,
@@ -163,7 +163,7 @@ pub fn persist_session_via_ambient(
 /// Load session `sid` via Ambient's `store:session:load` service when mounted,
 /// falling back cleanly to `st.load_session_file(fs, sid)` in minimal runtimes.
 pub fn load_session_via_ambient(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   fs: Fs,
   st: SessionStore,
   sid: Str,

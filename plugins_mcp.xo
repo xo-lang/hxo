@@ -998,7 +998,7 @@ pub fn decode_env_map(v: json.Value) -> Map[Str, Str] {
 /// (searchable via `ToolSearch`) without bloating the upfront `tool_schema:*` catalog.
 /// Disposing the plugin cleanly shuts down the MCP actor/process and unregisters all tools.
 pub fn mount_mcp_bridge(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   spec: McpSpec,
   tools: List[McpDiscoveredTool],
   req_ch: Chan[McpReq],
@@ -1011,7 +1011,7 @@ pub fn mount_mcp_bridge(
   let shut = Atomic.new(false)
   rt.mount(ambient.PluginSpec{
     name: "mcp.${spec.name}",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.effect("mcp_shutdown:${spec.name}", fn() {
         if !shut.get() {
           shut.set(true)
@@ -1071,7 +1071,7 @@ pub fn mount_mcp_bridge(
 }
 
 /// Discover all currently deferred tools from Ambient (`tool_deferred:*`), sorted by name.
-pub fn deferred_tool_defs(rt: ambient.Ambient) -> List[ToolDef] uses sync {
+pub fn deferred_tool_defs(rt: ambient.Ambient[sync]) -> List[ToolDef] uses sync {
   var names: List[Str] = []
   for svc in rt.active_services() {
     if svc.starts_with(TOOL_DEFERRED_PREFIX) {
@@ -1112,11 +1112,11 @@ fn score_deferred_tool(td: ToolDef, terms: List[Str]) -> Int {
 /// Ambient plugin (`mcp.tool_search`) providing the read-only `ToolSearch` tool
 /// that searches and dynamically activates deferred MCP tool schemas (`tool_deferred:*`)
 /// onto `rt` without bloating the initial prompt prefix.
-pub fn mcp_tool_search_plugin(rt: ambient.Ambient) -> ambient.PluginSpec {
+pub fn mcp_tool_search_plugin(rt: ambient.Ambient[sync]) -> ambient.PluginSpec[sync] {
   let activated_pids: Mutex[Map[Str, Int]] = Mutex.new({})
   ambient.PluginSpec{
     name: "mcp.tool_search",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.effect("mcp_tool_search_cleanup", fn() {
         let pids = activated_pids.with(fn(var m: Map[Str, Int]) -> List[Int] {
           var out: List[Int] = []
@@ -1230,7 +1230,7 @@ pub fn mcp_tool_search_plugin(rt: ambient.Ambient) -> ambient.PluginSpec {
             let td_cap = td
             match rt.mount(ambient.PluginSpec{
               name: "mcp.active.${td.name}",
-              apply: fn(actx: ambient.Context) -> () ! Str uses sync {
+              apply: fn(actx: ambient.Context[sync]) -> () ! Str uses sync {
                 let _ = actx.provide("${TOOL_SCHEMA_PREFIX}${td_cap.name}", encode_tool_def(td_cap), 5)
                 Ok(())
               },
@@ -1408,7 +1408,7 @@ fn find_mcp_entry_idx(entries: List[McpLiveEntry], name: Str) -> Int? {
 /// Signals `ready_ch` once all initial servers have been attempted.
 pub fn run_mcp_manager_actor(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   cfg_env: Map[Str, Str],
   init_specs: List[McpSpec],
   mgr: McpManager,

@@ -215,11 +215,11 @@ pub fn apply_todo_updates(cur: List[TodoStep], ups: List[json.Value]) -> List[To
 
 /// Ambient plugin (`todo`) providing the `TodoWrite` live checklist tool,
 /// a KV-cache-safe `before_turn` staleness reminder, and the `/todo` command.
-pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 8) -> ambient.PluginSpec {
+pub fn todo_plugin(st: SessionStore, stale_threshold: Int = 8) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "todo",
     config: ambient.jobj([("stale_threshold", ambient.jint(stale_threshold))]),
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let threshold = ambient.get_int(ctx.config, "stale_threshold", 8)
       let todo_nags: Mutex[Map[Str, TodoNag]] = Mutex.new({})
 

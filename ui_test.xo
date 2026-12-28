@@ -142,7 +142,7 @@ test "a live panel asks its plugin, and on a hub the chosen computer's" uses (cl
     let rt = ambient.new_ambient({"mode": "edit"})
     let _ = rt.mount(ambient.PluginSpec{
       name: "work",
-      apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+      apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
         let _ = ctx.provide("ui:panel:work", ambient.jobj([("id", ambient.jstr("work")), ("title", ambient.jstr("Work")), ("kind", ambient.jstr("live"))]))
         let _ = ctx.provide("ui:panel:old", ambient.jobj([("id", ambient.jstr("old")), ("kind", ambient.jstr("html"))]))
         let _ = ctx.provide_fn("panel:work", fn(v: json.Value) -> json.Value ! Str {

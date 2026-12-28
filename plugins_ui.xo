@@ -48,10 +48,10 @@ fn hxo_theme_css(palette: Str) -> Str {
 }
 
 /// Core `ui.web` Ambient plugin: provides the fallback theme (priority 0).
-pub fn web_ui_plugin() -> ambient.PluginSpec {
+pub fn web_ui_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ui.web",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("ui:theme", ambient.jobj([
         ("name", ambient.jstr("default")),
         ("palette", ambient.jstr("dark")),
@@ -67,11 +67,11 @@ pub fn web_ui_plugin() -> ambient.PluginSpec {
 /// `ui.theme.hxo` Ambient plugin: shadows `ui:theme` at priority 50 with
 /// the Hxo palette: near-black surfaces and the cyan accent `#00D2FF`
 /// (`#007C99` on the light palette, where plain cyan is too faint to read).
-pub fn hxo_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
+pub fn hxo_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ui.theme.hxo",
     config: config,
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let palette = ambient.get_str(ctx.config, "palette")
       let pal = if palette == "light" { "light" } else { "dark" }
       let title0 = ambient.get_str(ctx.config, "brand_title")
@@ -90,10 +90,10 @@ pub fn hxo_theme_plugin(config: json.Value = ambient.jobj([])) -> ambient.Plugin
 
 /// `ui.sidebar.files` Ambient plugin (inspired by `DSH-better-sidebar`):
 /// mounts a live workspace file tree & read-only code viewer into `ui:panel:files`.
-pub fn sidebar_files_plugin() -> ambient.PluginSpec {
+pub fn sidebar_files_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ui.sidebar.files",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("ui:panel:files", ambient.jobj([
         ("id", ambient.jstr("files")),
         ("title", ambient.jstr("Files")),
@@ -107,10 +107,10 @@ pub fn sidebar_files_plugin() -> ambient.PluginSpec {
 
 /// `ui.sidebar.team` Ambient plugin: mounts a live multi-agent Team & Peer
 /// Messaging panel into `ui:panel:team` showing named sessions and live bus traffic.
-pub fn sidebar_team_plugin() -> ambient.PluginSpec {
+pub fn sidebar_team_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ui.sidebar.team",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("ui:panel:team", ambient.jobj([
         ("id", ambient.jstr("team")),
         ("title", ambient.jstr("Team")),
@@ -124,10 +124,10 @@ pub fn sidebar_team_plugin() -> ambient.PluginSpec {
 
 /// Ambient plugin enabling the inline CLI TUI (`ui:cli_tui`, priority 50).
 /// Disable via `/profile disable ui.cli.tui` or `--no-tui` to use the plain REPL.
-pub fn cli_tui_plugin() -> ambient.PluginSpec {
+pub fn cli_tui_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ui.cli.tui",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("ui:cli_tui", ambient.jobj([("enabled", ambient.jbool(true))]), 50)
       Ok(())
     },
@@ -136,10 +136,10 @@ pub fn cli_tui_plugin() -> ambient.PluginSpec {
 
 /// `ui.cli.claude` Ambient plugin: provides ANSI truecolor palette tokens for
 /// `hxo chat` (`ui:cli_theme`, priority 50). Disable to revert to plain text.
-pub fn cli_hxo_theme_plugin() -> ambient.PluginSpec {
+pub fn cli_hxo_theme_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "ui.cli.claude",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.provide("ui:cli_theme", ambient.jobj([
         ("name", ambient.jstr("claude")),
         ("ansi", ambient.jbool(true)),
@@ -159,7 +159,7 @@ pub fn cli_hxo_theme_plugin() -> ambient.PluginSpec {
 
 /// Compose the live UI manifest JSON by introspecting Ambient `ui:theme` and
 /// `ui:panel:*` slots (including any external stdio plugin UI contributions!).
-pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: HxoConfig) -> json.Value uses sync {
+pub fn compose_ui_manifest(rt: ambient.Ambient[sync], cfg: HxoConfig) -> json.Value uses sync {
   let theme = rt.get_service("ui:theme") ?? ambient.jobj([
     ("name", ambient.jstr("default")),
     ("palette", ambient.jstr("dark")),
@@ -191,7 +191,7 @@ pub fn compose_ui_manifest(rt: ambient.Ambient, cfg: HxoConfig) -> json.Value us
 }
 
 /// The live panels (`ui:panel:*` with kind `live`) of this computer's plugins.
-pub fn live_panels(rt: ambient.Ambient) -> json.Value uses sync {
+pub fn live_panels(rt: ambient.Ambient[sync]) -> json.Value uses sync {
   var out: List[json.Value] = []
   for svc in rt.active_services().filter(fn(s) { s.starts_with("ui:panel:") }).sort() {
     if let Some(p) = rt.get_service(svc) {
@@ -202,14 +202,14 @@ pub fn live_panels(rt: ambient.Ambient) -> json.Value uses sync {
 }
 
 /// Asks the plugin of the live panel `id` for a screen: its service `panel:ID`.
-pub fn live_panel(rt: ambient.Ambient, id: Str, input: json.Value) -> json.Value ! Str uses sync {
+pub fn live_panel(rt: ambient.Ambient[sync], id: Str, input: json.Value) -> json.Value ! Str uses sync {
   if !rt.active_services().contains("panel:${id}") { return Err("no live panel '${id}' on this computer") }
   rt.call_service("panel:${id}", input)
 }
 
 /// Render `web/index.html` using Xo's `std/template.parse_html` contextual
 /// autoescaping engine, injecting Ambient's live `ui:theme` and `ui:panel:*`.
-pub fn render_web_ui_html(rt: ambient.Ambient, cfg: HxoConfig, initial_sid: Str = "") -> Str uses sync {
+pub fn render_web_ui_html(rt: ambient.Ambient[sync], cfg: HxoConfig, initial_sid: Str = "") -> Str uses sync {
   let manifest = compose_ui_manifest(rt, cfg)
   let theme = manifest.get("theme") ?? ambient.jobj([])
   var full_css = ambient.get_str(theme, "css")

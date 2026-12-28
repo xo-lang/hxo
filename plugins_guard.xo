@@ -665,11 +665,11 @@ pub fn hidden_tool_names(deny_rules: List[Str], deny_tools: List[Str]) -> List[S
 }
 
 /// Permission policy plugin (`before_tool` interceptor, hot-reconfigurable via `rt.reconfigure`).
-pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec {
+pub fn policy_plugin(config: json.Value = ambient.jobj([])) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "policy",
     config: config,
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let deny_tools = list_str_field(ctx.config, "deny_tools")
       let ask_tools = list_str_field(ctx.config, "ask_tools")
       let allow_rules = list_str_field(ctx.config, "allow_rules")
@@ -929,11 +929,11 @@ fn canonical_json_str(v: json.Value) -> Str {
 /// - State-changing `restart_after` tools (e.g. `TaskOutput`, `AskUserQuestion`, `Edit`, `Write`, `ApplyPatch`)
 /// - Escalating gentle (3x) -> detailed (5x) -> abort (`max_dups`, default 8) thresholds
 /// - Automatically resets on new user turns (`turn == 1`)
-pub fn loop_guard_plugin(max_dups: Int = 8) -> ambient.PluginSpec {
+pub fn loop_guard_plugin(max_dups: Int = 8) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "loop_guard",
     config: ambient.jobj([("max_dups", ambient.jint(max_dups))]),
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let limit_raw = ambient.get_int(ctx.config, "max_dups", 8)
       let limit = if limit_raw < 3 { 3 } else { limit_raw }
       let cfg_excl = list_str_field(ctx.config, "exclude")
@@ -1040,7 +1040,7 @@ fn prune_tool_result_text(txt: Str, threshold: Int, head: Int, tail: Int) -> Str
 /// Stage-1 deterministic tool-result pruner (`compactor` service slot):
 /// keeps the most recent messages verbatim and prunes oversized older tool results
 /// (default threshold 8192 chars -> keep 4096 head + 1024 tail, or aggressive mode for overflow recovery).
-pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 8192) -> ambient.PluginSpec {
+pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 8192) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "compactor",
     config: ambient.jobj([
@@ -1049,7 +1049,7 @@ pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 8192) -> amb
       ("head_chars", ambient.jint(4096)),
       ("tail_chars", ambient.jint(1024)),
     ]),
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let base_keep = ambient.get_int(ctx.config, "keep_recent", 6)
       let base_thresh = ambient.get_int(ctx.config, "max_tool_chars", 8192)
       let base_head = ambient.get_int(ctx.config, "head_chars", 4096)
@@ -1110,11 +1110,11 @@ pub fn compactor_plugin(keep_recent: Int = 6, max_tool_chars: Int = 8192) -> amb
 
 /// Auto-continue plugin (`after_llm` interceptor): recovers from up to `max_bounces`
 /// consecutive `max_tokens` truncations with zero tool calls (`DSH-auto-continue` style).
-pub fn auto_continue_plugin(max_bounces: Int = 2) -> ambient.PluginSpec {
+pub fn auto_continue_plugin(max_bounces: Int = 2) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "auto_continue",
     config: ambient.jobj([("max_bounces", ambient.jint(max_bounces))]),
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let limit = ambient.get_int(ctx.config, "max_bounces", 2)
       let bounces: Mutex[Map[Str, Int]] = Mutex.new({})
       let _ = ctx.intercept("after_llm", 10, fn(v: json.Value) -> json.Value ! Str uses sync {
@@ -1184,10 +1184,10 @@ fn is_verify_mcp_tool(tool: Str) -> Bool {
 /// Language-agnostic verification nudge plugin (`after_tool` + `before_finish`):
 /// reminds the agent once before finishing if files were modified since the last Bash or
 /// build/test MCP check (ignoring read-only / messaging MCP calls like `mcp__xw__inbox`).
-pub fn verify_nudge_plugin() -> ambient.PluginSpec {
+pub fn verify_nudge_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "verify_nudge",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let state = Mutex.new(VerifyState{})
       let _ = ctx.intercept("after_tool", 30, fn(v: json.Value) -> json.Value ! Str uses sync {
         let sid = ambient.get_str(v, "session_id")
@@ -1253,10 +1253,10 @@ pub fn context_meter_note(chars: Int, budget_chars: Int, ctx_limit: Int, warn_to
 
 /// Lightweight turn/context meter plugin (`before_turn` interceptor).
 /// Says nothing about context unless `warn_limit_tokens` is set and reached.
-pub fn turn_meter_plugin() -> ambient.PluginSpec {
+pub fn turn_meter_plugin() -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "turn_meter",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.intercept("before_turn", 50, fn(v: json.Value) -> json.Value ! Str uses sync {
         let turn = ambient.get_int(v, "turn", 0)
         let max_t = ambient.get_int(v, "max_turns", 0)
@@ -1385,10 +1385,10 @@ fn drift_absorb_own_changes(b: OsBridge, state: Mutex[DriftState], sid: Str) use
   }
 }
 
-pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec {
+pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "drift_nudge",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let ws_map: Mutex[Map[Str, Str]] = Mutex.new({})
       let state = Mutex.new(DriftState{})
       let max_files = 32
@@ -1617,10 +1617,10 @@ pub fn drift_nudge_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSp
 /// Opt-in strict filesystem observation guard (`before_tool` + `after_tool`, disabled by default).
 /// Enable via `/profile enable fs_guard` to enforce read-before-edit and stale-version CAS
 /// protection with self-healing remediation messages (`Read` the file, then retry).
-pub fn fs_guard_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec {
+pub fn fs_guard_plugin(b: OsBridge, default_ws: Str = "") -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "fs_guard",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let observed: Mutex[Map[Str, Map[Str, Str]]] = Mutex.new({})
 
       let _ = ctx.intercept("after_tool", 12, fn(v: json.Value) -> json.Value ! Str uses sync {

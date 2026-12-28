@@ -942,13 +942,13 @@ pub fn builtin_plugin_factories(
   st: SessionStore,
   b: OsBridge,
   bridges: RuntimeBridges = RuntimeBridges{},
-) -> Map[Str, ambient.PluginFactory] {
-  var facs: Map[Str, ambient.PluginFactory] = {}
+) -> Map[Str, ambient.PluginFactory[sync]] {
+  var facs: Map[Str, ambient.PluginFactory[sync]] = {}
   match bridges.subagent {
     Some(sub) => {
       facs.put("subagent", ambient.PluginFactory{
         name: "subagent",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { subagent_plugin(sub) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { subagent_plugin(sub) },
       })
     }
     None => {}
@@ -957,11 +957,11 @@ pub fn builtin_plugin_factories(
     Some(extb) => {
       facs.put("tools.webfetch", ambient.PluginFactory{
         name: "tools.webfetch",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { webfetch_plugin(extb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { webfetch_plugin(extb) },
       })
       facs.put("tools.websearch", ambient.PluginFactory{
         name: "tools.websearch",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { websearch_plugin(extb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { websearch_plugin(extb) },
       })
     }
     None => {}
@@ -970,7 +970,7 @@ pub fn builtin_plugin_factories(
     Some(ab) => {
       facs.put("agent_bus", ambient.PluginFactory{
         name: "agent_bus",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { agent_bus_plugin(ab) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { agent_bus_plugin(ab) },
       })
     }
     None => {}
@@ -979,7 +979,7 @@ pub fn builtin_plugin_factories(
     Some(tb) => {
       facs.put("telemetry.jsonl", ambient.PluginFactory{
         name: "telemetry.jsonl",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { telemetry_jsonl_plugin(tb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { telemetry_jsonl_plugin(tb) },
       })
     }
     None => {}
@@ -988,7 +988,7 @@ pub fn builtin_plugin_factories(
     Some(stb) => {
       facs.put("store.json", ambient.PluginFactory{
         name: "store.json",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { json_store_plugin(stb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { json_store_plugin(stb) },
       })
     }
     None => {}
@@ -997,48 +997,48 @@ pub fn builtin_plugin_factories(
     Some(lb) => {
       facs.put("llm.provider.anthropic", ambient.PluginFactory{
         name: "llm.provider.anthropic",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { anthropic_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { anthropic_provider_plugin(lb) },
       })
       facs.put("llm.provider.claude", ambient.PluginFactory{
         name: "llm.provider.claude",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { claude_provider_plugin(lb) },
       })
       facs.put("llm.provider.subconscious", ambient.PluginFactory{
         name: "llm.provider.subconscious",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { subconscious_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { subconscious_provider_plugin(lb) },
       })
       facs.put("llm.provider.gpt", ambient.PluginFactory{
         name: "llm.provider.gpt",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { gpt_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { gpt_provider_plugin(lb) },
       })
       facs.put("llm.provider.chatgpt", ambient.PluginFactory{
         name: "llm.provider.chatgpt",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { chatgpt_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { chatgpt_provider_plugin(lb) },
       })
       facs.put("llm.provider.openai", ambient.PluginFactory{
         name: "llm.provider.openai",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { openai_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { openai_provider_plugin(lb) },
       })
       facs.put("llm.provider.responses", ambient.PluginFactory{
         name: "llm.provider.responses",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { responses_provider_plugin(lb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { responses_provider_plugin(lb) },
       })
     }
     None => {}
   }
   facs.put("harness.native", ambient.PluginFactory{
     name: "harness.native",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { native_harness_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { native_harness_plugin() },
   })
   match bridges.harness {
     Some(hb) => {
       facs.put("harness.acp", ambient.PluginFactory{
         name: "harness.acp",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { acp_harness_plugin(hb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { acp_harness_plugin(hb) },
       })
       facs.put("harness.claude", ambient.PluginFactory{
         name: "harness.claude",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_harness_plugin(hb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { claude_harness_plugin(hb) },
       })
     }
     None => {}
@@ -1047,7 +1047,7 @@ pub fn builtin_plugin_factories(
     Some(xb) => {
       facs.put("xollm", ambient.PluginFactory{
         name: "xollm",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { xollm_plugin(xb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { xollm_plugin(xb) },
       })
     }
     None => {}
@@ -1056,11 +1056,11 @@ pub fn builtin_plugin_factories(
     Some(cb) => {
       facs.put("commands.core", ambient.PluginFactory{
         name: "commands.core",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { core_commands_plugin(cb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { core_commands_plugin(cb) },
       })
       facs.put("commands.git", ambient.PluginFactory{
         name: "commands.git",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { git_commands_plugin(cb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { git_commands_plugin(cb) },
       })
     }
     None => {}
@@ -1070,7 +1070,7 @@ pub fn builtin_plugin_factories(
     Some(lspb) => {
       facs.put("lsp", ambient.PluginFactory{
         name: "lsp",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { lsp_plugin(lspb, lsp_ws) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { lsp_plugin(lspb, lsp_ws) },
       })
     }
     None => {}
@@ -1079,7 +1079,7 @@ pub fn builtin_plugin_factories(
     Some(schb) => {
       facs.put("schedule", ambient.PluginFactory{
         name: "schedule",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { schedule_plugin(schb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { schedule_plugin(schb) },
       })
     }
     None => {}
@@ -1088,192 +1088,192 @@ pub fn builtin_plugin_factories(
     (Some(tb), Some(cbx)) => {
       facs.put("auto_title", ambient.PluginFactory{
         name: "auto_title",
-        build: fn(_cfg: json.Value) -> ambient.PluginSpec { auto_title_plugin(st, cbx, tb) },
+        build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { auto_title_plugin(st, cbx, tb) },
       })
     }
     _ => {}
   }
   facs.put("llm.preset.subconscious", ambient.PluginFactory{
     name: "llm.preset.subconscious",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { subconscious_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { subconscious_preset_plugin() },
   })
   facs.put("llm.preset.anthropic", ambient.PluginFactory{
     name: "llm.preset.anthropic",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { anthropic_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { anthropic_preset_plugin() },
   })
   facs.put("llm.preset.chatgpt", ambient.PluginFactory{
     name: "llm.preset.chatgpt",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { chatgpt_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { chatgpt_preset_plugin() },
   })
   facs.put("llm.preset.gemini", ambient.PluginFactory{
     name: "llm.preset.gemini",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { gemini_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { gemini_preset_plugin() },
   })
   facs.put("llm.preset.vertex", ambient.PluginFactory{
     name: "llm.preset.vertex",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { vertex_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { vertex_preset_plugin() },
   })
   facs.put("llm.preset.claude-code", ambient.PluginFactory{
     name: "llm.preset.claude-code",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { claude_code_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { claude_code_preset_plugin() },
   })
   facs.put("llm.preset.antigravity", ambient.PluginFactory{
     name: "llm.preset.antigravity",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { antigravity_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { antigravity_preset_plugin() },
   })
   facs.put("llm.preset.openai", ambient.PluginFactory{
     name: "llm.preset.openai",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { openai_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { openai_preset_plugin() },
   })
   facs.put("llm.preset.xollm", ambient.PluginFactory{
     name: "llm.preset.xollm",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { xollm_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { xollm_preset_plugin() },
   })
   facs.put("llm.preset.ollama", ambient.PluginFactory{
     name: "llm.preset.ollama",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { ollama_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { ollama_preset_plugin() },
   })
   facs.put("llm.preset.omlx", ambient.PluginFactory{
     name: "llm.preset.omlx",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { omlx_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { omlx_preset_plugin() },
   })
   facs.put("llm.preset.mlx", ambient.PluginFactory{
     name: "llm.preset.mlx",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { mlx_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { mlx_preset_plugin() },
   })
   facs.put("llm.preset.lmstudio", ambient.PluginFactory{
     name: "llm.preset.lmstudio",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { lmstudio_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { lmstudio_preset_plugin() },
   })
   facs.put("llm.preset.llamacpp", ambient.PluginFactory{
     name: "llm.preset.llamacpp",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { llamacpp_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { llamacpp_preset_plugin() },
   })
   facs.put("llm.preset.vllm", ambient.PluginFactory{
     name: "llm.preset.vllm",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { vllm_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { vllm_preset_plugin() },
   })
   facs.put("llm.preset.custom", ambient.PluginFactory{
     name: "llm.preset.custom",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { custom_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { custom_preset_plugin() },
   })
   facs.put("llm.preset.local", ambient.PluginFactory{
     name: "llm.preset.local",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { ollama_preset_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { ollama_preset_plugin() },
   })
   let agents_txt = bridges.agents_md
   facs.put("prompt.agents_md", ambient.PluginFactory{
     name: "prompt.agents_md",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { agents_md_prompt_plugin(agents_txt) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { agents_md_prompt_plugin(agents_txt) },
   })
   let mem_dir = bridges.memory_dir
   let mem_idx = bridges.memory_index
   facs.put("memory", ambient.PluginFactory{
     name: "memory",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { memory_plugin(mem_dir, mem_idx) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { memory_plugin(mem_dir, mem_idx) },
   })
   facs.put("todo", ambient.PluginFactory{
     name: "todo",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { todo_plugin(st) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { todo_plugin(st) },
   })
   facs.put("ask_user", ambient.PluginFactory{
     name: "ask_user",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { ask_user_plugin(st) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { ask_user_plugin(st) },
   })
   let plan_state_dir = bridges.state_dir
   facs.put("plan", ambient.PluginFactory{
     name: "plan",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { plan_plugin(st, plan_state_dir) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { plan_plugin(st, plan_state_dir) },
   })
   let git_txt = bridges.git_context
   facs.put("prompt.git_context", ambient.PluginFactory{
     name: "prompt.git_context",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { git_context_prompt_plugin(git_txt) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { git_context_prompt_plugin(git_txt) },
   })
   facs.put("tools.fs.read", ambient.PluginFactory{
     name: "tools.fs.read",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { fs_read_tools_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { fs_read_tools_plugin(b) },
   })
   facs.put("tools.fs.edit", ambient.PluginFactory{
     name: "tools.fs.edit",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { fs_edit_tools_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { fs_edit_tools_plugin(b) },
   })
   facs.put("tools.bash", ambient.PluginFactory{
     name: "tools.bash",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { bash_tools_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { bash_tools_plugin(b) },
   })
   // Backwards-compatible aliases
   facs.put("tools.readonly", ambient.PluginFactory{
     name: "tools.readonly",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { readonly_tools_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { readonly_tools_plugin(b) },
   })
   facs.put("tools.edit", ambient.PluginFactory{
     name: "tools.edit",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { edit_tools_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { edit_tools_plugin(b) },
   })
   facs.put("policy", ambient.PluginFactory{
     name: "policy",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { policy_plugin(cfg) },
+    build: fn(cfg: json.Value) -> ambient.PluginSpec[sync] { policy_plugin(cfg) },
   })
   facs.put("loop_guard", ambient.PluginFactory{
     name: "loop_guard",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { loop_guard_plugin(ambient.get_int(cfg, "max_dups", 8)) },
+    build: fn(cfg: json.Value) -> ambient.PluginSpec[sync] { loop_guard_plugin(ambient.get_int(cfg, "max_dups", 8)) },
   })
   facs.put("compactor", ambient.PluginFactory{
     name: "compactor",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { compactor_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { compactor_plugin() },
   })
   facs.put("auto_continue", ambient.PluginFactory{
     name: "auto_continue",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { auto_continue_plugin(ambient.get_int(cfg, "max_continuations", 3)) },
+    build: fn(cfg: json.Value) -> ambient.PluginSpec[sync] { auto_continue_plugin(ambient.get_int(cfg, "max_continuations", 3)) },
   })
   facs.put("verify_nudge", ambient.PluginFactory{
     name: "verify_nudge",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { verify_nudge_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { verify_nudge_plugin() },
   })
   facs.put("turn_meter", ambient.PluginFactory{
     name: "turn_meter",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { turn_meter_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { turn_meter_plugin() },
   })
   facs.put("drift_nudge", ambient.PluginFactory{
     name: "drift_nudge",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { drift_nudge_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { drift_nudge_plugin(b) },
   })
   facs.put("fs_guard", ambient.PluginFactory{
     name: "fs_guard",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { fs_guard_plugin(b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { fs_guard_plugin(b) },
   })
   facs.put("goal", ambient.PluginFactory{
     name: "goal",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { goal_plugin(ambient.get_int(cfg, "max_rounds", 12)) },
+    build: fn(cfg: json.Value) -> ambient.PluginSpec[sync] { goal_plugin(ambient.get_int(cfg, "max_rounds", 12)) },
   })
   facs.put("rewind", ambient.PluginFactory{
     name: "rewind",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { rewind_plugin(st, b) },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { rewind_plugin(st, b) },
   })
   facs.put("ui.web", ambient.PluginFactory{
     name: "ui.web",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { web_ui_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { web_ui_plugin() },
   })
   facs.put("ui.theme.hxo", ambient.PluginFactory{
     name: "ui.theme.hxo",
-    build: fn(cfg: json.Value) -> ambient.PluginSpec { hxo_theme_plugin(cfg) },
+    build: fn(cfg: json.Value) -> ambient.PluginSpec[sync] { hxo_theme_plugin(cfg) },
   })
   facs.put("ui.sidebar.files", ambient.PluginFactory{
     name: "ui.sidebar.files",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { sidebar_files_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { sidebar_files_plugin() },
   })
   facs.put("ui.sidebar.team", ambient.PluginFactory{
     name: "ui.sidebar.team",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { sidebar_team_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { sidebar_team_plugin() },
   })
   facs.put("ui.cli.claude", ambient.PluginFactory{
     name: "ui.cli.claude",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_hxo_theme_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { cli_hxo_theme_plugin() },
   })
   facs.put("ui.cli.tui", ambient.PluginFactory{
     name: "ui.cli.tui",
-    build: fn(_cfg: json.Value) -> ambient.PluginSpec { cli_tui_plugin() },
+    build: fn(_cfg: json.Value) -> ambient.PluginSpec[sync] { cli_tui_plugin() },
   })
   facs
 }
@@ -1282,7 +1282,7 @@ struct ProfileControllerInner {
   layers: List[ambient.ProfileLayer]
   rows: List[ambient.PluginRow]
   ps: ambient.ProfileState
-  factories: Map[Str, ambient.PluginFactory]
+  factories: Map[Str, ambient.PluginFactory[sync]]
 }
 
 /// Thread-safe live controller that owns the active Ambient profile layers and
@@ -1292,7 +1292,7 @@ pub struct ProfileController {
 }
 
 pub fn new_profile_controller(
-  factories: Map[Str, ambient.PluginFactory],
+  factories: Map[Str, ambient.PluginFactory[sync]],
   initial_layers: List[ambient.ProfileLayer],
 ) -> ProfileController {
   let merged = ambient.merge_profile_layers(initial_layers)
@@ -1307,7 +1307,7 @@ pub fn new_profile_controller(
 }
 
 /// Register an additional plugin factory (and optional default row) on the controller.
-pub fn (pc: ProfileController) register_factory(fac: ambient.PluginFactory) uses sync {
+pub fn (pc: ProfileController) register_factory(fac: ambient.PluginFactory[sync]) uses sync {
   let _ = pc.inner.with(fn(var st: ProfileControllerInner) -> Int {
     st.factories.put(fac.name, fac)
     0
@@ -1315,7 +1315,7 @@ pub fn (pc: ProfileController) register_factory(fac: ambient.PluginFactory) uses
 }
 
 /// Reconcile the live Ambient runtime against the controller's current merged layers.
-pub fn (pc: ProfileController) reconcile_current(rt: ambient.Ambient) -> ambient.ReconcileReport ! Str uses sync {
+pub fn (pc: ProfileController) reconcile_current(rt: ambient.Ambient[sync]) -> ambient.ReconcileReport ! Str uses sync {
   let (rep_opt, err_str) = pc.inner.with(fn(var st: ProfileControllerInner) -> (ambient.ReconcileReport?, Str) {
     st.rows = ambient.merge_profile_layers(st.layers)
     match ambient.reconcile_profile(rt, st.ps, st.factories, st.rows) {
@@ -1333,7 +1333,7 @@ pub fn (pc: ProfileController) reconcile_current(rt: ambient.Ambient) -> ambient
 /// If reconciliation fails (e.g. unknown plugin or invalid config), the layer is
 /// not committed so state stays consistent.
 pub fn (pc: ProfileController) apply_patch(
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   label: Str,
   patch_rows: List[ambient.PluginRow],
 ) -> ambient.ReconcileReport ! Str uses sync {

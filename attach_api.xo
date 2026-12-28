@@ -106,7 +106,7 @@ pub fn detail_panel_from_json(v: json.Value) -> tui.DetailPanel? {
 }
 
 /// `GET /models`: the unified model list as rows. `value` is what `/model VALUE` takes.
-pub fn model_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient, note: Str = "") -> json.Value uses (env, sync) {
+pub fn model_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient[sync], note: Str = "") -> json.Value uses (env, sync) {
   var rows: List[json.Value] = []
   for mc in collect_unified_models(env, cur, rt) {
     let val = if mc.provider != "" && mc.provider != cur.provider { "${mc.provider} ${mc.model}" } else { mc.model }
@@ -232,7 +232,7 @@ pub fn filter_picker_menu(all: tui.PickerMenu, query: Str) -> tui.PickerMenu {
 }
 
 /// `GET /providers`: LLM presets with key status (masked; never the key itself).
-pub fn provider_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient) -> json.Value uses (env, sync) {
+pub fn provider_list_json(env: Env, cur: HxoConfig, rt: ambient.Ambient[sync]) -> json.Value uses (env, sync) {
   var rows: List[json.Value] = []
   for p in list_llm_presets(rt) {
     let key_status = if preset_uses_chatgpt_signin(p) {

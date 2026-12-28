@@ -396,7 +396,7 @@ fn hub_forward_machine_req(
 
 pub fn build_daemon_router(
   os: Os,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   st: SessionStore,
   cfg: HxoConfig,
   jobs: Chan[WorkJob],

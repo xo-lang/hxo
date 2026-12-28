@@ -60,7 +60,7 @@ pub fn gemini_call_extra(tc: json.Value) -> json.Value? {
 
 /// The Gemini preset: an AI Studio key in GEMINI_API_KEY. Models and limits
 /// from Google's model pages (2026-12-19); /models lists the account's own.
-pub fn gemini_preset_plugin() -> ambient.PluginSpec {
+pub fn gemini_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.gemini", LlmPreset{
     name: "gemini",
     aliases: ["google"],
@@ -95,7 +95,7 @@ pub const VERTEX_OPENAI_URL: Str = "https://aiplatform.googleapis.com/v1/project
 
 /// The Vertex AI preset: gcloud signed in (`gcloud auth login`) and
 /// GOOGLE_CLOUD_PROJECT set to a project with the Vertex AI API enabled.
-pub fn vertex_preset_plugin() -> ambient.PluginSpec {
+pub fn vertex_preset_plugin() -> ambient.PluginSpec[sync] {
   llm_preset_plugin("llm.preset.vertex", LlmPreset{
     name: "vertex",
     aliases: ["vertex-ai", "gcp"],

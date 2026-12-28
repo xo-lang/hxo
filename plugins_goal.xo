@@ -40,11 +40,11 @@ pub fn render_goal_round_prompt(g: GoalRecord) -> Str {
 
 /// Ambient plugin providing same-session goal persistence (`goal.set`, `goal.get`, `goal.clear`
 /// services), the model-facing `GoalUpdate` tool, and the `before_finish` round driver.
-pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec {
+pub fn goal_plugin(default_max_rounds: Int = 12) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "goal",
     config: ambient.jobj([("max_rounds", ambient.jint(default_max_rounds))]),
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let def_max_raw = ambient.get_int(ctx.config, "max_rounds", 12)
       let def_max = if def_max_raw < 1 { 1 } else if def_max_raw > 100 { 100 } else { def_max_raw }
       let goals: Mutex[Map[Str, GoalRecord]] = Mutex.new({})

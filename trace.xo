@@ -59,10 +59,10 @@ pub fn run_trace_bridge(fs: Fs, state_dir: Str, tb: TraceBridge) uses (fs, sync)
 /// Ambient plugin (`telemetry.jsonl`) subscribing to kernel & peer-bus events
 /// (`turn_llm`, `tool_call`, `peer_msg`, `turn_finished`) and persisting
 /// structured JSONL traces. Disable via `/profile disable telemetry.jsonl`.
-pub fn telemetry_jsonl_plugin(tb: TraceBridge) -> ambient.PluginSpec {
+pub fn telemetry_jsonl_plugin(tb: TraceBridge) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "telemetry.jsonl",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       let _ = ctx.on("turn_llm", fn(v: json.Value) {
         let sid = ambient.get_str(v, "session_id")
         if sid != "" { tb.record(sid, v) }

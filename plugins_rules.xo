@@ -311,12 +311,12 @@ pub fn scoped_rules_plugin(
   rules: List[ScopedRuleDef],
   nested_agents: List[NestedAgentsDoc],
   default_workspace: Str = ".",
-) -> ambient.PluginSpec {
+) -> ambient.PluginSpec[sync] {
   // Track delivered rule/nested keys per session: "<sid>:<key>" -> true.
   let delivered: Mutex[Map[Str, Bool]] = Mutex.new({})
   ambient.PluginSpec{
     name: "scoped_rules",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       var uncond_blocks: List[Str] = []
       var scoped_only: List[ScopedRuleDef] = []
       var cat_rules: List[json.Value] = []
@@ -452,7 +452,7 @@ pub fn new_rules_holder() -> RulesHolder {
 
 pub fn (rh: RulesHolder) reload(
   fs: Fs,
-  rt: ambient.Ambient,
+  rt: ambient.Ambient[sync],
   workspace: Str,
   home_dir: Str,
   extra_rule_dirs: List[(Str, Str)] = [],

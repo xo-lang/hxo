@@ -1,7 +1,7 @@
 // Tests for model_switch.xo and ChatGPT's per-model context windows.
 use github.com/xo-lang/ambient
 
-fn switch_rt() -> ambient.Ambient uses sync {
+fn switch_rt() -> ambient.Ambient[sync] uses sync {
   let rt = ambient.new_ambient({"mode": "edit"})
   mount_builtin_llm_presets(rt)
   rt

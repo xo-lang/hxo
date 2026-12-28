@@ -88,7 +88,7 @@ fn single_line_preview(s: Str, max_chars: Int) -> Str {
 
 /// Helper for direct CLI/Web `/msg <target> <text>` delivery from a human or session.
 /// The external bus's agents as `(name, alias)`, from `bus:external_agents`.
-fn external_roster(rt: ambient.Ambient?, sid: Str) -> List[(Str, Str)] uses sync {
+fn external_roster(rt: ambient.Ambient[sync]?, sid: Str) -> List[(Str, Str)] uses sync {
   var out: List[(Str, Str)] = []
   let art = match rt {
     Some(a) => a
@@ -143,7 +143,7 @@ pub fn deliver_peer_message(
   body: Str,
   wake: Bool,
   seq_counter: Atomic[Int],
-  rt: ambient.Ambient? = None,
+  rt: ambient.Ambient[sync]? = None,
   dry_run: Bool = false,
   force: Bool = false,
 ) -> Str uses (clock, fs, sync) {
@@ -383,7 +383,7 @@ pub fn format_agent_messages_for_prompt(msgs: List[AgentMessage]) -> Str {
 }
 
 /// Actor loop owning OS FS/clock effects for the peer-to-peer `AgentBus`.
-pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambient? = None) uses (clock, fs, sync) {
+pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambient[sync]? = None) uses (clock, fs, sync) {
   let msg_seq = Atomic.new(0)
   while true {
     match bus.ch.recv() {
@@ -476,10 +476,10 @@ pub fn run_agent_bus(os: Os, st: SessionStore, bus: AgentBus, rt: ambient.Ambien
 }
 
 /// Ambient plugin providing peer-to-peer cross-session messaging (`ListAgents`, `SendMessage`, `ReadMessages`).
-pub fn agent_bus_plugin(bus: AgentBus) -> ambient.PluginSpec {
+pub fn agent_bus_plugin(bus: AgentBus) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "agent_bus",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       register_tool(ctx, ToolDef{
         name: "ListAgents",
         description: "List active and saved peer agent sessions (with their session IDs and human names) so you can coordinate or message other agents.",

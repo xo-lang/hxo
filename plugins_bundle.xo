@@ -365,10 +365,10 @@ pub fn bundle_stdio_plugins(bundles: List[PluginBundle]) -> List[ambient.StdioPl
 
 /// Ambient plugin (`bundles`) exposing `bundles:catalog` metadata and prompt instruction
 /// sections for enabled shareable plugin bundles.
-pub fn bundles_plugin(bundles: List[PluginBundle]) -> ambient.PluginSpec {
+pub fn bundles_plugin(bundles: List[PluginBundle]) -> ambient.PluginSpec[sync] {
   ambient.PluginSpec{
     name: "bundles",
-    apply: fn(ctx: ambient.Context) -> () ! Str uses sync {
+    apply: fn(ctx: ambient.Context[sync]) -> () ! Str uses sync {
       var cat: List[json.Value] = []
       for b in bundles {
         cat.push(ambient.jobj([
