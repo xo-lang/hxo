@@ -15,7 +15,7 @@ a smaller picture of the server's (see How much it sends).
 | Settings `allow_remote_desktop` (false), `desktop_vnc_port` (5900) | `types.xo`, `profile_loader.xo` |
 | `/desktop`, `/desktop/status`, `/desktop/ws`, and the bridge | `desktop.xo` |
 | The smaller picture | `desktop_shrink.xo` |
-| Video on a Mac | `desktop_video.xo`, `helpers/screen/`, `scripts/build_screen.sh` |
+| Video on a Mac | `desktop_video.xo`, `helpers/screen/`, `scripts/build_screen.sh`; installed from the releases by `screen_install.xo` |
 | The page | `web/desktop.html`, `web/desktop.js` |
 | noVNC 1.7.0 | `web/novnc.js` |
 
@@ -218,6 +218,10 @@ pointer and the keys.
   helper says so with an empty frame and the VNC server's pictures, which do show
   the lock screen, take over until it is unlocked. It wakes a sleeping screen when
   it starts and keeps it awake.
+- **From the releases.** A daemon installs the helper of its own release, by the signed
+  manifest's SHA-256, only with `allow_remote_desktop` on in the user's own file. The
+  signature keeps its identity, so macOS keeps the permission. `HXO_SCREEN_HELPER` turns
+  this off, and a local build of hxo, newer than any release, leaves the app as it is.
 - **Its own program, signed.** macOS ties Screen Recording to a signature, and
   hxo's changes with each update. It starts itself again as its own "responsible"
   process (`responsibility_spawnattrs_setdisclaim`, a private call), or macOS
@@ -453,8 +457,7 @@ second, 100% of the steps as on the Mac instead of 55%, and none drawn over anot
 1. From a second device: clicks, typing and shortcuts on a real screen.
 2. The video's speed and delay in a browser with a GPU, then through a hub, and
    how sharp scrolling text is at 8, 12 and 20 Mbit/s.
-3. Installing the helper with hxo (now by hand, `scripts/build_screen.sh`), and a
-   word on the page when macOS has not allowed Screen Recording.
+3. A word on the page when macOS has not allowed Screen Recording.
 4. If a hub's detour is what is left: WebRTC, straight to the computer.
 5. Touch, and a row for special keys. (macOS shows its own notice while someone
    controls the screen.)

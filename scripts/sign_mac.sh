@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sign an hxo binary for macOS with a Developer ID certificate.
 #
-#   scripts/sign_mac.sh FILE [release]     release: with Apple's timestamp, and a
+#   scripts/sign_mac.sh FILE [release]     release: as Apple notarizes it, and a
 #                                          missing certificate is an error
 #
 # Why: launchd pins the program of a service it loads at login. Without a certificate
@@ -22,7 +22,7 @@ if [ -z "$ID" ]; then
   [ "$KIND" != release ] || { echo "error: no Developer ID Application certificate to sign $FILE with (HXO_SIGN_ID=off releases it without)" >&2; exit 1; }
   exit 0
 fi
-STAMP="--timestamp=none"
-[ "$KIND" != release ] || STAMP="--timestamp"
-codesign -f -s "$ID" -i dev.xolang.hxo "$STAMP" "$FILE"
+# Apple notarizes only what has the hardened runtime and a timestamp.
+if [ "$KIND" = release ]; then set -- --options runtime --timestamp; else set -- --timestamp=none; fi
+codesign -f -s "$ID" -i dev.xolang.hxo "$@" "$FILE"
 codesign --verify --strict "$FILE"

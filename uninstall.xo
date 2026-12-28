@@ -69,6 +69,10 @@ pub fn cmd_uninstall(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
   if agent { os.stdio.println("  the daemon that starts at login (${agent_file(os)})") }
   os.stdio.println("  a running daemon (stopped, running turns cancelled)")
   if exe != "" { os.stdio.println("  ${exe} (and hxo.prev beside it)") }
+  let screen = screen_app_path(home)
+  let screen_mark = screen_mark_path(home)
+  let has_screen = (os.fs.exists(screen_mark) ?? _ => false) && (os.fs.exists(screen) ?? _ => false)
+  if has_screen { os.stdio.println("  ${screen}, the remote desktop's helper") }
   os.stdio.println("  the PATH lines the hxo installer added to your shell profile")
   if purge {
     os.stdio.println("  ${hxo_dir}: settings, API keys, sessions, the access token, passkeys and the hub key. This cannot be undone.")
@@ -119,6 +123,19 @@ pub fn cmd_uninstall(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
           os.stdio.eprintln("Could not remove ${p}: ${e}")
           failed = true
         }
+      }
+    }
+  }
+
+  if has_screen {
+    match os.fs.remove_all(screen) {
+      Ok(_) => {
+        os.fs.remove(screen_mark).ignore_err("the helper's mark")
+        os.stdio.println("Removed ${screen}")
+      }
+      Err(e) => {
+        os.stdio.eprintln("Could not remove ${screen}: ${e}")
+        failed = true
       }
     }
   }

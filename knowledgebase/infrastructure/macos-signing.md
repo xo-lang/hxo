@@ -29,6 +29,7 @@ To see it: `launchctl print gui/$(id -u)/dev.xolang.hxo.daemon`, under `LWCR`.
 - The update from a build with no certificate to one with it is refused once more.
   A local build without the certificate, over a signed one, too.
 - The certificate names its owner, and anyone can read that from the binary.
-- It is not notarized, and has no hardened runtime. The installers fetch with curl,
-  which sets no quarantine flag.
+- Releases have the hardened runtime and are notarized
+  ([release-signing.md](release-signing.md)); local builds have neither. The installers
+  fetch with curl, which sets no quarantine flag, so they worked without.
 - The keychain may ask once to let `codesign` use the key.

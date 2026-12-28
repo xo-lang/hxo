@@ -255,17 +255,15 @@ Through a hub, each connection also takes a passkey, which you add on the hub
 in Settings, Access. Whoever runs the hub could read what passes through it, so use a
 hub you trust.
 
-**Macs: video, sound, clipboard, Fit display.** These need a helper app that is
-not part of the download. Build it from this repository (it needs Xcode's command
-line tools), then allow **Hxo Screen** under System Settings, Privacy & Security,
-Screen Recording:
-
-```sh
-scripts/build_screen.sh         # writes ~/Applications/Hxo Screen.app
-```
+**Macs: video, sound, clipboard, Fit display.** These need a helper app, **Hxo
+Screen**. The daemon of a release installs it in `~/Applications` within a minute of
+its start once `allow_remote_desktop` is on, and keeps it at its own release (with
+`"update": "notify"` or `"off"`, run `hxo update`). Then allow **Hxo Screen** under System
+Settings, Privacy & Security, Screen Recording, on that Mac. It needs macOS 14 or newer.
 
 Without it the page still works, with pictures in place of video. Video needs the
-page over https or on localhost.
+page over https or on localhost. To work on the helper, `scripts/build_screen.sh`
+builds it from this repository.
 
 ### Deploying a hub to Fly.io
 

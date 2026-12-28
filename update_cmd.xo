@@ -11,7 +11,7 @@ fn update_usage(os: Os) uses stdio {
   os.stdio.println("  --check           only say whether a newer build is out")
   os.stdio.println("  --channel C       use channel C this time (set it for good: \"update_channel\" in ~/.hxo/config.json)")
   os.stdio.println("  --rollback        go back to the hxo this update replaced")
-  os.stdio.println("Settings (~/.hxo/config.json): \"update\": \"notify\" (default) | \"auto\" | \"off\"; \"update_channel\": \"stable\" (default) | \"dev\"")
+  os.stdio.println("Settings (~/.hxo/config.json): \"update\": \"auto\" (default) | \"notify\" | \"off\"; \"update_channel\": \"stable\" (default) | \"dev\"")
 }
 
 pub fn cmd_update(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial, proc, stdio, sync) {
@@ -90,6 +90,19 @@ pub fn cmd_update(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.dial
     os.stdio.println("hxo ${s.latest_version} is available on ${ch}. Run hxo update to install it.")
     return 0
   }
+  if !check_only {
+    let t = own_screen_target(os)
+    if screen_helper_due(os, s.latest_build_id, t) {
+      match install_screen_helper(os, ch, t) {
+        Ok(true) => os.stdio.println("Installed the remote desktop's helper at ${t.app}. Allow Hxo Screen in System Settings, Privacy & Security, Screen Recording.")
+        Ok(false) => {}
+        Err(e) => {
+          os.stdio.eprintln("hxo update: the remote desktop's helper: ${e}")
+          return 1
+        }
+      }
+    }
+  }
   os.stdio.println("Up to date: the newest ${ch} build is ${if s.latest_version == "" { "unknown" } else { s.latest_version }}.")
   0
 }
@@ -164,7 +177,7 @@ pub fn cmd_release(os: Os, args: List[Str]) -> Int uses (env, fs, rand, stdio) {
     let body = os.fs.read(args[1]) ?? e => { os.stdio.eprintln("read ${args[1]}: ${e}"); return 1 }
     let sig = os.fs.read_text("${args[1]}.sig") ?? e => { os.stdio.eprintln("read ${args[1]}.sig: ${e}"); return 1 }
     match verify_manifest(body, sig, release_pubkeys()) {
-      Ok(m) => { os.stdio.println("Signed manifest: ${m.channel} ${m.version} (${m.files.len()} platforms)"); return 0 }
+      Ok(m) => { os.stdio.println("Signed manifest: ${m.channel} ${m.version} (${m.files.len()} files)"); return 0 }
       Err(e) => { os.stdio.eprintln("hxo release verify: ${e}"); return 1 }
     }
   }
@@ -280,7 +293,8 @@ pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], res
       last_go_build = hub.build
       os.stdio.println("update: the hub runs build ${hub.build} and says go: checking now")
     }
-    if mode != "off" && own != "" && (now >= next_check || hub_went) {
+    let checked = mode != "off" && own != "" && (now >= next_check || hub_went)
+    if checked {
       next_check = now + UPDATE_CHECK_EVERY_MS
       let before = load_update_state(os)
       let s = run_update(os, ch, mode == "auto", UpdateTarget{max_build: max_build})
@@ -295,6 +309,17 @@ pub fn run_daemon_update_loop(os: Os, st: SessionStore, alive: Atomic[Bool], res
         log("${s.latest_version} (build ${s.latest_build_id}) is available on ${ch}${if mode == "notify" { "; mode notify: not installing" } else { "" }}")
       } else {
         log("up to date: the newest ${ch} build is ${if s.latest_version == "" { "unknown" } else { "${s.latest_version} (build ${s.latest_build_id})" }}")
+      }
+    }
+    // The remote desktop's helper app, of the release that runs here.
+    if checked && mode == "auto" {
+      let t = own_screen_target(os)
+      if screen_helper_due(os, load_update_state(os).latest_build_id, t) {
+        match install_screen_helper(os, ch, t) {
+          Ok(true) => os.stdio.println("update: installed the remote desktop's helper at ${t.app} (allow Hxo Screen in System Settings, Privacy & Security, Screen Recording)")
+          Ok(false) => {}
+          Err(e) => log("the remote desktop's helper: ${e}")
+        }
       }
     }
     if tick % 5 != 0 { continue }

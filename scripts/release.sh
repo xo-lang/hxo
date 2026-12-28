@@ -13,6 +13,11 @@
 # The macOS builds are signed with a Developer ID certificate from the keychain
 # (scripts/sign_mac.sh; HXO_SIGN_ID names one, HXO_SIGN_ID=off skips it).
 #
+# Two more programs of the releaser's own, each used when it is there
+# (knowledgebase/infrastructure/release-signing.md):
+#   ~/.hxo/release-notarize ZIP           Apple's check; 0 when accepted (HXO_NOTARIZE)
+#   ~/.hxo/release-sign-windows EXE...    signs in place (HXO_SIGN_WINDOWS)
+#
 # With a Windows machine to test on, make ~/.hxo/release-windows-test an
 # executable that runs `$2` (scripts/term_host_windows_test.sh) on `$1` (the
 # built hxo.exe) there and exits with its status: nothing is published unless
@@ -78,6 +83,15 @@ for P in $PLATFORMS; do
   SPECS="$SPECS $OS-$ARCH=$OUT/$NAME"
   [ "$OS" = "$HOST_OS" ] && [ "$ARCH" = "$HOST_ARCH" ] && HOST_BIN="$OUT/$NAME"
 done
+# The Windows builds' signature: each one is billed, so a dry run makes none unless told.
+SIGN_WIN="${HXO_SIGN_WINDOWS:-$HOME/.hxo/release-sign-windows}"
+if [ "$SIGN_WIN" = off ] || { [ -n "$DRY" ] && [ -z "${HXO_SIGN_WINDOWS:-}" ]; }; then
+  echo "note: the Windows builds are not signed" >&2
+elif [ -x "$SIGN_WIN" ]; then
+  "$SIGN_WIN" "$OUT"/hxo-windows-*.exe || { echo "error: signing the Windows builds failed; nothing was released (HXO_SIGN_WINDOWS=off skips it)" >&2; exit 1; }
+else
+  echo "note: no $SIGN_WIN: the Windows builds are not signed" >&2
+fi
 # The Windows build on Windows, where there is a machine for it.
 WIN_TEST="${HXO_WINDOWS_TEST:-$HOME/.hxo/release-windows-test}"
 if [ "$WIN_TEST" = "off" ]; then
@@ -92,6 +106,27 @@ elif [ -n "${HXO_WINDOWS_TEST:-}" ]; then
   exit 1
 else
   echo "note: no $WIN_TEST: the Windows build was not tested on Windows" >&2
+fi
+# The remote desktop's helper app for Macs (screen_install.xo), and Apple's check of
+# all that runs on a Mac. The app keeps its ticket; a plain program cannot carry one,
+# and macOS asks Apple for it.
+if [ "$HOST_OS" = darwin ] && [ "${HXO_SIGN_ID:-}" != off ]; then
+  MAC="$OUT/mac"; mkdir -p "$MAC"
+  "$ROOT/scripts/build_screen.sh" "$MAC" release
+  for F in "$OUT"/hxo-darwin-*; do [ ! -f "$F" ] || cp "$F" "$MAC/"; done
+  NOTARIZE="${HXO_NOTARIZE:-$HOME/.hxo/release-notarize}"
+  if [ "$NOTARIZE" != off ] && [ -x "$NOTARIZE" ]; then
+    echo "Notarizing the macOS builds..."
+    ditto -c -k "$MAC" "$OUT/mac.zip"
+    "$NOTARIZE" "$OUT/mac.zip" || { echo "error: Apple did not accept the macOS builds; nothing was released (HXO_NOTARIZE=off skips it)" >&2; exit 1; }
+    xcrun stapler staple -q "$MAC/Hxo Screen.app"
+    rm -f "$OUT/mac.zip"
+  else
+    echo "note: the macOS builds are not notarized (no $NOTARIZE)" >&2
+  fi
+  ditto -c -k --keepParent "$MAC/Hxo Screen.app" "$OUT/hxo-screen-darwin.zip"
+  rm -rf "$MAC"
+  SPECS="$SPECS darwin-screen=$OUT/hxo-screen-darwin.zip"
 fi
 [ -n "$HOST_BIN" ] || { echo "error: no build for this machine ($HOST_OS/$HOST_ARCH) to sign with" >&2; exit 1; }
 

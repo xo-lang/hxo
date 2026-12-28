@@ -1,5 +1,5 @@
 // This Mac's screen as video, for the remote desktop (desktop.xo): a helper of
-// its own (helpers/screen, scripts/build_screen.sh) captures and encodes it as
+// its own (helpers/screen, screen_install.xo) captures and encodes it as
 // H.264, and the page gets each frame as one VNC rectangle, which noVNC decodes.
 // The VNC server still has the sign-in, the pointer and the keys. Without the
 // helper, its permission or a page that can decode, the pictures of
@@ -47,7 +47,7 @@ fn (h: ScreenHelper) leave_display(n: Int) uses sync {
 /// `display`: shared by all pages this computer serves.
 pub fn find_screen_helper(os: Os, display: Mutex[(Int, Child)?]) -> ScreenHelper? uses (env, fs) {
   let named = os.env.get("HXO_SCREEN_HELPER") ?? ""
-  let path = if named != "" { named } else { "${env_home(os.env) ?? ""}/Applications/Hxo Screen.app/Contents/MacOS/hxo-screen" }
+  let path = if named != "" { named } else { screen_app_program(screen_app_path(env_home(os.env) ?? "")) }
   if os.fs.exists(path) ?? _ => false { Some(ScreenHelper{proc: os.proc, path: path, display: display}) } else { None }
 }
 

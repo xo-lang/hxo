@@ -1,0 +1,84 @@
+// Tests for screen_install.xo: the Mac helper app from a mock release server.
+use std/base64
+use std/crypto
+use std/http
+use std/path
+use std/testing
+
+test "the remote desktop's helper comes from this hxo's own release, checked, and replaces the old one" uses (clock, env, fs, net.listen, net.dial, proc, sync) {
+  if target.os != TargetOs.Darwin { return }
+  let dir = "/tmp/hxo_screen_inst_${os.clock.now().unix_nanos()}"
+  os.fs.create_dir_all("${dir}/home/Applications")?
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup") }
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let seed = "hxo-update-test-seed-32-bytes-ok".bytes()
+    let keys = [base64.encode(crypto.ed25519_public_key(seed), base64.Base64.RawUrl)]
+    /// An app as a zip: its program prints `says`.
+    let zip_of = fn(says: Str, signed: Bool) -> Bytes ! Error uses (fs, proc) {
+      let app = "${dir}/make/Hxo Screen.app"
+      o.fs.remove_all("${dir}/make").ignore_err("none yet")
+      o.fs.create_dir_all("${app}/Contents/MacOS")?
+      o.fs.write("${app}/Contents/Info.plist", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>t.screen</string><key>CFBundleExecutable</key><string>hxo-screen</string></dict></plist>".bytes())?
+      o.fs.write(screen_app_program(app), "#!/bin/sh\necho ${says}\n".bytes())?
+      o.fs.set_mode(screen_app_program(app), 0o755)?
+      if signed { expect(o.proc.cmd("/usr/bin/codesign", ["-s", "-", app]).output()?.code) == 0 }
+      expect(o.proc.cmd("/usr/bin/ditto", ["-c", "-k", "--keepParent", app, "${dir}/app.zip"]).output()?.code) == 0
+      Ok(o.fs.read("${dir}/app.zip")?)
+    }
+    let served: Mutex[(Str, Bytes)] = Mutex.new(("", b""))
+    /// What the release server has: a build's manifest that names `named`, and `sent`.
+    let release = fn(build: Str, named: Bytes, sent: Bytes) uses sync {
+      let m = UpdateManifest{channel: "stable", version: "v9.9.9", tag: "v9.9.9", build_id: build, files: {SCREEN_FILE: UpdateFile{name: "hxo-screen-darwin.zip", sha256: crypto.sha256(named).to_hex(), size: named.len()}}}
+      served.with(fn(var s: (Str, Bytes)) { s = (encode_manifest(m), sent) })
+    }
+    let gets = Atomic.new(0)
+    var mr = http.router()
+    mr.handle("GET /releases/latest/download/manifest-stable.json", fn(_r: http.Request) -> http.Response ! Str { Ok(http.text(200, served.with(fn(s: (Str, Bytes)) -> Str { s.0 }))) })
+    mr.handle("GET /releases/latest/download/manifest-stable.json.sig", fn(_r: http.Request) -> http.Response ! Str { Ok(http.text(200, sign_manifest(seed, served.with(fn(s: (Str, Bytes)) -> Str { s.0 }).bytes()))) })
+    mr.handle("GET /releases/download/v9.9.9/hxo-screen-darwin.zip", fn(_r: http.Request) -> http.Response ! Str {
+      let _ = gets.add(1)
+      Ok(http.Response{status: 200, headers: {"Content-Type": "application/zip"}, body: served.with(fn(s: (Str, Bytes)) -> Bytes { s.1 })})
+    })
+    let ln = o.net.listen("127.0.0.1:0")?
+    let base = "http://${ln.addr()}/releases"
+    let stopper = http.stopper()
+    let app = "${dir}/home/Applications/Hxo Screen.app"
+    let at = fn(own: Str) -> ScreenTarget { ScreenTarget{app: app, mark: "${dir}/home/mark", own: own, base: base, keys: keys} }
+    let says = fn() -> Str uses proc { match o.proc.cmd(screen_app_program(app), []).output() {
+      Ok(out) => out.stdout.to_str_lossy().trim()
+      Err(_) => ""
+    } }
+    let one = zip_of("one", true)?
+    let two = zip_of("two", true)?
+    let unsigned = zip_of("three", false)?
+    scope sc {
+      sc.spawn(fn() { http.server(ln, mr).with_stopper(stopper).serve().ignore_err("mock releases stop") })
+      release("20261218000000", one, one)
+      // Another release's helper is not for this hxo.
+      expect(install_screen_helper(o, "stable", at("20261217000000"))) == Ok(false)
+      expect(o.fs.exists(app)?) == false
+      expect(install_screen_helper(o, "stable", at("20261218000000"))) == Ok(true)
+      expect(says()) == "one"
+      // The next release has the same one: nothing is fetched.
+      release("20261219000000", one, one)
+      expect(install_screen_helper(o, "stable", at("20261219000000"))) == Ok(false)
+      expect(gets.get()) == 1
+      // A changed file, and one whose app has no signature: the old one stays.
+      release("20261220000000", two, one)
+      expect((install_screen_helper(o, "stable", at("20261220000000")).err() ?? "").contains("SHA-256")) == true
+      release("20261220000000", unsigned, unsigned)
+      expect((install_screen_helper(o, "stable", at("20261220000000")).err() ?? "").contains("codesign")) == true
+      expect(says()) == "one"
+      release("20261220000000", two, two)
+      expect(install_screen_helper(o, "stable", at("20261220000000"))) == Ok(true)
+      expect(says()) == "two"
+      // Gone: it comes back. Nothing is left beside it.
+      o.fs.remove_all(app)?
+      expect(install_screen_helper(o, "stable", at("20261220000000"))) == Ok(true)
+      expect(o.fs.read_dir(path.dir(app))?.len()) == 1
+      stopper.stop()
+    }
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}

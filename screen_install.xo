@@ -1,0 +1,102 @@
+// The remote desktop's helper app on a Mac (helpers/screen), from the releases:
+// each carries it, signed and notarized, and the release's signed manifest names
+// its SHA-256. A daemon puts it in ~/Applications and keeps it at its own release,
+// only where the user's own config file has allow_remote_desktop on.
+use github.com/xo-lang/ambient
+use std/crypto
+use std/path
+
+/// The helper's name among a manifest's files.
+pub const SCREEN_FILE: Str = "darwin-screen"
+
+const SCREEN_APP: Str = "Hxo Screen.app"
+
+pub fn screen_app_path(home: Str) -> Str { path.join(path.join(home, "Applications"), SCREEN_APP) }
+
+/// The program in the app.
+pub fn screen_app_program(app: Str) -> Str { path.join(app, "Contents/MacOS/hxo-screen") }
+
+/// Written when hxo installed the app: the release's build time and the file's
+/// SHA-256. An app without it was put there by someone else.
+pub fn screen_mark_path(home: Str) -> Str { path.join(path.join(home, ".hxo"), "screen-helper") }
+
+/// Where the helper goes and which release it is of; tests set them.
+pub struct ScreenTarget {
+  pub app: Str
+  pub mark: Str
+  /// This hxo's build time: the helper is of the same release.
+  pub own: Str = own_build_id()
+  /// The releases URL ("" for update_base).
+  pub base: Str = ""
+  pub keys: List[Str] = release_pubkeys()
+}
+
+pub fn own_screen_target(os: Os) -> ScreenTarget uses env {
+  let home = env_home(os.env) ?? ""
+  ScreenTarget{app: screen_app_path(home), mark: screen_mark_path(home)}
+}
+
+/// Whether this Mac's user wants the helper, and it is not known to be this release's.
+/// `latest`: the newest release's build time, whose manifest is the one to be had.
+pub fn screen_helper_due(os: Os, latest: Str, t: ScreenTarget) -> Bool uses (env, fs.read) {
+  if target.os != TargetOs.Darwin || t.own == "" || latest != t.own { return false }
+  if (os.env.get("HXO_SCREEN_HELPER") ?? "") != "" { return false }
+  if !ambient.get_bool(global_cfg_root(os), "allow_remote_desktop", false) { return false }
+  let (build, _) = read_screen_mark(os.fs, t.mark)
+  build != t.own || !(os.fs.exists(screen_app_program(t.app)) ?? _ => false)
+}
+
+fn read_screen_mark(fs: Fs, p: Str) -> (Str, Str) uses fs.read {
+  let ws = (fs.read_text(p) ?? _ => "").trim().split(" ")
+  if ws.len() == 2 { (ws[0], ws[1]) } else { ("", "") }
+}
+
+/// Installs the helper of this hxo's own release: true when it did, false when what
+/// is there is the same already, or the release has none. An open page keeps the one
+/// it runs.
+pub fn install_screen_helper(os: Os, channel: Str, t: ScreenTarget) -> Bool ! Str uses (clock, env, fs, net.dial, proc) {
+  let base = if t.base != "" { t.base } else { update_base(os) }
+  let (body, sig) = fetch_manifest(os, base, channel)?
+  let m = verify_manifest(body, sig, t.keys)?
+  if m.build_id != t.own { return Ok(false) }
+  let f = m.files.get(SCREEN_FILE) ?? return Ok(false)
+  let want = f.sha256.to_lower()
+  let mark = "${m.build_id} ${want}\n"
+  let (_, have) = read_screen_mark(os.fs, t.mark)
+  if have != want || !(os.fs.exists(screen_app_program(t.app)) ?? _ => false) {
+    let zip = update_get(os, asset_url(base, m, f), 64 << 20)?
+    if crypto.sha256(zip).to_hex() != want { return Err("the downloaded helper's SHA-256 does not match the signed manifest") }
+    put_screen_app(os, t.app, zip)?
+    os.fs.write(t.mark, mark.bytes()) ?? e => return Err("write ${t.mark}: ${e}")
+    return Ok(true)
+  }
+  os.fs.write(t.mark, mark.bytes()) ?? e => return Err("write ${t.mark}: ${e}")
+  Ok(false)
+}
+
+/// Unpacks the app beside its place, checks its signature, and swaps it in.
+fn put_screen_app(os: Os, app: Str, zip: Bytes) -> () ! Str uses (clock, fs, proc) {
+  let tmp = path.join(path.dir(app), ".hxo-screen-${os.clock.now().unix_nanos()}")
+  os.fs.create_dir_all(tmp) ?? e => return Err("mkdir ${tmp}: ${e}")
+  defer { os.fs.remove_all(tmp).ignore_err("leftovers of the helper's install") }
+  let file = path.join(tmp, "app.zip")
+  os.fs.write(file, zip) ?? e => return Err("write ${file}: ${e}")
+  run_screen_tool(os.proc, "/usr/bin/ditto", ["-x", "-k", file, tmp])?
+  let new = path.join(tmp, SCREEN_APP)
+  if !(os.fs.exists(screen_app_program(new)) ?? _ => false) { return Err("the downloaded helper holds no ${SCREEN_APP}") }
+  run_screen_tool(os.proc, "/usr/bin/codesign", ["--verify", "--strict", new])?
+  let old = path.join(tmp, "old")
+  let had = os.fs.exists(app) ?? _ => false
+  if had { os.fs.rename(app, old) ?? e => return Err("cannot move ${app} aside: ${e}") }
+  os.fs.rename(new, app) ?? e => {
+    if had { os.fs.rename(old, app).ignore_err("put back") }
+    return Err("cannot put the helper at ${app}: ${e}")
+  }
+  Ok(())
+}
+
+fn run_screen_tool(proc: Proc, tool: Str, args: List[Str]) -> () ! Str uses proc {
+  let out = proc.cmd(tool, args).output() ?? e => return Err("${tool}: ${e}")
+  if out.code != 0 { return Err("${path.base(tool)} on the helper: ${out.stderr.to_str_lossy().trim()}") }
+  Ok(())
+}

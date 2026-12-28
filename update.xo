@@ -53,7 +53,7 @@ pub struct UpdateManifest {
   /// When it was built (UTC, yyyymmddHHMMSS): newer builds sort later.
   pub build_id: Str
   pub published: Str = ""
-  /// Platform ("darwin-arm64") -> its binary.
+  /// Platform ("darwin-arm64") -> its binary; SCREEN_FILE -> the Mac helper app's zip.
   pub files: Map[Str, UpdateFile] = {}
 }
 
@@ -201,7 +201,8 @@ pub fn update_base(os: Os) -> Str uses env {
   if b != "" { b.trim_suffix("/") } else { UPDATE_BASE_URL }
 }
 
-fn update_get(os: Os, url: Str, max_bytes: Int) -> Bytes ! Str uses net.dial {
+/// The body at `url`, at most `max_bytes` of it.
+pub fn update_get(os: Os, url: Str, max_bytes: Int) -> Bytes ! Str uses net.dial {
   let c = http.client(os.net, 300s)
   let resp = c.send(http.new_request("GET", url, {"User-Agent": "hxo-updater"}, b"")) ?? e => return Err("GET ${url}: ${e}")
   if resp.status == 404 { return Err("not found: ${url}") }
@@ -352,6 +353,14 @@ pub struct UpdateTarget {
   pub max_build: Str = ""
 }
 
+/// A channel's manifest and its signature, not checked yet.
+pub fn fetch_manifest(os: Os, base: Str, channel: Str) -> (Bytes, Str) ! Str uses net.dial {
+  let u = manifest_url(base, channel)
+  let body = update_get(os, u, 1 << 20)?
+  let sig = update_get(os, "${u}.sig", 4096)?
+  Ok((body, sig.to_str_lossy()))
+}
+
 /// The update for this computer: checked, and installed when `install`
 /// (in place, or into the stage folder on a hub). Returns the state saved.
 pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateTarget{}) -> UpdateState uses (clock, env, fs, net.dial) {
@@ -361,15 +370,7 @@ pub fn run_update(os: Os, channel: Str, install: Bool, t: UpdateTarget = UpdateT
   s.channel = channel
   let base = if t.base != "" { t.base } else { update_base(os) }
   let keys = t.keys
-  let u = manifest_url(base, channel)
-  let fetched = match update_get(os, u, 1 << 20) {
-    Ok(body) => match update_get(os, "${u}.sig", 4096) {
-      Ok(sig) => Ok((body, sig.to_str_lossy()))
-      Err(e) => Err(e)
-    }
-    Err(e) => Err(e)
-  }
-  let (body, sig) = match fetched {
+  let (body, sig) = match fetch_manifest(os, base, channel) {
     Ok(bs) => bs
     Err(e) => {
       s.error = e
