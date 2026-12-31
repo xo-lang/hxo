@@ -8,7 +8,7 @@
 use github.com/xo-lang/ambient
 use std/crypto
 use std/json
-use std/template
+use github.com/xo-lang/x/template
 
 pub const WEB_INDEX_HTML: Str = embed("web/index.html")
 pub const WEB_APP_CSS: Str = embed("web/app.css")

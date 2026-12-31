@@ -3,4 +3,19 @@
 # Written by the xo toolchain (xo get, xo mod tidy, xo mod accept-effects); do not edit (core 4.3).
 github.com/xo-lang/ambient v0.2.0 h1:WbjA3yN23FLtudlcFqsiufNdPe2qr1QWzKG9+xsYNVM=
 github.com/xo-lang/ambient v0.2.0/xo.mod h1:S2+QcaOYCdR3BZXfZ3urT4I6FGR3lc7NvDedKneyLpk=
+github.com/xo-lang/x/asn1 v0.1.0 h1:NAdN+fCo4Xx9DudaL+eCfm2LgMK2CqU6BhCwyRTP7kc=
+github.com/xo-lang/x/asn1 v0.1.0/xo.mod h1:T4SFnNGBnCHsfuaYXZJSs+6dqAC4aJ94jjjKdkMsCHw=
+github.com/xo-lang/x/collections v0.1.0 h1:0sIoaBMltSzmYzBwGaMLsahIPSrg6aJN9bXEW6CykQo=
+github.com/xo-lang/x/collections v0.1.0/xo.mod h1:PI4EA2RTWjky9y8GhChQnEkMkFBTO08BYf0WdHXN6KM=
+github.com/xo-lang/x/html v0.1.0 h1:JZ2gstmHpLXDPRnhP1sg30szSEwUbMzfSW9ClM2Jsm8=
+github.com/xo-lang/x/html v0.1.0/xo.mod h1:BdXfWuK0r09OVHEygvb6VLiqcvS0vP+nBEQxPIJ/Zhs=
+github.com/xo-lang/x/image v0.1.0 h1:obNEzB8mk/R3dzbiwQohfJgjZr+aPuf/Fw1BoE5wHFE=
+github.com/xo-lang/x/image v0.1.0/xo.mod h1:x5CIYtzEn/RkONO1C0R7olAz3DrAYykYYLeUUtfjGOE=
+github.com/xo-lang/x/template v0.1.0 h1:BGgkdZ564KsmUJO2TyIZfeeonOKPu0OSZFzajSP+Eic=
+github.com/xo-lang/x/template v0.1.0/xo.mod h1:3fVw41esTy57P3jj+KKTC0BoYRasq8m211bxx0xhrSU=
 github.com/xo-lang/ambient effects clock,fs,log,net.dial,proc,sync
+github.com/xo-lang/x/asn1 effects none
+github.com/xo-lang/x/collections effects none
+github.com/xo-lang/x/html effects none
+github.com/xo-lang/x/image effects none
+github.com/xo-lang/x/template effects none

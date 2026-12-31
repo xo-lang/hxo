@@ -8,8 +8,8 @@
 // "width":W,"height":H}, before it first asks for a picture, so the bytes
 // before it (the sign-in) are passed on unread.
 use std/crypto
-use std/image
-use std/jpeg
+use github.com/xo-lang/x/image
+use github.com/xo-lang/x/image/jpeg
 use std/json
 use std/websocket
 

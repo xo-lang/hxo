@@ -3,7 +3,7 @@
 // asks here instead of assuming a Unix system.
 
 use std/base64
-use std/charset
+use github.com/xo-lang/x/asn1/charset
 use std/path
 
 /// True in a Windows build.

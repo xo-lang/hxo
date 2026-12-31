@@ -6,7 +6,7 @@
 // WebSocket (serve_terminal_ws) or an event stream (daemon.xo). Supports raw
 // input + resize + clean teardown, and logs open/close audit events to
 // `~/.hxo/daemon.log`. Design: knowledgebase/designs/web-ui-terminal.md.
-use std/deque
+use github.com/xo-lang/x/collections/deque
 use std/json
 use std/path
 use std/pty
