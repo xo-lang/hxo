@@ -1,4 +1,4 @@
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 fn lane_msg(text: Str) -> websocket.Message { websocket.Message{kind: websocket.Kind.Binary, data: text.bytes()} }
 

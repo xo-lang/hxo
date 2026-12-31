@@ -10,7 +10,7 @@ use github.com/xo-lang/x/collections/deque
 use std/json
 use std/path
 use std/pty
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 /// How much output a terminal keeps for replay, in bytes and in frames (a
 /// program that prints a character at a time would keep a million).
@@ -322,7 +322,10 @@ pub fn (mgr: TerminalManager) spawn(
     viewers: Mutex.new({}),
     viewer_seq: Atomic.new(0),
   }
-  let _ = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> Int { m.put(id, ts); 0 })
+  let _ = mgr.terms.with(fn(var m: Map[Str, TermSession]) -> Int {
+    m.put(id, ts)
+    0
+  })
   let _ = mgr.spawn_ch.try_send(ts)
   append_term_audit(os.fs, os.clock, mgr.audit_log, "opened id=${id} shell=${sh_prog} cwd=${eff_cwd} size=${cols}x${rows}")
   Ok(ts.meta(mgr.machine_name, ""))
@@ -446,9 +449,9 @@ pub const TERM_PING: Duration = 20s
 pub const TERM_SILENCE: Duration = 60s
 
 /// Gives up on a connection that has not answered a ping for TERM_SILENCE.
-pub fn keep_ws_alive(clock: Clock, conn: websocket.WsConn) uses clock {
+pub fn keep_ws_alive(clock: Clock[clock], conn: websocket.WsConn) uses clock {
   conn.set_read_deadline(clock, Some(clock.now() + TERM_SILENCE))
-  conn.on_pong(fn(_d: Bytes) uses clock { conn.set_read_deadline(clock, Some(clock.now() + TERM_SILENCE)) })
+  conn.on_pong(fn(_d: Bytes) uses clock, sync { conn.set_read_deadline(clock, Some(clock.now() + TERM_SILENCE)) })
 }
 
 /// A frame as a viewer reads it: the last sequence number in it (8 bytes, big
@@ -473,7 +476,7 @@ fn term_ws_frame(o: TermOutput) -> Bytes {
 /// frame the viewer has drawn. `stop`: true when the server is stopping.
 /// `max` as in output_after: 1 sends every frame by itself (the daemon keeps
 /// the host's numbers).
-pub fn serve_terminal_ws(clock: Clock, mgr: TerminalManager, conn: websocket.WsConn, id: Str, created: Int, seq: Int, stop: fn() -> Bool uses sync, max: Int = TERM_SEND_MAX) uses (clock, net.dial, proc, sync) {
+pub fn serve_terminal_ws(clock: Clock[clock], mgr: TerminalManager, conn: websocket.WsConn, id: Str, created: Int, seq: Int, stop: fn() -> Bool uses sync, max: Int = TERM_SEND_MAX) uses (clock, net.dial, proc, sync) {
   let found = match mgr.get(id) {
     Some(x) => if created == 0 || created == x.created_ms { Some(x) } else { None }
     None => None

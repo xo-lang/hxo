@@ -5,7 +5,7 @@ use std/crypto
 use std/http
 use std/json
 use std/testing
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 test "desktop: off by default, set in the config file, not from the Web UI" {
   expect(HxoConfig{}.allow_remote_desktop) == false
@@ -45,7 +45,7 @@ test "desktop: a project's file opens neither the screen nor a terminal, only th
   expect(settings_after("/home/me/.hxo/config.json", on, shut)) == (true, 22, true)
 }
 
-test "desktop: the user's own file counts also when the workspace is the home folder or above it" uses (clock, fs) {
+test "desktop: the user's own file counts also when the workspace is the home folder or above it" uses clock, fs {
   let top = "/tmp/hxo_desktop_home_${os.clock.now().unix_nanos()}"
   let home = "${top}/me"
   let repo = "${home}/repo"
@@ -76,10 +76,10 @@ test "desktop: a clipboard text's length is not taken at its word" {
   for n in [TEXT_MAX + 1, (1 << 31) - 1, 1 << 31, (1 << 32) - TEXT_MAX - 1] { expect(text_size(n)) == None }
 }
 
-test "desktop: a fault while one screen is served ends no more than that" uses (stdio, sync) {
+test "desktop: a fault while one screen is served ends no more than that" uses stdio, sync {
   let notes: Mutex[List[Str]] = Mutex.new([])
   let big = Atomic.new(9000000000000000000)
-  contain_desktop(fn(l: Str) uses (stdio, sync) { notes.with(fn(var n: List[Str]) { n.push(l) }) }, fn() {
+  contain_desktop(fn(l: Str) uses stdio, sync { notes.with(fn(var n: List[Str]) { n.push(l) }) }, fn() {
     scope sc { sc.spawn(fn() { if big.get() * 3000 == 1 { big.set(0) } }) }
   })
   let said = notes.with(fn(n: List[Str]) -> List[Str] { n })
@@ -407,7 +407,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
         }
         b.freeze()
       }
-      let page = fn(n: Int) -> Bytes uses net.dial {
+      let page = fn(n: Int) -> Bytes uses net.dial, clock, sync {
         var b = BytesBuilder.with_capacity(n)
         while b.len() < n { b.write((conn.read() ?? e => fault("page: ${e}")).data) }
         b.freeze()
@@ -439,7 +439,7 @@ test "desktop: the daemon asks the VNC server itself, halves its picture, and do
       let whole = b"\x03\x00\x00\x00\x00\x00\x00\x04\x00\x04"
       let part = b"\x03\x01\x00\x00\x00\x00\x00\x04\x00\x04"
       let raw = fn(w: Int, h: Int) uses net.listen { vnc.write(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, w, h, 0), "\u{40}".repeat(w * h * 4).bytes()], b"")) ?? e => fault("${e}") }
-      let drawn = fn() uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x03\x01\x00\x00\x00\x00\x00\x02\x00\x02"}) ?? e => fault("${e}") }
+      let drawn = fn() uses net.dial, sync { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b"\x03\x01\x00\x00\x00\x00\x00\x02\x00\x02"}) ?? e => fault("${e}") }
       drawn()
       vnc.write(Bytes.join([b"\x00\x00\x00\x01", rect_head(0, 0, 4, 4, -223)], b"")) ?? e => fault("${e}")
       expect(sent(10) == whole) == true
@@ -541,8 +541,8 @@ test "desktop: one clipboard, only after a sign-in, and a paste is there before 
           }
           b.freeze()
         }
-        let tell = fn(kind: websocket.Kind, b: Bytes) uses net.dial { conn.write(websocket.Message{kind: kind, data: b}) ?? e => fault("${e}") }
-        let heard = fn() -> Bytes uses net.dial { (conn.read() ?? e => fault("page: ${e}")).data }
+        let tell = fn(kind: websocket.Kind, b: Bytes) uses net.dial, sync { conn.write(websocket.Message{kind: kind, data: b}) ?? e => fault("${e}") }
+        let heard = fn() -> Bytes uses net.dial, clock, sync { (conn.read() ?? e => fault("page: ${e}")).data }
         vnc.write("RFB 003.889\n\x01\x01".bytes()) ?? e => fault("${e}")
         let _ = heard()
         tell(websocket.Kind.Binary, "RFB 003.008\n\x01".bytes())
@@ -610,14 +610,14 @@ test "desktop: the page is told when macOS allows no video, and when it does aga
       conn.set_read_deadline(o.clock, Some(o.clock.now() + 20s))
       let vnc = vnc_ln.accept()?
       /// The next text the page gets, past the pictures.
-      let news = fn() -> Str uses net.dial {
+      let news = fn() -> Str uses net.dial, clock, sync {
         while true {
           let m = conn.read() ?? e => fault("page: ${e}")
           if m.kind != websocket.Kind.Binary { return m.data.to_str_lossy() }
         }
         ""
       }
-      let ask = fn() uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"picture\",\"by\":2,\"width\":8,\"height\":4,\"h264\":true}".bytes()}) ?? e => fault("${e}") }
+      let ask = fn() uses net.dial, sync { conn.write(websocket.Message{kind: websocket.Kind.Text, data: "{\"type\":\"picture\",\"by\":2,\"width\":8,\"height\":4,\"h264\":true}".bytes()}) ?? e => fault("${e}") }
       vnc.write("RFB 003.889\n\x01\x01\x00\x00\x00\x00".bytes())?
       conn.write(websocket.Message{kind: websocket.Kind.Binary, data: "RFB 003.008\n\x01".bytes()}) ?? e => fault("${e}")
       // The sign-in is through once the page has all of the server's side.
@@ -680,7 +680,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         }
         let news: Mutex[List[Str]] = Mutex.new([])
         let shapes: Mutex[List[Str]] = Mutex.new([])
-        let page = fn(n: Int) -> Bytes uses net.dial, sync {
+        let page = fn(n: Int) -> Bytes uses net.dial, sync, clock {
           var b = BytesBuilder.with_capacity(n)
           while b.len() < n {
             let m = conn.read() ?? e => fault("page: ${e}")
@@ -689,7 +689,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
           b.freeze()
         }
         // What the page is told of the display, up to this.
-        let told = fn(last: Str) -> Str uses net.dial, sync {
+        let told = fn(last: Str) -> Str uses net.dial, sync, clock {
           let end = "{\"type\":\"display\",\"state\":\"${last}\"}"
           while news.with(fn(l: List[Str]) -> Bool { l.is_empty() || l[l.len() - 1] != end }) {
             let m = conn.read() ?? e => fault("page: ${e}")
@@ -701,7 +701,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
             all
           })
         }
-        let tell = fn(b: Bytes) uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}) ?? e => fault("${e}") }
+        let tell = fn(b: Bytes) uses net.dial, sync { conn.write(websocket.Message{kind: websocket.Kind.Binary, data: b}) ?? e => fault("${e}") }
         let serve = fn(b: Bytes) uses net.listen { vnc.write(b) ?? e => fault("${e}") }
         let whole = b"\x03\x00\x00\x00\x00\x00\x00\x08\x00\x04"
         let drawn = b"\x03\x01\x00\x00\x00\x00\x00\x04\x00\x02"
@@ -736,7 +736,7 @@ test "desktop: video after a sign-in, the server's pictures while it pauses and 
         tell(drawn)
         expect(sent(10) == whole) == true
         // The display for a window, which a process holds.
-        let text = fn(t: Str) uses net.dial { conn.write(websocket.Message{kind: websocket.Kind.Text, data: t.bytes()}) ?? e => fault("${e}") }
+        let text = fn(t: Str) uses net.dial, sync { conn.write(websocket.Message{kind: websocket.Kind.Text, data: t.bytes()}) ?? e => fault("${e}") }
         let holds = fn() -> Bool uses fs, proc {
           let pid = (o.fs.read_text("${tmp}/holds") ?? _ => "").trim()
           pid != "" && (o.proc.cmd("kill", ["-0", pid]).output() ?? e => fault("${e}")).code == 0
@@ -853,8 +853,8 @@ test "desktop: what the computer plays, only after a sign-in and while the page 
             }
           }
         }
-        let tell = fn(kind: websocket.Kind, b: Bytes) uses net.dial { conn.write(websocket.Message{kind: kind, data: b}) ?? e => fault("${e}") }
-        let heard = fn() -> Bytes uses net.dial { (conn.read() ?? e => fault("page: ${e}")).data }
+        let tell = fn(kind: websocket.Kind, b: Bytes) uses net.dial, sync { conn.write(websocket.Message{kind: kind, data: b}) ?? e => fault("${e}") }
+        let heard = fn() -> Bytes uses net.dial, clock, sync { (conn.read() ?? e => fault("page: ${e}")).data }
         vnc.write("RFB 003.889\n\x01\x01".bytes()) ?? e => fault("${e}")
         let _ = heard()
         tell(websocket.Kind.Binary, "RFB 003.008\n\x01".bytes())

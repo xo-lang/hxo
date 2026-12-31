@@ -15,7 +15,7 @@ use std/http
 use std/json
 use std/path
 use std/task
-use std/websocket
+use github.com/xo-lang/x/websocket
 use github.com/xo-lang/ambient
 
 pub const TERM_HOST_PROTO: Int = 1
@@ -138,7 +138,7 @@ fn (l: HostLink) connect(os: Os, ts: TermSession) -> websocket.WsConn ! Str uses
   let u = "ws://${l.host.url["http://".len()..l.host.url.len()]}/terminals/${ts.id}/ws?created=${ts.created_ms}&seq=${ts.output_after(0, 0).seq}"
   let conn = websocket.dial(os.net, u, {"Authorization": "Bearer ${l.host.token}"}) ?? e => return Err("${e}")
   conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
-  conn.on_ping(fn(d: Bytes) uses (clock, net.dial) {
+  conn.on_ping(fn(d: Bytes) uses clock, net.dial, sync {
     conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
     conn.pong(d).ignore_err("the read finds it")
   })
@@ -148,7 +148,7 @@ fn (l: HostLink) connect(os: Os, ts: TermSession) -> websocket.WsConn ! Str uses
 
 /// Takes in what the host sends until the connection ends, or, with
 /// `replay`, until the output so far is in. False once the terminal ended.
-fn take_hosted(ts: TermSession, conn: websocket.WsConn, replay: Bool) -> Bool uses (net.dial, sync) {
+fn take_hosted(ts: TermSession, conn: websocket.WsConn, replay: Bool) -> Bool uses (net.dial, sync, clock) {
   while true {
     let m = conn.read() ?? _ => return true
     if m.kind == websocket.Kind.Binary {
@@ -192,7 +192,10 @@ pub fn follow_hosted(os: Os, ts: TermSession, l: HostLink) uses (clock, net.dial
     }
     fails = 0
     // let_go may have come before this connection was kept.
-    if l.done.get() { conn.close(1001, "").ignore_err("closed already"); return }
+    if l.done.get() {
+      conn.close(1001, "").ignore_err("closed already")
+      return
+    }
     let _ = take_hosted(ts, conn, false)
     l.conn.with(fn(var c: websocket.WsConn?) { c = None })
     conn.close(1000, "").ignore_err("closed already")
@@ -302,10 +305,16 @@ pub fn cmd_term_host(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
   let lock = match os.fs.try_lock(path.join(dir, "term-host.lock")) {
     Ok(Some(l)) => l
     Ok(None) => return 0
-    Err(e) => { os.stdio.eprintln("hxo term-host: ${e}"); return 1 }
+    Err(e) => {
+      os.stdio.eprintln("hxo term-host: ${e}")
+      return 1
+    }
   }
   defer { lock.unlock() }
-  let ln = os.net.listen("127.0.0.1:0") ?? e => { os.stdio.eprintln("hxo term-host: ${e}"); return 1 }
+  let ln = os.net.listen("127.0.0.1:0") ?? e => {
+    os.stdio.eprintln("hxo term-host: ${e}")
+    return 1
+  }
   let token = new_server_token(os)
   let mgr = new_terminal_manager(dir, "", path.join(dir, "daemon.log"))
   let idle_ms = Int.parse(os.env.get("HXO_TERM_HOST_IDLE_MS") ?? "") ?? TERM_HOST_IDLE_MS
@@ -351,7 +360,10 @@ pub fn cmd_term_host(os: Os, args: List[Str]) -> Int uses (clock, env, fs, net.d
     Ok(json_resp(200, "{}"))
   })
   let info = TermHostInfo{url: "http://${ln.addr()}", token: token, pid: os.proc.pid(), proto: TERM_HOST_PROTO}
-  write_state_file(os.fs, term_host_file(dir), json.encode_str(info), true) ?? e => { os.stdio.eprintln("hxo term-host: ${e}"); return 1 }
+  write_state_file(os.fs, term_host_file(dir), json.encode_str(info), true) ?? e => {
+    os.stdio.eprintln("hxo term-host: ${e}")
+    return 1
+  }
   defer { let _ = os.fs.remove(term_host_file(dir)).ignore_err("gone already") }
   scope sc {
     sc.spawn(fn() { run_terminal_manager(os, mgr, alive) })

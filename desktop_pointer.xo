@@ -6,7 +6,7 @@
 //   {"type":"pointer","css":"text"}
 //   {"type":"pointer","image":"<PNG, base64>","width":W,"height":H,"x":X,"y":Y}
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 struct PointerNews {
   kind as "type": Str = "pointer"

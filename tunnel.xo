@@ -16,7 +16,7 @@ use std/base64
 use std/http
 use std/json
 use std/url
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 /// One piece of an answer coming back through a tunnel.
 pub struct TunnelMsg {
@@ -97,7 +97,10 @@ pub fn new_tunnel_hub() -> TunnelHub {
 
 /// The hub's update state, sent to each computer as it connects.
 pub fn (h: TunnelHub) set_update_mode(mode: Str) uses sync {
-  let _ = h.upd_mode.with(fn(var m: Str) -> Int { m = mode; 0 })
+  let _ = h.upd_mode.with(fn(var m: Str) -> Int {
+    m = mode
+    0
+  })
 }
 
 /// This hub runs its build and is settled: computers may update to it now.
@@ -114,7 +117,10 @@ pub fn (h: TunnelHub) mcp_catalog_text() -> Str uses sync {
 
 /// Sets the MCP catalog and sends it to every connected computer.
 pub fn (h: TunnelHub) set_mcp_catalog(text: Str) uses sync {
-  let _ = h.mcp_catalog.with(fn(var c: Str) -> Int { c = text; 0 })
+  let _ = h.mcp_catalog.with(fn(var c: Str) -> Int {
+    c = text
+    0
+  })
   let cat = json.parse_value(text) ?? _ => return
   let ev = ambient.jobj([("t", ambient.jstr("mcp_catalog")), ("catalog", cat)]).encode()
   for t in h.list() { let _ = t.outbox.try_send(ev) }
@@ -130,7 +136,10 @@ pub fn (h: TunnelHub) set_user_profile(first_name: Str, time_zone: Str) uses syn
   if fn_tr == "" && tz_tr == "" { return }
   let prof = ambient.jobj([("first_name", ambient.jstr(fn_tr)), ("time_zone", ambient.jstr(tz_tr))])
   let text = prof.encode()
-  let _ = h.user_profile.with(fn(var p: Str) -> Int { p = text; 0 })
+  let _ = h.user_profile.with(fn(var p: Str) -> Int {
+    p = text
+    0
+  })
   let ev = ambient.jobj([("t", ambient.jstr("user_profile")), ("profile", prof)]).encode()
   for t in h.list() { let _ = t.outbox.try_send(ev) }
 }
@@ -574,12 +583,12 @@ pub fn ws_same_origin(req: http.Request) -> Bool {
 
 /// Passes messages between two WebSockets until either ends, then ends the other.
 /// `timed`: the page's pings for the hub are answered here (desktop_timing.xo).
-fn join_ws(clock: Clock, a: websocket.WsConn, b: websocket.WsConn, timed: Bool, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+fn join_ws(clock: Clock[clock], a: websocket.WsConn, b: websocket.WsConn, timed: Bool, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
   keep_ws_alive(clock, a)
   keep_ws_alive(clock, b)
   let over: Chan[()] = Chan.new(2)
   let pings: Chan[Int] = Chan.new(16)
-  let pass = fn(from: websocket.WsConn, to: websocket.WsConn, timed: Bool) uses (net.dial, sync) {
+  let pass = fn(from: websocket.WsConn, to: websocket.WsConn, timed: Bool) uses net.dial, sync, clock {
     while true {
       match from.read() {
         Ok(m) => {
@@ -632,7 +641,7 @@ fn tunnel_ws(os: Os, hub: Str, tid: Str, v: json.Value) -> websocket.WsConn? use
   let conn = websocket.dial(os.net, ws_url, req.headers) ?? _ => return None
   // The hub pings; one that went silent is given up on.
   conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
-  conn.on_ping(fn(d: Bytes) uses (clock, net.dial) {
+  conn.on_ping(fn(d: Bytes) uses clock, net.dial, sync {
     conn.set_read_deadline(os.clock, Some(os.clock.now() + TERM_SILENCE))
     conn.pong(d).ignore_err("the read finds it")
   })

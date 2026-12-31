@@ -2,7 +2,7 @@
 // each message on as soon as the first copy is here, over every connection to the
 // other side: a stall then takes a loss on both in the same half of the way, not one
 // in each half. The messages go on as they came, so neither end knows.
-use std/websocket
+use github.com/xo-lang/x/websocket
 use github.com/xo-lang/hxo/rtc
 
 struct Passed {
@@ -179,7 +179,7 @@ fn (c: Crossing) pass(clock: Clock, m: websocket.Message, from_page: Bool) uses 
 
 /// Carries a connection to the page and one to the computer until either ends. The
 /// `first` two end all.
-pub fn (c: Crossing) carry(clock: Clock, near: websocket.WsConn, far: websocket.WsConn, first: Bool, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
+pub fn (c: Crossing) carry(clock: Clock[clock], near: websocket.WsConn, far: websocket.WsConn, first: Bool, stop: fn() -> Bool uses sync) uses (clock, net.dial, sync) {
   keep_ws_alive(clock, near)
   keep_ws_alive(clock, far)
   let over: Chan[()] = Chan.new(4)

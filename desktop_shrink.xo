@@ -11,7 +11,7 @@ use std/crypto
 use github.com/xo-lang/x/image
 use github.com/xo-lang/x/image/jpeg
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 /// What the page asked for.
 struct PictureMsg {

@@ -13,7 +13,7 @@
 // writing one was held up, and the longest from sending one until the page had
 // drawn it; and the longest that one thing kept all others from the page, and which. A daemon or hub that does not know the question says nothing.
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 struct Ping {
   kind as "type": Str = ""

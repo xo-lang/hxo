@@ -9,7 +9,7 @@
 //              {"type":"clipboard","text":"..."}  someone copied this; "" for
 //                                                 what is not sent
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 struct ClipboardMsg {
   kind as "type": Str = ""

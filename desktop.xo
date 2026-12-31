@@ -12,7 +12,7 @@ use github.com/xo-lang/ambient
 use std/http
 use std/json
 use std/task
-use std/websocket
+use github.com/xo-lang/x/websocket
 use github.com/xo-lang/hxo/rtc
 
 /// Always this computer: a browser cannot choose what is dialled.

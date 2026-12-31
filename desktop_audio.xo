@@ -6,7 +6,7 @@
 //   the daemon {"type":"audio","data":"<an Opus packet, base64>"}
 use std/base64
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 struct AudioMsg {
   kind as "type": Str = ""

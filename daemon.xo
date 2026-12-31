@@ -9,7 +9,7 @@ use std/http
 use std/json
 use std/time
 use std/path
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 /// Cache-Control for a Web UI file: kept for good when the URL names its
 /// version (`?v=`, a content hash), else checked again on each load.

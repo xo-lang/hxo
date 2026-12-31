@@ -4,7 +4,7 @@
 // into whatever has the focus. Only the helper's word counts. The password itself
 // goes as keys, as when it is typed by hand; there is no message with it.
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 struct LockAsk {
   kind as "type": Str = ""

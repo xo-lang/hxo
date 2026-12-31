@@ -19,7 +19,7 @@ use github.com/xo-lang/ambient
 use std/json
 use std/task
 use std/udp
-use std/websocket
+use github.com/xo-lang/x/websocket
 use github.com/xo-lang/hxo/rtc
 
 /// The hub's relay, if it is set to have one.

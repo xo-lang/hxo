@@ -4,7 +4,7 @@ use std/base64
 use std/http
 use std/json
 use std/testing
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 test "terminal: allow_remote_terminal config default, /config & Web UI exposure, CLI flags, and profile parse" {
   expect(HxoConfig{}.allow_remote_terminal) == true

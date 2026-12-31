@@ -13,7 +13,7 @@
 // much, or fills the line, and UDP does well, the first connection sends only what the page
 // does not have after LANE_PATIENCE, and the second one nothing.
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 use github.com/xo-lang/hxo/rtc
 
 /// What may wait for the quicker connection before a writer waits.
@@ -265,7 +265,7 @@ fn (x: Numbered) framed() -> Bytes {
 }
 
 /// The next whole message of the page's.
-pub fn (c: PageConn) read() -> websocket.Message ! websocket.WsErr uses (net.dial, sync) {
+pub fn (c: PageConn) read() -> websocket.Message ! websocket.WsErr uses (net.dial, sync, clock) {
   if !c.numbered { return c.first.read() }
   select {
     m = c.came.recv() => match m {
@@ -340,7 +340,7 @@ pub fn (c: PageConn) carry(clock: Clock) uses (clock, net.dial, sync) {
 
 /// Adds a second connection, in place of an earlier one, and carries it until it
 /// ends or the first one does.
-pub fn (c: PageConn) join(clock: Clock, conn: websocket.WsConn) uses (clock, net.dial, sync) {
+pub fn (c: PageConn) join(clock: Clock[clock], conn: websocket.WsConn) uses (clock, net.dial, sync) {
   keep_ws_alive(clock, conn)
   let old = c.second.with(fn(var s: websocket.WsConn?) -> websocket.WsConn? {
     let was = s

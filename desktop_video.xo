@@ -5,7 +5,7 @@
 // helper, its permission or a page that can decode, the pictures of
 // desktop_shrink.xo stay.
 use std/json
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 /// The helper on this computer.
 pub struct ScreenHelper {

@@ -13,9 +13,12 @@ github.com/xo-lang/x/image v0.1.0 h1:obNEzB8mk/R3dzbiwQohfJgjZr+aPuf/Fw1BoE5wHFE
 github.com/xo-lang/x/image v0.1.0/xo.mod h1:x5CIYtzEn/RkONO1C0R7olAz3DrAYykYYLeUUtfjGOE=
 github.com/xo-lang/x/template v0.1.0 h1:BGgkdZ564KsmUJO2TyIZfeeonOKPu0OSZFzajSP+Eic=
 github.com/xo-lang/x/template v0.1.0/xo.mod h1:3fVw41esTy57P3jj+KKTC0BoYRasq8m211bxx0xhrSU=
+github.com/xo-lang/x/websocket v0.2.1 h1:xTAcuK0XXV4BuSxMumA61e7HFjkWK3H5z6S3P6/Jb94=
+github.com/xo-lang/x/websocket v0.2.1/xo.mod h1:oZEh9dRxR/hVU/oTfyEhZyQ7xFJk8NRDF4tqMCh47YU=
 github.com/xo-lang/ambient effects clock,fs,log,net.dial,proc,sync
 github.com/xo-lang/x/asn1 effects none
 github.com/xo-lang/x/collections effects none
 github.com/xo-lang/x/html effects none
 github.com/xo-lang/x/image effects none
 github.com/xo-lang/x/template effects none
+github.com/xo-lang/x/websocket effects clock,net.dial
